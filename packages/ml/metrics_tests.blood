@@ -1,0 +1,253 @@
+namespace bml.ml
+
+test "accuracy_score basic and errors" {
+    let y_true = bml.array.Vector.from_f64([0.0, 1.0, 1.0, 0.0, 2.0])
+    let y_pred = bml.array.Vector.from_f64([0.0, 1.0, 0.0, 0.0, 2.0])
+    assert (accuracy_score(y_true, y_pred)? - 0.8).abs() < 1e-15
+    assert accuracy_score(y_true, y_true)? == 1.0
+    let wrong = bml.array.Vector.from_f64([9.0, 8.0, 7.0, 6.0, 5.0])
+    assert accuracy_score(y_true, wrong)? == 0.0
+    let dim = try {
+        let s = accuracy_score(y_true, bml.array.Vector.from_f64([0.0, 1.0]))?
+        let _ = s
+        false
+    } catch {
+        bml.core.Error.DimensionMismatch { lhs: 5, rhs: 2 } => true,
+        _ => false,
+    }
+    assert dim
+    let empty = bml.array.Vector.from_f64([])
+    let empty_err = try {
+        let s = accuracy_score(empty, empty)?
+        let _ = s
+        false
+    } catch {
+        bml.core.Error.EmptyInput => true,
+        _ => false,
+    }
+    assert empty_err
+    let nan_y = bml.array.Vector.from_f64([0.0, std.f64.NAN])
+    let non_finite = try {
+        let s = accuracy_score(nan_y, bml.array.Vector.from_f64([0.0, 0.0]))?
+        let _ = s
+        false
+    } catch {
+        bml.core.Error.NonFinite { index } if index == 1 => true,
+        _ => false,
+    }
+    assert non_finite
+}
+
+test "mean_squared_error basic and errors" {
+    let y_true = bml.array.Vector.from_f64([1.0, 2.0, 3.0])
+    let y_pred = bml.array.Vector.from_f64([1.0, 2.0, 4.0])
+    assert (mean_squared_error(y_true, y_pred)? - (1.0 / 3.0)).abs() < 1e-15
+    assert mean_squared_error(y_true, y_true)? == 0.0
+    let y2 = bml.array.Vector.from_f64([0.0, 0.0])
+    assert mean_squared_error(y2, bml.array.Vector.from_f64([1.0, -1.0]))? == 1.0
+    let dim = try {
+        let s = mean_squared_error(y_true, y2)?
+        let _ = s
+        false
+    } catch {
+        bml.core.Error.DimensionMismatch { lhs: 3, rhs: 2 } => true,
+        _ => false,
+    }
+    assert dim
+    let empty = bml.array.Vector.from_f64([])
+    let empty_err = try {
+        let s = mean_squared_error(empty, empty)?
+        let _ = s
+        false
+    } catch {
+        bml.core.Error.EmptyInput => true,
+        _ => false,
+    }
+    assert empty_err
+    let inf_y = bml.array.Vector.from_f64([1.0, std.f64.INFINITY, 3.0])
+    let non_finite = try {
+        let s = mean_squared_error(inf_y, y_true)?
+        let _ = s
+        false
+    } catch {
+        bml.core.Error.NonFinite { index } if index == 1 => true,
+        _ => false,
+    }
+    assert non_finite
+}
+
+test "r2_score basic, constant target and errors" {
+    let y_true = bml.array.Vector.from_f64([1.0, 2.0, 3.0])
+    let y_pred = bml.array.Vector.from_f64([1.0, 2.0, 4.0])
+    assert (r2_score(y_true, y_pred)? - 0.5).abs() < 1e-15
+    assert r2_score(y_true, y_true)? == 1.0
+    let mean_pred = bml.array.Vector.from_f64([2.0, 2.0, 2.0])
+    assert r2_score(y_true, mean_pred)? == 0.0
+    let constant = bml.array.Vector.from_f64([5.0, 5.0, 5.0])
+    assert r2_score(constant, constant)? == 1.0
+    assert r2_score(constant, bml.array.Vector.from_f64([4.0, 5.0, 6.0]))? == 0.0
+    let worse = bml.array.Vector.from_f64([3.0, 2.0, 1.0])
+    assert r2_score(y_true, worse)? < 0.0
+    let dim = try {
+        let s = r2_score(y_true, bml.array.Vector.from_f64([1.0, 2.0]))?
+        let _ = s
+        false
+    } catch {
+        bml.core.Error.DimensionMismatch { lhs: 3, rhs: 2 } => true,
+        _ => false,
+    }
+    assert dim
+    let empty = bml.array.Vector.from_f64([])
+    let empty_err = try {
+        let s = r2_score(empty, empty)?
+        let _ = s
+        false
+    } catch {
+        bml.core.Error.EmptyInput => true,
+        _ => false,
+    }
+    assert empty_err
+    let nan_pred = bml.array.Vector.from_f64([1.0, std.f64.NAN, 3.0])
+    let non_finite = try {
+        let s = r2_score(y_true, nan_pred)?
+        let _ = s
+        false
+    } catch {
+        bml.core.Error.NonFinite { index } if index == 1 => true,
+        _ => false,
+    }
+    assert non_finite
+}
+
+test "precision, recall and f1 binary, macro, micro, weighted and zero division" {
+    // Binary with custom labels {-1.0, 5.0}: positive is 5.0
+    // tp=2, fp=1, fn=1, tn=2 => P=2/3, R=2/3, F1=2/3
+    let y_true_bin = bml.array.Vector.from_f64([-1.0, -1.0, -1.0, 5.0, 5.0, 5.0])
+    let y_pred_bin = bml.array.Vector.from_f64([-1.0, -1.0, 5.0, 5.0, 5.0, -1.0])
+    assert (precision_score(y_true_bin, y_pred_bin, .Binary)? - (2.0 / 3.0)).abs() < 1e-15
+    assert (recall_score(y_true_bin, y_pred_bin, .Binary)? - (2.0 / 3.0)).abs() < 1e-15
+    assert (f1_score(y_true_bin, y_pred_bin, .Binary)? - (2.0 / 3.0)).abs() < 1e-15
+    let (pb, rb, fb) = precision_recall_f1_score(y_true_bin, y_pred_bin, .Binary)?
+    assert (pb - (2.0 / 3.0)).abs() < 1e-15 && (rb - (2.0 / 3.0)).abs() < 1e-15 && (fb - (2.0 / 3.0)).abs() < 1e-15
+
+    // Zero-division: positive class never predicted -> P=0, R=0, F1=0
+    let y_pred_all_neg = bml.array.Vector.from_f64([-1.0, -1.0, -1.0, -1.0, -1.0, -1.0])
+    assert precision_score(y_true_bin, y_pred_all_neg, .Binary)? == 0.0
+    assert recall_score(y_true_bin, y_pred_all_neg, .Binary)? == 0.0
+    assert f1_score(y_true_bin, y_pred_all_neg, .Binary)? == 0.0
+
+    // Multiclass 3 classes: 0 (support 2), 1 (support 2), 2 (support 2)
+    // True: [0, 0, 1, 1, 2, 2]
+    // Pred: [0, 1, 1, 1, 2, 0]
+    // Class 0: tp=1, fp=1, fn=1 => P=0.5, R=0.5, F1=0.5
+    // Class 1: tp=2, fp=1, fn=0 => P=2/3, R=1.0, F1=0.8
+    // Class 2: tp=1, fp=0, fn=1 => P=1.0, R=0.5, F1=2/3
+    let yt = bml.array.Vector.from_f64([0.0, 0.0, 1.0, 1.0, 2.0, 2.0])
+    let yp = bml.array.Vector.from_f64([0.0, 1.0, 1.0, 1.0, 2.0, 0.0])
+    let exp_macro_p = (0.5 + 2.0 / 3.0 + 1.0) / 3.0
+    let exp_macro_r = (0.5 + 1.0 + 0.5) / 3.0
+    let exp_macro_f = (0.5 + 0.8 + 2.0 / 3.0) / 3.0
+    assert (precision_score(yt, yp, .Macro)? - exp_macro_p).abs() < 1e-14
+    assert (recall_score(yt, yp, .Macro)? - exp_macro_r).abs() < 1e-14
+    assert (f1_score(yt, yp, .Macro)? - exp_macro_f).abs() < 1e-14
+
+    // Micro on single-label multiclass equals accuracy = 4/6 = 2/3
+    assert (precision_score(yt, yp, .Micro)? - (4.0 / 6.0)).abs() < 1e-14
+    assert (recall_score(yt, yp, .Micro)? - (4.0 / 6.0)).abs() < 1e-14
+    assert (f1_score(yt, yp, .Micro)? - (4.0 / 6.0)).abs() < 1e-14
+
+    // Imbalanced weighted: True [0, 0, 0, 1, 2], Pred [0, 0, 0, 0, 2]
+    // Class 0 (sup 3): tp=3, fp=1, fn=0 => P=0.75, R=1.0, F1=6/7
+    // Class 1 (sup 1): tp=0, fp=0, fn=1 => P=0.0,  R=0.0, F1=0.0
+    // Class 2 (sup 1): tp=1, fp=0, fn=0 => P=1.0,  R=1.0, F1=1.0
+    let yt_w = bml.array.Vector.from_f64([0.0, 0.0, 0.0, 1.0, 2.0])
+    let yp_w = bml.array.Vector.from_f64([0.0, 0.0, 0.0, 0.0, 2.0])
+    let (pw, rw, fw) = precision_recall_f1_score(yt_w, yp_w, .Weighted)?
+    assert (pw - (3.0 * 0.75 + 0.0 + 1.0) / 5.0).abs() < 1e-14
+    assert (rw - (3.0 * 1.0 + 0.0 + 1.0) / 5.0).abs() < 1e-14
+    assert (fw - (3.0 * (6.0 / 7.0) + 0.0 + 1.0) / 5.0).abs() < 1e-14
+
+    // Error cases for Binary mode
+    let multi_err = try {
+        let _ = f1_score(yt, yp, .Binary)?
+        false
+    } catch {
+        bml.core.Error.UnsupportedMulticlass => true,
+        _ => false,
+    }
+    assert multi_err
+    let single = bml.array.Vector.from_f64([1.0, 1.0, 1.0])
+    let single_err = try {
+        let _ = precision_score(single, single, .Binary)?
+        false
+    } catch {
+        bml.core.Error.InvalidLabels => true,
+        _ => false,
+    }
+    assert single_err
+}
+
+test "confusion_matrix and confusion_matrix_labels" {
+    let yt = bml.array.Vector.from_f64([2.0, 0.0, 2.0, 2.0, 0.0, 1.0])
+    let yp = bml.array.Vector.from_f64([0.0, 0.0, 2.0, 2.0, 0.0, 2.0])
+    let labels = confusion_matrix_labels(yt, yp)?
+    assert labels.len() == 3
+    assert labels.get(0)? == 0.0 && labels.get(1)? == 1.0 && labels.get(2)? == 2.0
+    let cm = confusion_matrix(yt, yp)?
+    assert cm.shape() == (3, 3)
+    // Expected rows (true 0, 1, 2) vs cols (pred 0, 1, 2):
+    // [2, 0, 0]
+    // [0, 0, 1]
+    // [1, 0, 2]
+    assert cm.get(0, 0)? == 2.0 && cm.get(0, 1)? == 0.0 && cm.get(0, 2)? == 0.0
+    assert cm.get(1, 0)? == 0.0 && cm.get(1, 1)? == 0.0 && cm.get(1, 2)? == 1.0
+    assert cm.get(2, 0)? == 1.0 && cm.get(2, 1)? == 0.0 && cm.get(2, 2)? == 2.0
+}
+
+test "mean_absolute_error, log_loss and roc_auc_score with ties" {
+    let yt_reg = bml.array.Vector.from_f64([3.0, -0.5, 2.0, 7.0])
+    let yp_reg = bml.array.Vector.from_f64([2.5, 0.0, 2.0, 8.0])
+    assert (mean_absolute_error(yt_reg, yp_reg)? - 0.5).abs() < 1e-15
+
+    // log_loss analytical check & clipping
+    let yt_ll = bml.array.Vector.from_f64([0.0, 0.0, 1.0, 1.0])
+    let yp_ll = bml.array.Vector.from_f64([0.1, 0.2, 0.9, 0.8])
+    let expected_ll = -((0.9f64).ln() + (0.8f64).ln() + (0.9f64).ln() + (0.8f64).ln()) / 4.0
+    assert (log_loss(yt_ll, yp_ll)? - expected_ll).abs() < 1e-14
+    let yp_extreme = bml.array.Vector.from_f64([0.0, 0.0, 1.0, 1.0])
+    let ll_clipped = log_loss(yt_ll, yp_extreme)?
+    assert ll_clipped.is_finite() && ll_clipped >= 0.0 && ll_clipped < 1e-12
+
+    let bad_prob = try {
+        let _ = log_loss(yt_ll, bml.array.Vector.from_f64([0.1, 1.2, 0.8, 0.9]))?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: _ } => true,
+        _ => false,
+    }
+    assert bad_prob
+
+    // roc_auc_score: perfect, inverted, tied, and all-tied
+    let yt_auc = bml.array.Vector.from_f64([-1.0, -1.0, 1.0, 1.0])
+    assert (roc_auc_score(yt_auc, bml.array.Vector.from_f64([0.1, 0.2, 0.8, 0.9]))? - 1.0).abs() < 1e-15
+    assert (roc_auc_score(yt_auc, bml.array.Vector.from_f64([0.9, 0.8, 0.2, 0.1]))? - 0.0).abs() < 1e-15
+    assert (roc_auc_score(yt_auc, bml.array.Vector.from_f64([0.1, 0.4, 0.4, 0.8]))? - 0.875).abs() < 1e-15
+    assert (roc_auc_score(yt_auc, bml.array.Vector.from_f64([0.5, 0.5, 0.5, 0.5]))? - 0.5).abs() < 1e-15
+
+    let auc_single = try {
+        let _ = roc_auc_score(bml.array.Vector.from_f64([1.0, 1.0]), bml.array.Vector.from_f64([0.2, 0.8]))?
+        false
+    } catch {
+        bml.core.Error.InvalidLabels => true,
+        _ => false,
+    }
+    assert auc_single
+    let auc_multi = try {
+        let _ = roc_auc_score(bml.array.Vector.from_f64([0.0, 1.0, 2.0]), bml.array.Vector.from_f64([0.2, 0.5, 0.8]))?
+        false
+    } catch {
+        bml.core.Error.UnsupportedMulticlass => true,
+        _ => false,
+    }
+    assert auc_multi
+}

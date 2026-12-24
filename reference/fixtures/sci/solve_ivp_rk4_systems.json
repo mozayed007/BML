@@ -1,0 +1,122 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "sci/solve_ivp_rk4_systems",
+  "module": "sci",
+  "upstream": {
+    "package": "scipy",
+    "version": "1.18.1",
+    "function": "scipy.integrate.solve_ivp"
+  },
+  "operation": "solve_ivp_rk4",
+  "inputs": {
+    "ho_y0": {
+      "dtype": "f64",
+      "shape": [
+        2
+      ],
+      "data": [
+        1.0,
+        0.0
+      ]
+    },
+    "lv_y0": {
+      "dtype": "f64",
+      "shape": [
+        2
+      ],
+      "data": [
+        10.0,
+        5.0
+      ]
+    }
+  },
+  "options": {
+    "ho_omega": 2.0,
+    "ho_damping": 0.15,
+    "ho_t1": 2.0,
+    "ho_steps": 200,
+    "lv_alpha": 1.1,
+    "lv_beta": 0.4,
+    "lv_delta": 0.1,
+    "lv_gamma": 0.4,
+    "lv_t1": 4.0,
+    "lv_steps": 400
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "ho_mid": {
+        "dtype": "f64",
+        "shape": [
+          2
+        ],
+        "data": [
+          -0.1897367449303779,
+          -1.3764269516412582
+        ]
+      },
+      "ho_final": {
+        "dtype": "f64",
+        "shape": [
+          2
+        ],
+        "data": [
+          -0.4376377559244444,
+          0.8065002118583388
+        ]
+      },
+      "lv_mid": {
+        "dtype": "f64",
+        "shape": [
+          2
+        ],
+        "data": [
+          0.959603765743343,
+          4.809397214462282
+        ]
+      },
+      "lv_final": {
+        "dtype": "f64",
+        "shape": [
+          2
+        ],
+        "data": [
+          0.519439335310867,
+          2.443244868805676
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "ho_mid": {
+      "kind": "close",
+      "rtol": 1e-06,
+      "atol": 1e-07
+    },
+    "ho_final": {
+      "kind": "close",
+      "rtol": 1e-06,
+      "atol": 1e-07
+    },
+    "lv_mid": {
+      "kind": "close",
+      "rtol": 1e-06,
+      "atol": 1e-07
+    },
+    "lv_final": {
+      "kind": "close",
+      "rtol": 1e-06,
+      "atol": 1e-07
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-06,
+    "atol": 1e-07
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_numeric_core.py",
+    "recipe": "scipy.integrate.solve_ivp on damped HarmonicOscillator(omega=2, damping=0.15) and LotkaVolterra(1.1, 0.4, 0.1, 0.4).",
+    "notes": "4th-order Runge-Kutta IVP trajectories at midpoint and endpoint",
+    "generated_on": "2026-12-23"
+  }
+}

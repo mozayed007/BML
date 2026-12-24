@@ -1,0 +1,450 @@
+namespace bml.frame
+
+// Reshaping operations: pivot_table, melt, and get_dummies.
+
+priv fn unique_sorted_str(c: Column) -> Vec<str> fails { bml.core.Error } {
+    let uniq: Vec<str> = []
+    for i in 0..c.len {
+        if !c.is_null(i)? {
+            let v = c.get_str(i)?
+            if !str_list_contains(uniq, v) {
+                uniq.push(v)
+            }
+        }
+    }
+    uniq.sort_by { a, b => std.text.cmp(a, b) }
+    uniq
+}
+
+priv fn unique_sorted_i64(c: Column) -> Vec<i64> fails { bml.core.Error } {
+    let uniq: Vec<i64> = []
+    for i in 0..c.len {
+        if !c.is_null(i)? {
+            let v = c.get_i64(i)?
+            let seen = false
+            for x in uniq {
+                if x == v {
+                    seen = true
+                    break
+                }
+            }
+            if !seen {
+                uniq.push(v)
+            }
+        }
+    }
+    uniq.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    uniq
+}
+
+/// Pivot rows of `df` into a wide table indexed by `index`, with one output
+/// column per sorted unique non-null key in `columns`, aggregating `values` via
+/// `groupby_agg`.
+///
+/// Rules:
+/// - `index`, `columns`, and `values` must exist (`ERR_COLUMN_NOT_FOUND`).
+/// - `index` and `columns` must be distinct (`ERR_DUPLICATE_COLUMN`) and each
+///   must have dtype `I64` or `Str` (`ERR_KEY_TYPE`).
+/// - `Sum` and `Mean` require a numeric `values` column (`ERR_NON_NUMERIC`) and
+///   reject valid non-finite numbers (`NonFinite { index }`). `Count` works on
+///   any `values` dtype and outputs `I64` columns (`Sum` and `Mean` output `F64`).
+/// - Rows where either `index` or `columns` is null are excluded before grouping.
+/// - Unique `index` rows and unique `columns` headers are sorted ascending
+///   (`I64` numeric order, `Str` byte-lexicographic order). `I64` column keys are
+///   formatted as decimal column names; empty `Str` column keys fail
+///   `ERR_INVALID_CONFIG`; any header colliding with `index` fails
+///   `ERR_DUPLICATE_COLUMN`.
+/// - Missing `(index, column)` combinations receive null cells in the pivoted
+///   output; present combinations with all-null `values` follow `groupby_agg`
+///   (`0.0` for `Sum`, null for `Mean`, `0` for `Count`).
+pub fn pivot_table(df: DataFrame, index: str, columns: str, values: str, agg: Agg) -> DataFrame fails { bml.core.Error } {
+    let idx_col = df.column(index)?
+    let col_col = df.column(columns)?
+    let val_col = df.column(values)?
+    if index == columns {
+        fail bml.core.Error.InvalidConfig { code: ERR_DUPLICATE_COLUMN }
+    }
+    let id_dt = idx_col.dtype()
+    let cl_dt = col_col.dtype()
+    if (id_dt != .I64 && id_dt != .Str) || (cl_dt != .I64 && cl_dt != .Str) {
+        fail bml.core.Error.InvalidConfig { code: ERR_KEY_TYPE }
+    }
+    if agg != .Count && !val_col.is_numeric() {
+        fail bml.core.Error.InvalidConfig { code: ERR_NON_NUMERIC }
+    }
+
+    // Keep only rows where both `index` and `columns` are non-null.
+    let valid_pair: Vec<bool> = []
+    for i in 0..df.nrows {
+        let ok = !idx_col.is_null(i)? && !col_col.is_null(i)?
+        valid_pair.push(ok)
+    }
+    let clean = df.filter_column(Column.from_bool("__valid_pair", valid_pair))?
+    if clean.nrows == 0 {
+        let empty_cols: Vec<Column> = []
+        empty_cols.push(Column.empty(index, id_dt))
+        return DataFrame.new(empty_cols)?
+    }
+
+    // Build the 1-column sorted unique index frame.
+    let clean_idx = clean.column(index)?
+    let base_idx_col = if id_dt == .I64 {
+        let keys = unique_sorted_i64(clean_idx)?
+        Column.from_i64(index, keys)
+    } else {
+        let keys = unique_sorted_str(clean_idx)?
+        Column.from_str(index, keys)
+    }
+    let base_cols: Vec<Column> = []
+    base_cols.push(base_idx_col)
+    let result = DataFrame.new(base_cols)?
+
+    // Temporary value name avoids colliding with `index` inside `groupby_agg`.
+    let tmp_val_name = "__pivot_val"
+    let work_cols: Vec<Column> = []
+    work_cols.push(clean.column(index)?)
+    work_cols.push(clean.column(columns)?)
+    work_cols.push(clean.column(values)?.rename(tmp_val_name))
+    let work_df = DataFrame { cols: move work_cols, nrows: clean.nrows }
+    let agg_col_name = tmp_val_name.clone()
+    agg_col_name.push("_")
+    agg_col_name.push(agg_suffix(agg))
+
+    let clean_piv = clean.column(columns)?
+    if cl_dt == .I64 {
+        let ckeys = unique_sorted_i64(clean_piv)?
+        for ck in ckeys {
+            let out_header = ""
+            std.text.push_i64(mut out_header, ck)
+            if result.has_column(out_header) {
+                fail bml.core.Error.InvalidConfig { code: ERR_DUPLICATE_COLUMN }
+            }
+            let mask_vals: Vec<bool> = []
+            for i in 0..clean.nrows {
+                mask_vals.push(clean_piv.get_i64(i)? == ck)
+            }
+            let slice_df = work_df.filter_column(Column.from_bool("__ck", mask_vals))?
+            let grouped = groupby_agg(slice_df, index, tmp_val_name, agg)?
+            let aligned = left_join(result.select([index.clone()])?, grouped, index)?
+            let piv_col = aligned.column(agg_col_name)?.rename(out_header)
+            result = result.with_column(piv_col)?
+        }
+    } else {
+        let ckeys = unique_sorted_str(clean_piv)?
+        for ck in ckeys {
+            if ck.is_empty() {
+                fail bml.core.Error.InvalidConfig { code: ERR_INVALID_CONFIG }
+            }
+            if result.has_column(ck) {
+                fail bml.core.Error.InvalidConfig { code: ERR_DUPLICATE_COLUMN }
+            }
+            let mask_vals: Vec<bool> = []
+            for i in 0..clean.nrows {
+                mask_vals.push(clean_piv.get_str(i)? == ck)
+            }
+            let slice_df = work_df.filter_column(Column.from_bool("__ck", mask_vals))?
+            let grouped = groupby_agg(slice_df, index, tmp_val_name, agg)?
+            let aligned = left_join(result.select([index.clone()])?, grouped, index)?
+            let piv_col = aligned.column(agg_col_name)?.rename(ck)
+            result = result.with_column(piv_col)?
+        }
+    }
+    result
+}
+
+/// Unpivot `value_vars` from wide format into long format, keeping `id_vars`
+/// alongside two new columns: `var_name` (`Str`) and `value_name`.
+///
+/// Rules:
+/// - `id_vars` and `value_vars` must exist (`ERR_COLUMN_NOT_FOUND`) and have no
+///   duplicates or overlap (`ERR_DUPLICATE_COLUMN`).
+/// - `var_name` and `value_name` must be non-empty (`ERR_INVALID_CONFIG`),
+///   distinct, and not collide with any `id_vars` name (`ERR_DUPLICATE_COLUMN`).
+/// - Row order matches pandas `melt`: for each variable in `value_vars` (in the
+///   given order), all `0..df.nrows` rows are emitted in input row order.
+/// - If all `value_vars` share one `DType`, `value_name` preserves that `DType`;
+///   mixed numeric dtypes (`F64`/`F32`/`I64`) promote to `F64`; incompatible
+///   mixed dtypes (e.g. `Str` with `F64`, or `Bool` with `I64`) fail `ERR_DTYPE`.
+///   An empty `value_vars` slice yields a 0-row frame with `value_name: F64`.
+pub fn melt(df: DataFrame, id_vars: [str], value_vars: [str], var_name: str = "variable", value_name: str = "value") -> DataFrame fails { bml.core.Error } {
+    if var_name.is_empty() || value_name.is_empty() {
+        fail bml.core.Error.InvalidConfig { code: ERR_INVALID_CONFIG }
+    }
+    if var_name == value_name {
+        fail bml.core.Error.InvalidConfig { code: ERR_DUPLICATE_COLUMN }
+    }
+    for i in 0..id_vars.len() {
+        let nm = id_vars[i]
+        if nm == var_name || nm == value_name {
+            fail bml.core.Error.InvalidConfig { code: ERR_DUPLICATE_COLUMN }
+        }
+        for j in 0..i {
+            if id_vars[j] == nm {
+                fail bml.core.Error.InvalidConfig { code: ERR_DUPLICATE_COLUMN }
+            }
+        }
+    }
+    for i in 0..value_vars.len() {
+        let nm = value_vars[i]
+        if str_list_contains(id_vars, nm) {
+            fail bml.core.Error.InvalidConfig { code: ERR_DUPLICATE_COLUMN }
+        }
+        for j in 0..i {
+            if value_vars[j] == nm {
+                fail bml.core.Error.InvalidConfig { code: ERR_DUPLICATE_COLUMN }
+            }
+        }
+    }
+
+    let id_cols: Vec<Column> = []
+    for nm in id_vars {
+        id_cols.push(df.column(nm)?)
+    }
+    let val_cols: Vec<Column> = []
+    for nm in value_vars {
+        val_cols.push(df.column(nm)?)
+    }
+
+    let k = val_cols.len()
+    if k == 0 {
+        let out_cols: Vec<Column> = []
+        for c in id_cols {
+            out_cols.push(Column.empty(c.name(), c.dtype()))
+        }
+        out_cols.push(Column.empty(var_name, .Str))
+        out_cols.push(Column.empty(value_name, .F64))
+        return DataFrame.new(out_cols)?
+    }
+
+    // Determine unified value dtype.
+    let target_dt = val_cols[0].dtype()
+    let all_same = true
+    let all_num = val_cols[0].is_numeric()
+    for j in 1..k {
+        if val_cols[j].dtype() != target_dt {
+            all_same = false
+        }
+        if !val_cols[j].is_numeric() {
+            all_num = false
+        }
+    }
+    if !all_same {
+        if all_num {
+            target_dt = .F64
+        } else {
+            fail bml.core.Error.InvalidConfig { code: ERR_DTYPE }
+        }
+    }
+
+    let nrows = df.nrows
+    let take_idx: Vec<u64> = []
+    let var_vals: Vec<str> = []
+    for j in 0..k {
+        let vnm = value_vars[j]
+        for r in 0..nrows {
+            take_idx.push(r)
+            var_vals.push(vnm.clone())
+        }
+    }
+
+    let out_cols: Vec<Column> = []
+    for c in id_cols {
+        out_cols.push(c.take(take_idx)?)
+    }
+    out_cols.push(Column.from_str(var_name, var_vals))
+
+    let val_out = match target_dt {
+        .F64 => {
+            let xs: Vec<f64> = []
+            let mask: Vec<bool> = []
+            for j in 0..k {
+                let c = val_cols[j].clone()
+                for r in 0..nrows {
+                    if c.is_null(r)? {
+                        xs.push(0.0)
+                        mask.push(false)
+                    } else {
+                        xs.push(c.get_number(r)?)
+                        mask.push(true)
+                    }
+                }
+            }
+            Column.from_f64_masked(value_name, xs, mask)?
+        }
+        .F32 => {
+            let xs: Vec<f32> = []
+            let mask: Vec<bool> = []
+            for j in 0..k {
+                let c = val_cols[j].clone()
+                for r in 0..nrows {
+                    if c.is_null(r)? {
+                        xs.push(0.0f32)
+                        mask.push(false)
+                    } else {
+                        xs.push(c.get_f32(r)?)
+                        mask.push(true)
+                    }
+                }
+            }
+            Column.from_f32_masked(value_name, xs, mask)?
+        }
+        .I64 => {
+            let xs: Vec<i64> = []
+            let mask: Vec<bool> = []
+            for j in 0..k {
+                let c = val_cols[j].clone()
+                for r in 0..nrows {
+                    if c.is_null(r)? {
+                        xs.push(0)
+                        mask.push(false)
+                    } else {
+                        xs.push(c.get_i64(r)?)
+                        mask.push(true)
+                    }
+                }
+            }
+            Column.from_i64_masked(value_name, xs, mask)?
+        }
+        .Bool => {
+            let xs: Vec<bool> = []
+            let mask: Vec<bool> = []
+            for j in 0..k {
+                let c = val_cols[j].clone()
+                for r in 0..nrows {
+                    if c.is_null(r)? {
+                        xs.push(false)
+                        mask.push(false)
+                    } else {
+                        xs.push(c.get_bool(r)?)
+                        mask.push(true)
+                    }
+                }
+            }
+            Column.from_bool_masked(value_name, xs, mask)?
+        }
+        .Str => {
+            let xs: Vec<str> = []
+            let mask: Vec<bool> = []
+            for j in 0..k {
+                let c = val_cols[j].clone()
+                for r in 0..nrows {
+                    if c.is_null(r)? {
+                        xs.push("")
+                        mask.push(false)
+                    } else {
+                        xs.push(c.get_str(r)?)
+                        mask.push(true)
+                    }
+                }
+            }
+            Column.from_str_masked(value_name, xs, mask)?
+        }
+    }
+    out_cols.push(val_out)
+    DataFrame.new(out_cols)?
+}
+
+priv fn dummy_columns_for(c: Column, prefix_sep: str, drop_first: bool) -> Vec<Column> fails { bml.core.Error } {
+    let dt = c.dtype()
+    if dt != .Str && dt != .I64 {
+        fail bml.core.Error.InvalidConfig { code: ERR_DTYPE }
+    }
+    let out: Vec<Column> = []
+    let base = c.name()
+    if dt == .Str {
+        let cats = unique_sorted_str(c)?
+        let start: u64 = if drop_first && cats.len() > 0 { 1 } else { 0 }
+        for k in start..cats.len() {
+            let cat = cats[k].clone()
+            let col_nm = base.clone()
+            col_nm.push(prefix_sep)
+            col_nm.push(cat)
+            let bits: Vec<i64> = []
+            for r in 0..c.len {
+                if !c.is_null(r)? && c.get_str(r)? == cat {
+                    bits.push(1)
+                } else {
+                    bits.push(0)
+                }
+            }
+            out.push(Column.from_i64(col_nm, bits))
+        }
+    } else {
+        let cats = unique_sorted_i64(c)?
+        let start: u64 = if drop_first && cats.len() > 0 { 1 } else { 0 }
+        for k in start..cats.len() {
+            let cat = cats[k]
+            let col_nm = base.clone()
+            col_nm.push(prefix_sep)
+            std.text.push_i64(mut col_nm, cat)
+            let bits: Vec<i64> = []
+            for r in 0..c.len {
+                if !c.is_null(r)? && c.get_i64(r)? == cat {
+                    bits.push(1)
+                } else {
+                    bits.push(0)
+                }
+            }
+            out.push(Column.from_i64(col_nm, bits))
+        }
+    }
+    out
+}
+
+/// One-hot encode the named `Str` or `I64` columns into `I64` indicator columns
+/// (`0` or `1`, compatible with `DataFrame.to_array`).
+///
+/// Rules:
+/// - `names` must exist (`ERR_COLUMN_NOT_FOUND`), have no duplicates
+///   (`ERR_DUPLICATE_COLUMN`), and refer only to `Str` or `I64` columns (`ERR_DTYPE`).
+/// - Non-encoded columns come first in their original frame order, followed by
+///   the dummy columns for each name in `names` (matching `pandas.get_dummies`).
+/// - Categories for each column are its sorted unique non-null values (`Str`
+///   byte-lexicographic, `I64` ascending numeric), named `<col><prefix_sep><cat>`.
+/// - Null cells in an encoded column produce `0` across all of that column's
+///   dummy indicators. When `drop_first = true`, the first sorted category is
+///   omitted. Any output column name collision fails `ERR_DUPLICATE_COLUMN`.
+pub fn get_dummies(df: DataFrame, names: [str], prefix_sep: str = "_", drop_first: bool = false) -> DataFrame fails { bml.core.Error } {
+    for i in 0..names.len() {
+        for j in 0..i {
+            if names[i] == names[j] {
+                fail bml.core.Error.InvalidConfig { code: ERR_DUPLICATE_COLUMN }
+            }
+        }
+    }
+    let targets: Vec<Column> = []
+    for nm in names {
+        targets.push(df.column(nm)?)
+    }
+    let out_cols: Vec<Column> = []
+    for j in 0..df.cols.len() {
+        let nm = df.cols[j].name()
+        if !str_list_contains(names, nm) {
+            out_cols.push(df.cols[j].clone())
+        }
+    }
+    for c in targets {
+        let dummies = dummy_columns_for(c, prefix_sep, drop_first)?
+        for dc in move dummies {
+            out_cols.push(move dc)
+        }
+    }
+    if out_cols.len() == 0 {
+        return df_raw(out_cols, df.nrows)
+    }
+    DataFrame.new(out_cols)?
+}
+
+// --- DataFrame method aliases ---
+
+pub fn DataFrame.pivot_table(df: DataFrame, index: str, columns: str, values: str, agg: Agg) -> DataFrame fails { bml.core.Error } {
+    bml.frame.pivot_table(df, index, columns, values, agg)?
+}
+
+pub fn DataFrame.melt(df: DataFrame, id_vars: [str], value_vars: [str], var_name: str = "variable", value_name: str = "value") -> DataFrame fails { bml.core.Error } {
+    bml.frame.melt(df, id_vars, value_vars, var_name, value_name)?
+}
+
+pub fn DataFrame.get_dummies(df: DataFrame, names: [str], prefix_sep: str = "_", drop_first: bool = false) -> DataFrame fails { bml.core.Error } {
+    bml.frame.get_dummies(df, names, prefix_sep, drop_first)?
+}

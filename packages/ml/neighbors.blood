@@ -1,0 +1,213 @@
+namespace bml.ml
+
+/// Euclidean k-nearest-neighbors classifier (uniform frequency votes).
+/// Squared distances are accumulated in f64. Nearest-neighbor ties are broken
+/// by lower training index; vote ties go to the lower class index.
+@derive(Copy)
+pub struct KNeighborsClassifier {
+    pub k: u64 = 5
+}
+
+/// Euclidean k-nearest-neighbors regressor (uniform average of neighbor targets).
+@derive(Copy)
+pub struct KNeighborsRegressor {
+    pub k: u64 = 5
+}
+
+/// Fitted k-nearest-neighbors classifier.
+pub struct FittedKNeighborsClassifier {
+    priv x_train: bml.array.Array
+    priv y_train: Vec<f64>
+    priv classes: Vec<f64>
+    priv k: u64
+    priv n_features: u64
+}
+
+/// Fitted k-nearest-neighbors regressor.
+pub struct FittedKNeighborsRegressor {
+    priv x_train: bml.array.Array
+    priv y_train: Vec<f64>
+    priv k: u64
+    priv n_features: u64
+}
+
+priv fn knn_check_fit_k(k: u64) -> () fails { bml.core.Error } {
+    if k == 0 {
+        fail bml.core.Error.InvalidConfig { code: 1 }
+    }
+}
+
+priv fn knn_check_k_bound(k: u64, n: u64) -> () fails { bml.core.Error } {
+    if k > n {
+        fail bml.core.Error.InvalidConfig { code: 2 }
+    }
+}
+
+/// Indices of the k nearest training rows to row `qi` of `query`.
+/// Insertion keeps ascending distance and ascending training index on ties.
+priv fn knn_nearest_k(x_train: bml.array.Array, query: bml.array.Array, qi: u64, k: u64) -> Vec<u64> fails { bml.core.Error } {
+    let n = x_train.rows()
+    let p = x_train.cols()
+    let best_idx: Vec<u64> = []
+    let best_dist: Vec<f64> = []
+    for i in 0..n {
+        let d: f64 = 0.0
+        for j in 0..p {
+            let diff = query.get(qi, j)? - x_train.get(i, j)?
+            d += diff * diff
+        }
+        let pos = best_idx.len()
+        let found = false
+        for t in 0..best_idx.len() {
+            if !found {
+                if d < best_dist[t] || (d == best_dist[t] && i < best_idx[t]) {
+                    pos = t
+                    found = true
+                }
+            }
+        }
+        if best_idx.len() < k {
+            best_idx.push(i)
+            best_dist.push(d)
+            let s = best_idx.len() - 1
+            while s > pos {
+                best_idx[s] = best_idx[s - 1]
+                best_dist[s] = best_dist[s - 1]
+                s -= 1
+            }
+            best_idx[pos] = i
+            best_dist[pos] = d
+        } else if pos < k {
+            let s = k - 1
+            while s > pos {
+                best_idx[s] = best_idx[s - 1]
+                best_dist[s] = best_dist[s - 1]
+                s -= 1
+            }
+            best_idx[pos] = i
+            best_dist[pos] = d
+        }
+    }
+    best_idx
+}
+
+pub fn KNeighborsClassifier.fit(model: KNeighborsClassifier, x: bml.array.Array, y: bml.array.Vector) -> FittedKNeighborsClassifier fails { bml.core.Error } {
+    knn_check_fit_k(model.k)?
+    validate_targets(x, y)?
+    let n = x.rows()
+    knn_check_k_bound(model.k, n)?
+    let yv: Vec<f64> = []
+    for i in 0..n {
+        yv.push(y.get(i)?)
+    }
+    let classes = s4_sorted_unique(yv)
+    FittedKNeighborsClassifier {
+        x_train: x.clone()
+        y_train: yv
+        classes
+        k: model.k
+        n_features: x.cols()
+    }
+}
+
+pub fn KNeighborsRegressor.fit(model: KNeighborsRegressor, x: bml.array.Array, y: bml.array.Vector) -> FittedKNeighborsRegressor fails { bml.core.Error } {
+    knn_check_fit_k(model.k)?
+    validate_targets(x, y)?
+    let n = x.rows()
+    knn_check_k_bound(model.k, n)?
+    let yv: Vec<f64> = []
+    for i in 0..n {
+        yv.push(y.get(i)?)
+    }
+    FittedKNeighborsRegressor {
+        x_train: x.clone()
+        y_train: yv
+        k: model.k
+        n_features: x.cols()
+    }
+}
+
+/// Class frequency votes for one query row.
+priv fn knn_votes(f: FittedKNeighborsClassifier, query: bml.array.Array, qi: u64) -> Vec<u64> fails { bml.core.Error } {
+    let neighbors = knn_nearest_k(f.x_train, query, qi, f.k)?
+    let counts: Vec<u64> = []
+    for _ in 0..f.classes.len() {
+        counts.push(0)
+    }
+    for t in 0..neighbors.len() {
+        let label = f.y_train[neighbors[t]]
+        for c in 0..f.classes.len() {
+            if f.classes[c] == label {
+                counts[c] += 1
+            }
+        }
+    }
+    counts
+}
+
+pub fn FittedKNeighborsClassifier.predict(f: FittedKNeighborsClassifier, x: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
+    s4_check_predict_x(x, f.n_features)?
+    let out: Vec<f64> = []
+    for i in 0..x.rows() {
+        let counts = knn_votes(f, x, i)?
+        let best: u64 = 0
+        for c in 1..counts.len() {
+            if counts[c] > counts[best] {
+                best = c
+            }
+        }
+        out.push(f.classes[best])
+    }
+    bml.array.Vector.from_f64(out)
+}
+
+pub fn FittedKNeighborsClassifier.predict_proba(f: FittedKNeighborsClassifier, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    s4_check_predict_x(x, f.n_features)?
+    let rows = x.rows()
+    let nc = f.classes.len()
+    let out: Vec<f64> = []
+    let denom = f.k.to_f64()
+    for i in 0..rows {
+        let counts = knn_votes(f, x, i)?
+        for c in 0..nc {
+            out.push(counts[c].to_f64() / denom)
+        }
+    }
+    bml.array.Array.from_f64(rows, nc, out)?
+}
+
+pub fn FittedKNeighborsClassifier.score(f: FittedKNeighborsClassifier, x: bml.array.Array, y: bml.array.Vector) -> f64 fails { bml.core.Error } {
+    let pred = f.predict(x)?
+    accuracy_score(y, pred)?
+}
+
+pub fn FittedKNeighborsClassifier.classes(f: FittedKNeighborsClassifier) -> bml.array.Vector {
+    bml.array.Vector.from_f64(f.classes.clone())
+}
+
+pub fn FittedKNeighborsClassifier.k(f: FittedKNeighborsClassifier) -> u64 {
+    f.k
+}
+
+pub fn FittedKNeighborsRegressor.predict(f: FittedKNeighborsRegressor, x: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
+    s4_check_predict_x(x, f.n_features)?
+    let out: Vec<f64> = []
+    for i in 0..x.rows() {
+        let neighbors = knn_nearest_k(f.x_train, x, i, f.k)?
+        let acc: f64 = 0.0
+        for t in 0..neighbors.len() {
+            acc += f.y_train[neighbors[t]]
+        }
+        out.push(acc / f.k.to_f64())
+    }
+    bml.array.Vector.from_f64(out)
+}
+
+pub fn FittedKNeighborsRegressor.score(f: FittedKNeighborsRegressor, x: bml.array.Array, y: bml.array.Vector) -> f64 fails { bml.core.Error } {
+    let pred = f.predict(x)?
+    r2_score(y, pred)?
+}
+
+pub fn FittedKNeighborsRegressor.k(f: FittedKNeighborsRegressor) -> u64 {
+    f.k
+}

@@ -1,0 +1,530 @@
+namespace bml.vision
+
+// Deterministic and seeded/injected-draw image preprocessing transforms.
+// Spatial interpolation, grayscale weights, normalization, and color jitter
+// follow PyTorch / torchvision tensor conventions.
+
+priv fn validate_image(img: ImageTensor) -> u64 fails { bml.core.Error } {
+    let expected = checked_chw_len(img.channels, img.height, img.width)?
+    if img.data.len() != expected {
+        fail bml.core.Error.ShapeMismatch {
+            rows: img.channels,
+            cols: img.height * img.width,
+            len: img.data.len(),
+        }
+    }
+    for i in 0..expected {
+        if !img.data[i].is_finite() {
+            fail bml.core.Error.NonFinite { index: i }
+        }
+    }
+    expected
+}
+
+/// Nearest-neighbor spatial resize from `[C, H_in, W_in]` to `[C, out_h, out_w]`.
+/// Source coordinate mapping: `src = floor(dst * in_dim / out_dim)`, matching
+/// PyTorch `F.interpolate(..., mode="nearest")`.
+pub fn resize_nearest(img: ImageTensor, out_h: u64, out_w: u64) -> ImageTensor fails { bml.core.Error } {
+    let _ = validate_image(img)?
+    let out_total = checked_chw_len(img.channels, out_h, out_w)?
+    let out: Vec<f64> = []
+    let y_map: Vec<u64> = []
+    for oh in 0..out_h {
+        y_map.push((oh * img.height) / out_h)
+    }
+    let x_map: Vec<u64> = []
+    for ow in 0..out_w {
+        x_map.push((ow * img.width) / out_w)
+    }
+    for c in 0..img.channels {
+        let c_base = c * img.height * img.width
+        for oh in 0..out_h {
+            let row_base = c_base + y_map[oh] * img.width
+            for ow in 0..out_w {
+                out.push(img.data[row_base + x_map[ow]])
+            }
+        }
+    }
+    if out.len() != out_total {
+        fail bml.core.Error.ShapeMismatch { rows: img.channels, cols: out_h * out_w, len: out.len() }
+    }
+    ImageTensor { channels: img.channels, height: out_h, width: out_w, data: out }
+}
+
+priv fn bilinear_axis_coord(dst: u64, in_dim: u64, out_dim: u64) -> (u64, u64, f64) {
+    if in_dim <= 1 {
+        return (0, 0, 0.0)
+    }
+    let scale = in_dim.to_f64() / out_dim.to_f64()
+    let real_idx = (dst.to_f64() + 0.5) * scale - 0.5
+    let max_idx = (in_dim - 1).to_f64()
+    if real_idx <= 0.0 {
+        (0, 0, 0.0)
+    } else if real_idx >= max_idx {
+        let last = in_dim - 1
+        (last, last, 0.0)
+    } else {
+        let i0 = real_idx.floor().to_u64()
+        let i1 = if i0 + 1 < in_dim { i0 + 1 } else { in_dim - 1 }
+        let w = real_idx - i0.to_f64()
+        (i0, i1, w)
+    }
+}
+
+/// Bilinear spatial resize from `[C, H_in, W_in]` to `[C, out_h, out_w]` using
+/// PyTorch/torchvision `align_corners = false` half-pixel center coordinates:
+/// `src = (dst + 0.5) * (in_dim / out_dim) - 0.5`, clamped to `[0, in_dim - 1]`.
+pub fn resize_bilinear(img: ImageTensor, out_h: u64, out_w: u64) -> ImageTensor fails { bml.core.Error } {
+    let _ = validate_image(img)?
+    let _ = checked_chw_len(img.channels, out_h, out_w)?
+
+    let y0s: Vec<u64> = []
+    let y1s: Vec<u64> = []
+    let wys: Vec<f64> = []
+    for oh in 0..out_h {
+        let yc = bilinear_axis_coord(oh, img.height, out_h)
+        y0s.push(yc.0)
+        y1s.push(yc.1)
+        wys.push(yc.2)
+    }
+
+    let x0s: Vec<u64> = []
+    let x1s: Vec<u64> = []
+    let wxs: Vec<f64> = []
+    for ow in 0..out_w {
+        let xc = bilinear_axis_coord(ow, img.width, out_w)
+        x0s.push(xc.0)
+        x1s.push(xc.1)
+        wxs.push(xc.2)
+    }
+
+    let out: Vec<f64> = []
+    let hw_in = img.height * img.width
+    for c in 0..img.channels {
+        let c_base = c * hw_in
+        for oh in 0..out_h {
+            let r0_base = c_base + y0s[oh] * img.width
+            let r1_base = c_base + y1s[oh] * img.width
+            let wy = wys[oh]
+            for ow in 0..out_w {
+                let x0 = x0s[ow]
+                let x1 = x1s[ow]
+                let wx = wxs[ow]
+                let v00 = img.data[r0_base + x0]
+                let v01 = img.data[r0_base + x1]
+                let v10 = img.data[r1_base + x0]
+                let v11 = img.data[r1_base + x1]
+                let top = v00 + wx * (v01 - v00)
+                let bot = v10 + wx * (v11 - v10)
+                out.push(top + wy * (bot - top))
+            }
+        }
+    }
+    ImageTensor { channels: img.channels, height: out_h, width: out_w, data: out }
+}
+
+/// Extract rectangular sub-region `[top .. top + crop_h, left .. left + crop_w]`.
+pub fn crop(img: ImageTensor, top: u64, left: u64, crop_h: u64, crop_w: u64) -> ImageTensor fails { bml.core.Error } {
+    let _ = validate_image(img)?
+    if crop_h == 0 || crop_w == 0 {
+        fail bml.core.Error.InvalidShape { rows: crop_h, cols: crop_w }
+    }
+    if top > img.height || crop_h > img.height - top || left > img.width || crop_w > img.width - left {
+        fail bml.core.Error.InvalidConfig { code: ERR_IMAGE_CONFIG }
+    }
+    let out: Vec<f64> = []
+    let hw_in = img.height * img.width
+    for c in 0..img.channels {
+        let c_base = c * hw_in
+        for r in 0..crop_h {
+            let row_base = c_base + (top + r) * img.width + left
+            for col in 0..crop_w {
+                out.push(img.data[row_base + col])
+            }
+        }
+    }
+    ImageTensor { channels: img.channels, height: crop_h, width: crop_w, data: out }
+}
+
+///Pad `[C, H, W]` with constant `fill` along `(pad_top, pad_bottom, pad_left, pad_right)`.
+pub fn pad_constant(
+    img: ImageTensor,
+    pad_top: u64,
+    pad_bottom: u64,
+    pad_left: u64,
+    pad_right: u64,
+    fill: f64,
+) -> ImageTensor fails { bml.core.Error } {
+    let _ = validate_image(img)?
+    if !fill.is_finite() {
+        fail bml.core.Error.NonFinite { index: 0 }
+    }
+    let h1 = img.height.checked_add(pad_top) ?? 0
+    if h1 < img.height {
+        fail bml.core.Error.InvalidConfig { code: ERR_IMAGE_CONFIG }
+    }
+    let out_h = h1.checked_add(pad_bottom) ?? 0
+    if out_h < h1 {
+        fail bml.core.Error.InvalidConfig { code: ERR_IMAGE_CONFIG }
+    }
+    let w1 = img.width.checked_add(pad_left) ?? 0
+    if w1 < img.width {
+        fail bml.core.Error.InvalidConfig { code: ERR_IMAGE_CONFIG }
+    }
+    let out_w = w1.checked_add(pad_right) ?? 0
+    if out_w < w1 {
+        fail bml.core.Error.InvalidConfig { code: ERR_IMAGE_CONFIG }
+    }
+    let total = checked_chw_len(img.channels, out_h, out_w)?
+    let out: Vec<f64> = []
+    for _ in 0..total {
+        out.push(fill)
+    }
+    let hw_in = img.height * img.width
+    let hw_out = out_h * out_w
+    for c in 0..img.channels {
+        let in_c_base = c * hw_in
+        let out_c_base = c * hw_out
+        for y in 0..img.height {
+            let in_row = in_c_base + y * img.width
+            let out_row = out_c_base + (pad_top + y) * out_w + pad_left
+            for x in 0..img.width {
+                out[out_row + x] = img.data[in_row + x]
+            }
+        }
+    }
+    ImageTensor { channels: img.channels, height: out_h, width: out_w, data: out }
+}
+
+priv fn round_half_to_even_div2(diff: u64) -> u64 {
+    let half = diff / 2
+    half + ((diff % 2) & (half % 2))
+}
+
+/// Center crop matching `torchvision.transforms.functional.center_crop`:
+/// uses Python round-half-to-even `int(round((in_dim - crop_dim) / 2.0))`,
+/// and symmetrically zero-pads first if `crop_h > height` or `crop_w > width`.
+pub fn center_crop(img: ImageTensor, crop_h: u64, crop_w: u64) -> ImageTensor fails { bml.core.Error } {
+    let _ = validate_image(img)?
+    if crop_h == 0 || crop_w == 0 {
+        fail bml.core.Error.InvalidShape { rows: crop_h, cols: crop_w }
+    }
+    let work = if crop_h > img.height || crop_w > img.width {
+        let dh = if crop_h > img.height { crop_h - img.height } else { 0 }
+        let dw = if crop_w > img.width { crop_w - img.width } else { 0 }
+        let pad_top = dh / 2
+        let pad_bottom = dh - pad_top
+        let pad_left = dw / 2
+        let pad_right = dw - pad_left
+        pad_constant(img, pad_top, pad_bottom, pad_left, pad_right, 0.0)?
+    } else {
+        ImageTensor {
+            channels: img.channels,
+            height: img.height,
+            width: img.width,
+            data: img.data.clone(),
+        }
+    }
+    let top = round_half_to_even_div2(work.height - crop_h)
+    let left = round_half_to_even_div2(work.width - crop_w)
+    crop(work, top, left, crop_h, crop_w)?
+}
+
+/// Per-channel normalization: `out[c, y, x] = (img[c, y, x] - mean[c]) / std[c]`.
+pub fn normalize(img: ImageTensor, mean: [f64], std_dev: [f64]) -> ImageTensor fails { bml.core.Error } {
+    let _ = validate_image(img)?
+    if mean.len() != img.channels {
+        fail bml.core.Error.DimensionMismatch { lhs: img.channels, rhs: mean.len() }
+    }
+    if std_dev.len() != img.channels {
+        fail bml.core.Error.DimensionMismatch { lhs: img.channels, rhs: std_dev.len() }
+    }
+    for c in 0..img.channels {
+        if !mean[c].is_finite() {
+            fail bml.core.Error.NonFinite { index: c }
+        }
+        if !std_dev[c].is_finite() {
+            fail bml.core.Error.NonFinite { index: c }
+        }
+        if std_dev[c] <= 0.0 {
+            fail bml.core.Error.InvalidConfig { code: ERR_IMAGE_CONFIG }
+        }
+    }
+    let out: Vec<f64> = []
+    let hw = img.height * img.width
+    for c in 0..img.channels {
+        let m = mean[c]
+        let inv_s = 1.0 / std_dev[c]
+        let c_base = c * hw
+        for k in 0..hw {
+            out.push((img.data[c_base + k] - m) * inv_s)
+        }
+    }
+    ImageTensor { channels: img.channels, height: img.height, width: img.width, data: out }
+}
+
+/// Flip image left-to-right along the width axis `W`.
+pub fn horizontal_flip(img: ImageTensor) -> ImageTensor fails { bml.core.Error } {
+    let _ = validate_image(img)?
+    let out: Vec<f64> = []
+    let hw = img.height * img.width
+    for c in 0..img.channels {
+        let c_base = c * hw
+        for y in 0..img.height {
+            let row_base = c_base + y * img.width
+            for x in 0..img.width {
+                out.push(img.data[row_base + (img.width - 1 - x)])
+            }
+        }
+    }
+    ImageTensor { channels: img.channels, height: img.height, width: img.width, data: out }
+}
+
+/// Flip image top-to-bottom along the height axis `H`.
+pub fn vertical_flip(img: ImageTensor) -> ImageTensor fails { bml.core.Error } {
+    let _ = validate_image(img)?
+    let out: Vec<f64> = []
+    let hw = img.height * img.width
+    for c in 0..img.channels {
+        let c_base = c * hw
+        for y in 0..img.height {
+            let src_row = c_base + (img.height - 1 - y) * img.width
+            for x in 0..img.width {
+                out.push(img.data[src_row + x])
+            }
+        }
+    }
+    ImageTensor { channels: img.channels, height: img.height, width: img.width, data: out }
+}
+
+/// Convert RGB `[3, H, W]` (or `[1, H, W]` identity) to `[1, H, W]` grayscale
+/// using ITU-R BT.601 weights `0.2989 * R + 0.5870 * G + 0.1140 * B`,
+/// matching `torchvision.transforms.functional.rgb_to_grayscale`.
+pub fn to_grayscale(img: ImageTensor) -> ImageTensor fails { bml.core.Error } {
+    let _ = validate_image(img)?
+    if img.channels == 1 {
+        return ImageTensor {
+            channels: 1,
+            height: img.height,
+            width: img.width,
+            data: img.data.clone(),
+        }
+    }
+    if img.channels != 3 {
+        fail bml.core.Error.InvalidConfig { code: ERR_IMAGE_CONFIG }
+    }
+    let hw = img.height * img.width
+    let r_base: u64 = 0
+    let g_base = hw
+    let b_base = 2 * hw
+    let out: Vec<f64> = []
+    for k in 0..hw {
+        let lum = 0.2989 * img.data[r_base + k]
+            + 0.5870 * img.data[g_base + k]
+            + 0.1140 * img.data[b_base + k]
+        out.push(lum)
+    }
+    ImageTensor { channels: 1, height: img.height, width: img.width, data: out }
+}
+
+/// Convert RGB `[3, H, W]` (or `[1, H, W]`) to `num_output_channels` (`1` or `3`)
+/// grayscale channels, matching `rgb_to_grayscale(..., num_output_channels)`.
+pub fn to_grayscale_channels(img: ImageTensor, num_output_channels: u64) -> ImageTensor fails { bml.core.Error } {
+    if num_output_channels != 1 && num_output_channels != 3 {
+        fail bml.core.Error.InvalidConfig { code: ERR_IMAGE_CONFIG }
+    }
+    let g = to_grayscale(img)?
+    if num_output_channels == 1 {
+        return g
+    }
+    let out: Vec<f64> = []
+    for _ in 0..3 {
+        for v in g.data {
+            out.push(v)
+        }
+    }
+    ImageTensor { channels: 3, height: g.height, width: g.width, data: out }
+}
+
+/// Random crop with explicit caller-injected `(top, left)` coordinates for
+/// deterministic external-oracle parity.
+pub fn random_crop_at(img: ImageTensor, top: u64, left: u64, h: u64, w: u64) -> ImageTensor fails { bml.core.Error } {
+    crop(img, top, left, h, w)?
+}
+
+/// Seeded `SplitMix64` random crop of size `(crop_h, crop_w)`.
+/// Draws `top` uniformly in `0..=(H - crop_h)` then `left` in `0..=(W - crop_w)`.
+pub fn random_crop(img: ImageTensor, crop_h: u64, crop_w: u64, seed: u64) -> ImageTensor fails { bml.core.Error } {
+    let _ = validate_image(img)?
+    if crop_h == 0 || crop_w == 0 {
+        fail bml.core.Error.InvalidShape { rows: crop_h, cols: crop_w }
+    }
+    if crop_h > img.height || crop_w > img.width {
+        fail bml.core.Error.InvalidConfig { code: ERR_IMAGE_CONFIG }
+    }
+    let rng = bml.core.SplitMix64.new(seed)
+    let top_span = img.height - crop_h + 1
+    let left_span = img.width - crop_w + 1
+    let top = rng.next_u64() % top_span
+    let left = rng.next_u64() % left_span
+    random_crop_at(img, top, left, crop_h, crop_w)?
+}
+
+/// Random horizontal flip driven by an injected uniform draw `draw_u01` in `[0, 1]`
+/// and flip probability `p` in `[0, 1]`. Flips iff `draw_u01 < p`.
+pub fn random_horizontal_flip_draw(img: ImageTensor, draw_u01: f64, p: f64) -> ImageTensor fails { bml.core.Error } {
+    let _ = validate_image(img)?
+    if !draw_u01.is_finite() || !p.is_finite() {
+        fail bml.core.Error.NonFinite { index: 0 }
+    }
+    if draw_u01 < 0.0 || draw_u01 > 1.0 || p < 0.0 || p > 1.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_IMAGE_CONFIG }
+    }
+    if draw_u01 < p {
+        horizontal_flip(img)?
+    } else {
+        ImageTensor {
+            channels: img.channels,
+            height: img.height,
+            width: img.width,
+            data: img.data.clone(),
+        }
+    }
+}
+
+/// Seeded `SplitMix64` random horizontal flip with probability `p` in `[0, 1]`.
+pub fn random_horizontal_flip(img: ImageTensor, p: f64, seed: u64) -> ImageTensor fails { bml.core.Error } {
+    let rng = bml.core.SplitMix64.new(seed)
+    let draw = rng.next_f64()
+    random_horizontal_flip_draw(img, draw, p)?
+}
+
+priv fn clamp01(v: f64) -> f64 {
+    if v <= 0.0 {
+        0.0
+    } else if v >= 1.0 {
+        1.0
+    } else {
+        v
+    }
+}
+
+/// Scale brightness by `factor >= 0.0` and clamp to `[0.0, 1.0]`, matching
+/// `torchvision.transforms.functional.adjust_brightness`.
+pub fn adjust_brightness(img: ImageTensor, factor: f64) -> ImageTensor fails { bml.core.Error } {
+    let total = validate_image(img)?
+    if !factor.is_finite() {
+        fail bml.core.Error.NonFinite { index: 0 }
+    }
+    if factor < 0.0 || (img.channels != 1 && img.channels != 3) {
+        fail bml.core.Error.InvalidConfig { code: ERR_IMAGE_CONFIG }
+    }
+    let out: Vec<f64> = []
+    for i in 0..total {
+        out.push(clamp01(img.data[i] * factor))
+    }
+    ImageTensor { channels: img.channels, height: img.height, width: img.width, data: out }
+}
+
+/// Blend image with its mean grayscale luminance by `factor >= 0.0` and clamp
+/// to `[0.0, 1.0]`, matching `torchvision.transforms.functional.adjust_contrast`.
+pub fn adjust_contrast(img: ImageTensor, factor: f64) -> ImageTensor fails { bml.core.Error } {
+    let total = validate_image(img)?
+    if !factor.is_finite() {
+        fail bml.core.Error.NonFinite { index: 0 }
+    }
+    if factor < 0.0 || (img.channels != 1 && img.channels != 3) {
+        fail bml.core.Error.InvalidConfig { code: ERR_IMAGE_CONFIG }
+    }
+    let gray = to_grayscale(img)?
+    let sum: f64 = 0.0
+    for v in gray.data {
+        sum += v
+    }
+    let mean_lum = sum / gray.data.len().to_f64()
+    let base = (1.0 - factor) * mean_lum
+    let out: Vec<f64> = []
+    for i in 0..total {
+        out.push(clamp01(factor * img.data[i] + base))
+    }
+    ImageTensor { channels: img.channels, height: img.height, width: img.width, data: out }
+}
+
+/// Blend RGB image with its per-pixel Rec. 601 grayscale plane by `factor >= 0.0`
+/// and clamp to `[0.0, 1.0]` (identity on 1-channel images), matching
+/// `torchvision.transforms.functional.adjust_saturation`.
+pub fn adjust_saturation(img: ImageTensor, factor: f64) -> ImageTensor fails { bml.core.Error } {
+    let _ = validate_image(img)?
+    if !factor.is_finite() {
+        fail bml.core.Error.NonFinite { index: 0 }
+    }
+    if factor < 0.0 || (img.channels != 1 && img.channels != 3) {
+        fail bml.core.Error.InvalidConfig { code: ERR_IMAGE_CONFIG }
+    }
+    if img.channels == 1 {
+        return ImageTensor {
+            channels: 1,
+            height: img.height,
+            width: img.width,
+            data: img.data.clone(),
+        }
+    }
+    let gray = to_grayscale(img)?
+    let hw = img.height * img.width
+    let one_minus = 1.0 - factor
+    let out: Vec<f64> = []
+    for c in 0..3 {
+        let c_base = c * hw
+        for k in 0..hw {
+            out.push(clamp01(factor * img.data[c_base + k] + one_minus * gray.data[k]))
+        }
+    }
+    ImageTensor { channels: 3, height: img.height, width: img.width, data: out }
+}
+
+/// Color jitter with caller-injected multiplicative `(brightness, contrast, saturation)`
+/// factors (`>= 0.0`), applied in canonical order `brightness -> contrast -> saturation`.
+pub fn color_jitter_factors(
+    img: ImageTensor,
+    brightness: f64,
+    contrast: f64,
+    saturation: f64,
+) -> ImageTensor fails { bml.core.Error } {
+    let b_img = adjust_brightness(img, brightness)?
+    let c_img = adjust_contrast(b_img, contrast)?
+    adjust_saturation(c_img, saturation)?
+}
+
+priv fn sample_jitter_factor(u01: f64, delta: f64) -> f64 {
+    if delta == 0.0 {
+        return 1.0
+    }
+    let lo = if delta >= 1.0 { 0.0 } else { 1.0 - delta }
+    let hi = 1.0 + delta
+    lo + u01 * (hi - lo)
+}
+
+/// Seeded `SplitMix64` color jitter drawing multiplicative factors from
+/// `[max(0, 1 - delta), 1 + delta]` for `(brightness_delta, contrast_delta, saturation_delta)`.
+pub fn color_jitter(
+    img: ImageTensor,
+    brightness_delta: f64,
+    contrast_delta: f64,
+    saturation_delta: f64,
+    seed: u64,
+) -> ImageTensor fails { bml.core.Error } {
+    if !brightness_delta.is_finite() || !contrast_delta.is_finite() || !saturation_delta.is_finite() {
+        fail bml.core.Error.NonFinite { index: 0 }
+    }
+    if brightness_delta < 0.0 || contrast_delta < 0.0 || saturation_delta < 0.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_IMAGE_CONFIG }
+    }
+    let rng = bml.core.SplitMix64.new(seed)
+    let ub = rng.next_f64()
+    let uc = rng.next_f64()
+    let us = rng.next_f64()
+    let bf = sample_jitter_factor(ub, brightness_delta)
+    let cf = sample_jitter_factor(uc, contrast_delta)
+    let sf = sample_jitter_factor(us, saturation_delta)
+    color_jitter_factors(img, bf, cf, sf)?
+}

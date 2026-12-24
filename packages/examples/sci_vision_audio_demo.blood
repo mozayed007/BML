@@ -1,0 +1,194 @@
+namespace bml.examples
+
+/// End-to-end scientific computing and dense/sparse linear algebra workflow result.
+@derive(Copy)
+pub struct SciLinalgDemoResult {
+    pub cg_iters: u64
+    pub cg_residual: f64
+    pub fft_roundtrip_err: f64
+    pub spline_mid: f64
+    pub brentq_root: f64
+    pub expm_trace: f64
+    pub eig_imag_abs: f64
+}
+
+/// End-to-end pure-Blood computer vision workflow result.
+@derive(Copy)
+pub struct VisionDemoResult {
+    pub ppm_bytes: u64
+    pub ppm_roundtrip_exact: bool
+    pub resized_shape: (u64, u64, u64)
+    pub top_iou: f64
+    pub nms_kept: u64
+}
+
+/// End-to-end pure-Blood audio signal workflow result.
+@derive(Copy)
+pub struct AudioDemoResult {
+    pub wav_bytes: u64
+    pub wav_frames: u64
+    pub wav_max_err: f64
+    pub mel_shape: (u64, u64)
+    pub mfcc_shape: (u64, u64)
+}
+
+/// Run sparse CSR CG solve, FFT round-trip, CubicSpline, Brent root finding, expm, and eig.
+pub fn run_sci_linalg_demo() -> SciLinalgDemoResult fails { bml.core.Error } {
+    // 4x4 symmetric positive-definite tridiagonal system in CSR format.
+    let csr = bml.sci.Csr.from_coo(
+        4,
+        4,
+        [0, 0, 1, 1, 1, 2, 2, 2, 3, 3],
+        [0, 1, 0, 1, 2, 1, 2, 3, 2, 3],
+        [4.0, -1.0, -1.0, 4.0, -1.0, -1.0, 4.0, -1.0, -1.0, 4.0],
+    )?
+    let rhs = bml.array.Vector.from_f64([3.0, 2.0, 2.0, 3.0])
+    let (_sol, cg_iters, cg_residual) = bml.sci.solve_cg(csr, rhs, .None, 1.0e-12, 100)?
+
+    // Radix-2 FFT + inverse real round-trip on an 8-sample signal.
+    let sig = bml.array.Vector.from_f64([1.0, 0.5, -0.5, -1.0, 0.25, 0.75, -0.25, -0.75])
+    let spec = bml.sci.fft(sig)?
+    let rec = bml.sci.ifft_real(spec)?
+    let fft_roundtrip_err: f64 = 0.0
+    for i in 0..sig.len() {
+        let err = (sig.get(i)? - rec.get(i)?).abs()
+        if err > fft_roundtrip_err {
+            fft_roundtrip_err = err
+        }
+    }
+
+    // Natural cubic spline over y = x^2 knots.
+    let xs = bml.array.Vector.from_f64([0.0, 1.0, 2.0, 3.0])
+    let ys = bml.array.Vector.from_f64([0.0, 1.0, 4.0, 9.0])
+    let spline = bml.sci.CubicSpline.natural(xs, ys)?
+    let spline_mid = spline.eval(1.5)?
+
+    // Brent's bracketed root finder on cos(x) - x = 0 (Dottie number).
+    let (brentq_root, iters, converged) = bml.sci.brentq({ x => x.cos() - x }, 0.0, 1.0, 1.0e-12, 100)?
+    if !converged {
+        fail bml.core.Error.NoConvergence { iterations: iters }
+    }
+
+    // Matrix exponential expm and non-symmetric complex eigenvalues eig.
+    let skew = bml.array.Array.from_f64(2, 2, [0.0, -1.0, 1.0, 0.0])?
+    let exp_skew = bml.linalg.expm(skew)?
+    let expm_trace = exp_skew.get(0, 0)? + exp_skew.get(1, 1)?
+    let evals = bml.linalg.eig(skew)?
+    let eig_imag_abs = evals[0].1.abs()
+
+    SciLinalgDemoResult {
+        cg_iters,
+        cg_residual,
+        fft_roundtrip_err,
+        spline_mid,
+        brentq_root,
+        expm_trace,
+        eig_imag_abs,
+    }
+}
+
+/// Run ImageTensor PPM encode/decode round-trip, bilinear resize, box_iou, and NMS.
+pub fn run_vision_demo() -> VisionDemoResult fails { bml.core.Error } {
+    let pixels: Vec<u8> = []
+    for y in 0..4u64 {
+        for x in 0..4u64 {
+            pixels.push((y * 50 + 20).to_u8())
+            pixels.push((x * 60 + 15).to_u8())
+            pixels.push(((x + y) * 30 + 10).to_u8())
+        }
+    }
+    let img = bml.vision.ImageTensor.from_u8_hwc(4, 4, 3, pixels)?
+    let ppm_bytes = bml.vision.encode_ppm(img)?
+    let decoded = bml.vision.decode_ppm(ppm_bytes)?
+    let roundtrip_u8 = decoded.to_u8_hwc()
+    let exact = roundtrip_u8.len() == pixels.len()
+    if exact {
+        for i in 0..pixels.len() {
+            if roundtrip_u8[i] != pixels[i] {
+                exact = false
+            }
+        }
+    }
+
+    let resized = bml.vision.resize_bilinear(decoded, 8, 8)?
+    let resized_shape = resized.shape()
+
+    let b0 = bml.vision.Box.new(10.0, 10.0, 50.0, 50.0)?
+    let b1 = bml.vision.Box.new(12.0, 12.0, 52.0, 52.0)?
+    let b2 = bml.vision.Box.new(80.0, 80.0, 120.0, 120.0)?
+    let boxes: Vec<bml.vision.Box> = [b0, b1, b2]
+    let ious = bml.vision.box_iou(boxes, boxes)?
+    let top_iou = ious.get(0, 1)?
+    let kept = bml.vision.nms(boxes, [0.95, 0.80, 0.88], 0.5)?
+
+    VisionDemoResult {
+        ppm_bytes: ppm_bytes.len(),
+        ppm_roundtrip_exact: exact,
+        resized_shape,
+        top_iou,
+        nms_kept: kept.len(),
+    }
+}
+
+/// Run Waveform WAV PCM16 encode/decode round-trip, mel_spectrogram, and MFCC.
+pub fn run_audio_demo() -> AudioDemoResult fails { bml.core.Error } {
+    let sr: u64 = 16000
+    let frames: u64 = 512
+    let two_pi = 6.283185307179586
+    let samples: Vec<f64> = []
+    for n in 0..frames {
+        let t = n.to_f64() / sr.to_f64()
+        let v = 0.6 * (two_pi * 440.0 * t).sin() + 0.25 * (two_pi * 880.0 * t).sin()
+        samples.push(v)
+    }
+    let wf = bml.audio.Waveform.new(sr, 1, samples)?
+    let wav_bytes = bml.audio.encode_wav_pcm16(wf)?
+    let decoded = bml.audio.decode_wav_pcm16(wav_bytes)?
+    let dec_vec = decoded.channel_vector(0)?.to_f64_vec()
+    let wav_max_err: f64 = 0.0
+    for i in 0..frames {
+        let err = (samples[i] - dec_vec[i]).abs()
+        if err > wav_max_err {
+            wav_max_err = err
+        }
+    }
+
+    let mel = bml.audio.mel_spectrogram(dec_vec, sr, 128, 64, 128, 16, 0.0, 8000.0, 2.0, true)?
+    let cepstra = bml.audio.mfcc(dec_vec, sr, 8, 128, 64, 128, 16, 0.0, 8000.0, .Some(80.0), true)?
+
+    AudioDemoResult {
+        wav_bytes: wav_bytes.len(),
+        wav_frames: decoded.num_frames(),
+        wav_max_err,
+        mel_shape: (mel.rows(), mel.cols()),
+        mfcc_shape: (cepstra.rows(), cepstra.cols()),
+    }
+}
+
+test "sci and linalg demo solves CSR CG, round-trips FFT, interpolates, finds root, and runs expm/eig" {
+    let r = run_sci_linalg_demo()?
+    assert r.cg_iters <= 4 && r.cg_residual < 1.0e-11
+    assert r.fft_roundtrip_err < 1.0e-12
+    assert (r.spline_mid - 2.25).abs() < 0.15
+    assert (r.brentq_root - 0.7390851332151607).abs() < 1.0e-10
+    assert (r.expm_trace - 2.0 * (1.0f64).cos()).abs() < 1.0e-10
+    assert (r.eig_imag_abs - 1.0).abs() < 1.0e-10
+}
+
+test "vision demo round-trips PPM, resizes bilinearly, and runs box IoU + NMS" {
+    let r = run_vision_demo()?
+    assert r.ppm_bytes > 48
+    assert r.ppm_roundtrip_exact
+    assert r.resized_shape.0 == 3 && r.resized_shape.1 == 8 && r.resized_shape.2 == 8
+    assert r.top_iou > 0.75 && r.top_iou < 1.0
+    assert r.nms_kept == 2
+}
+
+test "audio demo round-trips WAV PCM16 and computes mel spectrogram and MFCC" {
+    let r = run_audio_demo()?
+    assert r.wav_bytes == 44 + 512 * 2
+    assert r.wav_frames == 512
+    assert r.wav_max_err < 0.0001
+    assert r.mel_shape.0 == 16 && r.mel_shape.1 > 0
+    assert r.mfcc_shape.0 == 8 && r.mfcc_shape.1 == r.mel_shape.1
+}

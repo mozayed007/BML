@@ -1,0 +1,551 @@
+namespace bml.torch
+
+// Versioned, checksummed parameter persistence without pickle.
+// Sealed payload layout: "BMT1" | version u32 = 1 | count u64 |
+// count * (rows u64, cols u64, rows*cols f64 bits little-endian).
+// The outer bml.core.seal envelope carries length and CRC-32.
+
+priv const PARAM_CODEC_VERSION: u32 = 1
+
+priv fn need_bytes(bytes: [u8], at: u64, n: u64) -> () fails { bml.core.Error } {
+    let len = bytes.len()
+    if at > len || n > len - at {
+        fail bml.core.Error.InvalidFormat
+    }
+}
+
+/// Encode tracked parameters in the given order into a sealed byte buffer.
+pub fn Session.encode_params(s: Session, params: [u64]) -> Vec<u8> fails { bml.core.Error } {
+    let payload: Vec<u8> = []
+    payload.push('B')
+    payload.push('M')
+    payload.push('T')
+    payload.push('1')
+    bml.core.push_u32_le(mut payload, PARAM_CODEC_VERSION)
+    bml.core.push_u64_le(mut payload, params.len())
+    for k in 0..params.len() {
+        let id = params[k]
+        ensure_param(s, id)?
+        let a = s.nodes[id].value.clone()
+        let rows = a.rows()
+        let cols = a.cols()
+        bml.core.push_u64_le(mut payload, rows)
+        bml.core.push_u64_le(mut payload, cols)
+        let xs = a.to_f64_vec()
+        for x in xs {
+            bml.core.push_u64_le(mut payload, std.f64.to_bits(x))
+        }
+    }
+    let out: Vec<u8> = []
+    bml.core.seal(payload, mut out)
+    out
+}
+
+/// Decode and fully validate a sealed parameter buffer.
+pub fn Session.decode_params(bytes: [u8]) -> Vec<bml.array.Array> fails { bml.core.Error } {
+    let payload = bml.core.unseal(bytes)?
+    if payload.len() < 16 {
+        fail bml.core.Error.InvalidFormat
+    }
+    if payload[0] != 'B' || payload[1] != 'M' || payload[2] != 'T' || payload[3] != '1' {
+        fail bml.core.Error.InvalidFormat
+    }
+    if bml.core.read_u32_le(payload, 4) != PARAM_CODEC_VERSION {
+        fail bml.core.Error.InvalidFormat
+    }
+    let count = bml.core.read_u64_le(payload, 8)
+    let at = 16
+    if count > (payload.len() - 16) / 16 {
+        fail bml.core.Error.InvalidFormat
+    }
+    let out: Vec<bml.array.Array> = []
+    for _ in 0..count {
+        need_bytes(payload, at, 16)?
+        let rows = bml.core.read_u64_le(payload, at)
+        let cols = bml.core.read_u64_le(payload, at + 8)
+        at += 16
+        if rows == 0 || cols == 0 {
+            fail bml.core.Error.InvalidFormat
+        }
+        let total = rows.checked_mul(cols) ?? 0
+        if rows != 0 && total / rows != cols {
+            fail bml.core.Error.InvalidFormat
+        }
+        let byte_len = total.checked_mul(8) ?? 0
+        if total != 0 && byte_len / total != 8 {
+            fail bml.core.Error.InvalidFormat
+        }
+        if at > payload.len() || byte_len > payload.len() - at {
+            fail bml.core.Error.InvalidFormat
+        }
+        let xs: Vec<f64> = []
+        for i in 0..total {
+            let bits = bml.core.read_u64_le(payload, at + i * 8)
+            let x = std.f64.from_bits(bits)
+            if !x.is_finite() {
+                fail bml.core.Error.InvalidFormat
+            }
+            xs.push(x)
+        }
+        at += byte_len
+        let a = bml.array.Array.from_f64(rows, cols, xs)?
+        out.push(a)
+    }
+    if at != payload.len() {
+        fail bml.core.Error.InvalidFormat
+    }
+    out
+}
+
+/// Validate and load decoded arrays into tracked parameter leaves.
+/// Validation completes before any parameter value changes.
+pub fn Session.load_params(mut s: Session, params: [u64], values: Vec<bml.array.Array>) -> () fails { bml.core.Error } {
+    let n = params.len()
+    if n != values.len() {
+        fail bml.core.Error.DimensionMismatch { lhs: n, rhs: values.len() }
+    }
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if params[i] == params[j] {
+                fail bml.core.Error.InvalidConfig { code: ERR_DUPLICATE_PARAM }
+            }
+        }
+    }
+    for i in 0..n {
+        let id = params[i]
+        ensure_param(s, id)?
+        let normalized = normalize_f64(values[i])?
+        let rows = s.nodes[id].value.rows()
+        let cols = s.nodes[id].value.cols()
+        if normalized.rows() != rows || normalized.cols() != cols {
+            fail bml.core.Error.ShapeMismatch { rows, cols, len: normalized.len() }
+        }
+    }
+    for i in 0..n {
+        let id = params[i]
+        let normalized = normalize_f64(values[i])?
+        s.nodes[id].value = normalized
+    }
+}
+
+// Versioned, CRC-32 sealed named N-D parameter map persistence ("BMT2").
+// Inner payload layout wrapped inside `bml.core.seal`:
+//   "BMT2" | version u32 = 1 | entry_count u64 |
+//   entry_count * (
+//       name_len u64 | name UTF-8 bytes |
+//       ndim u64 (1..=16) | ndim * dim u64 |
+//       numel * f64 bits u64 LE
+//   )
+
+priv const PARAM_MAP_CODEC_VERSION: u32 = 1
+priv const MAX_PARAM_MAP_NDIM: u64 = 16
+
+/// One named N-dimensional parameter tensor in a `ParamMap`.
+pub struct ParamEntry {
+    pub name: str
+    pub shape: TensorShape
+    pub values: Vec<f64>
+}
+
+/// Ordered named parameter map for structured layer persistence.
+pub struct ParamMap {
+    pub entries: Vec<ParamEntry>
+}
+
+priv fn write_map_str(mut out: Vec<u8>, s: str) {
+    let raw = std.bytes.of_str(s)
+    bml.core.push_u64_le(mut out, raw.len())
+    out.push_bytes(raw)
+}
+
+priv fn read_map_str(bytes: [u8], start: u64) -> (str, u64) fails { bml.core.Error } {
+    need_bytes(bytes, start, 8)?
+    let slen = bml.core.read_u64_le(bytes, start)
+    let body = start + 8
+    need_bytes(bytes, body, slen)?
+    let text = try {
+        std.text.from_utf8_slice(bytes[body..(body + slen)])?
+    } catch {
+        std.Malformed { .. } => fail bml.core.Error.InvalidFormat
+    }
+    if text.is_empty() {
+        fail bml.core.Error.InvalidFormat
+    }
+    (text, body + slen)
+}
+
+priv fn make_param_entry(s: Session, name: str, id: u64) -> ParamEntry fails { bml.core.Error } {
+    ensure_param(s, id)?
+    let shape = s.nodes[id].shape.clone()
+    let values = s.nodes[id].value.to_f64_vec()
+    ParamEntry { name: name.clone(), shape, values }
+}
+
+priv fn build_named_map(s: Session, names: Vec<str>, ids: Vec<u64>) -> ParamMap fails { bml.core.Error } {
+    if names.len() != ids.len() {
+        fail bml.core.Error.DimensionMismatch { lhs: names.len(), rhs: ids.len() }
+    }
+    let entries: Vec<ParamEntry> = []
+    for i in 0..ids.len() {
+        entries.push(make_param_entry(s, names[i].clone(), ids[i])?)
+    }
+    ParamMap { entries }
+}
+
+/// Encode a `ParamMap` into a `bml.core.seal` CRC-32 protected byte buffer.
+pub fn encode_param_map(map: ParamMap) -> Vec<u8> fails { bml.core.Error } {
+    let n = map.entries.len()
+    for i in 0..n {
+        if map.entries[i].name.is_empty() {
+            fail bml.core.Error.InvalidFormat
+        }
+        for j in (i + 1)..n {
+            if map.entries[i].name == map.entries[j].name {
+                fail bml.core.Error.InvalidConfig { code: ERR_DUPLICATE_PARAM }
+            }
+        }
+    }
+
+    let payload: Vec<u8> = []
+    payload.push('B')
+    payload.push('M')
+    payload.push('T')
+    payload.push('2')
+    bml.core.push_u32_le(mut payload, PARAM_MAP_CODEC_VERSION)
+    bml.core.push_u64_le(mut payload, n)
+
+    for i in 0..n {
+        let entry = map.entries[i].clone()
+        let sh = TensorShape.new(entry.shape.dims.clone())?
+        if sh.ndim() == 0 || sh.ndim() > MAX_PARAM_MAP_NDIM {
+            fail bml.core.Error.InvalidFormat
+        }
+        let total = sh.numel()
+        if entry.values.len() != total {
+            let st = sh.as_2d_storage()
+            fail bml.core.Error.ShapeMismatch { rows: st.0, cols: st.1, len: entry.values.len() }
+        }
+        write_map_str(mut payload, entry.name)
+        bml.core.push_u64_le(mut payload, sh.ndim())
+        for d in sh.dims {
+            bml.core.push_u64_le(mut payload, d)
+        }
+        for k in 0..total {
+            let v = entry.values[k]
+            if !v.is_finite() {
+                fail bml.core.Error.NonFinite { index: k }
+            }
+            bml.core.push_u64_le(mut payload, std.f64.to_bits(v))
+        }
+    }
+
+    let sealed: Vec<u8> = []
+    bml.core.seal(payload, mut sealed)
+    sealed
+}
+
+/// Unseal and decode a `ParamMap` byte buffer with full structural and
+/// finiteness validation.
+pub fn decode_param_map(bytes: [u8]) -> ParamMap fails { bml.core.Error } {
+    let payload = bml.core.unseal(bytes)?
+    if payload.len() < 16 {
+        fail bml.core.Error.InvalidFormat
+    }
+    if payload[0] != 'B' || payload[1] != 'M' || payload[2] != 'T' || payload[3] != '2' {
+        fail bml.core.Error.InvalidFormat
+    }
+    if bml.core.read_u32_le(payload, 4) != PARAM_MAP_CODEC_VERSION {
+        fail bml.core.Error.InvalidFormat
+    }
+    let count = bml.core.read_u64_le(payload, 8)
+    let at: u64 = 16
+    if count > (payload.len() - 16) / 24 {
+        fail bml.core.Error.InvalidFormat
+    }
+
+    let entries: Vec<ParamEntry> = []
+    let seen_names: Vec<str> = []
+    for _ in 0..count {
+        let parsed_name = read_map_str(payload, at)?
+        let name = parsed_name.0
+        at = parsed_name.1
+        for prev in seen_names {
+            if prev == name {
+                fail bml.core.Error.InvalidFormat
+            }
+        }
+        seen_names.push(name.clone())
+
+        need_bytes(payload, at, 8)?
+        let ndim = bml.core.read_u64_le(payload, at)
+        at += 8
+        if ndim == 0 || ndim > MAX_PARAM_MAP_NDIM {
+            fail bml.core.Error.InvalidFormat
+        }
+        let dims_bytes = ndim * 8
+        need_bytes(payload, at, dims_bytes)?
+        let dims: Vec<u64> = []
+        let total: u64 = 1
+        for di in 0..ndim {
+            let d = bml.core.read_u64_le(payload, at + di * 8)
+            if d == 0 {
+                fail bml.core.Error.InvalidFormat
+            }
+            let next_total = total.checked_mul(d) ?? 0
+            if next_total / total != d {
+                fail bml.core.Error.InvalidFormat
+            }
+            total = next_total
+            dims.push(d)
+        }
+        at += dims_bytes
+
+        let val_bytes = total.checked_mul(8) ?? 0
+        if val_bytes / total != 8 {
+            fail bml.core.Error.InvalidFormat
+        }
+        need_bytes(payload, at, val_bytes)?
+        let values: Vec<f64> = []
+        for vi in 0..total {
+            let bits = bml.core.read_u64_le(payload, at + vi * 8)
+            let v = std.f64.from_bits(bits)
+            if !v.is_finite() {
+                fail bml.core.Error.InvalidFormat
+            }
+            values.push(v)
+        }
+        at += val_bytes
+        let shape = TensorShape.new(dims)?
+        entries.push(ParamEntry { name, shape, values })
+    }
+
+    if at != payload.len() {
+        fail bml.core.Error.InvalidFormat
+    }
+    ParamMap { entries }
+}
+
+/// Atomically validate and load a decoded `ParamMap` against an expected list
+/// of `(parameter_name, parameter_id)` bindings on `s`.
+pub fn Session.load_param_map(
+    mut s: Session,
+    expected_names: Vec<str>,
+    param_ids: Vec<u64>,
+    map: ParamMap,
+) -> () fails { bml.core.Error } {
+    let n = param_ids.len()
+    if expected_names.len() != n || map.entries.len() != n {
+        fail bml.core.Error.DimensionMismatch { lhs: n, rhs: map.entries.len() }
+    }
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if param_ids[i] == param_ids[j] {
+                fail bml.core.Error.InvalidConfig { code: ERR_DUPLICATE_PARAM }
+            }
+        }
+    }
+
+    let prepared: Vec<bml.array.Array> = []
+    for i in 0..n {
+        let id = param_ids[i]
+        ensure_param(s, id)?
+        let entry = map.entries[i].clone()
+        if entry.name != expected_names[i] {
+            fail bml.core.Error.InvalidFormat
+        }
+        let target_shape = s.nodes[id].shape.clone()
+        if entry.shape != target_shape {
+            let st = target_shape.as_2d_storage()
+            fail bml.core.Error.ShapeMismatch { rows: st.0, cols: st.1, len: entry.values.len() }
+        }
+        let st = target_shape.as_2d_storage()
+        if entry.values.len() != target_shape.numel() {
+            fail bml.core.Error.ShapeMismatch { rows: st.0, cols: st.1, len: entry.values.len() }
+        }
+        let arr = bml.array.Array.from_f64(st.0, st.1, entry.values)?
+        arr.require_finite()?
+        prepared.push(arr)
+    }
+
+    for i in 0..n {
+        s.nodes[param_ids[i]].value = prepared[i].clone()
+    }
+}
+
+priv fn conv2d_param_names(c: Conv2d) -> Vec<str> {
+    let names: Vec<str> = []
+    names.push("weight")
+    if c.bias.is_some() {
+        names.push("bias")
+    }
+    names
+}
+
+pub fn Conv2d.param_map(c: Conv2d, s: Session) -> ParamMap fails { bml.core.Error } {
+    build_named_map(s, conv2d_param_names(c), Conv2d.parameters(c))?
+}
+
+pub fn Conv2d.encode(c: Conv2d, s: Session) -> Vec<u8> fails { bml.core.Error } {
+    encode_param_map(Conv2d.param_map(c, s)?)?
+}
+
+pub fn Conv2d.load(c: Conv2d, mut s: Session, bytes: [u8]) -> () fails { bml.core.Error } {
+    let map = decode_param_map(bytes)?
+    Session.load_param_map(mut s, conv2d_param_names(c), Conv2d.parameters(c), map)?
+}
+
+pub fn Embedding.param_map(e: Embedding, s: Session) -> ParamMap fails { bml.core.Error } {
+    build_named_map(s, ["weight"], Embedding.parameters(e))?
+}
+
+pub fn Embedding.encode(e: Embedding, s: Session) -> Vec<u8> fails { bml.core.Error } {
+    encode_param_map(Embedding.param_map(e, s)?)?
+}
+
+pub fn Embedding.load(e: Embedding, mut s: Session, bytes: [u8]) -> () fails { bml.core.Error } {
+    let map = decode_param_map(bytes)?
+    Session.load_param_map(mut s, ["weight"], Embedding.parameters(e), map)?
+}
+
+priv fn rnn_param_names() -> Vec<str> {
+    ["weight_input", "weight_hidden", "bias"]
+}
+
+pub fn RnnCell.param_map(cell: RnnCell, s: Session) -> ParamMap fails { bml.core.Error } {
+    build_named_map(s, rnn_param_names(), RnnCell.parameters(cell))?
+}
+
+pub fn RnnCell.encode(cell: RnnCell, s: Session) -> Vec<u8> fails { bml.core.Error } {
+    encode_param_map(RnnCell.param_map(cell, s)?)?
+}
+
+pub fn RnnCell.load(cell: RnnCell, mut s: Session, bytes: [u8]) -> () fails { bml.core.Error } {
+    let map = decode_param_map(bytes)?
+    Session.load_param_map(mut s, rnn_param_names(), RnnCell.parameters(cell), map)?
+}
+
+pub fn Rnn.param_map(rnn: Rnn, s: Session) -> ParamMap fails { bml.core.Error } {
+    RnnCell.param_map(rnn.cell, s)?
+}
+
+pub fn Rnn.encode(rnn: Rnn, s: Session) -> Vec<u8> fails { bml.core.Error } {
+    RnnCell.encode(rnn.cell, s)?
+}
+
+pub fn Rnn.load(rnn: Rnn, mut s: Session, bytes: [u8]) -> () fails { bml.core.Error } {
+    RnnCell.load(rnn.cell, mut s, bytes)?
+}
+
+priv fn gated_rnn_param_names() -> Vec<str> {
+    ["weight_ih", "weight_hh", "bias_ih", "bias_hh"]
+}
+
+pub fn GruCell.param_map(cell: GruCell, s: Session) -> ParamMap fails { bml.core.Error } {
+    build_named_map(s, gated_rnn_param_names(), GruCell.parameters(cell))?
+}
+
+pub fn GruCell.encode(cell: GruCell, s: Session) -> Vec<u8> fails { bml.core.Error } {
+    encode_param_map(GruCell.param_map(cell, s)?)?
+}
+
+pub fn GruCell.load(cell: GruCell, mut s: Session, bytes: [u8]) -> () fails { bml.core.Error } {
+    let map = decode_param_map(bytes)?
+    Session.load_param_map(mut s, gated_rnn_param_names(), GruCell.parameters(cell), map)?
+}
+
+pub fn Gru.param_map(gru: Gru, s: Session) -> ParamMap fails { bml.core.Error } {
+    GruCell.param_map(gru.cell, s)?
+}
+
+pub fn Gru.encode(gru: Gru, s: Session) -> Vec<u8> fails { bml.core.Error } {
+    GruCell.encode(gru.cell, s)?
+}
+
+pub fn Gru.load(gru: Gru, mut s: Session, bytes: [u8]) -> () fails { bml.core.Error } {
+    GruCell.load(gru.cell, mut s, bytes)?
+}
+
+pub fn LstmCell.param_map(cell: LstmCell, s: Session) -> ParamMap fails { bml.core.Error } {
+    build_named_map(s, gated_rnn_param_names(), LstmCell.parameters(cell))?
+}
+
+pub fn LstmCell.encode(cell: LstmCell, s: Session) -> Vec<u8> fails { bml.core.Error } {
+    encode_param_map(LstmCell.param_map(cell, s)?)?
+}
+
+pub fn LstmCell.load(cell: LstmCell, mut s: Session, bytes: [u8]) -> () fails { bml.core.Error } {
+    let map = decode_param_map(bytes)?
+    Session.load_param_map(mut s, gated_rnn_param_names(), LstmCell.parameters(cell), map)?
+}
+
+pub fn Lstm.param_map(lstm: Lstm, s: Session) -> ParamMap fails { bml.core.Error } {
+    LstmCell.param_map(lstm.cell, s)?
+}
+
+pub fn Lstm.encode(lstm: Lstm, s: Session) -> Vec<u8> fails { bml.core.Error } {
+    LstmCell.encode(lstm.cell, s)?
+}
+
+pub fn Lstm.load(lstm: Lstm, mut s: Session, bytes: [u8]) -> () fails { bml.core.Error } {
+    LstmCell.load(lstm.cell, mut s, bytes)?
+}
+
+priv fn mha_param_names() -> Vec<str> {
+    [
+        "q_proj.weight",
+        "q_proj.bias",
+        "k_proj.weight",
+        "k_proj.bias",
+        "v_proj.weight",
+        "v_proj.bias",
+        "out_proj.weight",
+        "out_proj.bias",
+    ]
+}
+
+pub fn MultiHeadAttention.param_map(mha: MultiHeadAttention, s: Session) -> ParamMap fails { bml.core.Error } {
+    build_named_map(s, mha_param_names(), MultiHeadAttention.parameters(mha))?
+}
+
+pub fn MultiHeadAttention.encode(mha: MultiHeadAttention, s: Session) -> Vec<u8> fails { bml.core.Error } {
+    encode_param_map(MultiHeadAttention.param_map(mha, s)?)?
+}
+
+pub fn MultiHeadAttention.load(mha: MultiHeadAttention, mut s: Session, bytes: [u8]) -> () fails { bml.core.Error } {
+    let map = decode_param_map(bytes)?
+    Session.load_param_map(mut s, mha_param_names(), MultiHeadAttention.parameters(mha), map)?
+}
+
+priv fn transformer_encoder_param_names() -> Vec<str> {
+    [
+        "self_attn.q_proj.weight",
+        "self_attn.q_proj.bias",
+        "self_attn.k_proj.weight",
+        "self_attn.k_proj.bias",
+        "self_attn.v_proj.weight",
+        "self_attn.v_proj.bias",
+        "self_attn.out_proj.weight",
+        "self_attn.out_proj.bias",
+        "norm1.gamma",
+        "norm1.beta",
+        "ffn1.weight",
+        "ffn1.bias",
+        "ffn2.weight",
+        "ffn2.bias",
+        "norm2.gamma",
+        "norm2.beta",
+    ]
+}
+
+pub fn TransformerEncoderLayer.param_map(layer: TransformerEncoderLayer, s: Session) -> ParamMap fails { bml.core.Error } {
+    build_named_map(s, transformer_encoder_param_names(), TransformerEncoderLayer.parameters(layer))?
+}
+
+pub fn TransformerEncoderLayer.encode(layer: TransformerEncoderLayer, s: Session) -> Vec<u8> fails { bml.core.Error } {
+    encode_param_map(TransformerEncoderLayer.param_map(layer, s)?)?
+}
+
+pub fn TransformerEncoderLayer.load(layer: TransformerEncoderLayer, mut s: Session, bytes: [u8]) -> () fails { bml.core.Error } {
+    let map = decode_param_map(bytes)?
+    Session.load_param_map(mut s, transformer_encoder_param_names(), TransformerEncoderLayer.parameters(layer), map)?
+}

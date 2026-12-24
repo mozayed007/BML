@@ -1,0 +1,308 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "statsmodels/ols_intercept_false",
+  "module": "statsmodels",
+  "upstream": {
+    "package": "statsmodels",
+    "version": "0.15.0",
+    "function": "statsmodels.api.OLS"
+  },
+  "operation": "ols",
+  "inputs": {
+    "X": {
+      "dtype": "f64",
+      "shape": [
+        8,
+        3
+      ],
+      "data": [
+        [
+          -1.3971,
+          -1.7026,
+          1.4325
+        ],
+        [
+          0.9518,
+          0.7708,
+          -0.7719
+        ],
+        [
+          0.7159,
+          1.3185,
+          1.985
+        ],
+        [
+          0.479,
+          -0.0818,
+          2.1898
+        ],
+        [
+          0.5935,
+          -0.2851,
+          0.1723
+        ],
+        [
+          -1.5877,
+          -0.9156,
+          1.249
+        ],
+        [
+          -0.2621,
+          0.1523,
+          0.1261
+        ],
+        [
+          0.4042,
+          -0.2318,
+          -0.137
+        ]
+      ]
+    },
+    "y": {
+      "dtype": "f64",
+      "shape": [
+        8
+      ],
+      "data": [
+        2.836752,
+        -0.030287,
+        0.689356,
+        2.934847,
+        2.188608,
+        0.692382,
+        -0.252834,
+        1.727628
+      ]
+    }
+  },
+  "options": {
+    "add_intercept": false
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "params": {
+        "dtype": "f64",
+        "shape": [
+          3
+        ],
+        "data": [
+          1.8807069423563114,
+          -2.219369081101441,
+          1.01501011275871
+        ]
+      },
+      "bse": {
+        "dtype": "f64",
+        "shape": [
+          3
+        ],
+        "data": [
+          0.3528826994882933,
+          0.36211608884416957,
+          0.1551582524871536
+        ]
+      },
+      "tvalues": {
+        "dtype": "f64",
+        "shape": [
+          3
+        ],
+        "data": [
+          5.329552695792339,
+          -6.128888357834077,
+          6.541773295898317
+        ]
+      },
+      "pvalues": {
+        "dtype": "f64",
+        "shape": [
+          3
+        ],
+        "data": [
+          0.003115735554038533,
+          0.00167828818905618,
+          0.0012497116405597985
+        ]
+      },
+      "conf_lower": {
+        "dtype": "f64",
+        "shape": [
+          3
+        ],
+        "data": [
+          0.9735930849413964,
+          -3.1502181214759295,
+          0.6161631272661598
+        ]
+      },
+      "conf_upper": {
+        "dtype": "f64",
+        "shape": [
+          3
+        ],
+        "data": [
+          2.7878207997712265,
+          -1.2885200407269528,
+          1.41385709825126
+        ]
+      },
+      "residuals": {
+        "dtype": "f64",
+        "shape": [
+          8
+        ],
+        "data": [
+          0.23158788515583772,
+          0.673832126016702,
+          0.25440095957332726,
+          -0.3702251611417937,
+          0.26478006226118245,
+          0.3785784508870072,
+          0.4501164254244654,
+          0.592052886348208
+        ]
+      },
+      "fitted": {
+        "dtype": "f64",
+        "shape": [
+          8
+        ],
+        "data": [
+          2.6051641148441624,
+          -0.7041191260167019,
+          0.4349550404266727,
+          3.3050721611417937,
+          1.9238279377388174,
+          0.31380354911299285,
+          -0.7029504254244654,
+          1.135575113651792
+        ]
+      },
+      "nobs": 8,
+      "df_resid": 5,
+      "df_model": 3,
+      "r2": 0.9420132914686706,
+      "adj_r2": 0.907221266349873,
+      "fvalue": 27.07555217760852,
+      "f_pvalue": 0.0016149410297589225,
+      "ssr": 1.4760307422946228,
+      "ess": 23.978608427251377,
+      "tss": 25.454639169546,
+      "loglik": -4.591168315215105,
+      "aic": 15.18233663043021,
+      "bic": 15.420661255469717
+    }
+  },
+  "comparators": {
+    "params": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "bse": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "tvalues": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "pvalues": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "conf_lower": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "conf_upper": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "residuals": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "fitted": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "nobs": {
+      "kind": "int_exact"
+    },
+    "df_resid": {
+      "kind": "int_exact"
+    },
+    "df_model": {
+      "kind": "int_exact"
+    },
+    "r2": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "adj_r2": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "fvalue": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "f_pvalue": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "ssr": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "ess": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "tss": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "loglik": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "aic": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "bic": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-08,
+    "atol": 1e-10
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_statsmodels.py",
+    "recipe": "statsmodels.api.OLS(y, X).fit() on deterministic 8x3 linear_data.",
+    "notes": "Householder QR in Blood vs statsmodels pinv/SVD; tight well-conditioned 8x3 data.",
+    "generated_on": "2026-12-23"
+  }
+}

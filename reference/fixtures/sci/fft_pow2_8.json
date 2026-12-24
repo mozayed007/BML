@@ -1,0 +1,167 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "sci/fft_pow2_8",
+  "module": "sci",
+  "upstream": {
+    "package": "scipy",
+    "version": "1.18.1",
+    "function": "scipy.fft.fft"
+  },
+  "operation": "fft_real",
+  "inputs": {
+    "v": {
+      "dtype": "f64",
+      "shape": [
+        8
+      ],
+      "data": [
+        1.0,
+        -0.5,
+        2.0,
+        0.25,
+        -1.5,
+        0.75,
+        0.0,
+        1.25
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "fft_re": {
+        "dtype": "f64",
+        "shape": [
+          8
+        ],
+        "data": [
+          3.25,
+          2.3232233047033635,
+          -2.5,
+          2.6767766952966365,
+          -0.25,
+          2.6767766952966365,
+          -2.5,
+          2.3232233047033635
+        ]
+      },
+      "fft_im": {
+        "dtype": "f64",
+        "shape": [
+          8
+        ],
+        "data": [
+          0.0,
+          -0.4090097423302681,
+          1.25,
+          3.590990257669732,
+          0.0,
+          -3.590990257669732,
+          -1.25,
+          0.4090097423302681
+        ]
+      },
+      "rfft_re": {
+        "dtype": "f64",
+        "shape": [
+          5
+        ],
+        "data": [
+          3.25,
+          2.3232233047033635,
+          -2.5,
+          2.6767766952966365,
+          -0.25
+        ]
+      },
+      "rfft_im": {
+        "dtype": "f64",
+        "shape": [
+          5
+        ],
+        "data": [
+          0.0,
+          -0.4090097423302681,
+          1.25,
+          3.590990257669732,
+          0.0
+        ]
+      },
+      "magnitudes": {
+        "dtype": "f64",
+        "shape": [
+          8
+        ],
+        "data": [
+          3.25,
+          2.3589522023215923,
+          2.7950849718747373,
+          4.4788775945723405,
+          0.25,
+          4.4788775945723405,
+          2.7950849718747373,
+          2.3589522023215923
+        ]
+      },
+      "ifft_roundtrip": {
+        "dtype": "f64",
+        "shape": [
+          8
+        ],
+        "data": [
+          1.0,
+          -0.4999999999999999,
+          2.0,
+          0.2499999999999999,
+          -1.5,
+          0.7499999999999999,
+          0.0,
+          1.25
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "fft_re": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "fft_im": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "rfft_re": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "rfft_im": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "magnitudes": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "ifft_roundtrip": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-10,
+    "atol": 1e-12
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_numeric_core.py",
+    "recipe": "scipy.fft.fft(v), scipy.fft.rfft(v), np.abs(fft(v)), and scipy.fft.ifft(fft(v)).real.",
+    "notes": "radix-2 FFT, RFFT positive bins, magnitudes, and IFFT roundtrip",
+    "generated_on": "2026-12-23"
+  }
+}

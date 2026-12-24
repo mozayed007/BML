@@ -1,0 +1,192 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "sci/cubic_spline_natural_and_not_a_knot",
+  "module": "sci",
+  "upstream": {
+    "package": "scipy",
+    "version": "1.18.1",
+    "function": "scipy.interpolate.CubicSpline"
+  },
+  "operation": "cubic_spline",
+  "inputs": {
+    "x": {
+      "dtype": "f64",
+      "shape": [
+        5
+      ],
+      "data": [
+        0.0,
+        0.6,
+        1.5,
+        2.7,
+        4.0
+      ]
+    },
+    "y": {
+      "dtype": "f64",
+      "shape": [
+        5
+      ],
+      "data": [
+        1.0,
+        2.1,
+        0.4,
+        2.8,
+        1.5
+      ]
+    },
+    "x_new": {
+      "dtype": "f64",
+      "shape": [
+        7
+      ],
+      "data": [
+        -0.2,
+        0.0,
+        0.3,
+        1.0,
+        2.1,
+        3.4,
+        4.2
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "natural_val": {
+        "dtype": "f64",
+        "shape": [
+          7
+        ],
+        "data": [
+          0.45068074114751766,
+          1.0,
+          1.7811696869851732,
+          1.4230215388370249,
+          1.2788138385502468,
+          2.6999129810332443,
+          1.0519156845351239
+        ]
+      },
+      "natural_d1": {
+        "dtype": "f64",
+        "shape": [
+          7
+        ],
+        "data": [
+          2.518280554030142,
+          2.860754164378547,
+          2.0901885410946366,
+          -2.5794801391177007,
+          2.7648178656415885,
+          -1.4585800982835573,
+          -2.180279925090468
+        ]
+      },
+      "natural_d2": {
+        "dtype": "f64",
+        "shape": [
+          7
+        ],
+        "data": [
+          3.4247361034840447,
+          0.0,
+          -5.1371041552260674,
+          -1.5156507413509068,
+          1.7843675636097371,
+          -2.706374350525916,
+          0.9021247835086399
+        ]
+      },
+      "not_a_knot_val": {
+        "dtype": "f64",
+        "shape": [
+          7
+        ],
+        "data": [
+          -0.47352816728167346,
+          1.0,
+          2.055175399753997,
+          1.3188109881098813,
+          1.1110632226322263,
+          3.678426240262402,
+          -0.15058302583025984
+        ]
+      },
+      "not_a_knot_d1": {
+        "dtype": "f64",
+        "shape": [
+          7
+        ],
+        "data": [
+          9.168761514281814,
+          5.670906109061092,
+          1.5984649446494459,
+          -2.4236353696870303,
+          2.48470356703567,
+          -0.8103282766160982,
+          -9.623890118901189
+        ]
+      },
+      "not_a_knot_d2": {
+        "dtype": "f64",
+        "shape": [
+          7
+        ],
+        "data": [
+          -19.055066283996187,
+          -15.923487768211025,
+          -11.226119994533281,
+          -0.2655951892852251,
+          2.7163154298209644,
+          -7.785595189285223,
+          -14.248309416427494
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "natural_val": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    },
+    "natural_d1": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    },
+    "natural_d2": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    },
+    "not_a_knot_val": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    },
+    "not_a_knot_d1": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    },
+    "not_a_knot_d2": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-09,
+    "atol": 1e-10
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_numeric_core.py",
+    "recipe": "scipy.interpolate.CubicSpline with bc_type='natural' and 'not-a-knot', values + 1st/2nd derivatives.",
+    "notes": "C^2 cubic spline interpolation and analytic derivatives",
+    "generated_on": "2026-12-23"
+  }
+}

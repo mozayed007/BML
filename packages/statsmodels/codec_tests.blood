@@ -1,0 +1,130 @@
+namespace bml.statsmodels
+
+test "OlsResults sealed codec round trips noisy and exact fits bitwise" {
+    let x = bml.array.Array.from_f64(6, 1, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
+    let y = bml.array.Vector.from_f64([2.5, 4.8, 7.2, 9.9, 12.1, 14.8])
+    let r = Ols.fit(Ols {}, x.clone(), y)?
+    let sealed = r.clone().to_bytes()
+    assert sealed.len() > 20
+    assert sealed[0] == 'B' && sealed[1] == 'M' && sealed[2] == 'L' && sealed[3] == '1'
+
+    let decoded = OlsResults.from_bytes(sealed.clone())?
+    let decoded2 = decode_ols_results(sealed)?
+    assert decoded.nobs() == r.nobs()
+    assert decoded.df_resid() == r.df_resid()
+    assert decoded.df_model() == r.df_model()
+    assert decoded.r2() == r.r2()
+    assert decoded.adj_r2() == r.adj_r2()
+    assert decoded.fvalue() == r.fvalue()
+    assert decoded.f_pvalue() == r.f_pvalue()
+    assert decoded.ssr() == r.ssr()
+    assert decoded.ess() == r.ess()
+    assert decoded.tss() == r.tss()
+    assert decoded.loglik() == r.loglik()
+    assert decoded.aic() == r.aic()
+    assert decoded.bic() == r.bic()
+    assert decoded2.loglik() == r.loglik()
+    for j in 0..2 {
+        assert decoded.params().get(j)? == r.params().get(j)?
+        assert decoded.bse().get(j)? == r.bse().get(j)?
+        assert decoded.tvalues().get(j)? == r.tvalues().get(j)?
+        assert decoded.pvalues().get(j)? == r.pvalues().get(j)?
+        assert decoded.conf_int_lower().get(j)? == r.conf_int_lower().get(j)?
+        assert decoded.conf_int_upper().get(j)? == r.conf_int_upper().get(j)?
+    }
+    for i in 0..6 {
+        assert decoded.fitted().get(i)? == r.fitted().get(i)?
+        assert decoded.residuals().get(i)? == r.residuals().get(i)?
+    }
+
+    // Exact zero-response fit (y = [0, 0, 0, 0]) has exact ssr == 0.0 in IEEE-754,
+    // yielding +inf loglik, -inf aic/bic, and NaN tvalues (0/0); verify all non-finite IEEE-754 states round-trip.
+    let x_z = bml.array.Array.from_f64(4, 1, [-1.0, 0.0, 1.0, 2.0])?
+    let y_z = bml.array.Vector.from_f64([0.0, 0.0, 0.0, 0.0])
+    let r_ex = Ols.fit(Ols {}, x_z, y_z)?
+    let dec_ex = OlsResults.from_bytes(r_ex.clone().to_bytes())?
+    assert dec_ex.ssr() == 0.0
+    assert dec_ex.loglik() == std.f64.INFINITY
+    assert dec_ex.aic() == std.f64.NEG_INFINITY
+    assert dec_ex.bic() == std.f64.NEG_INFINITY
+    assert std.f64.is_nan(dec_ex.tvalues().get(0)?)
+    assert std.f64.is_nan(dec_ex.tvalues().get(1)?)
+}
+
+test "GlmResults sealed codec round trips Logit and NegativeBinomial fits bitwise" {
+    let x = bml.array.Array.from_f64(8, 1, [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])?
+    let y = bml.array.Vector.from_f64([0.0, 2.0, 1.0, 7.0, 3.0, 12.0, 6.0, 20.0])
+    let r = NegativeBinomial { add_intercept: true, max_iter: 200, tol: 1.0e-9, alpha: 0.5 }.fit(x, y)?
+
+    let sealed = encode_glm_results(r.clone())
+    let dec = GlmResults.from_bytes(sealed)?
+    assert dec.converged() == r.converged()
+    assert dec.iterations() == r.iterations()
+    assert dec.nobs() == r.nobs()
+    assert dec.df_resid() == r.df_resid()
+    assert dec.name() == r.name()
+    assert dec.llf() == r.llf()
+    assert dec.deviance() == r.deviance()
+    assert dec.scale() == r.scale()
+    assert dec.nb_alpha() == r.nb_alpha()
+    assert dec.aic() == r.aic()
+    assert dec.bic() == r.bic()
+    for j in 0..2 {
+        assert dec.params().get(j)? == r.params().get(j)?
+        assert dec.bse().get(j)? == r.bse().get(j)?
+        assert dec.zvalues().get(j)? == r.zvalues().get(j)?
+        assert dec.pvalues().get(j)? == r.pvalues().get(j)?
+    }
+    for i in 0..8 {
+        assert dec.fitted().get(i)? == r.fitted().get(i)?
+        assert dec.pearson_residuals().get(i)? == r.pearson_residuals().get(i)?
+        assert dec.deviance_residuals().get(i)? == r.deviance_residuals().get(i)?
+    }
+}
+
+test "sealed codec rejects payload corruption, truncation, trailing garbage, and cross-model tags" {
+    let x = bml.array.Array.from_f64(6, 1, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
+    let y = bml.array.Vector.from_f64([2.5, 4.8, 7.2, 9.9, 12.1, 14.8])
+    let ols_res = Ols.fit(Ols {}, x.clone(), y)?
+    let ols_bytes = ols_res.to_bytes()
+
+    let glm_res = Poisson { tol: 1.0e-9, max_iter: 100 }.fit(x, bml.array.Vector.from_f64([1.0, 2.0, 2.0, 4.0, 5.0, 8.0]))?
+    let glm_bytes = glm_res.to_bytes()
+
+    // 1. Payload bit flip -> ChecksumMismatch.
+    let corrupted = ols_bytes.clone()
+    corrupted[corrupted.len() - 3] ^= 0x04
+    let crc_err = try { OlsResults.from_bytes(corrupted)?; false } catch { bml.core.Error.ChecksumMismatch {} => true, _ => false }
+    assert crc_err
+
+    // 2. Truncated envelope and truncated payload -> InvalidFormat.
+    let short_env: Vec<u8> = ols_bytes[0..10].to_vec()
+    let trunc1 = try { OlsResults.from_bytes(short_env)?; false } catch { bml.core.Error.InvalidFormat {} => true, _ => false }
+    assert trunc1
+
+    let trunc_body: Vec<u8> = ols_bytes[0..(ols_bytes.len() - 5)].to_vec()
+    let trunc2 = try { OlsResults.from_bytes(trunc_body)?; false } catch { bml.core.Error.InvalidFormat {} => true, _ => false }
+    assert trunc2
+
+    // 3. Resealed truncated inner payload -> InvalidFormat (inner parser guard).
+    let raw_inner = bml.core.unseal(ols_bytes.clone())?
+    let cut_inner: Vec<u8> = raw_inner[0..(raw_inner.len() - 12)].to_vec()
+    let resealed_cut: Vec<u8> = []
+    bml.core.seal(cut_inner, mut resealed_cut)
+    let inner_trunc = try { OlsResults.from_bytes(resealed_cut)?; false } catch { bml.core.Error.InvalidFormat {} => true, _ => false }
+    assert inner_trunc
+
+    // 4. Resealed inner payload with trailing extra byte -> InvalidFormat.
+    let padded_inner = bml.core.unseal(glm_bytes.clone())?
+    padded_inner.push(0)
+    let resealed_pad: Vec<u8> = []
+    bml.core.seal(padded_inner, mut resealed_pad)
+    let pad_err = try { GlmResults.from_bytes(resealed_pad)?; false } catch { bml.core.Error.InvalidFormat {} => true, _ => false }
+    assert pad_err
+
+    // 5. Cross-model tag mismatch (decoding GlmResults as OlsResults and vice versa) -> InvalidFormat.
+    let cross1 = try { OlsResults.from_bytes(glm_bytes)?; false } catch { bml.core.Error.InvalidFormat {} => true, _ => false }
+    assert cross1
+    let cross2 = try { GlmResults.from_bytes(ols_bytes)?; false } catch { bml.core.Error.InvalidFormat {} => true, _ => false }
+    assert cross2
+}

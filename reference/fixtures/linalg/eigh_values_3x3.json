@@ -1,0 +1,71 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "linalg/eigh_values_3x3",
+  "module": "linalg",
+  "upstream": {
+    "package": "numpy",
+    "version": "2.5.5",
+    "function": "numpy.linalg.eigvalsh"
+  },
+  "operation": "eigh_values",
+  "inputs": {
+    "a": {
+      "dtype": "f64",
+      "shape": [
+        3,
+        3
+      ],
+      "data": [
+        [
+          2.0,
+          1.0,
+          0.0
+        ],
+        [
+          1.0,
+          2.0,
+          1.0
+        ],
+        [
+          0.0,
+          1.0,
+          2.0
+        ]
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "values": {
+        "dtype": "f64",
+        "shape": [
+          3
+        ],
+        "data": [
+          0.585786437626905,
+          1.9999999999999998,
+          3.414213562373095
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "values": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-09,
+    "atol": 1e-10
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_numeric_core.py",
+    "recipe": "numpy.linalg.eigvalsh(A).",
+    "notes": "eigenvalues sorted ascending, unique",
+    "generated_on": "2026-12-23"
+  }
+}

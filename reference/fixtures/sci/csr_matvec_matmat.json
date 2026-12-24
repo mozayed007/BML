@@ -1,0 +1,141 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "sci/csr_matvec_matmat",
+  "module": "sci",
+  "upstream": {
+    "package": "scipy",
+    "version": "1.18.1",
+    "function": "scipy.sparse.csr_matrix"
+  },
+  "operation": "csr_matvec_matmat",
+  "inputs": {
+    "a": {
+      "dtype": "f64",
+      "shape": [
+        3,
+        4
+      ],
+      "data": [
+        [
+          2.0,
+          0.0,
+          -1.5,
+          0.0
+        ],
+        [
+          0.0,
+          3.0,
+          0.0,
+          4.0
+        ],
+        [
+          1.0,
+          0.0,
+          2.5,
+          -0.5
+        ]
+      ]
+    },
+    "x": {
+      "dtype": "f64",
+      "shape": [
+        4
+      ],
+      "data": [
+        1.5,
+        -2.0,
+        0.5,
+        3.0
+      ]
+    },
+    "b": {
+      "dtype": "f64",
+      "shape": [
+        4,
+        2
+      ],
+      "data": [
+        [
+          1.0,
+          -1.0
+        ],
+        [
+          0.5,
+          2.0
+        ],
+        [
+          -2.0,
+          1.5
+        ],
+        [
+          3.0,
+          0.25
+        ]
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "nnz": 7,
+      "matvec": {
+        "dtype": "f64",
+        "shape": [
+          3
+        ],
+        "data": [
+          2.25,
+          6.0,
+          1.25
+        ]
+      },
+      "matmat": {
+        "dtype": "f64",
+        "shape": [
+          3,
+          2
+        ],
+        "data": [
+          [
+            5.0,
+            -4.25
+          ],
+          [
+            13.5,
+            7.0
+          ],
+          [
+            -5.5,
+            2.625
+          ]
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "nnz": {
+      "kind": "int_exact"
+    },
+    "matvec": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    },
+    "matmat": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-12,
+    "atol": 1e-12
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_numeric_core.py",
+    "recipe": "scipy.sparse.csr_matrix(A) @ x and @ B.",
+    "notes": "sparse matrix-vector and sparse-dense matrix-matrix products",
+    "generated_on": "2026-12-23"
+  }
+}

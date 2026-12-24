@@ -1,0 +1,369 @@
+namespace bml.frame
+
+/// Ordered collection of named equal-length columns.
+pub struct DataFrame {
+    priv cols: Vec<Column>
+    priv nrows: u64
+}
+
+/// Build a frame from a local column vector without re-validating. Columns are cloned.
+priv fn df_raw(cols: Vec<Column>, nrows: u64) -> DataFrame {
+    let out: Vec<Column> = []
+    for c in cols { out.push(c.clone()) }
+    DataFrame { cols: move out, nrows }
+}
+
+/// Index of the first column named `name`, if any.
+priv fn df_find_col(df: DataFrame, name: str) -> Option<u64> {
+    for i in 0..df.cols.len() {
+        if df.cols[i].name() == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Build a frame from columns. Fails on duplicate names or unequal column lengths.
+pub fn DataFrame.new(columns: Vec<Column>) -> DataFrame fails { bml.core.Error } {
+    let n = columns.len()
+    if n == 0 {
+        let none: Vec<Column> = []
+        return DataFrame { cols: move none, nrows: 0 }
+    }
+    for i in 0..n {
+        let name = columns[i].name()
+        for j in 0..i {
+            if columns[j].name() == name {
+                fail bml.core.Error.InvalidConfig { code: ERR_DUPLICATE_COLUMN }
+            }
+        }
+    }
+    let rows = columns[0].len()
+    for i in 1..n {
+        let li = columns[i].len()
+        if li != rows {
+            fail bml.core.Error.DimensionMismatch { lhs: rows, rhs: li }
+        }
+    }
+    let out: Vec<Column> = []
+    for c in columns { out.push(c.clone()) }
+    DataFrame { cols: move out, nrows: rows }
+}
+
+/// 0-row, 0-column frame.
+pub fn DataFrame.empty() -> DataFrame {
+    let none: Vec<Column> = []
+    DataFrame { cols: move none, nrows: 0 }
+}
+
+/// Number of rows (same as `nrows`).
+pub fn DataFrame.len(df: DataFrame) -> u64 { df.nrows }
+
+/// Number of rows.
+pub fn DataFrame.nrows(df: DataFrame) -> u64 { df.nrows }
+
+/// Number of columns.
+pub fn DataFrame.width(df: DataFrame) -> u64 { df.cols.len() }
+
+/// Number of columns (alias of `width`).
+pub fn DataFrame.ncols(df: DataFrame) -> u64 { df.cols.len() }
+
+/// True when the frame has zero rows or zero columns.
+pub fn DataFrame.is_empty(df: DataFrame) -> bool { df.nrows == 0 || df.cols.len() == 0 }
+
+/// Column names in frame order.
+pub fn DataFrame.columns(df: DataFrame) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..df.cols.len() { out.push(df.cols[i].name()) }
+    out
+}
+
+/// Column dtypes in frame order.
+pub fn DataFrame.dtypes(df: DataFrame) -> Vec<DType> {
+    let out: Vec<DType> = []
+    for i in 0..df.cols.len() { out.push(df.cols[i].dtype()) }
+    out
+}
+
+/// True when a column named `name` exists.
+pub fn DataFrame.has_column(df: DataFrame, name: str) -> bool {
+    df_find_col(df, name).is_some()
+}
+
+/// Copy of the named column. Fails ERR_COLUMN_NOT_FOUND when absent.
+pub fn DataFrame.column(df: DataFrame, name: str) -> Column fails { bml.core.Error } {
+    match df_find_col(df, name) {
+        .Some(idx) => df.cols[idx].clone()
+        .None => fail bml.core.Error.InvalidConfig { code: ERR_COLUMN_NOT_FOUND },
+    }
+}
+
+/// Copy of the column at `index`. Fails IndexOutOfBounds when out of range.
+pub fn DataFrame.column_at(df: DataFrame, index: u64) -> Column fails { bml.core.Error } {
+    if index >= df.cols.len() {
+        fail bml.core.Error.IndexOutOfBounds { index, len: df.cols.len() }
+    }
+    df.cols[index].clone()
+}
+
+/// Name of the column at `index`. Fails IndexOutOfBounds when out of range.
+pub fn DataFrame.column_name_at(df: DataFrame, index: u64) -> str fails { bml.core.Error } {
+    if index >= df.cols.len() {
+        fail bml.core.Error.IndexOutOfBounds { index, len: df.cols.len() }
+    }
+    df.cols[index].name()
+}
+
+/// Select columns in the requested order. Duplicate or missing names fail.
+/// An empty name list yields a 0-column frame with the same row count.
+pub fn DataFrame.select(df: DataFrame, names: [str]) -> DataFrame fails { bml.core.Error } {
+    for i in 0..names.len() {
+        for j in 0..i {
+            if names[i] == names[j] {
+                fail bml.core.Error.InvalidConfig { code: ERR_DUPLICATE_COLUMN }
+            }
+        }
+    }
+    let out: Vec<Column> = []
+    for name in names {
+        match df_find_col(df, name) {
+            .Some(idx) => out.push(df.cols[idx].clone())
+            .None => fail bml.core.Error.InvalidConfig { code: ERR_COLUMN_NOT_FOUND },
+        }
+    }
+    df_raw(out, df.nrows)
+}
+
+/// Drop every named column. Missing names fail ERR_COLUMN_NOT_FOUND; repeated
+/// names in `names` are harmless.
+pub fn DataFrame.drop(df: DataFrame, names: [str]) -> DataFrame fails { bml.core.Error } {
+    for name in names {
+        if df_find_col(df, name).is_none() {
+            fail bml.core.Error.InvalidConfig { code: ERR_COLUMN_NOT_FOUND }
+        }
+    }
+    let out: Vec<Column> = []
+    for i in 0..df.cols.len() {
+        let nm = df.cols[i].name()
+        if !str_list_contains(names, nm) { out.push(df.cols[i].clone()) }
+    }
+    df_raw(out, df.nrows)
+}
+
+/// Drop one named column. Fails ERR_COLUMN_NOT_FOUND when absent.
+pub fn DataFrame.without_column(df: DataFrame, name: str) -> DataFrame fails { bml.core.Error } {
+    if df_find_col(df, name).is_none() {
+        fail bml.core.Error.InvalidConfig { code: ERR_COLUMN_NOT_FOUND }
+    }
+    let out: Vec<Column> = []
+    for i in 0..df.cols.len() {
+        if df.cols[i].name() != name { out.push(df.cols[i].clone()) }
+    }
+    df_raw(out, df.nrows)
+}
+
+/// Replace an existing column with the same name or append a new one.
+/// Adding to a 0x0 frame adopts the column's row count; otherwise lengths must match.
+pub fn DataFrame.with_column(df: DataFrame, col: Column) -> DataFrame fails { bml.core.Error } {
+    let width = df.cols.len()
+    let name = col.name()
+    if width == 0 && df.nrows == 0 {
+        let out: Vec<Column> = []
+        out.push(col.clone())
+        return df_raw(out, col.len())
+    }
+    if col.len() != df.nrows {
+        fail bml.core.Error.DimensionMismatch { lhs: df.nrows, rhs: col.len() }
+    }
+    let out: Vec<Column> = []
+    let replaced = false
+    for i in 0..width {
+        if df.cols[i].name() == name {
+            out.push(col.clone())
+            replaced = true
+        } else {
+            out.push(df.cols[i].clone())
+        }
+    }
+    if !replaced { out.push(col.clone()) }
+    df_raw(out, df.nrows)
+}
+
+/// Append rows of another frame with the same column names and dtypes in the
+/// same order. Nullability is preserved.
+pub fn DataFrame.vstack(df: DataFrame, other: DataFrame) -> DataFrame fails { bml.core.Error } {
+    if df.cols.len() != other.cols.len() {
+        fail bml.core.Error.InvalidConfig { code: ERR_SCHEMA_MISMATCH }
+    }
+    for i in 0..df.cols.len() {
+        if df.cols[i].name() != other.cols[i].name() {
+            fail bml.core.Error.InvalidConfig { code: ERR_SCHEMA_MISMATCH }
+        }
+        if df.cols[i].dtype() != other.cols[i].dtype() {
+            fail bml.core.Error.InvalidConfig { code: ERR_SCHEMA_MISMATCH }
+        }
+    }
+    let out: Vec<Column> = []
+    for i in 0..df.cols.len() {
+        out.push(col_concat(df.cols[i], other.cols[i])?)
+    }
+    df_raw(out, df.nrows + other.nrows)
+}
+
+/// Place columns of `other` beside `df`. Row counts must match and the result
+/// may not contain duplicate column names.
+pub fn DataFrame.hstack(df: DataFrame, other: DataFrame) -> DataFrame fails { bml.core.Error } {
+    if df.nrows != other.nrows {
+        fail bml.core.Error.DimensionMismatch { lhs: df.nrows, rhs: other.nrows }
+    }
+    let out: Vec<Column> = []
+    for i in 0..df.cols.len() { out.push(df.cols[i].clone()) }
+    for j in 0..other.cols.len() {
+        let name = other.cols[j].name()
+        for k in 0..out.len() {
+            if out[k].name() == name {
+                fail bml.core.Error.InvalidConfig { code: ERR_DUPLICATE_COLUMN }
+            }
+        }
+        out.push(other.cols[j].clone())
+    }
+    df_raw(out, df.nrows)
+}
+
+/// Rows [start, end). Fails IndexOutOfBounds when start > end or end > nrows.
+pub fn DataFrame.slice(df: DataFrame, start: u64, end: u64) -> DataFrame fails { bml.core.Error } {
+    if start > end || end > df.nrows {
+        fail bml.core.Error.IndexOutOfBounds { index: end, len: df.nrows }
+    }
+    let out: Vec<Column> = []
+    for i in 0..df.cols.len() {
+        out.push(df.cols[i].slice(start, end)?)
+    }
+    df_raw(out, end - start)
+}
+
+/// First min(n, nrows) rows, keeping the schema.
+pub fn DataFrame.head(df: DataFrame, n: u64) -> DataFrame {
+    let end = if n < df.nrows { n } else { df.nrows }
+    let out: Vec<Column> = []
+    for i in 0..df.cols.len() {
+        let c = df.cols[i].slice(0, end) ?? Column.empty(df.cols[i].name(), df.cols[i].dtype())
+        out.push(c)
+    }
+    df_raw(out, end)
+}
+
+/// Last min(n, nrows) rows, keeping the schema.
+pub fn DataFrame.tail(df: DataFrame, n: u64) -> DataFrame {
+    let start = if n < df.nrows { df.nrows - n } else { 0 }
+    let out: Vec<Column> = []
+    for i in 0..df.cols.len() {
+        let c = df.cols[i].slice(start, df.nrows) ?? Column.empty(df.cols[i].name(), df.cols[i].dtype())
+        out.push(c)
+    }
+    df_raw(out, df.nrows - start)
+}
+
+/// Gather rows by index in the given order. Out-of-bounds indices fail IndexOutOfBounds.
+pub fn DataFrame.take(df: DataFrame, indices: [u64]) -> DataFrame fails { bml.core.Error } {
+    for idx in indices {
+        if idx >= df.nrows {
+            fail bml.core.Error.IndexOutOfBounds { index: idx, len: df.nrows }
+        }
+    }
+    let out: Vec<Column> = []
+    for i in 0..df.cols.len() {
+        out.push(df.cols[i].take(indices)?)
+    }
+    df_raw(out, indices.len())
+}
+
+/// Keep rows whose numeric mask is nonzero and not NaN. The mask length must
+/// equal nrows. NaN and zero entries drop their row.
+pub fn DataFrame.filter(df: DataFrame, mask: bml.array.Vector) -> DataFrame fails { bml.core.Error } {
+    if mask.len() != df.nrows {
+        fail bml.core.Error.DimensionMismatch { lhs: df.nrows, rhs: mask.len() }
+    }
+    let vals = mask.to_f64_vec()
+    let keep: Vec<u64> = []
+    for i in 0..df.nrows {
+        let x = vals[i]
+        if !x.is_nan() && x != 0.0 { keep.push(i) }
+    }
+    DataFrame.take(df, keep)?
+}
+
+/// Keep rows whose Bool column mask is true. A null mask entry counts as false.
+/// The mask must be a Bool column with the same row count as `df`.
+pub fn DataFrame.filter_column(df: DataFrame, mask: Column) -> DataFrame fails { bml.core.Error } {
+    if mask.dtype() != .Bool {
+        fail bml.core.Error.InvalidConfig { code: ERR_DTYPE }
+    }
+    if mask.len() != df.nrows {
+        fail bml.core.Error.DimensionMismatch { lhs: df.nrows, rhs: mask.len() }
+    }
+    let keep: Vec<u64> = []
+    for i in 0..df.nrows {
+        if !mask.is_null(i)? {
+            if mask.get_bool(i)? { keep.push(i) }
+        }
+    }
+    DataFrame.take(df, keep)?
+}
+
+/// Build an f64 array (nrows x names.len()) from numeric columns in the given
+/// order. Missing values fail ERR_MISSING, non-numeric columns ERR_NON_NUMERIC,
+/// duplicate names ERR_DUPLICATE_COLUMN, absent names ERR_COLUMN_NOT_FOUND, and
+/// non-finite values NonFinite { index } with a row-major linear index.
+pub fn DataFrame.to_array(df: DataFrame, names: [str]) -> bml.array.Array fails { bml.core.Error } {
+    for i in 0..names.len() {
+        for j in 0..i {
+            if names[i] == names[j] {
+                fail bml.core.Error.InvalidConfig { code: ERR_DUPLICATE_COLUMN }
+            }
+        }
+    }
+    let cols: Vec<Column> = []
+    for name in names {
+        match df_find_col(df, name) {
+            .Some(idx) => {
+                let c = df.cols[idx].clone()
+                if !c.is_numeric() {
+                    fail bml.core.Error.InvalidConfig { code: ERR_NON_NUMERIC }
+                }
+                cols.push(c)
+            }
+            .None => fail bml.core.Error.InvalidConfig { code: ERR_COLUMN_NOT_FOUND },
+        }
+    }
+    let k = names.len()
+    let values: Vec<f64> = []
+    for i in 0..df.nrows {
+        for j in 0..k {
+            if cols[j].is_null(i)? {
+                fail bml.core.Error.InvalidConfig { code: ERR_MISSING }
+            }
+            let x = cols[j].get_number(i)?
+            if !std.f64.is_finite(x) {
+                fail bml.core.Error.NonFinite { index: i * k + j }
+            }
+            values.push(x)
+        }
+    }
+    bml.array.Array.from_f64(df.nrows, k, values)?
+}
+
+/// Deterministic debug summary: `DataFrame(rows=N, cols=K)[name: DType, ...]`.
+pub fn DataFrame.schema_string(df: DataFrame) -> str {
+    let out = "DataFrame(rows="
+    std.text.push_u64(mut out, df.nrows)
+    out.push(", cols=")
+    std.text.push_u64(mut out, df.cols.len())
+    out.push(")[")
+    for i in 0..df.cols.len() {
+        if i > 0 { out.push(", ") }
+        out.push(df.cols[i].name())
+        out.push(": ")
+        out.push(dtype_label(df.cols[i].dtype()))
+    }
+    out.push("]")
+    out
+}

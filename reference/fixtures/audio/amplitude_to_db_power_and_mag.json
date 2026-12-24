@@ -1,0 +1,169 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "audio/amplitude_to_db_power_and_mag",
+  "module": "audio",
+  "upstream": {
+    "package": "torchaudio",
+    "version": "2.11.1+cpu",
+    "function": "torchaudio.transforms.AmplitudeToDB"
+  },
+  "operation": "amplitude_to_db",
+  "inputs": {
+    "spec": {
+      "dtype": "f64",
+      "shape": [
+        3,
+        5
+      ],
+      "data": [
+        [
+          25.0,
+          4.0,
+          1.0,
+          0.01,
+          1e-12
+        ],
+        [
+          10.0,
+          0.5,
+          0.001,
+          1e-06,
+          1e-09
+        ],
+        [
+          2.0,
+          0.25,
+          0.05,
+          0.0001,
+          0.0
+        ]
+      ]
+    }
+  },
+  "options": {
+    "power_top_db": 40.0,
+    "mag_top_db": 60.0
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "power_db_top40": {
+        "dtype": "f64",
+        "shape": [
+          3,
+          5
+        ],
+        "data": [
+          [
+            13.979400086720377,
+            6.020599913279624,
+            0.0,
+            -20.0,
+            -26.020599913279625
+          ],
+          [
+            10.0,
+            -3.010299956639812,
+            -26.020599913279625,
+            -26.020599913279625,
+            -26.020599913279625
+          ],
+          [
+            3.010299956639812,
+            -6.020599913279624,
+            -13.010299956639813,
+            -26.020599913279625,
+            -26.020599913279625
+          ]
+        ]
+      },
+      "power_db_unclamped": {
+        "dtype": "f64",
+        "shape": [
+          3,
+          5
+        ],
+        "data": [
+          [
+            13.979400086720377,
+            6.020599913279624,
+            0.0,
+            -20.0,
+            -100.0
+          ],
+          [
+            10.0,
+            -3.010299956639812,
+            -30.0,
+            -60.0,
+            -90.0
+          ],
+          [
+            3.010299956639812,
+            -6.020599913279624,
+            -13.010299956639813,
+            -40.0,
+            -100.0
+          ]
+        ]
+      },
+      "mag_db_top60": {
+        "dtype": "f64",
+        "shape": [
+          3,
+          5
+        ],
+        "data": [
+          [
+            27.958800173440753,
+            12.041199826559248,
+            0.0,
+            -32.04119982655925,
+            -32.04119982655925
+          ],
+          [
+            20.0,
+            -6.020599913279624,
+            -32.04119982655925,
+            -32.04119982655925,
+            -32.04119982655925
+          ],
+          [
+            6.020599913279624,
+            -12.041199826559248,
+            -26.020599913279625,
+            -32.04119982655925,
+            -32.04119982655925
+          ]
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "power_db_top40": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-09
+    },
+    "power_db_unclamped": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-09
+    },
+    "mag_db_top60": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-09
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-08,
+    "atol": 1e-09
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_audio.py",
+    "recipe": "torchaudio.transforms.AmplitudeToDB(stype='power' top_db=40/None, stype='magnitude' top_db=60).",
+    "notes": "amin clamping (1e-10 power, 1e-5 magnitude) and top_db dynamic range floor",
+    "generated_on": "2026-12-23"
+  }
+}

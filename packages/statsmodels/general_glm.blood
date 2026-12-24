@@ -1,0 +1,569 @@
+namespace bml.statsmodels
+
+// General GLM by Fisher-scoring IRLS, plus Probit and NegativeBinomial (NB2).
+// Supported family/link pairs (all other combinations fail
+// InvalidConfig { code: ERR_BAD_FAMILY_LINK }):
+//   Gaussian/Identity, Binomial/Logit, Binomial/Probit, Poisson/Log,
+//   Gamma/Log, InverseGaussian/Inverse (canonical inverse-squared link),
+//   NegativeBinomial/Log (internal; use the NegativeBinomial struct).
+// `fit_offset` adds an offset vector to the linear predictor; a non-empty
+// exposure vector adds ln(exposure) (log links only, exposure must be > 0).
+// Empty offset/exposure vectors mean "no offset" / "unit exposure".
+// Binomial responses are proportions in [0, 1] (no totals argument).
+// NegativeBinomial `alpha` is FIXED (Var = mu + alpha * mu^2), not jointly
+// estimated; `fit_moment_alpha` offers a one-step Poisson moment estimate.
+
+/// Family/link combination is not supported.
+pub const ERR_BAD_FAMILY_LINK: u64 = 6
+/// Offset or exposure vector is invalid for this model.
+pub const ERR_BAD_OFFSET: u64 = 7
+/// Negative-binomial alpha is negative or non-finite.
+pub const ERR_BAD_ALPHA_NB: u64 = 8
+
+/// GLM response family (variance function V(mu)).
+@derive(Copy, Eq, Show)
+pub enum GlmFamily {
+    Gaussian
+    Binomial
+    Poisson
+    Gamma
+    InverseGaussian
+    NegativeBinomial
+}
+
+/// GLM link function g(mu) = eta.
+@derive(Copy, Eq, Show)
+pub enum GlmLink {
+    Identity
+    Logit
+    Probit
+    Log
+    Inverse
+}
+
+priv fn glm_family_label(f: GlmFamily) -> str {
+    match f {
+        .Gaussian => "Gaussian"
+        .Binomial => "Binomial"
+        .Poisson => "Poisson"
+        .Gamma => "Gamma"
+        .InverseGaussian => "InverseGaussian"
+        .NegativeBinomial => "NegativeBinomial"
+    }
+}
+
+priv fn glm_link_label(l: GlmLink) -> str {
+    match l {
+        .Identity => "Identity"
+        .Logit => "Logit"
+        .Probit => "Probit"
+        .Log => "Log"
+        .Inverse => "Inverse"
+    }
+}
+
+/// General GLM configuration. `alpha_nb` is used only by NegativeBinomial.
+@derive(Copy)
+pub struct Glm {
+    pub family: GlmFamily = .Gaussian
+    pub link: GlmLink = .Identity
+    pub add_intercept: bool = true
+    pub max_iter: u64 = 100
+    pub tol: f64 = 1.0e-9
+    pub alpha_nb: f64 = 0.0
+}
+
+priv fn glm_validate_combo(family: GlmFamily, link: GlmLink) -> () fails { bml.core.Error } {
+    let ok = match family {
+        .Gaussian => link == .Identity
+        .Binomial => link == .Logit || link == .Probit
+        .Poisson => link == .Log
+        .Gamma => link == .Log
+        .InverseGaussian => link == .Inverse
+        .NegativeBinomial => link == .Log
+    }
+    if !ok {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_FAMILY_LINK }
+    }
+}
+
+/// Mean, d(mu)/d(eta), and variance V(mu) (before dispersion scaling) at eta.
+/// InverseGaussian assumes eta > 0 (checked by the caller).
+priv fn glm_mu_dmu_var(family: GlmFamily, link: GlmLink, eta: f64, alpha_nb: f64) -> (f64, f64, f64) {
+    match family {
+        .Gaussian => (eta, 1.0, 1.0)
+        .Binomial => {
+            if link == .Probit {
+                let raw = bml.sci.normal_cdf(eta)
+                let mu = if raw < 1.0e-12 { 1.0e-12 } else if raw > 1.0 - 1.0e-12 { 1.0 - 1.0e-12 } else { raw }
+                (mu, bml.sci.normal_pdf(eta), mu * (1.0 - mu))
+            } else {
+                let raw = stable_sigmoid(eta)
+                let mu = if raw < 1.0e-12 { 1.0e-12 } else if raw > 1.0 - 1.0e-12 { 1.0 - 1.0e-12 } else { raw }
+                let dmu = mu * (1.0 - mu)
+                (mu, dmu, dmu)
+            }
+        }
+        .Poisson => {
+            let ec = if eta > 30.0 { 30.0 } else if eta < -700.0 { -700.0 } else { eta }
+            let mu = ec.exp()
+            (mu, mu, mu)
+        }
+        .Gamma => {
+            let ec = if eta > 30.0 { 30.0 } else if eta < -700.0 { -700.0 } else { eta }
+            let mu = ec.exp()
+            (mu, mu, mu * mu)
+        }
+        .NegativeBinomial => {
+            let ec = if eta > 30.0 { 30.0 } else if eta < -700.0 { -700.0 } else { eta }
+            let mu = ec.exp()
+            (mu, mu, mu + alpha_nb * mu * mu)
+        }
+        .InverseGaussian => {
+            let mu = 1.0 / eta.sqrt()
+            let mu3 = mu * mu * mu
+            (mu, -0.5 * mu3, mu3)
+        }
+    }
+}
+
+/// Unit deviance and Pearson residual for one observation.
+/// The caller has already validated the response domain.
+priv fn glm_unit_dev_pearson(family: GlmFamily, y: f64, mu: f64, alpha_nb: f64) -> (f64, f64) {
+    match family {
+        .Gaussian => {
+            let d = y - mu
+            (d * d, d)
+        }
+        .Binomial => {
+            let mc = if mu < 1.0e-12 { 1.0e-12 } else if mu > 1.0 - 1.0e-12 { 1.0 - 1.0e-12 } else { mu }
+            let t1 = if y > 0.0 { y * (y / mc).ln() } else { 0.0 }
+            let t2 = if y < 1.0 { (1.0 - y) * ((1.0 - y) / (1.0 - mc)).ln() } else { 0.0 }
+            let unit = 2.0 * (t1 + t2)
+            (unit, (y - mc) / (mc * (1.0 - mc)).sqrt())
+        }
+        .Poisson => {
+            let term = if y > 0.0 { y * (y / mu).ln() } else { 0.0 }
+            let unit = 2.0 * (term - (y - mu))
+            (unit, (y - mu) / mu.sqrt())
+        }
+        .Gamma => {
+            let unit = 2.0 * (-(y / mu).ln() + (y - mu) / mu)
+            (unit, (y - mu) / mu)
+        }
+        .InverseGaussian => {
+            let d = y - mu
+            let unit = d * d / (y * mu * mu)
+            (unit, d / (mu * mu.sqrt()))
+        }
+        .NegativeBinomial => {
+            if alpha_nb <= 1.0e-14 {
+                let term = if y > 0.0 { y * (y / mu).ln() } else { 0.0 }
+                let unit = 2.0 * (term - (y - mu))
+                (unit, (y - mu) / mu.sqrt())
+            } else {
+                let inva = 1.0 / alpha_nb
+                let t1 = if y > 0.0 { y * (y / mu).ln() } else { 0.0 }
+                let s = y + inva
+                let t2 = s * (s / (mu + inva)).ln()
+                let unit = 2.0 * (t1 - t2)
+                let v = mu + alpha_nb * mu * mu
+                (unit, (y - mu) / v.sqrt())
+            }
+        }
+    }
+}
+
+/// Maximized log-likelihood and total deviance at the fitted means.
+/// `df_resid` supplies the dispersion estimate for Gaussian/Gamma/IG.
+priv fn glm_loglik_dev(family: GlmFamily, yv: [f64], mus: [f64], alpha_nb: f64, df_resid_f: f64) -> (f64, f64) {
+    let n = yv.len()
+    let dev: f64 = 0.0
+    for i in 0..n {
+        dev += glm_unit_dev_pearson(family, yv[i], mus[i], alpha_nb).0
+    }
+    let phi = if df_resid_f > 0.0 { dev / df_resid_f } else { 0.0 }
+    let llf: f64 = 0.0
+    match family {
+        .Gaussian => {
+            if dev > 0.0 {
+                llf = -0.5 * n.to_f64() * (1.8378770664093453 + (dev / n.to_f64()).ln() + 1.0)
+            } else {
+                llf = std.f64.INFINITY
+            }
+        }
+        .Binomial => {
+            for i in 0..n {
+                let mc = if mus[i] < 1.0e-12 { 1.0e-12 } else if mus[i] > 1.0 - 1.0e-12 { 1.0 - 1.0e-12 } else { mus[i] }
+                llf += yv[i] * mc.ln() + (1.0 - yv[i]) * (1.0 - mc).ln()
+            }
+        }
+        .Poisson => {
+            for i in 0..n {
+                llf += yv[i] * mus[i].ln() - mus[i] - bml.sci.lgamma(yv[i] + 1.0)
+            }
+        }
+        .Gamma => {
+            if phi > 0.0 {
+                let nu = 1.0 / phi
+                for i in 0..n {
+                    llf += (nu - 1.0) * yv[i].ln() - nu * yv[i] / mus[i] - nu * (mus[i] / nu).ln() - bml.sci.lgamma(nu)
+                }
+            } else {
+                llf = std.f64.INFINITY
+            }
+        }
+        .InverseGaussian => {
+            if phi > 0.0 {
+                let lam = 1.0 / phi
+                for i in 0..n {
+                    let d = yv[i] - mus[i]
+                    llf += 0.5 * (lam.ln() - 1.8378770664093453 - 3.0 * yv[i].ln()) - lam * d * d / (2.0 * mus[i] * mus[i] * yv[i])
+                }
+            } else {
+                llf = std.f64.INFINITY
+            }
+        }
+        .NegativeBinomial => {
+            if alpha_nb <= 1.0e-14 {
+                for i in 0..n {
+                    llf += yv[i] * mus[i].ln() - mus[i] - bml.sci.lgamma(yv[i] + 1.0)
+                }
+            } else {
+                let inva = 1.0 / alpha_nb
+                for i in 0..n {
+                    let denom = (1.0 + alpha_nb * mus[i]).ln()
+                    llf += bml.sci.lgamma(yv[i] + inva) - bml.sci.lgamma(inva) - bml.sci.lgamma(yv[i] + 1.0) - inva * denom + yv[i] * ((alpha_nb * mus[i]).ln() - denom)
+                }
+            }
+        }
+    }
+    (llf, dev)
+}
+
+priv fn glm_check_eta(family: GlmFamily, eta: f64, i: u64) -> () fails { bml.core.Error } {
+    if !std.f64.is_finite(eta) {
+        fail bml.core.Error.NonFinite { index: i }
+    }
+    if family == .InverseGaussian && eta <= 1.0e-12 {
+        fail bml.core.Error.NonFinite { index: i }
+    }
+    if (family == .Poisson || family == .Gamma || family == .NegativeBinomial) && eta > 30.0 {
+        fail bml.core.Error.NonFinite { index: i }
+    }
+}
+
+/// Fisher-scoring IRLS core shared by Glm, Probit, and NegativeBinomial.
+priv fn glm_irls_core(
+    design: bml.array.Array,
+    yv: [f64],
+    off: [f64],
+    family: GlmFamily,
+    link: GlmLink,
+    alpha_nb: f64,
+    max_iter: u64,
+    tol: f64,
+    add_intercept: bool,
+    name: str,
+) -> GlmResults fails { bml.core.Error } {
+    let n = design.rows()
+    let k = design.cols()
+    let beta: Vec<f64> = []
+    for _ in 0..k { beta.push(0.0) }
+    if add_intercept && k > 0 {
+        let mean_y: f64 = 0.0
+        for yi in yv { mean_y += yi }
+        let my = mean_y / n.to_f64()
+        match family {
+            .Poisson => {
+                if my > 0.0 { beta[0] = my.ln() }
+            }
+            .Gamma => {
+                if my > 0.0 { beta[0] = my.ln() }
+            }
+            .NegativeBinomial => {
+                if my > 0.0 { beta[0] = my.ln() }
+            }
+            .InverseGaussian => {
+                if my > 0.0 { beta[0] = 1.0 / (my * my) }
+            }
+            _ => {}
+        }
+    }
+    let outcome = loop (iter: u64 = 1, beta: Vec<f64> = beta, converged: bool = false) {
+        if iter > max_iter {
+            break (beta, converged, iter - 1)
+        }
+        let grad_vals: Vec<f64> = []
+        for _ in 0..k { grad_vals.push(0.0) }
+        let h_vals: Vec<f64> = []
+        for _ in 0..(k * k) { h_vals.push(0.0) }
+        for i in 0..n {
+            let eta_lin: f64 = 0.0
+            for j in 0..k { eta_lin += design.get(i, j)? * beta[j] }
+            let eta = eta_lin + off[i]
+            glm_check_eta(family, eta, i)?
+            let parts = glm_mu_dmu_var(family, link, eta, alpha_nb)
+            let mu = parts.0
+            let dmu = parts.1
+            let var = parts.2
+            if !std.f64.is_finite(mu) || !std.f64.is_finite(dmu) || !std.f64.is_finite(var) || var <= 0.0 {
+                fail bml.core.Error.NonFinite { index: i }
+            }
+            let score_factor = (yv[i] - mu) / var * dmu
+            let w = dmu * dmu / var
+            for j in 0..k {
+                let xij = design.get(i, j)?
+                grad_vals[j] += xij * score_factor
+                for l in 0..k { h_vals[j * k + l] += xij * design.get(i, l)? * w }
+            }
+        }
+        let h = bml.array.Array.from_f64(k, k, h_vals.clone())?
+        let g = bml.array.Vector.from_f64(grad_vals)
+        let delta = bml.linalg.solve(h, g)?
+        let max_step: f64 = 0.0
+        let next_beta: Vec<f64> = []
+        for j in 0..k {
+            let d = delta.get(j)?
+            let a = std.f64.abs(d)
+            if a > max_step { max_step = a }
+            next_beta.push(beta[j] + d)
+        }
+        if max_step <= tol {
+            break (next_beta, true, iter)
+        }
+        continue(iter + 1, next_beta, false)
+    }
+    let (beta_f, conv, iters) = outcome
+    if !conv { fail bml.core.Error.NoConvergence { iterations: iters } }
+    let df_resid = n - k
+    let df_resid_f = df_resid.to_f64()
+    let fitted_vals: Vec<f64> = []
+    for i in 0..n {
+        let eta_lin: f64 = 0.0
+        for j in 0..k { eta_lin += design.get(i, j)? * beta_f[j] }
+        let eta = eta_lin + off[i]
+        glm_check_eta(family, eta, i)?
+        fitted_vals.push(glm_mu_dmu_var(family, link, eta, alpha_nb).0)
+    }
+    let ld = glm_loglik_dev(family, yv, fitted_vals, alpha_nb, df_resid_f)
+    let llf = ld.0
+    let dev = ld.1
+    let scale_est = match family {
+        .Gaussian => dev / df_resid_f
+        .Gamma => dev / df_resid_f
+        .InverseGaussian => dev / df_resid_f
+        _ => 1.0
+    }
+    let h_vals: Vec<f64> = []
+    for _ in 0..(k * k) { h_vals.push(0.0) }
+    let pearson_vals: Vec<f64> = []
+    let devres_vals: Vec<f64> = []
+    for i in 0..n {
+        let eta_lin: f64 = 0.0
+        for j in 0..k { eta_lin += design.get(i, j)? * beta_f[j] }
+        let eta = eta_lin + off[i]
+        let parts = glm_mu_dmu_var(family, link, eta, alpha_nb)
+        let w = parts.1 * parts.1 / parts.2
+        for j in 0..k {
+            for l in 0..k { h_vals[j * k + l] += design.get(i, j)? * design.get(i, l)? * w }
+        }
+        let up = glm_unit_dev_pearson(family, yv[i], fitted_vals[i], alpha_nb)
+        pearson_vals.push(up.1)
+        let sgn = if yv[i] >= fitted_vals[i] { 1.0 } else { -1.0 }
+        let unit = if up.0 < 0.0 { 0.0 } else { up.0 }
+        devres_vals.push(sgn * unit.sqrt())
+    }
+    let cov_raw = bml.linalg.inv(bml.array.Array.from_f64(k, k, h_vals)?)?
+    let bse: Vec<f64> = []
+    let zvals: Vec<f64> = []
+    let pvals: Vec<f64> = []
+    for j in 0..k {
+        let v = scale_est * cov_raw.get(j, j)?
+        let se = if v > 0.0 { v.sqrt() } else { 0.0 }
+        bse.push(se)
+        let z = if se > 0.0 { beta_f[j] / se } else { std.f64.NAN }
+        zvals.push(z)
+        pvals.push(normal_two_sided_pvalue(z))
+    }
+    let kf = k.to_f64()
+    let nf = n.to_f64()
+    let alpha_out = if family == .NegativeBinomial { alpha_nb } else { 0.0 }
+    GlmResults {
+        params: bml.array.Vector.from_f64(beta_f)
+        bse: bml.array.Vector.from_f64(bse)
+        zvalues: bml.array.Vector.from_f64(zvals)
+        pvalues: bml.array.Vector.from_f64(pvals)
+        fitted: bml.array.Vector.from_f64(fitted_vals)
+        pearson: bml.array.Vector.from_f64(pearson_vals)
+        deviance_resid: bml.array.Vector.from_f64(devres_vals)
+        llf
+        deviance: dev
+        scale: scale_est
+        alpha_nb: alpha_out
+        aic: -2.0 * llf + 2.0 * kf
+        bic: -2.0 * llf + kf * nf.ln()
+        converged: conv
+        iterations: iters
+        nobs: n
+        df_resid
+        name: name.clone()
+    }
+}
+
+priv fn glm_fit_impl(model: Glm, x: bml.array.Array, y: bml.array.Vector, offset: bml.array.Vector, exposure: bml.array.Vector, name: str) -> GlmResults fails { bml.core.Error } {
+    validate_design_inputs(x, y, model.add_intercept)?
+    if model.max_iter == 0 || !std.f64.is_finite(model.tol) || model.tol <= 0.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_CONFIG }
+    }
+    if !std.f64.is_finite(model.alpha_nb) || model.alpha_nb < 0.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_ALPHA_NB }
+    }
+    glm_validate_combo(model.family, model.link)?
+    let n = x.rows()
+    let yv = y.to_f64_vec()
+    match model.family {
+        .Gaussian => {}
+        .Binomial => {
+            for i in 0..n {
+                if yv[i] < 0.0 || yv[i] > 1.0 { fail bml.core.Error.InvalidConfig { code: ERR_BAD_RESPONSE } }
+            }
+        }
+        .Poisson => {
+            for i in 0..n {
+                if yv[i] < 0.0 { fail bml.core.Error.InvalidConfig { code: ERR_BAD_RESPONSE } }
+            }
+        }
+        .Gamma => {
+            for i in 0..n {
+                if yv[i] <= 0.0 { fail bml.core.Error.InvalidConfig { code: ERR_BAD_RESPONSE } }
+            }
+        }
+        .InverseGaussian => {
+            for i in 0..n {
+                if yv[i] <= 0.0 { fail bml.core.Error.InvalidConfig { code: ERR_BAD_RESPONSE } }
+            }
+        }
+        .NegativeBinomial => {
+            for i in 0..n {
+                if yv[i] < 0.0 { fail bml.core.Error.InvalidConfig { code: ERR_BAD_RESPONSE } }
+            }
+        }
+    }
+    if offset.len() != 0 && offset.len() != n {
+        fail bml.core.Error.DimensionMismatch { lhs: n, rhs: offset.len() }
+    }
+    if exposure.len() != 0 && exposure.len() != n {
+        fail bml.core.Error.DimensionMismatch { lhs: n, rhs: exposure.len() }
+    }
+    if exposure.len() != 0 && model.link != .Log {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_OFFSET }
+    }
+    let off: Vec<f64> = []
+    for i in 0..n {
+        let o: f64 = 0.0
+        if offset.len() != 0 {
+            let ov = offset.get(i)?
+            if !std.f64.is_finite(ov) { fail bml.core.Error.NonFinite { index: i } }
+            o += ov
+        }
+        if exposure.len() != 0 {
+            let ev = exposure.get(i)?
+            if !std.f64.is_finite(ev) || ev <= 0.0 {
+                fail bml.core.Error.InvalidConfig { code: ERR_BAD_OFFSET }
+            }
+            o += ev.ln()
+        }
+        off.push(o)
+    }
+    let design = build_design(x, model.add_intercept)?
+    glm_irls_core(design, yv, off, model.family, model.link, model.alpha_nb, model.max_iter, model.tol, model.add_intercept, name)?
+}
+
+priv fn glm_empty_vector() -> bml.array.Vector {
+    let xs: Vec<f64> = []
+    bml.array.Vector.from_f64(xs)
+}
+
+/// Fit a general GLM (no offset/exposure). See the family/link table above.
+pub fn Glm.fit(model: Glm, x: bml.array.Array, y: bml.array.Vector) -> GlmResults fails { bml.core.Error } {
+    let name = "GLM-"
+    name.push(glm_family_label(model.family))
+    name.push("-")
+    name.push(glm_link_label(model.link))
+    glm_fit_impl(model, x, y, glm_empty_vector(), glm_empty_vector(), name)?
+}
+
+/// Fit a general GLM with an offset and/or exposure vector (empty = none).
+/// Effective offset is `offset_i + ln(exposure_i)`; exposure needs a log link.
+pub fn Glm.fit_offset(model: Glm, x: bml.array.Array, y: bml.array.Vector, offset: bml.array.Vector, exposure: bml.array.Vector) -> GlmResults fails { bml.core.Error } {
+    let name = "GLM-"
+    name.push(glm_family_label(model.family))
+    name.push("-")
+    name.push(glm_link_label(model.link))
+    glm_fit_impl(model, x, y, offset, exposure, name)?
+}
+
+/// Binary probit regression: Binomial family with the normal-CDF link,
+/// fitted by Fisher-scoring IRLS (see `Glm`).
+@derive(Copy)
+pub struct Probit {
+    pub add_intercept: bool = true
+    pub max_iter: u64 = 100
+    pub tol: f64 = 1.0e-9
+}
+
+pub fn Probit.fit(model: Probit, x: bml.array.Array, y: bml.array.Vector) -> GlmResults fails { bml.core.Error } {
+    let inner = Glm { family: .Binomial, link: .Probit, add_intercept: model.add_intercept, max_iter: model.max_iter, tol: model.tol, alpha_nb: 0.0 }
+    glm_fit_impl(inner, x, y, glm_empty_vector(), glm_empty_vector(), "Probit")?
+}
+
+/// Negative-binomial (NB2) regression with log link and FIXED `alpha`:
+/// Var(y) = mu + alpha * mu^2. `alpha = 0` reduces to Poisson. Alpha is not
+/// jointly estimated by `fit`; use `fit_moment_alpha` for a simple moment
+/// estimate (fit Poisson, then alpha = clipped mean of
+/// ((y-mu)^2 - mu)/mu^2, then refit NB2 at that alpha).
+@derive(Copy)
+pub struct NegativeBinomial {
+    pub add_intercept: bool = true
+    pub max_iter: u64 = 100
+    pub tol: f64 = 1.0e-9
+    pub alpha: f64 = 1.0
+}
+
+pub fn NegativeBinomial.fit(model: NegativeBinomial, x: bml.array.Array, y: bml.array.Vector) -> GlmResults fails { bml.core.Error } {
+    let inner = Glm { family: .NegativeBinomial, link: .Log, add_intercept: model.add_intercept, max_iter: model.max_iter, tol: model.tol, alpha_nb: model.alpha }
+    glm_fit_impl(inner, x, y, glm_empty_vector(), glm_empty_vector(), "NegativeBinomial")?
+}
+
+/// Method-of-moments NB2 alpha from responses and fitted means:
+/// clipped mean of ((y-mu)^2 - mu)/mu^2 over rows with mu > 0, floored at 0.
+pub fn nb_moment_alpha(y: bml.array.Vector, fitted: bml.array.Vector) -> f64 fails { bml.core.Error } {
+    if y.len() != fitted.len() {
+        fail bml.core.Error.DimensionMismatch { lhs: y.len(), rhs: fitted.len() }
+    }
+    if y.len() == 0 { fail bml.core.Error.EmptyInput }
+    let acc: f64 = 0.0
+    let cnt: u64 = 0
+    for i in 0..y.len() {
+        let mu = fitted.get(i)?
+        if !std.f64.is_finite(mu) || mu <= 0.0 {
+            fail bml.core.Error.InvalidConfig { code: ERR_BAD_RESPONSE }
+        }
+        let d = y.get(i)? - mu
+        acc += (d * d - mu) / (mu * mu)
+        cnt += 1
+    }
+    let a = acc / cnt.to_f64()
+    if a < 0.0 { 0.0 } else { a }
+}
+
+/// Fit NB2 with alpha estimated by one Poisson moment step (see struct docs).
+/// The `alpha` field of `model` is ignored.
+pub fn NegativeBinomial.fit_moment_alpha(model: NegativeBinomial, x: bml.array.Array, y: bml.array.Vector) -> GlmResults fails { bml.core.Error } {
+    let pois = Glm { family: .Poisson, link: .Log, add_intercept: model.add_intercept, max_iter: model.max_iter, tol: model.tol, alpha_nb: 0.0 }
+    let pr = glm_fit_impl(pois, x.clone(), y.clone(), glm_empty_vector(), glm_empty_vector(), "Poisson")?
+    let a = nb_moment_alpha(y, pr.fitted())?
+    let m2 = NegativeBinomial { add_intercept: model.add_intercept, max_iter: model.max_iter, tol: model.tol, alpha: a }
+    m2.fit(x, y)?
+}

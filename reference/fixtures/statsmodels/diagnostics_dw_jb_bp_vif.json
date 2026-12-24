@@ -1,0 +1,168 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "statsmodels/diagnostics_dw_jb_bp_vif",
+  "module": "statsmodels",
+  "upstream": {
+    "package": "statsmodels",
+    "version": "0.15.0",
+    "function": "statsmodels.stats.diagnostic.het_breuschpagan"
+  },
+  "operation": "diagnostics_dw_jb_bp_vif",
+  "inputs": {
+    "X": {
+      "dtype": "f64",
+      "shape": [
+        8,
+        3
+      ],
+      "data": [
+        [
+          -1.3971,
+          -1.7026,
+          1.4325
+        ],
+        [
+          0.9518,
+          0.7708,
+          -0.7719
+        ],
+        [
+          0.7159,
+          1.3185,
+          1.985
+        ],
+        [
+          0.479,
+          -0.0818,
+          2.1898
+        ],
+        [
+          0.5935,
+          -0.2851,
+          0.1723
+        ],
+        [
+          -1.5877,
+          -0.9156,
+          1.249
+        ],
+        [
+          -0.2621,
+          0.1523,
+          0.1261
+        ],
+        [
+          0.4042,
+          -0.2318,
+          -0.137
+        ]
+      ]
+    },
+    "y": {
+      "dtype": "f64",
+      "shape": [
+        8
+      ],
+      "data": [
+        2.836752,
+        -0.030287,
+        0.689356,
+        2.934847,
+        2.188608,
+        0.692382,
+        -0.252834,
+        1.727628
+      ]
+    }
+  },
+  "options": {
+    "add_intercept": true
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "durbin_watson": 2.523245987377409,
+      "jb_stat": 0.5761926787345031,
+      "jb_pvalue": 0.7496893641609153,
+      "jb_skew": -0.09905991899511996,
+      "jb_kurtosis": 1.7002590388857362,
+      "bp_lm": 2.1129901334527137,
+      "bp_lm_pvalue": 0.5492892445648323,
+      "bp_fvalue": 0.4785655607520329,
+      "bp_f_pvalue": 0.7144260186778997,
+      "vif": {
+        "dtype": "f64",
+        "shape": [
+          3
+        ],
+        "data": [
+          3.1398152859320443,
+          2.9283652755912706,
+          1.1258217888091013
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "durbin_watson": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "jb_stat": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "jb_pvalue": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "jb_skew": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "jb_kurtosis": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "bp_lm": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "bp_lm_pvalue": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "bp_fvalue": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "bp_f_pvalue": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "vif": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-08,
+    "atol": 1e-10
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_statsmodels.py",
+    "recipe": "durbin_watson, jarque_bera, het_breuschpagan, and variance_inflation_factor on 8x3 linear_data.",
+    "notes": "Wave 2 statsmodels 0.15.0 parity oracle for bml.statsmodels.",
+    "generated_on": "2026-12-23"
+  }
+}

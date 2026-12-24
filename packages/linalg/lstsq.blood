@@ -1,0 +1,231 @@
+namespace bml.linalg
+
+/// Error code carried by `bml.core.Error.InvalidConfig { code }` when `rcond` is negative or non-finite.
+pub const INVALID_RCOND: u64 = 2
+
+/// Error code carried by `bml.core.Error.InvalidConfig { code }` when `tol` is negative or non-finite.
+pub const INVALID_TOL: u64 = 3
+
+/// Default relative singular-value cutoff for `lstsq` and `lstsq_matrix`.
+pub const DEFAULT_RCOND: f64 = 1e-12
+
+/// SVD-based least-squares result for a single right-hand side vector `b`.
+/// `solution` minimizes `||A x - b||_2` (and `||x||_2` among minimizers).
+/// `residuals` holds `[||A x - b||_2^2]` when `m > n` and `rank == n`, and is empty otherwise.
+pub struct LstsqResult {
+    pub solution: bml.array.Vector
+    pub residuals: bml.array.Vector
+    pub rank: u64
+    pub singular_values: bml.array.Vector
+}
+
+/// SVD-based least-squares result for a matrix right-hand side `B` (`m x nrhs`).
+/// `solution` has shape `n x nrhs`. `residuals` has length `nrhs` (columnwise `||A x_c - b_c||_2^2`)
+/// when `m > n` and `rank == n`, and is empty otherwise.
+pub struct LstsqMatrixResult {
+    pub solution: bml.array.Array
+    pub residuals: bml.array.Vector
+    pub rank: u64
+    pub singular_values: bml.array.Vector
+}
+
+/// SVD-based minimum-norm linear least squares with explicit relative singular-value threshold `rcond`.
+/// Singular values `<= rcond * s_max` are treated as zero.
+pub fn lstsq_rcond(a: bml.array.Array, b: bml.array.Vector, rcond: f64) -> LstsqResult fails { bml.core.Error } {
+    let m = a.rows()
+    let n = a.cols()
+    if m == 0 || n == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    if b.len() != m {
+        fail bml.core.Error.DimensionMismatch { lhs: m, rhs: b.len() }
+    }
+    if !rcond.is_finite() || rcond < 0.0 {
+        fail bml.core.Error.InvalidConfig { code: INVALID_RCOND }
+    }
+    let av = a.to_f64_vec()
+    let bv = b.to_f64_vec()
+    check_finite(av)?
+    check_finite(bv)?
+
+    let fact = svd(a)?
+    let svals = fact.s.to_f64_vec()
+    let k = svals.len()
+    let smax = svals[0]
+    let cutoff = rcond * smax
+    let bf64 = bml.array.Vector.from_f64(bv)
+    let utb = fact.u.transpose().matvec(bf64)?
+    let scaled: Vec<f64> = []
+    let rank: u64 = 0
+    for j in 0..k {
+        let sj = svals[j]
+        if smax > 0.0 && sj > cutoff {
+            rank += 1
+            scaled.push(utb.get(j)? / sj)
+        } else {
+            scaled.push(0.0)
+        }
+    }
+    let x = fact.vt.transpose().matvec(bml.array.Vector.from_f64(scaled))?
+    let res_vals: Vec<f64> = []
+    if m > n && rank == n {
+        let af64 = bml.array.Array.from_f64(m, n, av)?
+        let ax = af64.matvec(x)?
+        let rss: f64 = 0.0
+        for i in 0..m {
+            let d = ax.get(i)? - bf64.get(i)?
+            rss += d * d
+        }
+        res_vals.push(rss)
+    }
+    LstsqResult {
+        solution: x,
+        residuals: bml.array.Vector.from_f64(res_vals),
+        rank,
+        singular_values: fact.s,
+    }
+}
+
+/// SVD-based minimum-norm linear least squares using `DEFAULT_RCOND` (`1e-12`).
+pub fn lstsq(a: bml.array.Array, b: bml.array.Vector) -> LstsqResult fails { bml.core.Error } {
+    lstsq_rcond(a, b, DEFAULT_RCOND)?
+}
+
+/// SVD-based minimum-norm linear least squares for multiple right-hand sides (`m x nrhs`)
+/// with explicit relative singular-value threshold `rcond`.
+pub fn lstsq_matrix_rcond(a: bml.array.Array, b_mat: bml.array.Array, rcond: f64) -> LstsqMatrixResult fails { bml.core.Error } {
+    let m = a.rows()
+    let n = a.cols()
+    if m == 0 || n == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let brow = b_mat.rows()
+    let nrhs = b_mat.cols()
+    if brow != m {
+        fail bml.core.Error.DimensionMismatch { lhs: m, rhs: brow }
+    }
+    if nrhs == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    if !rcond.is_finite() || rcond < 0.0 {
+        fail bml.core.Error.InvalidConfig { code: INVALID_RCOND }
+    }
+    let av = a.to_f64_vec()
+    let bv = b_mat.to_f64_vec()
+    check_finite(av)?
+    check_finite(bv)?
+
+    let fact = svd(a)?
+    let svals = fact.s.to_f64_vec()
+    let k = svals.len()
+    let smax = svals[0]
+    let cutoff = rcond * smax
+    let bf64 = bml.array.Array.from_f64(m, nrhs, bv)?
+    let utb = fact.u.transpose().matmul(bf64)?
+    let scaled: Vec<f64> = []
+    let rank: u64 = 0
+    for j in 0..k {
+        let sj = svals[j]
+        if smax > 0.0 && sj > cutoff {
+            rank += 1
+            let inv_s = 1.0 / sj
+            for c in 0..nrhs {
+                scaled.push(utb.get(j, c)? * inv_s)
+            }
+        } else {
+            for _ in 0..nrhs {
+                scaled.push(0.0)
+            }
+        }
+    }
+    let scaled_mat = bml.array.Array.from_f64(k, nrhs, scaled)?
+    let x = fact.vt.transpose().matmul(scaled_mat)?
+    let res_vals: Vec<f64> = []
+    if m > n && rank == n {
+        let af64 = bml.array.Array.from_f64(m, n, av)?
+        let ax = af64.matmul(x)?
+        for c in 0..nrhs {
+            let rss: f64 = 0.0
+            for i in 0..m {
+                let d = ax.get(i, c)? - bf64.get(i, c)?
+                rss += d * d
+            }
+            res_vals.push(rss)
+        }
+    }
+    LstsqMatrixResult {
+        solution: x,
+        residuals: bml.array.Vector.from_f64(res_vals),
+        rank,
+        singular_values: fact.s,
+    }
+}
+
+/// SVD-based minimum-norm linear least squares for multiple right-hand sides (`m x nrhs`).
+pub fn lstsq_matrix(a: bml.array.Array, b_mat: bml.array.Array) -> LstsqMatrixResult fails { bml.core.Error } {
+    lstsq_matrix_rcond(a, b_mat, DEFAULT_RCOND)?
+}
+
+/// Moore-Penrose pseudoinverse `A^+ = V S^+ U^T` via reduced SVD.
+/// Singular values `<= rcond * s_max` are inverted as `0.0`.
+/// Returns an `n x m` f64 `Array` for an `m x n` input `a`.
+pub fn pinv(a: bml.array.Array, rcond: f64) -> bml.array.Array fails { bml.core.Error } {
+    let m = a.rows()
+    let n = a.cols()
+    if m == 0 || n == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    if !rcond.is_finite() || rcond < 0.0 {
+        fail bml.core.Error.InvalidConfig { code: INVALID_RCOND }
+    }
+    let av = a.to_f64_vec()
+    check_finite(av)?
+    let fact = svd(a)?
+    let svals = fact.s.to_f64_vec()
+    let k = svals.len()
+    let smax = svals[0]
+    let cutoff = rcond * smax
+    let v = fact.vt.transpose()
+    let vs_inv: Vec<f64> = []
+    for i in 0..n {
+        for j in 0..k {
+            let sj = svals[j]
+            if smax > 0.0 && sj > cutoff {
+                vs_inv.push(v.get(i, j)? / sj)
+            } else {
+                vs_inv.push(0.0)
+            }
+        }
+    }
+    let vs_mat = bml.array.Array.from_f64(n, k, vs_inv)?
+    vs_mat.matmul(fact.u.transpose())?
+}
+
+/// Numerical rank via SVD: number of singular values strictly greater than `tol`.
+/// When `tol == 0.0`, uses the default relative threshold `DEFAULT_RCOND * s_max` (`1e-12 * s_max`).
+pub fn matrix_rank(a: bml.array.Array, tol: f64) -> u64 fails { bml.core.Error } {
+    let m = a.rows()
+    let n = a.cols()
+    if m == 0 || n == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    if !tol.is_finite() || tol < 0.0 {
+        fail bml.core.Error.InvalidConfig { code: INVALID_TOL }
+    }
+    let av = a.to_f64_vec()
+    check_finite(av)?
+    let fact = svd(a)?
+    let svals = fact.s.to_f64_vec()
+    let smax = svals[0]
+    if smax == 0.0 {
+        return 0
+    }
+    let threshold = if tol == 0.0 { DEFAULT_RCOND * smax } else { tol }
+    let rank: u64 = 0
+    for j in 0..svals.len() {
+        if svals[j] > threshold {
+            rank += 1
+        }
+    }
+    rank
+}

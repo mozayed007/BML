@@ -1,0 +1,290 @@
+namespace bml.ml
+
+priv fn pipeline_linear_x() -> bml.array.Array fails { bml.core.Error } {
+    bml.array.Array.from_f64(8, 2, [
+        0.0, 0.0,
+        1.0, 0.0,
+        0.0, 1.0,
+        1.0, 1.0,
+        2.0, 1.0,
+        1.0, 2.0,
+        2.0, 2.0,
+        3.0, 1.0,
+    ])?
+}
+
+priv fn pipeline_linear_y() -> bml.array.Vector {
+    bml.array.Vector.from_f64([5.0, 8.0, 3.0, 6.0, 9.0, 4.0, 7.0, 12.0])
+}
+
+priv fn pipeline_logistic_x() -> bml.array.Array fails { bml.core.Error } {
+    bml.array.Array.from_f64(8, 2, [
+        -2.0, -2.0,
+        -1.0, -2.0,
+        -2.0, -1.0,
+        -1.0, -1.0,
+        1.0, 1.0,
+        2.0, 1.0,
+        1.0, 2.0,
+        2.0, 2.0,
+    ])?
+}
+
+priv fn pipeline_logistic_y() -> bml.array.Vector {
+    bml.array.Vector.from_f64([0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0])
+}
+
+test "Pipeline scaler plus LinearRegression end to end" {
+    let x = pipeline_linear_x()?
+    let y = pipeline_linear_y()
+    let stages: Vec<Stage> = []
+    stages.push(Stage.Scaler(StandardScaler {}))
+    stages.push(Stage.Linear(LinearRegression {}))
+    let pipe = Pipeline.new(stages)
+    let fp = pipe.fit(x, y)?
+    let pred = fp.predict(x)?
+    assert pred.len() == 8
+    for i in 0..8 {
+        assert (pred.get(i)? - y.get(i)?).abs() < 1e-8
+    }
+    assert (fp.score(x, y)? - 1.0).abs() < 1e-12
+
+    let scaler = StandardScaler {}
+    let fs = scaler.fit(x)?
+    let xs = fs.transform(x)?
+    let linear = LinearRegression {}
+    let fl = linear.fit(xs, y)?
+    let manual = fl.predict(xs)?
+    for i in 0..8 {
+        assert std.f64.to_bits(pred.get(i)?) == std.f64.to_bits(manual.get(i)?)
+    }
+    let transform_err = try {
+        let out = fp.transform(x)?
+        let _ = out.shape()
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: _ } => true,
+        _ => false,
+    }
+    assert transform_err
+    let dec_err = try {
+        let d = fp.decision_function(x)?
+        let _ = d.len()
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: _ } => true,
+        _ => false,
+    }
+    assert dec_err
+    let proba_err = try {
+        let p = fp.predict_proba(x)?
+        let _ = p.shape()
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: _ } => true,
+        _ => false,
+    }
+    assert proba_err
+}
+
+test "Pipeline scaler plus Ridge end to end" {
+    let x = pipeline_linear_x()?
+    let y = bml.array.Vector.from_f64([5.1, 7.9, 2.8, 6.2, 8.8, 4.3, 7.1, 11.8])
+    let stages: Vec<Stage> = []
+    stages.push(Stage.Scaler(StandardScaler {}))
+    stages.push(Stage.Ridge(Ridge { alpha: 0.5 }))
+    let fp = Pipeline.new(stages).fit(x, y)?
+    let pred = fp.predict(x)?
+    assert pred.len() == 8
+    assert fp.score(x, y)? > 0.98
+    let mse = mean_squared_error(y, pred)?
+    assert mse < 0.1
+}
+
+test "Pipeline scaler plus LogisticRegression end to end" {
+    let x = pipeline_logistic_x()?
+    let y = pipeline_logistic_y()
+    let stages: Vec<Stage> = []
+    stages.push(Stage.Scaler(StandardScaler {}))
+    stages.push(Stage.Logistic(LogisticRegression { C: 1.0, tol: 1e-9, max_iter: 200 }))
+    let pipe = Pipeline.new(stages)
+    let fp = pipe.fit(x, y)?
+    let pred = fp.predict(x)?
+    for i in 0..8 {
+        assert pred.get(i)? == y.get(i)?
+    }
+    assert (fp.score(x, y)? - 1.0).abs() < 1e-15
+    let dec = fp.decision_function(x)?
+    assert dec.len() == 8
+    for i in 0..4 {
+        assert dec.get(i)? < 0.0
+    }
+    for i in 4..8 {
+        assert dec.get(i)? > 0.0
+    }
+    let proba = fp.predict_proba(x)?
+    assert proba.shape() == (8, 2)
+    for i in 0..8 {
+        let p0 = proba.get(i, 0)?
+        let p1 = proba.get(i, 1)?
+        assert (p0 + p1 - 1.0).abs() < 1e-15
+        if i < 4 {
+            assert p1 < 0.5
+        } else {
+            assert p1 > 0.5
+        }
+    }
+    let transform_err = try {
+        let out = fp.transform(x)?
+        let _ = out.shape()
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: _ } => true,
+        _ => false,
+    }
+    assert transform_err
+}
+
+test "Pipeline multiple scalers and estimator only" {
+    let x = pipeline_logistic_x()?
+    let y = pipeline_logistic_y()
+    let stages: Vec<Stage> = []
+    stages.push(Stage.Scaler(StandardScaler {}))
+    stages.push(Stage.Scaler(StandardScaler { with_mean: false }))
+    stages.push(Stage.Logistic(LogisticRegression { tol: 1e-9, max_iter: 200 }))
+    let fp = Pipeline.new(stages).fit(x, y)?
+    assert (fp.score(x, y)? - 1.0).abs() < 1e-15
+
+    let xl = pipeline_linear_x()?
+    let yl = pipeline_linear_y()
+    let single: Vec<Stage> = []
+    single.push(Stage.Linear(LinearRegression {}))
+    let fp_linear = Pipeline.new(single).fit(xl, yl)?
+    assert (fp_linear.score(xl, yl)? - 1.0).abs() < 1e-12
+    let pred = fp_linear.predict(xl)?
+    for i in 0..8 {
+        assert (pred.get(i)? - yl.get(i)?).abs() < 1e-8
+    }
+    let transform_err = try {
+        let out = fp_linear.transform(xl)?
+        let _ = out.shape()
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: _ } => true,
+        _ => false,
+    }
+    assert transform_err
+}
+
+test "Pipeline rejects invalid stage layouts" {
+    let x = pipeline_linear_x()?
+    let y = pipeline_linear_y()
+
+    let empty: Vec<Stage> = []
+    let empty_err = try {
+        let fp = Pipeline.new(empty).fit(x, y)?
+        let _ = fp.score(x, y)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: _ } => true,
+        _ => false,
+    }
+    assert empty_err
+
+    let scaler_only: Vec<Stage> = []
+    scaler_only.push(Stage.Scaler(StandardScaler {}))
+    let scaler_err = try {
+        let fp = Pipeline.new(scaler_only).fit(x, y)?
+        let _ = fp.score(x, y)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: _ } => true,
+        _ => false,
+    }
+    assert scaler_err
+
+    let two_estimators: Vec<Stage> = []
+    two_estimators.push(Stage.Linear(LinearRegression {}))
+    two_estimators.push(Stage.Ridge(Ridge {}))
+    let two_err = try {
+        let fp = Pipeline.new(two_estimators).fit(x, y)?
+        let _ = fp.score(x, y)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: _ } => true,
+        _ => false,
+    }
+    assert two_err
+
+    let estimator_not_last: Vec<Stage> = []
+    estimator_not_last.push(Stage.Linear(LinearRegression {}))
+    estimator_not_last.push(Stage.Scaler(StandardScaler {}))
+    let not_last_err = try {
+        let fp = Pipeline.new(estimator_not_last).fit(x, y)?
+        let _ = fp.score(x, y)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: _ } => true,
+        _ => false,
+    }
+    assert not_last_err
+
+    let bad_middle: Vec<Stage> = []
+    bad_middle.push(Stage.Scaler(StandardScaler {}))
+    bad_middle.push(Stage.Linear(LinearRegression {}))
+    bad_middle.push(Stage.Ridge(Ridge {}))
+    let middle_err = try {
+        let fp = Pipeline.new(bad_middle).fit(x, y)?
+        let _ = fp.score(x, y)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: _ } => true,
+        _ => false,
+    }
+    assert middle_err
+
+    let stages: Vec<Stage> = []
+    stages.push(Stage.Scaler(StandardScaler {}))
+    stages.push(Stage.Linear(LinearRegression {}))
+    let pipe = Pipeline.new(stages)
+    let shape_err = try {
+        let fp = pipe.fit(x, bml.array.Vector.from_f64([1.0, 2.0]))?
+        let _ = fp.score(x, y)?
+        false
+    } catch {
+        bml.core.Error.ShapeMismatch { rows: 8, cols: 2, len: 2 } => true,
+        _ => false,
+    }
+    assert shape_err
+    let bad_x = bml.array.Array.from_f64(8, 2, [
+        0.0, 0.0,
+        1.0, 0.0,
+        0.0, 1.0,
+        1.0, 1.0,
+        2.0, 1.0,
+        1.0, 2.0,
+        2.0, std.f64.NAN,
+        3.0, 1.0,
+    ])?
+    let non_finite = try {
+        let fp = pipe.fit(bad_x, y)?
+        let _ = fp.score(x, y)?
+        false
+    } catch {
+        bml.core.Error.NonFinite { index } if index == 13 => true,
+        _ => false,
+    }
+    assert non_finite
+    let fp = pipe.fit(x, y)?
+    let wrong_x = bml.array.Array.from_f64(2, 3, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
+    let pred_err = try {
+        let pred = fp.predict(wrong_x)?
+        let _ = pred.len()
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: _ } => true,
+        bml.core.Error.DimensionMismatch { lhs: _, rhs: _ } => true,
+        _ => false,
+    }
+    assert pred_err
+}

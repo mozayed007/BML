@@ -1,0 +1,364 @@
+namespace bml.audio
+
+priv fn approx_eq(a: f64, b: f64, tol: f64) -> bool {
+    (a - b).abs() <= tol
+}
+
+priv fn make_sine_wave(sample_rate: u64, freq_hz: f64, num_frames: u64, amp: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let sr = sample_rate.to_f64()
+    for t in 0..num_frames {
+        let phase = 6.28318530717958647692 * freq_hz * t.to_f64() / sr
+        out.push(amp * phase.sin())
+    }
+    out
+}
+
+test "WAV PCM16 stereo round-trip and word-aligned RIFF metadata chunk skipping" {
+    let ch0: Vec<f64> = [-1.0, -0.5, 0.0, 0.25, 32767.0 / 32768.0]
+    let ch1: Vec<f64> = [0.5, -0.25, 1.0 / 32768.0, -1.0 / 32768.0, 0.0]
+    let samples: Vec<f64> = []
+    for v in ch0 {
+        samples.push(v)
+    }
+    for v in ch1 {
+        samples.push(v)
+    }
+    let wf = Waveform.new(16000, 2, samples)?
+    assert wf.num_frames() == 5
+    assert approx_eq(wf.duration_seconds(), 5.0 / 16000.0, 1e-12)
+    assert approx_eq(wf.get(1, 0)?, 0.5, 1e-12)
+    assert wf.to_array()?.shape() == (2, 5)
+
+    let wav_bytes = encode_wav_pcm16(wf)?
+    assert wav_bytes.len() == 44 + 5 * 2 * 2
+    let decoded = decode_wav_pcm16(wav_bytes.clone())?
+    assert decoded.sample_rate == 16000
+    assert decoded.channels == 2
+    assert decoded.num_frames() == 5
+    for i in 0..decoded.samples.len() {
+        assert approx_eq(decoded.samples[i], samples[i], 1e-12)
+    }
+
+    // Splice an odd-sized 3-byte JUNK chunk (+ 1 RIFF pad byte = 12 extra bytes)
+    // between fmt and data to verify compliant RIFF chunk skipping.
+    let with_junk: Vec<u8> = []
+    for i in 0..36 {
+        with_junk.push(wav_bytes[i])
+    }
+    with_junk.push('J')
+    with_junk.push('U')
+    with_junk.push('N')
+    with_junk.push('K')
+    bml.core.push_u32_le(mut with_junk, 3u32)
+    with_junk.push(1u8)
+    with_junk.push(2u8)
+    with_junk.push(3u8)
+    with_junk.push(0u8)
+    for i in 36..wav_bytes.len() {
+        with_junk.push(wav_bytes[i])
+    }
+    let riff_sz = (with_junk.len() - 8).to_u32()
+    with_junk[4] = (riff_sz & 0xFF).to_u8()
+    with_junk[5] = ((riff_sz >> 8) & 0xFF).to_u8()
+    with_junk[6] = ((riff_sz >> 16) & 0xFF).to_u8()
+    with_junk[7] = ((riff_sz >> 24) & 0xFF).to_u8()
+    let dec_junk = decode_wav_pcm16(with_junk)?
+    assert dec_junk.samples == decoded.samples
+}
+
+test "WAV PCM16 corruption and truncation rejection" {
+    let wf = Waveform.new(8000, 2, [0.0, 0.25, -0.25, 0.5, -0.5, 0.125, -0.125, 0.0, 0.25, -0.25])?
+    let wav_bytes = encode_wav_pcm16(wf)?
+
+    let trunc = wav_bytes[0..(wav_bytes.len() - 2)].to_vec()
+    let bad_trunc = try { decode_wav_pcm16(trunc)?; false } catch { bml.core.Error.InvalidFormat {} => true, _ => false }
+    assert bad_trunc
+
+    let bad_riff = wav_bytes.clone()
+    bad_riff[0] = 'X'
+    let err_riff = try { decode_wav_pcm16(bad_riff)?; false } catch { bml.core.Error.InvalidFormat {} => true, _ => false }
+    assert err_riff
+
+    let bad_wave = wav_bytes.clone()
+    bad_wave[8] = 'Z'
+    let err_wave = try { decode_wav_pcm16(bad_wave)?; false } catch { bml.core.Error.InvalidFormat {} => true, _ => false }
+    assert err_wave
+
+    let bad_fmt = wav_bytes.clone()
+    bad_fmt[20] = 3u8
+    let err_fmt = try { decode_wav_pcm16(bad_fmt)?; false } catch { bml.core.Error.InvalidFormat {} => true, _ => false }
+    assert err_fmt
+
+    let bad_bits = wav_bytes.clone()
+    bad_bits[34] = 24u8
+    let err_bits = try { decode_wav_pcm16(bad_bits)?; false } catch { bml.core.Error.InvalidFormat {} => true, _ => false }
+    assert err_bits
+
+    let odd_wav: Vec<u8> = []
+    for i in 0..(wav_bytes.len() - 1) {
+        odd_wav.push(wav_bytes[i])
+    }
+    let new_riff = (odd_wav.len() - 8).to_u32()
+    odd_wav[4] = (new_riff & 0xFF).to_u8()
+    odd_wav[5] = ((new_riff >> 8) & 0xFF).to_u8()
+    odd_wav[6] = ((new_riff >> 16) & 0xFF).to_u8()
+    odd_wav[7] = ((new_riff >> 24) & 0xFF).to_u8()
+    odd_wav[40] = 19u8
+    odd_wav[41] = 0u8
+    odd_wav[42] = 0u8
+    odd_wav[43] = 0u8
+    let err_align = try { decode_wav_pcm16(odd_wav)?; false } catch { bml.core.Error.InvalidFormat {} => true, _ => false }
+    assert err_align
+}
+
+test "hann_window periodic/symmetric and STFT/ISTFT exact overlap-add reconstruction" {
+    let hp = hann_window(4, true)?
+    assert approx_eq(hp.get(0)?, 0.0, 1e-12)
+    assert approx_eq(hp.get(1)?, 0.5, 1e-12)
+    assert approx_eq(hp.get(2)?, 1.0, 1e-12)
+    assert approx_eq(hp.get(3)?, 0.5, 1e-12)
+
+    let hs = hann_window(5, false)?
+    assert approx_eq(hs.get(0)?, 0.0, 1e-12)
+    assert approx_eq(hs.get(2)?, 1.0, 1e-12)
+    assert approx_eq(hs.get(4)?, 0.0, 1e-12)
+
+    let sig_len: u64 = 192
+    let s1 = make_sine_wave(1600, 125.0, sig_len, 0.6)
+    let s2 = make_sine_wave(1600, 340.0, sig_len, 0.3)
+    let sig: Vec<f64> = []
+    for i in 0..sig_len {
+        sig.push(s1[i] + s2[i] + 0.05)
+    }
+
+    let st = stft(sig, 64, 16, 64, true)?
+    let n_freqs: u64 = 64 / 2 + 1
+    let expected_frames: u64 = 1 + sig_len / 16
+    assert st.0.shape() == (n_freqs, expected_frames)
+    assert st.1.shape() == (n_freqs, expected_frames)
+
+    let rec = istft(st.0, st.1, 64, 16, 64, true, .Some(sig_len))?
+    assert rec.len() == sig_len
+    for i in 0..sig_len {
+        assert approx_eq(rec.get(i)?, sig[i], 1e-10)
+    }
+}
+
+test "spectrogram Parseval relation and power vs magnitude consistency" {
+    let n_fft: u64 = 32
+    let sig = make_sine_wave(3200, 400.0, 32, 0.8)
+    let ones: Vec<f64> = []
+    for _ in 0..n_fft {
+        ones.push(1.0)
+    }
+    let st_rect = stft_windowed(sig, n_fft, 16, n_fft, ones, false)?
+    let pow_spec = spectrogram_from_stft(st_rect.0, st_rect.1, 2.0)?
+    assert pow_spec.shape() == (17, 1)
+    let time_energy: f64 = 0.0
+    for v in sig {
+        time_energy += v * v
+    }
+    let spec_energy = pow_spec.get(0, 0)? + pow_spec.get(16, 0)?
+    for f in 1..16 {
+        spec_energy += 2.0 * pow_spec.get(f, 0)?
+    }
+    assert approx_eq(spec_energy, n_fft.to_f64() * time_energy, 1e-10)
+
+    let long_sig = make_sine_wave(8000, 1000.0, 256, 0.7)
+    let sp_mag = spectrogram(long_sig, 64, 32, 64, true, 1.0)?
+    let sp_pow = spectrogram(long_sig, 64, 32, 64, true, 2.0)?
+    assert sp_mag.shape() == sp_pow.shape()
+    for i in 0..sp_mag.rows() {
+        for j in 0..sp_mag.cols() {
+            let m = sp_mag.get(i, j)?
+            assert approx_eq(m * m, sp_pow.get(i, j)?, 1e-10)
+        }
+    }
+}
+
+test "mel_filterbank HTK and Slaney properties, ortho DCT-II, MFCC, and amplitude_to_db" {
+    let fb_htk = mel_filterbank(0.0, 4000.0, 12, 256, 8000)?
+    assert fb_htk.shape() == (12, 129)
+    let fb_slaney = mel_filterbank_ex(0.0, 4000.0, 12, 256, 8000, MelScale.Slaney, true)?
+    assert fb_slaney.shape() == (12, 129)
+
+    // Monotonicity of mel filter peak bin indices and non-negativity.
+    let prev_peak: u64 = 0
+    let df = 8000.0 / 256.0
+    for m in 0..12 {
+        let row = fb_htk.row(m)?
+        for k in 0..row.len() {
+            assert row.get(k)? >= 0.0
+        }
+        let pk = row.argmax()?
+        assert pk >= prev_peak
+        prev_peak = pk
+
+        // Slaney unit-area normalization check: Riemann sum * df approximates 1.0.
+        let area = fb_slaney.row(m)?.sum() * df
+        assert approx_eq(area, 1.0, 0.08)
+    }
+
+    // Orthonormal DCT-II matrix check: D @ D^T == I.
+    let dct = dct_matrix(12, 12)?
+    let prod = dct.matmul(dct.transpose())?
+    for i in 0..12 {
+        for j in 0..12 {
+            let expected = if i == j { 1.0 } else { 0.0 }
+            assert approx_eq(prod.get(i, j)?, expected, 1e-11)
+        }
+    }
+
+    let long_sig = make_sine_wave(8000, 1000.0, 256, 0.7)
+    let melspec = mel_spectrogram(long_sig, 8000, 64, 32, 64, 16, 0.0, 4000.0, 2.0, true)?
+    assert melspec.rows() == 16 && melspec.cols() == 9
+    let mfccs = mfcc(long_sig, 8000, 8, 64, 32, 64, 16, 0.0, 4000.0, .Some(80.0), true)?
+    assert mfccs.shape() == (8, 9)
+
+    let test_spec = bml.array.Array.from_f64(1, 3, [1.0, 0.01, 1.0e-12])?
+    let db_pow = amplitude_to_db(test_spec.clone(), true, .Some(40.0))?
+    assert approx_eq(db_pow.get(0, 0)?, 0.0, 1e-11)
+    assert approx_eq(db_pow.get(0, 1)?, -20.0, 1e-11)
+    assert approx_eq(db_pow.get(0, 2)?, -40.0, 1e-11)
+
+    let db_mag = amplitude_to_db(test_spec, false, .None)?
+    assert approx_eq(db_mag.get(0, 0)?, 0.0, 1e-11)
+    assert approx_eq(db_mag.get(0, 1)?, -40.0, 1e-11)
+}
+
+test "resample_linear, windowed-sinc resample, SpecAugment masking, and SNR-scaled add_noise" {
+    let orig_sr: u64 = 8000
+    let tone = make_sine_wave(orig_sr, 250.0, 160, 0.75)
+    let wf = Waveform.new(orig_sr, 1, tone)?
+
+    let lin_up = resample_linear(wf.clone(), 16000)?
+    assert lin_up.num_frames() == 320 && lin_up.sample_rate == 16000
+
+    let sinc_up = resample(wf.clone(), 16000)?
+    assert sinc_up.num_frames() == 320 && sinc_up.sample_rate == 16000
+    let sinc_back = resample(sinc_up, 8000)?
+    assert sinc_back.num_frames() == 160
+    for t in 20..140 {
+        assert approx_eq(sinc_back.get(0, t)?, wf.get(0, t)?, 0.03)
+    }
+
+    let spec = bml.array.Array.filled(.F64, 6, 8, 5.0)?
+    let tm = time_masking_range(spec.clone(), 2, 3, 0.0)?
+    assert approx_eq(tm.get(0, 1)?, 5.0, 1e-12)
+    assert approx_eq(tm.get(3, 2)?, 0.0, 1e-12)
+    assert approx_eq(tm.get(5, 4)?, 0.0, 1e-12)
+    assert approx_eq(tm.get(5, 5)?, 5.0, 1e-12)
+
+    let fm = freq_masking_range(spec.clone(), 1, 2, -1.0)?
+    assert approx_eq(fm.get(0, 0)?, 5.0, 1e-12)
+    assert approx_eq(fm.get(1, 7)?, -1.0, 1e-12)
+    assert approx_eq(fm.get(2, 3)?, -1.0, 1e-12)
+    assert approx_eq(fm.get(3, 0)?, 5.0, 1e-12)
+
+    let stm1 = time_masking(spec.clone(), 3, 0.0, 101)?
+    let stm2 = time_masking(spec.clone(), 3, 0.0, 101)?
+    assert stm1.to_f64_vec() == stm2.to_f64_vec()
+    let sfm1 = freq_masking(spec.clone(), 2, 0.0, 202)?
+    let sfm2 = freq_masking(spec, 2, 0.0, 202)?
+    assert sfm1.to_f64_vec() == sfm2.to_f64_vec()
+
+    let noisy = add_noise(wf.clone(), 20.0, 4242)?
+    let sig_p: f64 = 0.0
+    let err_p: f64 = 0.0
+    for i in 0..wf.samples.len() {
+        let s = wf.samples[i]
+        let diff = noisy.samples[i] - s
+        sig_p += s * s
+        err_p += diff * diff
+    }
+    let measured_snr_db = 10.0 * ((sig_p / err_p).ln() / 2.30258509299404568402)
+    assert approx_eq(measured_snr_db, 20.0, 1e-10)
+}
+
+test "AudioDataset MFCC extraction, AudioClassifier training, and bit-exact BMA1 persistence" {
+    let waveforms: Vec<Waveform> = []
+    let labels: Vec<u64> = []
+    for k in 0..8 {
+        let is_high = k % 2 == 1
+        let freq = if is_high {
+            1350.0 + (k.to_f64() * 12.0)
+        } else {
+            170.0 + (k.to_f64() * 8.0)
+        }
+        let sig = make_sine_wave(4000, freq, 192, 0.7)
+        let wf = add_noise(Waveform.new(4000, 1, sig)?, 25.0, 500 + k)?
+        waveforms.push(wf)
+        labels.push(if is_high { 1 } else { 0 })
+    }
+
+    let cfg = AudioFeatureConfig {
+        sample_rate: 4000,
+        n_fft: 64,
+        hop_length: 32,
+        win_length: 64,
+        n_mels: 12,
+        n_mfcc: 6,
+        f_min: 50.0,
+        f_max: 2000.0,
+    }
+    let ds = AudioDataset.from_waveforms(waveforms, labels, 2, cfg)?
+    assert ds.len() == 8
+    assert ds.feature_dim == 12
+    let batch = ds.batch_at(8, 0, false)?
+
+    let s = bml.torch.Session.new()
+    let clf = AudioClassifier.new(mut s, 31415, 12, 8, 2)?
+    let opt = bml.torch.Adam { lr: 0.03, beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weight_decay: 0.0 }
+    let opt_state = bml.torch.Adam.init(opt, s, AudioClassifier.parameters(clf))
+
+    let first_loss = AudioClassifier.train_step(clf, mut s, batch.clone(), opt, mut opt_state)?
+    let last_loss = first_loss
+    for _ in 0..45 {
+        last_loss = AudioClassifier.train_step(clf, mut s, batch.clone(), opt, mut opt_state)?
+    }
+    assert last_loss < first_loss * 0.2
+
+    let leaves = batch.to_leaves(mut s)?
+    let preds = AudioClassifier.predict_classes(clf, mut s, leaves.0)?
+    assert preds == [0, 1, 0, 1, 0, 1, 0, 1]
+    let trained_logits = bml.torch.Session.tensor_vec(s, AudioClassifier.forward(clf, mut s, leaves.0)?)?
+
+    // Sealed "BMA1" persistence round-trip with bit-exact f64 verification.
+    let blob = AudioClassifier.encode(clf, s)?
+    let s2 = bml.torch.Session.new()
+    let clf2 = AudioClassifier.new(mut s2, 777, 12, 8, 2)?
+    AudioClassifier.load(clf2, mut s2, blob)?
+
+    let orig_ids = AudioClassifier.parameters(clf)
+    let load_ids = AudioClassifier.parameters(clf2)
+    for p_idx in 0..orig_ids.len() {
+        let v_orig = bml.torch.Session.tensor_vec(s, orig_ids[p_idx])?
+        let v_load = bml.torch.Session.tensor_vec(s2, load_ids[p_idx])?
+        assert v_orig.len() == v_load.len()
+        for k in 0..v_orig.len() {
+            assert std.f64.to_bits(v_orig[k]) == std.f64.to_bits(v_load[k])
+        }
+    }
+
+    let leaves2 = batch.to_leaves(mut s2)?
+    let reloaded_logits = bml.torch.Session.tensor_vec(s2, AudioClassifier.forward(clf2, mut s2, leaves2.0)?)?
+    assert reloaded_logits.len() == trained_logits.len()
+    for i in 0..trained_logits.len() {
+        assert std.f64.to_bits(reloaded_logits[i]) == std.f64.to_bits(trained_logits[i])
+    }
+
+    // Checksum corruption detection + atomic rollback check.
+    let corrupt = blob.clone()
+    corrupt[blob.len() - 1] ^= 1u8
+    let bad_crc = try { AudioClassifier.load(clf2, mut s2, corrupt)?; false } catch { bml.core.Error.ChecksumMismatch {} => true, _ => false }
+    assert bad_crc
+    let after_fail_w0 = bml.torch.Session.tensor_vec(s2, load_ids[0])?
+    let ref_w0 = bml.torch.Session.tensor_vec(s, orig_ids[0])?
+    assert std.f64.to_bits(after_fail_w0[0]) == std.f64.to_bits(ref_w0[0])
+
+    let s3 = bml.torch.Session.new()
+    let wrong_clf = AudioClassifier.new(mut s3, 1, 12, 16, 2)?
+    let bad_arch = try { AudioClassifier.load(wrong_clf, mut s3, blob)?; false } catch { bml.core.Error.InvalidConfig { .. } => true, _ => false }
+    assert bad_arch
+}

@@ -1,0 +1,93 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "array/mul_f32_same",
+  "module": "array",
+  "upstream": {
+    "package": "numpy",
+    "version": "2.5.5",
+    "function": "numpy.multiply"
+  },
+  "operation": "mul",
+  "inputs": {
+    "a": {
+      "dtype": "f32",
+      "shape": [
+        2,
+        3
+      ],
+      "data": [
+        [
+          1.0,
+          2.5,
+          -3.0
+        ],
+        [
+          4.5,
+          -1.5,
+          0.5
+        ]
+      ]
+    },
+    "b": {
+      "dtype": "f32",
+      "shape": [
+        2,
+        3
+      ],
+      "data": [
+        [
+          0.5,
+          -1.0,
+          2.0
+        ],
+        [
+          1.5,
+          3.0,
+          -0.5
+        ]
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "out": {
+        "dtype": "f32",
+        "shape": [
+          2,
+          3
+        ],
+        "data": [
+          [
+            0.5,
+            -2.5,
+            -6.0
+          ],
+          [
+            6.75,
+            -4.5,
+            -0.25
+          ]
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "out": {
+      "kind": "close",
+      "rtol": 1e-05,
+      "atol": 1e-06
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-05,
+    "atol": 1e-06
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_array.py",
+    "recipe": "Hard-coded a [[1.0, 2.5, -3.0], [4.5, -1.5, 0.5]] and b [[0.5, -1.0, 2.0], [1.5, 3.0, -0.5]] as f32; numpy.multiply(a, b) -> shape [2, 3].",
+    "notes": "shape mode: same",
+    "generated_on": "2026-12-23"
+  }
+}

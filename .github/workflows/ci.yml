@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  blood-verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      BLOOD_NO_VERDICT_CACHE: "1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install pinned Blood 0.0.19 compiler
+        run: |
+          bash tools/bootstrap-blood.sh
+          mkdir -p "$HOME/.local/bin"
+          ln -sfn "$HOME/.local/blood-0.0.19/blood" "$HOME/.local/bin/blood"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/blood" --version
+
+      - name: Check workspace
+        run: blood --db /tmp/bml-ci-db check
+
+      - name: Run pure-Blood and CPU-fallback unit tests
+        run: blood --db /tmp/bml-ci-db test
+
+      - name: Build and run real-dataset examples
+        run: |
+          mkdir -p artifacts
+          blood --db /tmp/bml-ci-db build bml.examples.main -o artifacts/bml-examples
+          ./artifacts/bml-examples
+
+      - name: Verify pure-Blood binary link purity
+        run: |
+          blood --db /tmp/bml-ci-db build bml.conformance.main -o artifacts/bml-conformance
+          readelf -d artifacts/bml-examples | grep NEEDED | tee /tmp/examples-needed.txt
+          readelf -d artifacts/bml-conformance | grep NEEDED | tee /tmp/conformance-needed.txt
+          ! grep -E "libcuda|libpython|libtorch|libopenblas" /tmp/examples-needed.txt /tmp/conformance-needed.txt
+          grep -q "libc.so.6" /tmp/examples-needed.txt
+          grep -q "libc.so.6" /tmp/conformance-needed.txt

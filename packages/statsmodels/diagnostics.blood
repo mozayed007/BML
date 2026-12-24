@@ -1,0 +1,507 @@
+namespace bml.statsmodels
+
+// Regression diagnostics and heteroscedasticity-consistent covariance.
+//
+// Formulas (design X is n x k, residuals e, sigma2 = SSR / (n - k)):
+// - Leverage: h_i = sum_j Q_ij^2 from the reduced QR of X; sum_i h_i = k.
+// - Standardized residual: e_i / (sigma * sqrt(1 - h_i)).
+// - Externally studentized residual: e_i / (sigma_(i) * sqrt(1 - h_i)) with
+//   sigma_(i)^2 = ((n - k) sigma2 - e_i^2 / (1 - h_i)) / (n - k - 1).
+// - Cook's distance: (e_i^2 / (k sigma2)) * (h_i / (1 - h_i)^2).
+// - Durbin-Watson: sum_{t>=2} (e_t - e_{t-1})^2 / sum_t e_t^2.
+// - Jarque-Bera: n/6 * (S^2 + (K - 3)^2 / 4) from central moments of e,
+//   S = m3 / m2^1.5, K = m4 / m2^2; p-value is chi-square with 2 df.
+// - Breusch-Pagan: regress e^2 on the regressors (plus intercept when
+//   requested) by OLS; LM = n * R^2_aux, chi-square df = aux df_model;
+//   the F statistic/p-value are those of the auxiliary regression.
+// - VIF: for each column of the regressor matrix (no intercept column is
+//   expected in the input), regress it on the other columns plus an
+//   intercept; VIF_j = 1 / (1 - R_j^2), +inf when R_j^2 = 1.
+// - HC sandwich: V = (X^T X)^-1 X^T diag(w) X (X^T X)^-1 with
+//   HC0 w=e^2, HC1 w=(n/(n-k)) e^2, HC2 w=e^2/(1-h), HC3 w=e^2/(1-h)^2.
+
+/// Invalid diagnostic configuration (bad df, leverage 1 for HC2/HC3, ...).
+pub const ERR_BAD_DIAG: u64 = 20
+
+/// Heteroscedasticity-consistent covariance flavour.
+@derive(Copy, Eq, Show)
+pub enum HcKind {
+    Hc0
+    Hc1
+    Hc2
+    Hc3
+}
+
+priv fn diag_validate(design: bml.array.Array, residuals: bml.array.Vector) -> (u64, u64) fails { bml.core.Error } {
+    let n = design.rows()
+    let k = design.cols()
+    if residuals.len() != n {
+        fail bml.core.Error.DimensionMismatch { lhs: n, rhs: residuals.len() }
+    }
+    if n == 0 || k == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    if n <= k {
+        fail bml.core.Error.InvalidShape { rows: n, cols: k }
+    }
+    design.require_finite()?
+    residuals.require_finite()?
+    (n, k)
+}
+
+priv fn diag_hat_vec(design: bml.array.Array) -> Vec<f64> fails { bml.core.Error } {
+    let n = design.rows()
+    let k = design.cols()
+    let qr_res = bml.linalg.qr(design)?
+    let q = qr_res.q
+    let out: Vec<f64> = []
+    for i in 0..n {
+        let acc: f64 = 0.0
+        for j in 0..k {
+            let v = q.get(i, j)?
+            acc += v * v
+        }
+        out.push(acc)
+    }
+    out
+}
+
+/// Leverage (hat matrix diagonals) h_i = sum_j Q_ij^2 for a full design
+/// matrix (include an intercept column in `design` when the model has one).
+/// Fails EmptyInput for an empty design, NonFinite for non-finite entries,
+/// and the QR errors (InvalidShape when rows < cols).
+pub fn hat_diagonals(design: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
+    if design.rows() == 0 || design.cols() == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    design.require_finite()?
+    bml.array.Vector.from_f64(diag_hat_vec(design)?)
+}
+
+priv fn diag_sigma2(residuals: bml.array.Vector, n: u64, k: u64) -> f64 {
+    let ssr: f64 = 0.0
+    for i in 0..n {
+        let e = residuals.get(i) ?? 0.0
+        ssr += e * e
+    }
+    ssr / (n - k).to_f64()
+}
+
+/// Standardized residuals e_i / (sigma * sqrt(1 - h_i)).
+/// Requires n > k. A zero denominator yields +/-inf or NaN (see safe_ratio).
+pub fn standardized_residuals(residuals: bml.array.Vector, design: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
+    let (n, k) = diag_validate(design.clone(), residuals.clone())?
+    let hat = diag_hat_vec(design.clone())?
+    let sigma2 = diag_sigma2(residuals.clone(), n, k)
+    let sigma = if sigma2 > 0.0 { sigma2.sqrt() } else { 0.0 }
+    let out: Vec<f64> = []
+    for i in 0..n {
+        let e = residuals.get(i)?
+        let denom = sigma * (1.0 - hat[i]).sqrt()
+        out.push(safe_ratio(e, denom))
+    }
+    bml.array.Vector.from_f64(out)
+}
+
+/// Externally studentized residuals using sigma_(i) (leave-one-out scale).
+/// Requires n - k >= 2 (ERR_BAD_DIAG otherwise).
+pub fn studentized_residuals(residuals: bml.array.Vector, design: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
+    let (n, k) = diag_validate(design.clone(), residuals.clone())?
+    if n - k < 2 {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_DIAG }
+    }
+    let hat = diag_hat_vec(design.clone())?
+    let sigma2 = diag_sigma2(residuals.clone(), n, k)
+    let df_resid = (n - k).to_f64()
+    let out: Vec<f64> = []
+    for i in 0..n {
+        let e = residuals.get(i)?
+        let omh = 1.0 - hat[i]
+        let raw = (df_resid * sigma2 - safe_ratio(e * e, omh)) / (df_resid - 1.0)
+        let sig_i2 = if raw < 0.0 { 0.0 } else { raw }
+        let denom = (if std.f64.is_nan(sig_i2) { std.f64.NAN } else { sig_i2.sqrt() }) * (if omh > 0.0 { omh.sqrt() } else if omh == 0.0 { 0.0 } else { std.f64.NAN })
+        out.push(safe_ratio(e, denom))
+    }
+    bml.array.Vector.from_f64(out)
+}
+
+/// Cook's distance D_i = (e_i^2 / (k sigma2)) * (h_i / (1 - h_i)^2).
+pub fn cooks_distance(residuals: bml.array.Vector, design: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
+    let (n, k) = diag_validate(design.clone(), residuals.clone())?
+    let hat = diag_hat_vec(design.clone())?
+    let sigma2 = diag_sigma2(residuals.clone(), n, k)
+    let kf = k.to_f64()
+    let out: Vec<f64> = []
+    for i in 0..n {
+        let e = residuals.get(i)?
+        let omh = 1.0 - hat[i]
+        let term1 = safe_ratio(e * e, kf * sigma2)
+        let term2 = safe_ratio(hat[i], omh * omh)
+        out.push(term1 * term2)
+    }
+    bml.array.Vector.from_f64(out)
+}
+
+/// Combined leverage-based diagnostics for one fit.
+pub struct OlsDiagnostics {
+    priv leverage: bml.array.Vector
+    priv standardized: bml.array.Vector
+    priv studentized: bml.array.Vector
+    priv cooks: bml.array.Vector
+}
+
+pub fn OlsDiagnostics.leverage(r: OlsDiagnostics) -> bml.array.Vector { r.leverage.clone() }
+pub fn OlsDiagnostics.standardized_residuals(r: OlsDiagnostics) -> bml.array.Vector { r.standardized.clone() }
+pub fn OlsDiagnostics.studentized_residuals(r: OlsDiagnostics) -> bml.array.Vector { r.studentized.clone() }
+pub fn OlsDiagnostics.cooks_distance(r: OlsDiagnostics) -> bml.array.Vector { r.cooks.clone() }
+
+/// Leverage, standardized/studentized residuals, and Cook's distances for
+/// `residuals` from a fit with full design `design`. Requires n - k >= 2.
+pub fn ols_diagnostics(residuals: bml.array.Vector, design: bml.array.Array) -> OlsDiagnostics fails { bml.core.Error } {
+    let lev = hat_diagonals(design.clone())?
+    let stdr = standardized_residuals(residuals.clone(), design.clone())?
+    let stud = studentized_residuals(residuals.clone(), design.clone())?
+    let cook = cooks_distance(residuals.clone(), design)?
+    OlsDiagnostics { leverage: lev, standardized: stdr, studentized: stud, cooks: cook }
+}
+
+priv fn diag_infer_intercept(r: OlsResults) -> bool {
+    r.df_model() + 1 == r.params().len()
+}
+
+/// Diagnostics for an OLS/WLS/GLS result refit on regressor matrix `x`
+/// (an intercept column is added when the result has one).
+pub fn OlsResults.diagnostics(r: OlsResults, x: bml.array.Array) -> OlsDiagnostics fails { bml.core.Error } {
+    let design = build_design(x, diag_infer_intercept(r.clone()))?
+    ols_diagnostics(r.residuals(), design)?
+}
+
+/// Durbin-Watson statistic sum (e_t - e_{t-1})^2 / sum e_t^2.
+/// Returns NaN when every residual is zero. Requires at least 2 residuals.
+pub fn durbin_watson(residuals: bml.array.Vector) -> f64 fails { bml.core.Error } {
+    residuals.require_finite()?
+    let n = residuals.len()
+    if n < 2 {
+        fail bml.core.Error.InvalidShape { rows: n, cols: 1 }
+    }
+    let num: f64 = 0.0
+    let den: f64 = 0.0
+    for i in 0..n {
+        let e = residuals.get(i)?
+        den += e * e
+        if i > 0 {
+            let d = e - residuals.get(i - 1)?
+            num += d * d
+        }
+    }
+    if den == 0.0 { std.f64.NAN } else { num / den }
+}
+
+/// Jarque-Bera normality test on a residual vector (central moments).
+pub struct JarqueBeraResult {
+    priv statistic: f64
+    priv pvalue: f64
+    priv skewness: f64
+    priv kurtosis: f64
+}
+
+pub fn JarqueBeraResult.statistic(r: JarqueBeraResult) -> f64 { r.statistic }
+pub fn JarqueBeraResult.pvalue(r: JarqueBeraResult) -> f64 { r.pvalue }
+pub fn JarqueBeraResult.skewness(r: JarqueBeraResult) -> f64 { r.skewness }
+pub fn JarqueBeraResult.kurtosis(r: JarqueBeraResult) -> f64 { r.kurtosis }
+
+/// Jarque-Bera statistic n/6 * (S^2 + (K-3)^2/4), chi-square(2) p-value.
+/// `kurtosis` is the raw (not excess) central kurtosis m4/m2^2.
+/// A constant vector gives NaN statistic/p-value/skewness/kurtosis.
+pub fn jarque_bera(residuals: bml.array.Vector) -> JarqueBeraResult fails { bml.core.Error } {
+    residuals.require_finite()?
+    let n = residuals.len()
+    if n < 2 {
+        fail bml.core.Error.InvalidShape { rows: n, cols: 1 }
+    }
+    let mean = residuals.mean()?
+    let m2: f64 = 0.0
+    let m3: f64 = 0.0
+    let m4: f64 = 0.0
+    for i in 0..n {
+        let d = residuals.get(i)? - mean
+        m2 += d * d
+        m3 += d * d * d
+        m4 += d * d * d * d
+    }
+    let nf = n.to_f64()
+    let mm2 = m2 / nf
+    let mm3 = m3 / nf
+    let mm4 = m4 / nf
+    if mm2 == 0.0 {
+        return JarqueBeraResult { statistic: std.f64.NAN, pvalue: std.f64.NAN, skewness: std.f64.NAN, kurtosis: std.f64.NAN }
+    }
+    let skew = mm3 / (mm2 * mm2.sqrt())
+    let kurt = mm4 / (mm2 * mm2)
+    let excess = kurt - 3.0
+    let stat = nf / 6.0 * (skew * skew + excess * excess / 4.0)
+    JarqueBeraResult { statistic: stat, pvalue: chi2_sf(stat, 2.0), skewness: skew, kurtosis: kurt }
+}
+
+/// Breusch-Pagan heteroscedasticity test result.
+pub struct BreuschPaganResult {
+    priv lm: f64
+    priv lm_pvalue: f64
+    priv fvalue: f64
+    priv f_pvalue: f64
+    priv r2: f64
+    priv df_model: u64
+}
+
+pub fn BreuschPaganResult.lm(r: BreuschPaganResult) -> f64 { r.lm }
+pub fn BreuschPaganResult.lm_pvalue(r: BreuschPaganResult) -> f64 { r.lm_pvalue }
+pub fn BreuschPaganResult.fvalue(r: BreuschPaganResult) -> f64 { r.fvalue }
+pub fn BreuschPaganResult.f_pvalue(r: BreuschPaganResult) -> f64 { r.f_pvalue }
+pub fn BreuschPaganResult.r2(r: BreuschPaganResult) -> f64 { r.r2 }
+pub fn BreuschPaganResult.df_model(r: BreuschPaganResult) -> u64 { r.df_model }
+
+priv fn breusch_pagan_core(residuals: bml.array.Vector, x: bml.array.Array, add_intercept: bool) -> BreuschPaganResult fails { bml.core.Error } {
+    validate_design_inputs(x.clone(), residuals.clone(), add_intercept)?
+    let n = residuals.len()
+    let e2: Vec<f64> = []
+    for i in 0..n {
+        let e = residuals.get(i)?
+        e2.push(e * e)
+    }
+    let aux = Ols { add_intercept }.fit(x, bml.array.Vector.from_f64(e2))?
+    let lm = n.to_f64() * aux.r2()
+    let df_model = aux.df_model()
+    let lm_p = if df_model == 0 { 1.0 } else { chi2_sf(lm, df_model.to_f64()) }
+    BreuschPaganResult { lm, lm_pvalue: lm_p, fvalue: aux.fvalue(), f_pvalue: aux.f_pvalue(), r2: aux.r2(), df_model }
+}
+
+/// Breusch-Pagan test: OLS of squared residuals on `x` (intercept added
+/// when `add_intercept`), LM = n * R^2_aux with chi-square(df_model) p-value.
+pub fn breusch_pagan(residuals: bml.array.Vector, x: bml.array.Array, add_intercept: bool) -> BreuschPaganResult fails { bml.core.Error } {
+    breusch_pagan_core(residuals, x, add_intercept)?
+}
+
+/// Breusch-Pagan test for an OLS/WLS/GLS result on regressors `x`.
+pub fn OlsResults.breusch_pagan(r: OlsResults, x: bml.array.Array) -> BreuschPaganResult fails { bml.core.Error } {
+    breusch_pagan_core(r.residuals(), x, diag_infer_intercept(r.clone()))?
+}
+
+/// Variance inflation factors for the columns of regressor matrix `x`
+/// (which must NOT already contain an intercept column; one is added in
+/// each auxiliary regression). Requires n > p. Returns +inf for a column
+/// perfectly explained by the others (including a constant column).
+pub fn variance_inflation_factors(x: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
+    let n = x.rows()
+    let p = x.cols()
+    if n == 0 || p == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    x.require_finite()?
+    if n <= p {
+        fail bml.core.Error.InvalidShape { rows: n, cols: p }
+    }
+    let out: Vec<f64> = []
+    for j in 0..p {
+        if p == 1 {
+            out.push(1.0)
+            continue
+        }
+        let aux_vals: Vec<f64> = []
+        for i in 0..n {
+            for t in 0..p {
+                if t != j {
+                    aux_vals.push(x.get(i, t)?)
+                }
+            }
+        }
+        let design_aux = build_design(bml.array.Array.from_f64(n, p - 1, aux_vals)?, true)?
+        let yv: Vec<f64> = []
+        for i in 0..n {
+            yv.push(x.get(i, j)?)
+        }
+        let beta = bml.sci.least_squares(design_aux.clone(), bml.array.Vector.from_f64(yv.clone()))?
+        let k_aux = design_aux.cols()
+        let mean_y: f64 = 0.0
+        let ssr: f64 = 0.0
+        let tss: f64 = 0.0
+        let unc: f64 = 0.0
+        for i in 0..n {
+            mean_y += yv[i]
+            unc += yv[i] * yv[i]
+        }
+        let my = mean_y / n.to_f64()
+        for i in 0..n {
+            let pred: f64 = 0.0
+            for t in 0..k_aux {
+                pred += design_aux.get(i, t)? * beta.get(t)?
+            }
+            let e = yv[i] - pred
+            ssr += e * e
+            let d = yv[i] - my
+            tss += d * d
+        }
+        let r2 = if tss == 0.0 {
+            let tol = 1.0e-18 * (1.0 + unc)
+            if ssr <= tol { 1.0 } else { 0.0 }
+        } else {
+            let raw = 1.0 - ssr / tss
+            if raw < 0.0 { 0.0 } else { raw }
+        }
+        out.push(if r2 >= 1.0 { std.f64.INFINITY } else { 1.0 / (1.0 - r2) })
+    }
+    bml.array.Vector.from_f64(out)
+}
+
+priv fn hc_weights(residuals: bml.array.Vector, design: bml.array.Array, kind: HcKind, n: u64, k: u64) -> Vec<f64> fails { bml.core.Error } {
+    let hat = diag_hat_vec(design.clone())?
+    let out: Vec<f64> = []
+    for i in 0..n {
+        let e = residuals.get(i)?
+        let e2 = e * e
+        let omh = 1.0 - hat[i]
+        let w = match kind {
+            .Hc0 => e2
+            .Hc1 => e2 * n.to_f64() / (n - k).to_f64()
+            .Hc2 => {
+                if omh <= 0.0 { fail bml.core.Error.InvalidConfig { code: ERR_BAD_DIAG } }
+                e2 / omh
+            }
+            .Hc3 => {
+                if omh <= 0.0 { fail bml.core.Error.InvalidConfig { code: ERR_BAD_DIAG } }
+                e2 / (omh * omh)
+            }
+        }
+        out.push(w)
+    }
+    out
+}
+
+/// HC0-HC3 sandwich covariance (X^T X)^-1 X^T diag(w) X (X^T X)^-1 for
+/// residuals from a fit with full design `design` (intercept column included
+/// when present). Requires n > k; HC2/HC3 fail ERR_BAD_DIAG when some h_i >= 1.
+pub fn hc_covariance(residuals: bml.array.Vector, design: bml.array.Array, kind: HcKind) -> bml.array.Array fails { bml.core.Error } {
+    let (n, k) = diag_validate(design.clone(), residuals.clone())?
+    let w = hc_weights(residuals.clone(), design.clone(), kind, n, k)?
+    let xtx_vals: Vec<f64> = []
+    for a in 0..k {
+        for b in 0..k {
+            let acc: f64 = 0.0
+            for i in 0..n {
+                acc += design.get(i, a)? * design.get(i, b)?
+            }
+            xtx_vals.push(acc)
+        }
+    }
+    let inv_xtx = bml.linalg.inv(bml.array.Array.from_f64(k, k, xtx_vals)?)?
+    let meat_vals: Vec<f64> = []
+    for a in 0..k {
+        for b in 0..k {
+            let acc: f64 = 0.0
+            for i in 0..n {
+                acc += w[i] * design.get(i, a)? * design.get(i, b)?
+            }
+            meat_vals.push(acc)
+        }
+    }
+    let meat = bml.array.Array.from_f64(k, k, meat_vals)?
+    inv_xtx.clone().matmul(meat)?.matmul(inv_xtx)?
+}
+
+/// Square roots of the HC covariance diagonal (NaN for a negative diagonal).
+pub fn hc_bse(residuals: bml.array.Vector, design: bml.array.Array, kind: HcKind) -> bml.array.Vector fails { bml.core.Error } {
+    let cov = hc_covariance(residuals, design, kind)?
+    let k = cov.cols()
+    let out: Vec<f64> = []
+    for j in 0..k {
+        let v = cov.get(j, j)?
+        out.push(if v > 0.0 { v.sqrt() } else if v == 0.0 { 0.0 } else { std.f64.NAN })
+    }
+    bml.array.Vector.from_f64(out)
+}
+
+test "hat diagonals sum to rank and match simple regression formula" {
+    let x = bml.array.Array.from_f64(6, 1, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
+    let y = bml.array.Vector.from_f64([2.5, 4.8, 7.2, 9.9, 12.1, 14.8])
+    let r = Ols.fit(Ols {}, x.clone(), y)?
+    let design = bml.array.Array.from_f64(6, 2, [1.0, 1.0, 1.0, 2.0, 1.0, 3.0, 1.0, 4.0, 1.0, 5.0, 1.0, 6.0])?
+    let hat = hat_diagonals(design.clone())?
+    let mut_sum: f64 = 0.0
+    for i in 0..6 { mut_sum += hat.get(i)? }
+    assert (mut_sum - 2.0).abs() < 1e-12
+    assert (hat.get(0)? - 0.5238095238095238).abs() < 1e-12
+    assert (hat.get(2)? - 0.18095238095238095).abs() < 1e-12
+    let d = r.diagnostics(x.clone())?
+    assert (d.leverage().get(0)? - 0.5238095238095238).abs() < 1e-12
+    assert (d.standardized_residuals().get(0)? - 1.080123449734645).abs() < 1e-9
+    assert (d.standardized_residuals().get(4)? + 1.2429984091080108).abs() < 1e-9
+    assert (d.studentized_residuals().get(0)? - 1.111437860452425).abs() < 1e-9
+    assert (d.studentized_residuals().get(4)? + 1.3740718301804364).abs() < 1e-9
+    assert (d.cooks_distance().get(0)? - 0.6416666666666687).abs() < 1e-9
+    assert (d.cooks_distance().get(1)? - 0.05944119795471023).abs() < 1e-9
+    let bad_df = try { studentized_residuals(bml.array.Vector.from_f64([1.0, 0.0, 0.0]), bml.array.Array.from_f64(3, 2, [1.0, 1.0, 1.0, 2.0, 1.0, 3.0])?)?; false } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_DIAG } => true, _ => false }
+    assert bad_df
+}
+
+test "durbin watson bounds and known values, jarque bera known values" {
+    let e = bml.array.Vector.from_f64([0.1, -0.06, -0.12, 0.12, -0.14, 0.1])
+    let dw = durbin_watson(e.clone())?
+    assert (dw - 2.944444444444448).abs() < 1e-9
+    assert (durbin_watson(bml.array.Vector.from_f64([1.0, -1.0, 1.0, -1.0]))? - 3.0).abs() < 1e-12
+    assert durbin_watson(bml.array.Vector.from_f64([1.0, 1.0, 1.0, 1.0]))? == 0.0
+    assert std.f64.is_nan(durbin_watson(bml.array.Vector.from_f64([0.0, 0.0, 0.0]))?)
+    let jb = jarque_bera(e)?
+    assert (jb.skewness() + 0.12171612389003825).abs() < 1e-9
+    assert (jb.kurtosis() - 1.1711111111111132).abs() < 1e-9
+    assert (jb.statistic() - 0.8510234567901219).abs() < 1e-9
+    assert (jb.pvalue() - 0.653435318152387).abs() < 1e-9
+    let flat = jarque_bera(bml.array.Vector.from_f64([2.0, 2.0, 2.0]))?
+    assert std.f64.is_nan(flat.statistic())
+}
+
+test "breusch pagan known LM and variance inflation factors" {
+    let x = bml.array.Array.from_f64(6, 1, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
+    let y = bml.array.Vector.from_f64([2.5, 4.8, 7.2, 9.9, 12.1, 14.8])
+    let r = Ols.fit(Ols {}, x.clone(), y)?
+    let bp = breusch_pagan(r.residuals(), x.clone(), true)?
+    assert (bp.r2() - 0.22263450834880916).abs() < 1e-9
+    assert (bp.lm() - 1.335807050092855).abs() < 1e-9
+    assert (bp.lm_pvalue() - 0.24777475907023883).abs() < 1e-9
+    assert bp.df_model() == 1
+    assert (bp.fvalue() - 1.1455847255370928).abs() < 1e-9
+    assert bp.f_pvalue() > 0.0 && bp.f_pvalue() < 1.0
+    let bp2 = r.breusch_pagan(x.clone())?
+    assert (bp2.lm() - bp.lm()).abs() < 1e-12
+    let xv = bml.array.Array.from_f64(8, 2, [1.0, 2.0, 2.0, 4.0, 3.0, 6.0, 4.0, 8.0, 5.0, 10.0, 6.0, 12.0, 7.0, 14.0, 8.0, 15.0])?
+    let vif = variance_inflation_factors(xv)?
+    assert (vif.get(0)? - 265.5).abs() < 1e-6
+    assert (vif.get(1)? - 265.5).abs() < 1e-6
+    let xo = bml.array.Array.from_f64(4, 2, [0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0])?
+    let vif_o = variance_inflation_factors(xo)?
+    assert (vif_o.get(0)? - 1.0).abs() < 1e-12
+    assert (vif_o.get(1)? - 1.0).abs() < 1e-12
+    let v1 = variance_inflation_factors(bml.array.Array.from_f64(4, 1, [1.0, 2.0, 3.0, 4.0])?)?
+    assert v1.get(0)? == 1.0
+}
+
+test "HC0 to HC3 sandwich covariance known values" {
+    let e = bml.array.Vector.from_f64([0.1, -0.06, -0.12, 0.12, -0.14, 0.1])
+    let design = bml.array.Array.from_f64(6, 2, [1.0, 1.0, 1.0, 2.0, 1.0, 3.0, 1.0, 4.0, 1.0, 5.0, 1.0, 6.0])?
+    let b0 = hc_bse(e.clone(), design.clone(), .Hc0)?
+    assert (b0.get(0)? - 0.08818163074019476).abs() < 1e-9
+    assert (b0.get(1)? - 0.02453818348981033).abs() < 1e-9
+    let b1 = hc_bse(e.clone(), design.clone(), .Hc1)?
+    assert (b1.get(0)? - 0.108).abs() < 1e-9
+    assert (b1.get(1)? - 0.03005301438241096).abs() < 1e-9
+    let b2 = hc_bse(e.clone(), design.clone(), .Hc2)?
+    assert (b2.get(0)? - 0.120838262179398).abs() < 1e-9
+    assert (b2.get(1)? - 0.033581251583778615).abs() < 1e-9
+    let b3 = hc_bse(e.clone(), design.clone(), .Hc3)?
+    assert (b3.get(0)? - 0.16852843985290783).abs() < 1e-9
+    assert (b3.get(1)? - 0.04667136346861223).abs() < 1e-9
+    let cov = hc_covariance(e.clone(), design.clone(), .Hc0)?
+    assert cov.shape() == (2, 2)
+    assert (cov.get(0, 0)? - 0.007776).abs() < 1e-12
+    assert (cov.get(0, 1)? + 0.0018788571428571656).abs() < 1e-12
+    assert (cov.get(1, 0)? - cov.get(0, 1)?).abs() < 1e-12
+    assert (cov.get(1, 1)? - 0.0006021224489796003).abs() < 1e-12
+}

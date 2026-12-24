@@ -1,0 +1,83 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "statsmodels/tsa_adfuller_const",
+  "module": "statsmodels",
+  "upstream": {
+    "package": "statsmodels",
+    "version": "0.15.0",
+    "function": "statsmodels.tsa.stattools.adfuller"
+  },
+  "operation": "adfuller",
+  "inputs": {
+    "y": {
+      "dtype": "f64",
+      "shape": [
+        14
+      ],
+      "data": [
+        1.2,
+        2.1,
+        1.5,
+        2.4,
+        1.8,
+        2.7,
+        2.0,
+        2.9,
+        2.2,
+        3.1,
+        2.5,
+        3.3,
+        2.7,
+        3.5
+      ]
+    }
+  },
+  "options": {
+    "lags": 1
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "c_stat": -2.7871704612479427,
+      "c_used_lag": 1,
+      "c_nobs": 12,
+      "ct_stat": -1.8220679621911609,
+      "ct_used_lag": 1,
+      "ct_nobs": 12
+    }
+  },
+  "comparators": {
+    "c_stat": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "c_used_lag": {
+      "kind": "int_exact"
+    },
+    "c_nobs": {
+      "kind": "int_exact"
+    },
+    "ct_stat": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "ct_used_lag": {
+      "kind": "int_exact"
+    },
+    "ct_nobs": {
+      "kind": "int_exact"
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-08,
+    "atol": 1e-10
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_statsmodels.py",
+    "recipe": "adfuller(y, maxlag=1, autolag=None, regression='c' & 'ct') OLS t-statistics and effective sample counts.",
+    "notes": "Wave 2 statsmodels 0.15.0 parity oracle for bml.statsmodels.",
+    "generated_on": "2026-12-23"
+  }
+}

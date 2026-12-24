@@ -1,0 +1,1032 @@
+namespace bml.ml
+
+// ===========================================================================
+// 1. VarianceThreshold
+
+/// Feature selector removing all features whose population variance (`ddof=0`)
+/// is at most `threshold`. Fails with `InvalidConfig` if no feature exceeds
+/// `threshold`.
+@derive(Copy)
+pub struct VarianceThreshold {
+    pub threshold: f64 = 0.0
+}
+
+pub struct FittedVarianceThreshold {
+    priv variances: Vec<f64>
+    priv selected: Vec<u64>
+    priv n_features_in: u64
+}
+
+priv fn feat_select_columns(x: bml.array.Array, selected: [u64], n_features_in: u64) -> bml.array.Array fails { bml.core.Error } {
+    s4_check_predict_x(x, n_features_in)?
+    let rows = x.rows()
+    let cols_out = selected.len()
+    let out: Vec<f64> = []
+    for i in 0..rows {
+        for c in 0..cols_out {
+            out.push(x.get(i, selected[c])?)
+        }
+    }
+    bml.array.Array.from_f64(rows, cols_out, out)?
+}
+
+priv fn feat_u64_to_vector(indices: [u64]) -> bml.array.Vector {
+    let out: Vec<f64> = []
+    for i in 0..indices.len() {
+        out.push(indices[i].to_f64())
+    }
+    bml.array.Vector.from_f64(out)
+}
+
+pub fn VarianceThreshold.fit(model: VarianceThreshold, x: bml.array.Array) -> FittedVarianceThreshold fails { bml.core.Error } {
+    if !model.threshold.is_finite() || model.threshold < 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 60 }
+    }
+    validate_design_matrix(x)?
+    let n = x.rows()
+    let p = x.cols()
+    let nf = n.to_f64()
+    let variances: Vec<f64> = []
+    let selected: Vec<u64> = []
+    for j in 0..p {
+        let sum: f64 = 0.0
+        for i in 0..n {
+            sum += x.get(i, j)?
+        }
+        let mean = sum / nf
+        let sq: f64 = 0.0
+        for i in 0..n {
+            let d = x.get(i, j)? - mean
+            sq += d * d
+        }
+        let v = sq / nf
+        variances.push(v)
+        if v > model.threshold {
+            selected.push(j)
+        }
+    }
+    if selected.len() == 0 {
+        fail bml.core.Error.InvalidConfig { code: 61 }
+    }
+    FittedVarianceThreshold {
+        variances
+        selected
+        n_features_in: p
+    }
+}
+
+pub fn VarianceThreshold.fit_transform(model: VarianceThreshold, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    let f = model.fit(x)?
+    f.transform(x)?
+}
+
+pub fn FittedVarianceThreshold.transform(f: FittedVarianceThreshold, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    feat_select_columns(x, f.selected, f.n_features_in)?
+}
+
+pub fn FittedVarianceThreshold.variances(f: FittedVarianceThreshold) -> bml.array.Vector {
+    bml.array.Vector.from_f64(f.variances.clone())
+}
+
+pub fn FittedVarianceThreshold.support_indices(f: FittedVarianceThreshold) -> bml.array.Vector {
+    feat_u64_to_vector(f.selected)
+}
+
+pub fn FittedVarianceThreshold.n_features_out(f: FittedVarianceThreshold) -> u64 {
+    f.selected.len()
+}
+
+// ===========================================================================
+// 2. SelectKBest (Chi2 and FClassif)
+
+/// Univariate feature scoring criterion for `SelectKBest`.
+@derive(Copy, Eq, Show)
+pub enum ScoreFunc {
+    Chi2
+    FClassif
+}
+
+/// Select the `k` highest-scoring features in original column order.
+/// Ties keep lower feature indices.
+@derive(Copy)
+pub struct SelectKBest {
+    pub score_func: ScoreFunc = .FClassif
+    pub k: u64 = 10
+}
+
+pub struct FittedSelectKBest {
+    priv scores: Vec<f64>
+    priv pvalues: Vec<f64>
+    priv selected: Vec<u64>
+    priv n_features_in: u64
+}
+
+priv fn feat_chi2_scores(x: bml.array.Array, y_class: [u64], counts: [u64], nc: u64) -> (Vec<f64>, Vec<f64>) fails { bml.core.Error } {
+    let n = x.rows()
+    let p = x.cols()
+    for i in 0..n {
+        for j in 0..p {
+            if (x.get(i, j)?) < 0.0 {
+                fail bml.core.Error.InvalidConfig { code: 62 }
+            }
+        }
+    }
+    let nf = n.to_f64()
+    let df = (nc - 1).to_f64()
+    let scores: Vec<f64> = []
+    let pvalues: Vec<f64> = []
+    for j in 0..p {
+        let obs: Vec<f64> = []
+        for _ in 0..nc {
+            obs.push(0.0)
+        }
+        let feat_sum: f64 = 0.0
+        for i in 0..n {
+            let v = x.get(i, j)?
+            obs[y_class[i]] += v
+            feat_sum += v
+        }
+        if feat_sum <= 0.0 {
+            scores.push(0.0)
+            pvalues.push(1.0)
+        } else {
+            let stat: f64 = 0.0
+            for c in 0..nc {
+                let expected = (counts[c].to_f64() / nf) * feat_sum
+                if expected > 0.0 {
+                    let diff = obs[c] - expected
+                    stat += diff * diff / expected
+                }
+            }
+            let pval = bml.sci.gammainc_q(df * 0.5, stat * 0.5)?
+            let pval_clamped = if pval < 0.0 {
+                0.0
+            } else if pval > 1.0 {
+                1.0
+            } else {
+                pval
+            }
+            scores.push(stat)
+            pvalues.push(pval_clamped)
+        }
+    }
+    (scores, pvalues)
+}
+
+priv fn feat_f_classif_scores(x: bml.array.Array, y_class: [u64], counts: [u64], nc: u64) -> (Vec<f64>, Vec<f64>) fails { bml.core.Error } {
+    let n = x.rows()
+    let p = x.cols()
+    if n <= nc {
+        fail bml.core.Error.InvalidConfig { code: 63 }
+    }
+    let nf = n.to_f64()
+    let df1 = (nc - 1).to_f64()
+    let df2 = (n - nc).to_f64()
+    let scores: Vec<f64> = []
+    let pvalues: Vec<f64> = []
+    for j in 0..p {
+        let sum_all: f64 = 0.0
+        let class_sums: Vec<f64> = []
+        for _ in 0..nc {
+            class_sums.push(0.0)
+        }
+        for i in 0..n {
+            let v = x.get(i, j)?
+            sum_all += v
+            class_sums[y_class[i]] += v
+        }
+        let grand_mean = sum_all / nf
+        let class_means: Vec<f64> = []
+        let ss_bn: f64 = 0.0
+        for c in 0..nc {
+            let cf = counts[c].to_f64()
+            let cm = class_sums[c] / cf
+            class_means.push(cm)
+            let d = cm - grand_mean
+            ss_bn += cf * d * d
+        }
+        let ss_wn: f64 = 0.0
+        for i in 0..n {
+            let d = x.get(i, j)? - class_means[y_class[i]]
+            ss_wn += d * d
+        }
+        if ss_bn <= 0.0 {
+            scores.push(0.0)
+            pvalues.push(1.0)
+        } else {
+            let ms_bn = ss_bn / df1
+            let ms_wn = ss_wn / df2
+            if ms_wn <= 1e-30 {
+                scores.push(1e30)
+                pvalues.push(0.0)
+            } else {
+                let f_stat = ms_bn / ms_wn
+                let z = df2 / (df2 + df1 * f_stat)
+                let pval = bml.sci.betainc(df2 * 0.5, df1 * 0.5, z)?
+                let pval_clamped = if pval < 0.0 {
+                    0.0
+                } else if pval > 1.0 {
+                    1.0
+                } else {
+                    pval
+                }
+                scores.push(f_stat)
+                pvalues.push(pval_clamped)
+            }
+        }
+    }
+    (scores, pvalues)
+}
+
+pub fn SelectKBest.fit(model: SelectKBest, x: bml.array.Array, y: bml.array.Vector) -> FittedSelectKBest fails { bml.core.Error } {
+    validate_targets(x, y)?
+    let p = x.cols()
+    if model.k == 0 || model.k > p {
+        fail bml.core.Error.InvalidConfig { code: 64 }
+    }
+    let yv = s4_vector_values(y)
+    let classes = s4_sorted_unique(yv)
+    let nc = classes.len()
+    if nc < 2 {
+        fail bml.core.Error.InvalidLabels
+    }
+    let y_class = nb_class_assignments(classes, yv)
+    let counts = nb_class_counts(y_class, nc)
+    let (scores, pvalues) = match model.score_func {
+        .Chi2 => feat_chi2_scores(x, y_class, counts, nc)?,
+        .FClassif => feat_f_classif_scores(x, y_class, counts, nc)?,
+    }
+    let order: Vec<u64> = []
+    for j in 0..p {
+        order.push(j)
+    }
+    order.sort_by { a, b =>
+        let sa = scores[a]
+        let sb = scores[b]
+        if sa > sb { .Less } else if sa < sb { .Greater } else if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+    let selected: Vec<u64> = []
+    for i in 0..model.k {
+        selected.push(order[i])
+    }
+    selected.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    FittedSelectKBest {
+        scores
+        pvalues
+        selected
+        n_features_in: p
+    }
+}
+
+pub fn SelectKBest.fit_transform(model: SelectKBest, x: bml.array.Array, y: bml.array.Vector) -> bml.array.Array fails { bml.core.Error } {
+    let f = model.fit(x, y)?
+    f.transform(x)?
+}
+
+pub fn FittedSelectKBest.transform(f: FittedSelectKBest, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    feat_select_columns(x, f.selected, f.n_features_in)?
+}
+
+pub fn FittedSelectKBest.scores(f: FittedSelectKBest) -> bml.array.Vector {
+    bml.array.Vector.from_f64(f.scores.clone())
+}
+
+pub fn FittedSelectKBest.pvalues(f: FittedSelectKBest) -> bml.array.Vector {
+    bml.array.Vector.from_f64(f.pvalues.clone())
+}
+
+pub fn FittedSelectKBest.support_indices(f: FittedSelectKBest) -> bml.array.Vector {
+    feat_u64_to_vector(f.selected)
+}
+
+pub fn FittedSelectKBest.n_features_out(f: FittedSelectKBest) -> u64 {
+    f.selected.len()
+}
+
+// ===========================================================================
+// 3. RFE (Recursive Feature Elimination over Linear / Logistic coefficients)
+
+/// Base coefficient estimator for `RFE` (closed enum).
+@derive(Copy)
+pub enum RfeEstimator {
+    Linear(LinearRegression)
+    Ridge(Ridge)
+    Lasso(Lasso)
+    Logistic(LogisticRegression)
+}
+
+enum FittedRfeInner {
+    Linear(FittedLinear)
+    Logistic(FittedLogistic)
+}
+
+/// Recursive feature elimination pruning `step` smallest-magnitude coefficient
+/// features per round down to `n_features_to_select`. Selected features receive
+/// ranking `1.0`, last-eliminated batch receives `2.0`, and so on.
+@derive(Copy)
+pub struct RFE {
+    pub estimator: RfeEstimator = .Linear(LinearRegression {})
+    pub n_features_to_select: u64 = 1
+    pub step: u64 = 1
+}
+
+pub struct FittedRFE {
+    priv selected: Vec<u64>
+    priv ranking: Vec<u64>
+    priv n_features_in: u64
+    priv final_model: FittedRfeInner
+}
+
+priv fn rfe_fit_one(est: RfeEstimator, x: bml.array.Array, y: bml.array.Vector) -> (Vec<f64>, FittedRfeInner) fails { bml.core.Error } {
+    match est {
+        .Linear(lr) => {
+            let f = lr.fit(x, y)?
+            let c = f.coefficients().to_f64_vec()
+            (c, .Linear(f))
+        }
+        .Ridge(r) => {
+            let f = r.fit(x, y)?
+            let c = f.coefficients().to_f64_vec()
+            (c, .Linear(f))
+        }
+        .Lasso(la) => {
+            let f = la.fit(x, y)?
+            let c = f.coefficients().to_f64_vec()
+            (c, .Linear(f))
+        }
+        .Logistic(lg) => {
+            let f = lg.fit(x, y)?
+            let c = f.coefficients().to_f64_vec()
+            (c, .Logistic(f))
+        }
+    }
+}
+
+pub fn RFE.fit(model: RFE, x: bml.array.Array, y: bml.array.Vector) -> FittedRFE fails { bml.core.Error } {
+    validate_targets(x, y)?
+    let p = x.cols()
+    if model.n_features_to_select == 0 || model.n_features_to_select > p {
+        fail bml.core.Error.InvalidConfig { code: 66 }
+    }
+    if model.step == 0 {
+        fail bml.core.Error.InvalidConfig { code: 67 }
+    }
+    let active: Vec<u64> = []
+    let is_active: Vec<bool> = []
+    let ranking: Vec<u64> = []
+    for j in 0..p {
+        active.push(j)
+        is_active.push(true)
+        ranking.push(1)
+    }
+    while active.len() > model.n_features_to_select {
+        let x_sub = feat_select_columns(x, active, p)?
+        let (coefs, _) = rfe_fit_one(model.estimator, x_sub, y)?
+        let cur_m = active.len()
+        let excess = cur_m - model.n_features_to_select
+        let n_drop = if excess < model.step { excess } else { model.step }
+        let local_order: Vec<u64> = []
+        for k in 0..cur_m {
+            local_order.push(k)
+        }
+        local_order.sort_by { a, b =>
+            let wa = coefs[a].abs()
+            let wb = coefs[b].abs()
+            if wa < wb { .Less } else if wa > wb { .Greater } else if active[a] > active[b] { .Less } else if active[a] < active[b] { .Greater } else { .Equal }
+        }
+        for d in 0..n_drop {
+            let orig_col = active[local_order[d]]
+            is_active[orig_col] = false
+        }
+        let next_active: Vec<u64> = []
+        for j in 0..p {
+            if is_active[j] {
+                next_active.push(j)
+            } else {
+                ranking[j] += 1
+            }
+        }
+        active = next_active
+    }
+    let x_final = feat_select_columns(x, active, p)?
+    let (_, final_model) = rfe_fit_one(model.estimator, x_final, y)?
+    FittedRFE {
+        selected: active
+        ranking
+        n_features_in: p
+        final_model
+    }
+}
+
+pub fn RFE.fit_transform(model: RFE, x: bml.array.Array, y: bml.array.Vector) -> bml.array.Array fails { bml.core.Error } {
+    let f = model.fit(x, y)?
+    f.transform(x)?
+}
+
+pub fn FittedRFE.transform(f: FittedRFE, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    feat_select_columns(x, f.selected, f.n_features_in)?
+}
+
+pub fn FittedRFE.predict(f: FittedRFE, x: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
+    let x_sub = f.transform(x)?
+    match f.final_model {
+        .Linear(fl) => fl.predict(x_sub)?,
+        .Logistic(fg) => fg.predict(x_sub)?,
+    }
+}
+
+pub fn FittedRFE.score(f: FittedRFE, x: bml.array.Array, y: bml.array.Vector) -> f64 fails { bml.core.Error } {
+    let x_sub = f.transform(x)?
+    match f.final_model {
+        .Linear(fl) => fl.score(x_sub, y)?,
+        .Logistic(fg) => fg.score(x_sub, y)?,
+    }
+}
+
+pub fn FittedRFE.support_indices(f: FittedRFE) -> bml.array.Vector {
+    feat_u64_to_vector(f.selected)
+}
+
+pub fn FittedRFE.ranking(f: FittedRFE) -> bml.array.Vector {
+    feat_u64_to_vector(f.ranking)
+}
+
+pub fn FittedRFE.n_features_out(f: FittedRFE) -> u64 {
+    f.selected.len()
+}
+
+// ===========================================================================
+// 4. PolynomialFeatures (degree 1..=5, interaction_only, include_bias)
+
+/// Generate polynomial and interaction feature columns up to `degree` (`1..=5`).
+/// Terms are ordered by total degree `0, 1, ..., degree` and lexicographically
+/// by feature tuple within each degree.
+@derive(Copy)
+pub struct PolynomialFeatures {
+    pub degree: u64 = 2
+    pub interaction_only: bool = false
+    pub include_bias: bool = true
+}
+
+pub struct FittedPolynomialFeatures {
+    priv powers: Vec<u64>
+    priv n_features_in: u64
+    priv n_features_out_v: u64
+}
+
+priv fn poly_append_tuple(mut powers: Vec<u64>, p: u64, tuple: [u64]) {
+    let row: Vec<u64> = []
+    for _ in 0..p {
+        row.push(0)
+    }
+    for k in 0..tuple.len() {
+        row[tuple[k]] += 1
+    }
+    for j in 0..p {
+        powers.push(row[j])
+    }
+}
+
+priv fn poly_enum_degree(mut powers: Vec<u64>, p: u64, d: u64, interaction_only: bool) {
+    if d == 0 {
+        for _ in 0..p {
+            powers.push(0)
+        }
+        return
+    }
+    if interaction_only && d > p {
+        return
+    }
+    let idx: Vec<u64> = []
+    if interaction_only {
+        for k in 0..d {
+            idx.push(k)
+        }
+    } else {
+        for _ in 0..d {
+            idx.push(0)
+        }
+    }
+    let running = true
+    while running {
+        poly_append_tuple(mut powers, p, idx)
+        let pos: u64 = d
+        let advanced = false
+        while pos > 0 && !advanced {
+            pos -= 1
+            let max_val = if interaction_only {
+                p - (d - pos)
+            } else {
+                p - 1
+            }
+            if idx[pos] < max_val {
+                idx[pos] += 1
+                for tail in (pos + 1)..d {
+                    idx[tail] = if interaction_only {
+                        idx[tail - 1] + 1
+                    } else {
+                        idx[pos]
+                    }
+                }
+                advanced = true
+            }
+        }
+        if !advanced {
+            running = false
+        }
+    }
+}
+
+pub fn PolynomialFeatures.fit(model: PolynomialFeatures, x: bml.array.Array) -> FittedPolynomialFeatures fails { bml.core.Error } {
+    if model.degree == 0 || model.degree > 5 {
+        fail bml.core.Error.InvalidConfig { code: 68 }
+    }
+    validate_design_matrix(x)?
+    let p = x.cols()
+    let powers: Vec<u64> = []
+    let start_d: u64 = if model.include_bias { 0 } else { 1 }
+    for d in start_d..(model.degree + 1) {
+        poly_enum_degree(mut powers, p, d, model.interaction_only)
+    }
+    let n_out = powers.len() / p
+    FittedPolynomialFeatures {
+        powers
+        n_features_in: p
+        n_features_out_v: n_out
+    }
+}
+
+pub fn PolynomialFeatures.fit_transform(model: PolynomialFeatures, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    let f = model.fit(x)?
+    f.transform(x)?
+}
+
+pub fn FittedPolynomialFeatures.transform(f: FittedPolynomialFeatures, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    s4_check_predict_x(x, f.n_features_in)?
+    let rows = x.rows()
+    let p = f.n_features_in
+    let n_out = f.n_features_out_v
+    let out: Vec<f64> = []
+    for i in 0..rows {
+        for t in 0..n_out {
+            let prod: f64 = 1.0
+            let base = t * p
+            for j in 0..p {
+                let exp_j = f.powers[base + j]
+                if exp_j > 0 {
+                    let v = x.get(i, j)?
+                    for _ in 0..exp_j {
+                        prod *= v
+                    }
+                }
+            }
+            out.push(prod)
+        }
+    }
+    bml.array.Array.from_f64(rows, n_out, out)?
+}
+
+pub fn FittedPolynomialFeatures.powers(f: FittedPolynomialFeatures) -> bml.array.Array fails { bml.core.Error } {
+    let out: Vec<f64> = []
+    for i in 0..f.powers.len() {
+        out.push(f.powers[i].to_f64())
+    }
+    bml.array.Array.from_f64(f.n_features_out_v, f.n_features_in, out)?
+}
+
+pub fn FittedPolynomialFeatures.n_features_out(f: FittedPolynomialFeatures) -> u64 {
+    f.n_features_out_v
+}
+
+// ===========================================================================
+// 5. OneHotEncoder (numeric categorical columns)
+
+/// One-hot encoder for numeric categorical columns. Categories in each column
+/// are sorted ascending. Unknown categories at transform time fail with
+/// `InvalidConfig` unless `handle_unknown_ignore` is true (which emits zeros).
+@derive(Copy)
+pub struct OneHotEncoder {
+    pub handle_unknown_ignore: bool = false
+    pub drop_first: bool = false
+}
+
+pub struct FittedOneHotEncoder {
+    priv categories: Vec<Vec<f64>>
+    priv handle_unknown_ignore: bool
+    priv drop_first: bool
+    priv n_features_in: u64
+    priv n_features_out_v: u64
+}
+
+pub fn OneHotEncoder.fit(model: OneHotEncoder, x: bml.array.Array) -> FittedOneHotEncoder fails { bml.core.Error } {
+    validate_design_matrix(x)?
+    let n = x.rows()
+    let p = x.cols()
+    let categories: Vec<Vec<f64>> = []
+    let n_out: u64 = 0
+    for j in 0..p {
+        let col_vals: Vec<f64> = []
+        for i in 0..n {
+            col_vals.push(x.get(i, j)?)
+        }
+        let cats = s4_sorted_unique(col_vals)
+        let width: u64 = if model.drop_first {
+            if cats.len() > 1 { cats.len() - 1 } else { 0 }
+        } else {
+            cats.len()
+        }
+        n_out += width
+        categories.push(cats)
+    }
+    if n_out == 0 {
+        fail bml.core.Error.InvalidConfig { code: 69 }
+    }
+    FittedOneHotEncoder {
+        categories
+        handle_unknown_ignore: model.handle_unknown_ignore
+        drop_first: model.drop_first
+        n_features_in: p
+        n_features_out_v: n_out
+    }
+}
+
+pub fn OneHotEncoder.fit_transform(model: OneHotEncoder, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    let f = model.fit(x)?
+    f.transform(x)?
+}
+
+pub fn FittedOneHotEncoder.transform(f: FittedOneHotEncoder, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    s4_check_predict_x(x, f.n_features_in)?
+    let rows = x.rows()
+    let p = f.n_features_in
+    let out: Vec<f64> = []
+    for i in 0..rows {
+        for j in 0..p {
+            let val = x.get(i, j)?
+            let cats = f.categories[j].clone()
+            let found = s4_class_index(cats, val)
+            match found {
+                .None => {
+                    if !f.handle_unknown_ignore {
+                        fail bml.core.Error.InvalidConfig { code: 70 }
+                    }
+                    let start_c: u64 = if f.drop_first { 1 } else { 0 }
+                    if cats.len() > start_c {
+                        for _ in start_c..cats.len() {
+                            out.push(0.0)
+                        }
+                    }
+                }
+                .Some(idx) => {
+                    let start_c: u64 = if f.drop_first { 1 } else { 0 }
+                    if cats.len() > start_c {
+                        for c in start_c..cats.len() {
+                            out.push(if c == idx { 1.0 } else { 0.0 })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    bml.array.Array.from_f64(rows, f.n_features_out_v, out)?
+}
+
+pub fn FittedOneHotEncoder.categories(f: FittedOneHotEncoder, col: u64) -> bml.array.Vector fails { bml.core.Error } {
+    if col >= f.n_features_in {
+        fail bml.core.Error.IndexOutOfBounds { index: col, len: f.n_features_in }
+    }
+    bml.array.Vector.from_f64(f.categories[col].clone())
+}
+
+pub fn FittedOneHotEncoder.n_features_out(f: FittedOneHotEncoder) -> u64 {
+    f.n_features_out_v
+}
+
+// ===========================================================================
+// 6. MinMaxScaler
+
+/// Scale each feature linearly to `[feature_min, feature_max]`.
+/// Constant columns (`data_max == data_min`) map to `feature_min`.
+@derive(Copy)
+pub struct MinMaxScaler {
+    pub feature_min: f64 = 0.0
+    pub feature_max: f64 = 1.0
+}
+
+pub struct FittedMinMaxScaler {
+    priv data_min: Vec<f64>
+    priv data_max: Vec<f64>
+    priv scale: Vec<f64>
+    priv min_offset: Vec<f64>
+}
+
+pub fn MinMaxScaler.fit(model: MinMaxScaler, x: bml.array.Array) -> FittedMinMaxScaler fails { bml.core.Error } {
+    if !model.feature_min.is_finite() || !model.feature_max.is_finite() || model.feature_min >= model.feature_max {
+        fail bml.core.Error.InvalidConfig { code: 71 }
+    }
+    validate_design_matrix(x)?
+    let n = x.rows()
+    let p = x.cols()
+    let target_span = model.feature_max - model.feature_min
+    let data_min: Vec<f64> = []
+    let data_max: Vec<f64> = []
+    let scale: Vec<f64> = []
+    let min_offset: Vec<f64> = []
+    for j in 0..p {
+        let lo = x.get(0, j)?
+        let hi = lo
+        for i in 1..n {
+            let v = x.get(i, j)?
+            if v < lo { lo = v }
+            if v > hi { hi = v }
+        }
+        let span = hi - lo
+        data_min.push(lo)
+        data_max.push(hi)
+        if span <= 0.0 {
+            scale.push(0.0)
+            min_offset.push(model.feature_min)
+        } else {
+            let s = target_span / span
+            scale.push(s)
+            min_offset.push(model.feature_min - lo * s)
+        }
+    }
+    FittedMinMaxScaler {
+        data_min
+        data_max
+        scale
+        min_offset
+    }
+}
+
+pub fn MinMaxScaler.fit_transform(model: MinMaxScaler, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    let f = model.fit(x)?
+    f.transform(x)?
+}
+
+pub fn FittedMinMaxScaler.transform(f: FittedMinMaxScaler, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    let p = f.data_min.len()
+    s4_check_predict_x(x, p)?
+    let rows = x.rows()
+    let out: Vec<f64> = []
+    for i in 0..rows {
+        for j in 0..p {
+            out.push(x.get(i, j)? * f.scale[j] + f.min_offset[j])
+        }
+    }
+    bml.array.Array.from_f64(rows, p, out)?
+}
+
+pub fn FittedMinMaxScaler.inverse_transform(f: FittedMinMaxScaler, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    let p = f.data_min.len()
+    s4_check_predict_x(x, p)?
+    let rows = x.rows()
+    let out: Vec<f64> = []
+    for i in 0..rows {
+        for j in 0..p {
+            if f.scale[j] == 0.0 {
+                out.push(f.data_min[j])
+            } else {
+                out.push((x.get(i, j)? - f.min_offset[j]) / f.scale[j])
+            }
+        }
+    }
+    bml.array.Array.from_f64(rows, p, out)?
+}
+
+pub fn FittedMinMaxScaler.data_min(f: FittedMinMaxScaler) -> bml.array.Vector {
+    bml.array.Vector.from_f64(f.data_min.clone())
+}
+
+pub fn FittedMinMaxScaler.data_max(f: FittedMinMaxScaler) -> bml.array.Vector {
+    bml.array.Vector.from_f64(f.data_max.clone())
+}
+
+pub fn FittedMinMaxScaler.scale(f: FittedMinMaxScaler) -> bml.array.Vector {
+    bml.array.Vector.from_f64(f.scale.clone())
+}
+
+// ===========================================================================
+// 7. RobustScaler
+
+/// Scale features using median and interquartile range (`[q_min, q_max]`,
+/// linear-interpolation quantiles). Zero-IQR columns use unit scale `1.0`.
+@derive(Copy)
+pub struct RobustScaler {
+    pub with_centering: bool = true
+    pub with_scaling: bool = true
+    pub q_min: f64 = 0.25
+    pub q_max: f64 = 0.75
+}
+
+pub struct FittedRobustScaler {
+    priv center: Vec<f64>
+    priv scale: Vec<f64>
+}
+
+pub fn RobustScaler.fit(model: RobustScaler, x: bml.array.Array) -> FittedRobustScaler fails { bml.core.Error } {
+    if !model.q_min.is_finite() || !model.q_max.is_finite() || model.q_min < 0.0 || model.q_max > 1.0 || model.q_min >= model.q_max {
+        fail bml.core.Error.InvalidConfig { code: 72 }
+    }
+    validate_design_matrix(x)?
+    let p = x.cols()
+    let center: Vec<f64> = []
+    let scale: Vec<f64> = []
+    for j in 0..p {
+        let col = x.column(j)?
+        let c_val = if model.with_centering { bml.sci.median(col)? } else { 0.0 }
+        let s_val = if model.with_scaling {
+            let iqr = bml.sci.quantile(col, model.q_max)? - bml.sci.quantile(col, model.q_min)?
+            if iqr <= 0.0 || !iqr.is_finite() { 1.0 } else { iqr }
+        } else {
+            1.0
+        }
+        center.push(c_val)
+        scale.push(s_val)
+    }
+    FittedRobustScaler { center, scale }
+}
+
+pub fn RobustScaler.fit_transform(model: RobustScaler, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    let f = model.fit(x)?
+    f.transform(x)?
+}
+
+pub fn FittedRobustScaler.transform(f: FittedRobustScaler, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    let p = f.center.len()
+    s4_check_predict_x(x, p)?
+    let rows = x.rows()
+    let out: Vec<f64> = []
+    for i in 0..rows {
+        for j in 0..p {
+            out.push((x.get(i, j)? - f.center[j]) / f.scale[j])
+        }
+    }
+    bml.array.Array.from_f64(rows, p, out)?
+}
+
+pub fn FittedRobustScaler.inverse_transform(f: FittedRobustScaler, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    let p = f.center.len()
+    s4_check_predict_x(x, p)?
+    let rows = x.rows()
+    let out: Vec<f64> = []
+    for i in 0..rows {
+        for j in 0..p {
+            out.push(x.get(i, j)? * f.scale[j] + f.center[j])
+        }
+    }
+    bml.array.Array.from_f64(rows, p, out)?
+}
+
+pub fn FittedRobustScaler.center(f: FittedRobustScaler) -> bml.array.Vector {
+    bml.array.Vector.from_f64(f.center.clone())
+}
+
+pub fn FittedRobustScaler.scale(f: FittedRobustScaler) -> bml.array.Vector {
+    bml.array.Vector.from_f64(f.scale.clone())
+}
+
+// ===========================================================================
+// 8. SimpleImputer (Mean, Median, MostFrequent, Constant)
+
+/// Imputation strategy for `NaN` missing entries in `SimpleImputer`.
+@derive(Copy)
+pub enum ImputeStrategy {
+    Mean
+    Median
+    MostFrequent
+    Constant { value: f64 }
+}
+
+/// Column-wise imputer replacing `NaN` entries. Infinite (`+/-Inf`) entries
+/// still fail with `NonFinite`. For `MostFrequent`, frequency ties pick the
+/// smallest numeric value.
+@derive(Copy)
+pub struct SimpleImputer {
+    pub strategy: ImputeStrategy = .Mean
+}
+
+pub struct FittedSimpleImputer {
+    priv statistics: Vec<f64>
+}
+
+priv fn imp_check_matrix_allow_nan(x: bml.array.Array) -> () fails { bml.core.Error } {
+    let rows = x.rows()
+    let cols = x.cols()
+    if rows == 0 || cols == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    for i in 0..rows {
+        for j in 0..cols {
+            let v = x.get(i, j)?
+            if !v.is_nan() && !v.is_finite() {
+                fail bml.core.Error.NonFinite { index: i * cols + j }
+            }
+        }
+    }
+}
+
+priv fn imp_most_frequent(observed: [f64]) -> f64 {
+    let sorted: Vec<f64> = []
+    for i in 0..observed.len() {
+        sorted.push(observed[i])
+    }
+    sorted.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let best_val = sorted[0]
+    let best_cnt: u64 = 0
+    let t: u64 = 0
+    let n = sorted.len()
+    while t < n {
+        let cur = sorted[t]
+        let start = t
+        t += 1
+        while t < n && sorted[t] == cur {
+            t += 1
+        }
+        let cnt = t - start
+        if cnt > best_cnt {
+            best_cnt = cnt
+            best_val = cur
+        }
+    }
+    best_val
+}
+
+pub fn SimpleImputer.fit(model: SimpleImputer, x: bml.array.Array) -> FittedSimpleImputer fails { bml.core.Error } {
+    match model.strategy {
+        .Constant { value } => {
+            if !value.is_finite() {
+                fail bml.core.Error.InvalidConfig { code: 73 }
+            }
+        }
+        _ => {}
+    }
+    imp_check_matrix_allow_nan(x)?
+    let n = x.rows()
+    let p = x.cols()
+    let statistics: Vec<f64> = []
+    for j in 0..p {
+        let observed: Vec<f64> = []
+        for i in 0..n {
+            let v = x.get(i, j)?
+            if !v.is_nan() {
+                observed.push(v)
+            }
+        }
+        match model.strategy {
+            .Constant { value } => statistics.push(value),
+            .Mean => {
+                if observed.len() == 0 {
+                    fail bml.core.Error.InvalidConfig { code: 74 }
+                }
+                let v = bml.array.Vector.from_f64(observed)
+                statistics.push(v.mean()?)
+            }
+            .Median => {
+                if observed.len() == 0 {
+                    fail bml.core.Error.InvalidConfig { code: 74 }
+                }
+                let v = bml.array.Vector.from_f64(observed)
+                statistics.push(bml.sci.median(v)?)
+            }
+            .MostFrequent => {
+                if observed.len() == 0 {
+                    fail bml.core.Error.InvalidConfig { code: 74 }
+                }
+                statistics.push(imp_most_frequent(observed))
+            }
+        }
+    }
+    FittedSimpleImputer { statistics }
+}
+
+pub fn SimpleImputer.fit_transform(model: SimpleImputer, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    let f = model.fit(x)?
+    f.transform(x)?
+}
+
+pub fn FittedSimpleImputer.transform(f: FittedSimpleImputer, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    imp_check_matrix_allow_nan(x)?
+    let p = f.statistics.len()
+    if x.cols() != p {
+        fail bml.core.Error.DimensionMismatch { lhs: x.cols(), rhs: p }
+    }
+    let rows = x.rows()
+    let out: Vec<f64> = []
+    for i in 0..rows {
+        for j in 0..p {
+            let v = x.get(i, j)?
+            if v.is_nan() {
+                out.push(f.statistics[j])
+            } else {
+                out.push(v)
+            }
+        }
+    }
+    bml.array.Array.from_f64(rows, p, out)?
+}
+
+pub fn FittedSimpleImputer.statistics(f: FittedSimpleImputer) -> bml.array.Vector {
+    bml.array.Vector.from_f64(f.statistics.clone())
+}

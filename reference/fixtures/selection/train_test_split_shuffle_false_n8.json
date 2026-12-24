@@ -1,0 +1,208 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "selection/train_test_split_shuffle_false_n8",
+  "module": "selection",
+  "upstream": {
+    "package": "scikit-learn",
+    "version": "1.10.0",
+    "function": "sklearn.model_selection.train_test_split"
+  },
+  "operation": "train_test_split",
+  "inputs": {
+    "X": {
+      "dtype": "f64",
+      "shape": [
+        8,
+        2
+      ],
+      "data": [
+        [
+          0.0,
+          1.0
+        ],
+        [
+          1.0,
+          2.5
+        ],
+        [
+          2.0,
+          -1.0
+        ],
+        [
+          3.0,
+          0.5
+        ],
+        [
+          4.0,
+          3.0
+        ],
+        [
+          5.0,
+          -2.5
+        ],
+        [
+          6.0,
+          1.5
+        ],
+        [
+          7.0,
+          -0.5
+        ]
+      ]
+    },
+    "y": {
+      "dtype": "i64",
+      "shape": [
+        8
+      ],
+      "data": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7
+      ]
+    }
+  },
+  "options": {
+    "test_size": 0.25,
+    "train_size": null,
+    "shuffle": false,
+    "stratify": null,
+    "random_state": null
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "X_train": {
+        "dtype": "f64",
+        "shape": [
+          6,
+          2
+        ],
+        "data": [
+          [
+            0.0,
+            1.0
+          ],
+          [
+            1.0,
+            2.5
+          ],
+          [
+            2.0,
+            -1.0
+          ],
+          [
+            3.0,
+            0.5
+          ],
+          [
+            4.0,
+            3.0
+          ],
+          [
+            5.0,
+            -2.5
+          ]
+        ]
+      },
+      "X_test": {
+        "dtype": "f64",
+        "shape": [
+          2,
+          2
+        ],
+        "data": [
+          [
+            6.0,
+            1.5
+          ],
+          [
+            7.0,
+            -0.5
+          ]
+        ]
+      },
+      "y_train": {
+        "dtype": "i64",
+        "shape": [
+          6
+        ],
+        "data": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5
+        ]
+      },
+      "y_test": {
+        "dtype": "i64",
+        "shape": [
+          2
+        ],
+        "data": [
+          6,
+          7
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "X_train": {
+      "kind": "close",
+      "rtol": 0.0,
+      "atol": 0.0
+    },
+    "X_test": {
+      "kind": "close",
+      "rtol": 0.0,
+      "atol": 0.0
+    },
+    "y_train": {
+      "kind": "int_exact"
+    },
+    "y_test": {
+      "kind": "int_exact"
+    }
+  },
+  "tolerance": {
+    "rtol": 0.0,
+    "atol": 0.0
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_selection.py",
+    "recipe": "First 8 rows of hard-coded X (10x2) and y=[0..9]; train_test_split(X, y, test_size=0.25, shuffle=False) returns X_train, X_test, y_train, y_test; X rows are copied without modification.",
+    "notes": "shuffle=False preserves row order: train rows are the leading 6 indices, test rows are the trailing 2. sklearn rounds float test_size up with ceil(test_size * n_samples): n=8 -> test=2, train=6.",
+    "generated_on": "2026-12-23"
+  },
+  "metadata": {
+    "n_samples": 8,
+    "n_train": 6,
+    "n_test": 2,
+    "train_indices": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5
+    ],
+    "test_indices": [
+      6,
+      7
+    ],
+    "test_count_rule": "ceil(test_size * n_samples) for float test_size",
+    "return_order": [
+      "X_train",
+      "X_test",
+      "y_train",
+      "y_test"
+    ]
+  }
+}

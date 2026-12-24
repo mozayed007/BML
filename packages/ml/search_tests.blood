@@ -1,0 +1,122 @@
+namespace bml.ml
+
+test "cross_val_score over Pipeline and KFold avoids leakage and returns fold scores" {
+    let x = bml.array.Array.from_f64(10, 2, [
+        -4.0,  1.0,
+        -3.0, -1.0,
+        -2.0,  2.0,
+        -1.0,  0.0,
+         0.0, -2.0,
+         1.0,  1.0,
+         2.0, -1.0,
+         3.0,  2.0,
+         4.0,  0.0,
+         5.0,  1.0,
+    ])?
+    let y_vals: Vec<f64> = []
+    for i in 0..10 {
+        y_vals.push(3.0 * x.get(i, 0)? - 2.0 * x.get(i, 1)? + 1.0)
+    }
+    let y = bml.array.Vector.from_f64(y_vals)
+
+    let stages: Vec<Stage> = []
+    stages.push(Stage.Scaler(StandardScaler {}))
+    stages.push(Stage.Ridge(Ridge { alpha: 1e-6 }))
+    let pipe = Pipeline.new(stages)
+    let cv = KFold { n_splits: 5, shuffle: true, seed: 42 }
+
+    let scores = cross_val_score(pipe, x, y, cv)?
+    assert scores.len() == 5
+    for i in 0..5 {
+        assert scores.get(i)? > 0.999999
+    }
+
+    // Classification pipeline with StratifiedKFold
+    let y_cls = bml.array.Vector.from_f64([0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0])
+    let c_stages: Vec<Stage> = []
+    c_stages.push(Stage.Scaler(StandardScaler {}))
+    c_stages.push(Stage.Logistic(LogisticRegression { C: 2.0 }))
+    let c_pipe = Pipeline.new(c_stages)
+    let scv = StratifiedKFold { n_splits: 5, shuffle: false, seed: 0 }
+    let c_scores = cross_val_score_stratified(c_pipe, x, y_cls, scv)?
+    assert c_scores.len() == 5
+    assert c_scores.mean()? >= 0.8
+}
+
+test "GridSearchCV selects best Ridge alpha, Lasso alpha and Logistic C and refits" {
+    // 1. Ridge alpha grid: clean linear target prefers small alpha (0.001) over huge shrinkage (1000.0)
+    let x_reg = bml.array.Array.from_f64(10, 2, [
+        -4.0,  1.0,
+        -3.0, -2.0,
+        -2.0,  1.0,
+        -1.0, -1.0,
+         0.0,  2.0,
+         1.0, -2.0,
+         2.0,  1.0,
+         3.0,  0.0,
+         4.0, -1.0,
+         5.0,  2.0,
+    ])?
+    let y_reg_v: Vec<f64> = []
+    for i in 0..10 {
+        y_reg_v.push(4.0 * x_reg.get(i, 0)? - 1.5 * x_reg.get(i, 1)? + 2.0)
+    }
+    let y_reg = bml.array.Vector.from_f64(y_reg_v)
+    let cv = KFold { n_splits: 5, shuffle: true, seed: 7 }
+    let ridge_alphas: Vec<f64> = [1000.0, 100.0, 0.001]
+    let gs_ridge = GridSearchCV.ridge(ridge_alphas, cv).fit(x_reg, y_reg)?
+    assert gs_ridge.best_index() == 2
+    assert (gs_ridge.best_param_value() - 0.001).abs() < 1e-12
+    assert gs_ridge.best_score() > 0.9999
+    assert gs_ridge.cv_scores().get(2)? > gs_ridge.cv_scores().get(0)?
+    let lin = gs_ridge.best_linear()?
+    assert (lin.coefficients().get(0)? - 4.0).abs() < 1e-3
+    assert gs_ridge.score(x_reg, y_reg)? > 0.99999
+
+    // 2. Lasso alpha grid: huge alpha zeroes out everything (R^2 <= 0), small alpha recovers true sparse model
+    let lasso_alphas: Vec<f64> = [50.0, 0.01, 5.0]
+    let gs_lasso = GridSearchCV.lasso(lasso_alphas, cv).fit(x_reg, y_reg)?
+    assert gs_lasso.best_index() == 1
+    assert (gs_lasso.best_param_value() - 0.01).abs() < 1e-12
+    assert gs_lasso.best_score() > 0.999
+
+    // 3. Logistic C grid with standardization
+    let x_cls = bml.array.Array.from_f64(12, 2, [
+        -3.0, -2.0,
+        -2.5, -3.0,
+        -2.0, -1.5,
+        -1.5, -2.5,
+        -1.0, -2.0,
+        -0.8, -1.0,
+         0.8,  1.0,
+         1.0,  2.0,
+         1.5,  2.5,
+         2.0,  1.5,
+         2.5,  3.0,
+         3.0,  2.0,
+    ])?
+    let y_cls = bml.array.Vector.from_f64([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0])
+    let cs: Vec<f64> = [1e-4, 2.0, 5.0]
+    let gs_log_spec = GridSearchCV {
+        space: .LogisticC { cs, fit_intercept: true, max_iter: 100, tol: 1e-9 }
+        cv: KFold { n_splits: 4, shuffle: true, seed: 3 }
+        standardize: true
+    }
+    let gs_log = gs_log_spec.fit(x_cls, y_cls)?
+    assert gs_log.best_score() == 1.0
+    assert gs_log.score(x_cls, y_cls)? == 1.0
+    let proba = gs_log.predict_proba(x_cls)?
+    assert proba.shape() == (12, 2)
+    let _ = gs_log.best_logistic()?
+
+    // Empty grid fails InvalidConfig
+    let empty_a: Vec<f64> = []
+    let empty_err = try {
+        let _ = GridSearchCV.ridge(empty_a, cv).fit(x_reg, y_reg)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: _ } => true,
+        _ => false,
+    }
+    assert empty_err
+}

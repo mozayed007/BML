@@ -1,0 +1,636 @@
+namespace bml.ml
+
+// ===========================================================================
+// 1. IsotonicRegression (Pool Adjacent Violators Algorithm - PAVA)
+
+/// Out-of-bounds query handling for `IsotonicRegression`.
+@derive(Copy, Eq, Show)
+pub enum OutOfBounds {
+    Clip
+    Nan
+    Fail
+}
+
+/// Univariate monotonic regression fitted by weighted Pool Adjacent Violators
+/// (PAVA) with piecewise-linear interpolation between sorted unique x knots.
+@derive(Copy)
+pub struct IsotonicRegression {
+    pub increasing: bool = true
+    pub has_bounds: bool = false
+    pub y_min: f64 = 0.0
+    pub y_max: f64 = 1.0
+    pub out_of_bounds: OutOfBounds = .Clip
+}
+
+@derive(Copy)
+struct PavaBlock {
+    sum_wy: f64
+    sum_w: f64
+    start: u64
+    end: u64
+}
+
+pub struct FittedIsotonicRegression {
+    priv x_knots: Vec<f64>
+    priv y_knots: Vec<f64>
+    priv increasing: bool
+    priv out_of_bounds: OutOfBounds
+}
+
+pub fn IsotonicRegression.fit(model: IsotonicRegression, x: bml.array.Vector, y: bml.array.Vector) -> FittedIsotonicRegression fails { bml.core.Error } {
+    if x.len() != y.len() {
+        fail bml.core.Error.DimensionMismatch { lhs: x.len(), rhs: y.len() }
+    }
+    if x.len() == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    if model.has_bounds {
+        if !model.y_min.is_finite() || !model.y_max.is_finite() || model.y_min > model.y_max {
+            fail bml.core.Error.InvalidConfig { code: 90 }
+        }
+    }
+    check_vector_finite(x)?
+    check_vector_finite(y)?
+    let n = x.len()
+    let xv = s4_vector_values(x)
+    let yv = s4_vector_values(y)
+
+    let order: Vec<u64> = []
+    for i in 0..n {
+        order.push(i)
+    }
+    order.sort_by { a, b =>
+        let xa = xv[a]
+        let xb = xv[b]
+        if xa < xb { .Less } else if xa > xb { .Greater } else if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+
+    // Merge identical x coordinates into weighted unique knots.
+    let ux: Vec<f64> = []
+    let uy: Vec<f64> = []
+    let uw: Vec<f64> = []
+    let t: u64 = 0
+    while t < n {
+        let cur_x = xv[order[t]]
+        let sum_y: f64 = 0.0
+        let cnt: u64 = 0
+        while t < n && xv[order[t]] == cur_x {
+            sum_y += yv[order[t]]
+            cnt += 1
+            t += 1
+        }
+        let wf = cnt.to_f64()
+        let mean_y = sum_y / wf
+        ux.push(cur_x)
+        uy.push(if model.increasing { mean_y } else { -mean_y })
+        uw.push(wf)
+    }
+
+    let m = ux.len()
+    let blocks: Vec<PavaBlock> = []
+    for u in 0..m {
+        blocks.push(PavaBlock {
+            sum_wy: uw[u] * uy[u]
+            sum_w: uw[u]
+            start: u
+            end: u
+        })
+        while blocks.len() >= 2 {
+            let last_idx = blocks.len() - 1
+            let prev_idx = last_idx - 1
+            let b1 = blocks[prev_idx]
+            let b2 = blocks[last_idx]
+            if b1.sum_wy / b1.sum_w > b2.sum_wy / b2.sum_w {
+                let merged = PavaBlock {
+                    sum_wy: b1.sum_wy + b2.sum_wy
+                    sum_w: b1.sum_w + b2.sum_w
+                    start: b1.start
+                    end: b2.end
+                }
+                let _ = blocks.pop() ?? b2
+                blocks[prev_idx] = merged
+            } else {
+                break
+            }
+        }
+    }
+
+    let y_knots: Vec<f64> = []
+    for _ in 0..m {
+        y_knots.push(0.0)
+    }
+    for b_idx in 0..blocks.len() {
+        let blk = blocks[b_idx]
+        let raw_val = blk.sum_wy / blk.sum_w
+        let signed_val = if model.increasing { raw_val } else { -raw_val }
+        let bounded_val = if model.has_bounds {
+            if signed_val < model.y_min {
+                model.y_min
+            } else if signed_val > model.y_max {
+                model.y_max
+            } else {
+                signed_val
+            }
+        } else {
+            signed_val
+        }
+        for u in blk.start..(blk.end + 1) {
+            y_knots[u] = bounded_val
+        }
+    }
+
+    FittedIsotonicRegression {
+        x_knots: ux
+        y_knots
+        increasing: model.increasing
+        out_of_bounds: model.out_of_bounds
+    }
+}
+
+pub fn IsotonicRegression.fit_transform(model: IsotonicRegression, x: bml.array.Vector, y: bml.array.Vector) -> bml.array.Vector fails { bml.core.Error } {
+    let f = model.fit(x, y)?
+    f.predict(x)?
+}
+
+priv fn iso_eval_one(f: FittedIsotonicRegression, q: f64) -> f64 fails { bml.core.Error } {
+    let m = f.x_knots.len()
+    let x_min = f.x_knots[0]
+    let x_max = f.x_knots[m - 1]
+    if q < x_min {
+        return match f.out_of_bounds {
+            .Clip => f.y_knots[0],
+            .Nan => std.f64.NAN,
+            .Fail => fail bml.core.Error.InvalidConfig { code: 91 },
+        }
+    }
+    if q > x_max {
+        return match f.out_of_bounds {
+            .Clip => f.y_knots[m - 1],
+            .Nan => std.f64.NAN,
+            .Fail => fail bml.core.Error.InvalidConfig { code: 91 },
+        }
+    }
+    if m == 1 || q == x_min {
+        return f.y_knots[0]
+    }
+    if q == x_max {
+        return f.y_knots[m - 1]
+    }
+    let lo: u64 = 0
+    let hi: u64 = m - 1
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2
+        if f.x_knots[mid] <= q {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    let x0 = f.x_knots[lo]
+    let x1 = f.x_knots[lo + 1]
+    let y0 = f.y_knots[lo]
+    let y1 = f.y_knots[lo + 1]
+    let frac = (q - x0) / (x1 - x0)
+    y0 + frac * (y1 - y0)
+}
+
+pub fn FittedIsotonicRegression.predict(f: FittedIsotonicRegression, x: bml.array.Vector) -> bml.array.Vector fails { bml.core.Error } {
+    if x.len() == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    check_vector_finite(x)?
+    let out: Vec<f64> = []
+    for i in 0..x.len() {
+        out.push(iso_eval_one(f, x.get(i)?)?)
+    }
+    bml.array.Vector.from_f64(out)
+}
+
+pub fn FittedIsotonicRegression.transform(f: FittedIsotonicRegression, x: bml.array.Vector) -> bml.array.Vector fails { bml.core.Error } {
+    f.predict(x)?
+}
+
+pub fn FittedIsotonicRegression.score(f: FittedIsotonicRegression, x: bml.array.Vector, y: bml.array.Vector) -> f64 fails { bml.core.Error } {
+    let pred = f.predict(x)?
+    r2_score(y, pred)?
+}
+
+pub fn FittedIsotonicRegression.x_thresholds(f: FittedIsotonicRegression) -> bml.array.Vector {
+    bml.array.Vector.from_f64(f.x_knots.clone())
+}
+
+pub fn FittedIsotonicRegression.y_thresholds(f: FittedIsotonicRegression) -> bml.array.Vector {
+    bml.array.Vector.from_f64(f.y_knots.clone())
+}
+
+// ===========================================================================
+// 2. GaussianMixture (EM with Full and Diagonal covariance, deterministic init)
+
+/// Covariance structure for `GaussianMixture`.
+@derive(Copy, Eq, Show)
+pub enum CovarianceType {
+    Full
+    Diag
+}
+
+/// Gaussian mixture model fitted via Expectation-Maximization (EM) with
+/// deterministic initialization (`KMeans` seeded with `seed`) and diagonal
+/// covariance floor `reg_covar`.
+@derive(Copy)
+pub struct GaussianMixture {
+    pub n_components: u64 = 1
+    pub covariance_type: CovarianceType = .Full
+    pub max_iter: u64 = 100
+    pub tol: f64 = 1e-4
+    pub reg_covar: f64 = 1e-6
+    pub seed: u64 = 0
+}
+
+pub struct FittedGaussianMixture {
+    priv weights_v: Vec<f64>
+    priv means_v: Vec<f64>
+    priv covariances_v: Vec<f64>
+    priv chol_v: Vec<f64>
+    priv covariance_type: CovarianceType
+    priv n_components_v: u64
+    priv n_features: u64
+    priv converged_v: bool
+    priv n_iter_v: u64
+    priv lower_bound_v: f64
+}
+
+priv fn gmm_factor_full(covs: [f64], k: u64, p: u64) -> Vec<f64> fails { bml.core.Error } {
+    let all_l: Vec<f64> = []
+    let block = p * p
+    for c in 0..k {
+        let sub: Vec<f64> = []
+        let base = c * block
+        for idx in 0..block {
+            sub.push(covs[base + idx])
+        }
+        let lc = gp_cholesky_factor(sub, p)?
+        for idx in 0..block {
+            all_l.push(lc[idx])
+        }
+    }
+    all_l
+}
+
+priv fn gmm_log_gauss_row(
+    x: bml.array.Array,
+    row: u64,
+    c: u64,
+    p: u64,
+    means: [f64],
+    covs: [f64],
+    chols: [f64],
+    cov_type: CovarianceType
+) -> f64 fails { bml.core.Error } {
+    let log2pi: f64 = 1.8378770664093453
+    let mean_base = c * p
+    match cov_type {
+        .Diag => {
+            let log_det: f64 = 0.0
+            let mahal2: f64 = 0.0
+            for j in 0..p {
+                let v = covs[mean_base + j]
+                let d = x.get(row, j)? - means[mean_base + j]
+                log_det += v.ln()
+                mahal2 += d * d / v
+            }
+            -0.5 * (p.to_f64() * log2pi + log_det + mahal2)
+        }
+        .Full => {
+            let block = p * p
+            let l_base = c * block
+            let diff: Vec<f64> = []
+            for j in 0..p {
+                diff.push(x.get(row, j)? - means[mean_base + j])
+            }
+            let z: Vec<f64> = []
+            let log_det: f64 = 0.0
+            let mahal2: f64 = 0.0
+            for a in 0..p {
+                let sum = diff[a]
+                for b in 0..a {
+                    sum -= chols[l_base + a * p + b] * z[b]
+                }
+                let diag = chols[l_base + a * p + a]
+                let za = sum / diag
+                z.push(za)
+                log_det += 2.0 * diag.ln()
+                mahal2 += za * za
+            }
+            -0.5 * (p.to_f64() * log2pi + log_det + mahal2)
+        }
+    }
+}
+
+priv fn gmm_m_step(
+    x: bml.array.Array,
+    resp: [f64],
+    n: u64,
+    k: u64,
+    p: u64,
+    cov_type: CovarianceType,
+    reg_covar: f64
+) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) fails { bml.core.Error } {
+    let eps = 1e-14
+    let nk: Vec<f64> = []
+    let nk_total: f64 = 0.0
+    for c in 0..k {
+        let acc: f64 = 0.0
+        for i in 0..n {
+            acc += resp[i * k + c]
+        }
+        let val = acc + eps
+        nk.push(val)
+        nk_total += val
+    }
+    let weights: Vec<f64> = []
+    for c in 0..k {
+        weights.push(nk[c] / nk_total)
+    }
+    let means: Vec<f64> = []
+    for c in 0..k {
+        for j in 0..p {
+            let acc: f64 = 0.0
+            for i in 0..n {
+                acc += resp[i * k + c] * x.get(i, j)?
+            }
+            means.push(acc / nk[c])
+        }
+    }
+    match cov_type {
+        .Diag => {
+            let covs: Vec<f64> = []
+            for c in 0..k {
+                for j in 0..p {
+                    let mu = means[c * p + j]
+                    let acc: f64 = 0.0
+                    for i in 0..n {
+                        let d = x.get(i, j)? - mu
+                        acc += resp[i * k + c] * d * d
+                    }
+                    covs.push(acc / nk[c] + reg_covar)
+                }
+            }
+            let empty_chol: Vec<f64> = []
+            (weights, means, covs, empty_chol)
+        }
+        .Full => {
+            let covs: Vec<f64> = []
+            for c in 0..k {
+                for a in 0..p {
+                    let mua = means[c * p + a]
+                    for b in 0..p {
+                        let mub = means[c * p + b]
+                        let acc: f64 = 0.0
+                        for i in 0..n {
+                            let da = x.get(i, a)? - mua
+                            let db = x.get(i, b)? - mub
+                            acc += resp[i * k + c] * da * db
+                        }
+                        let reg = if a == b { reg_covar } else { 0.0 }
+                        covs.push(acc / nk[c] + reg)
+                    }
+                }
+            }
+            let chols = gmm_factor_full(covs, k, p)?
+            (weights, means, covs, chols)
+        }
+    }
+}
+
+priv fn gmm_e_step(
+    x: bml.array.Array,
+    n: u64,
+    k: u64,
+    p: u64,
+    weights: [f64],
+    means: [f64],
+    covs: [f64],
+    chols: [f64],
+    cov_type: CovarianceType
+) -> (Vec<f64>, f64) fails { bml.core.Error } {
+    let resp: Vec<f64> = []
+    let total_ll: f64 = 0.0
+    for i in 0..n {
+        let log_w_prob: Vec<f64> = []
+        for c in 0..k {
+            let lp = weights[c].ln() + gmm_log_gauss_row(x, i, c, p, means, covs, chols, cov_type)?
+            log_w_prob.push(lp)
+        }
+        let lse = bml.sci.logsumexp(bml.array.Vector.from_f64(log_w_prob.clone()))
+        total_ll += lse
+        for c in 0..k {
+            resp.push((log_w_prob[c] - lse).exp())
+        }
+    }
+    (resp, total_ll / n.to_f64())
+}
+
+pub fn GaussianMixture.fit(model: GaussianMixture, x: bml.array.Array) -> FittedGaussianMixture fails { bml.core.Error } {
+    validate_design_matrix(x)?
+    let n = x.rows()
+    let p = x.cols()
+    let k = model.n_components
+    if k == 0 || k > n {
+        fail bml.core.Error.InvalidConfig { code: 92 }
+    }
+    if model.max_iter == 0 {
+        fail bml.core.Error.InvalidConfig { code: 93 }
+    }
+    if !model.tol.is_finite() || model.tol < 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 94 }
+    }
+    if !model.reg_covar.is_finite() || model.reg_covar <= 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 95 }
+    }
+
+    // Deterministic responsibility initialization via seeded KMeans
+    let resp: Vec<f64> = []
+    if k == 1 {
+        for _ in 0..n {
+            resp.push(1.0)
+        }
+    } else {
+        let km = (KMeans { n_clusters: k, max_iter: 50, tol: 1e-4, seed: model.seed, n_init: 1 }).fit(x)?
+        let labels = km.labels()
+        for i in 0..n {
+            let assigned = (labels.get(i)?).to_u64()
+            for c in 0..k {
+                resp.push(if c == assigned { 1.0 } else { 0.0 })
+            }
+        }
+    }
+
+    let (init_w, init_m, init_cov, init_chol) = gmm_m_step(x, resp, n, k, p, model.covariance_type, model.reg_covar)?
+    let weights = init_w
+    let means = init_m
+    let covs = init_cov
+    let chols = init_chol
+    let prev_ll: f64 = -std.f64.INFINITY
+    let lower_bound: f64 = -std.f64.INFINITY
+    let converged = false
+    let n_iter: u64 = 0
+
+    for iter in 0..model.max_iter {
+        n_iter = iter + 1
+        let (next_resp, avg_ll) = gmm_e_step(x, n, k, p, weights, means, covs, chols, model.covariance_type)?
+        lower_bound = avg_ll
+        let (nw, nm, ncov, nchol) = gmm_m_step(x, next_resp, n, k, p, model.covariance_type, model.reg_covar)?
+        weights = nw
+        means = nm
+        covs = ncov
+        chols = nchol
+        if iter > 0 && (avg_ll - prev_ll).abs() <= model.tol {
+            converged = true
+            break
+        }
+        prev_ll = avg_ll
+    }
+
+    FittedGaussianMixture {
+        weights_v: weights
+        means_v: means
+        covariances_v: covs
+        chol_v: chols
+        covariance_type: model.covariance_type
+        n_components_v: k
+        n_features: p
+        converged_v: converged
+        n_iter_v: n_iter
+        lower_bound_v: lower_bound
+    }
+}
+
+pub fn GaussianMixture.fit_predict(model: GaussianMixture, x: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
+    let f = model.fit(x)?
+    f.predict(x)?
+}
+
+pub fn FittedGaussianMixture.predict_proba(f: FittedGaussianMixture, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    s4_check_predict_x(x, f.n_features)?
+    let (resp, _) = gmm_e_step(
+        x,
+        x.rows(),
+        f.n_components_v,
+        f.n_features,
+        f.weights_v,
+        f.means_v,
+        f.covariances_v,
+        f.chol_v,
+        f.covariance_type
+    )?
+    bml.array.Array.from_f64(x.rows(), f.n_components_v, resp)?
+}
+
+pub fn FittedGaussianMixture.predict(f: FittedGaussianMixture, x: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
+    let proba = f.predict_proba(x)?
+    let rows = proba.rows()
+    let k = f.n_components_v
+    let out: Vec<f64> = []
+    for i in 0..rows {
+        let best: u64 = 0
+        let best_p = proba.get(i, 0)?
+        for c in 1..k {
+            let pc = proba.get(i, c)?
+            if pc > best_p {
+                best = c
+                best_p = pc
+            }
+        }
+        out.push(best.to_f64())
+    }
+    bml.array.Vector.from_f64(out)
+}
+
+pub fn FittedGaussianMixture.score_samples(f: FittedGaussianMixture, x: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
+    s4_check_predict_x(x, f.n_features)?
+    let rows = x.rows()
+    let k = f.n_components_v
+    let out: Vec<f64> = []
+    for i in 0..rows {
+        let log_w_prob: Vec<f64> = []
+        for c in 0..k {
+            let lp = f.weights_v[c].ln() + gmm_log_gauss_row(
+                x,
+                i,
+                c,
+                f.n_features,
+                f.means_v,
+                f.covariances_v,
+                f.chol_v,
+                f.covariance_type
+            )?
+            log_w_prob.push(lp)
+        }
+        out.push(bml.sci.logsumexp(bml.array.Vector.from_f64(log_w_prob)))
+    }
+    bml.array.Vector.from_f64(out)
+}
+
+/// Average per-sample log-likelihood on `x`.
+pub fn FittedGaussianMixture.score(f: FittedGaussianMixture, x: bml.array.Array) -> f64 fails { bml.core.Error } {
+    let ll = f.score_samples(x)?
+    ll.mean()?
+}
+
+pub fn FittedGaussianMixture.weights(f: FittedGaussianMixture) -> bml.array.Vector {
+    bml.array.Vector.from_f64(f.weights_v.clone())
+}
+
+pub fn FittedGaussianMixture.means(f: FittedGaussianMixture) -> bml.array.Array fails { bml.core.Error } {
+    bml.array.Array.from_f64(f.n_components_v, f.n_features, f.means_v.clone())?
+}
+
+/// `(k, p)` array of diagonal variances for `.Diag`, or `(k * p, p)` stacked
+/// covariance matrices for `.Full`.
+pub fn FittedGaussianMixture.covariances(f: FittedGaussianMixture) -> bml.array.Array fails { bml.core.Error } {
+    match f.covariance_type {
+        .Diag => bml.array.Array.from_f64(f.n_components_v, f.n_features, f.covariances_v.clone())?,
+        .Full => bml.array.Array.from_f64(f.n_components_v * f.n_features, f.n_features, f.covariances_v.clone())?,
+    }
+}
+
+/// Return the `(p, p)` covariance matrix of component `c`.
+pub fn FittedGaussianMixture.component_covariance(f: FittedGaussianMixture, c: u64) -> bml.array.Array fails { bml.core.Error } {
+    if c >= f.n_components_v {
+        fail bml.core.Error.IndexOutOfBounds { index: c, len: f.n_components_v }
+    }
+    let p = f.n_features
+    let out: Vec<f64> = []
+    match f.covariance_type {
+        .Diag => {
+            for a in 0..p {
+                for b in 0..p {
+                    out.push(if a == b { f.covariances_v[c * p + a] } else { 0.0 })
+                }
+            }
+        }
+        .Full => {
+            let base = c * p * p
+            for idx in 0..(p * p) {
+                out.push(f.covariances_v[base + idx])
+            }
+        }
+    }
+    bml.array.Array.from_f64(p, p, out)?
+}
+
+pub fn FittedGaussianMixture.converged(f: FittedGaussianMixture) -> bool {
+    f.converged_v
+}
+
+pub fn FittedGaussianMixture.n_iter(f: FittedGaussianMixture) -> u64 {
+    f.n_iter_v
+}
+
+pub fn FittedGaussianMixture.lower_bound(f: FittedGaussianMixture) -> f64 {
+    f.lower_bound_v
+}
+
+pub fn FittedGaussianMixture.n_components(f: FittedGaussianMixture) -> u64 {
+    f.n_components_v
+}

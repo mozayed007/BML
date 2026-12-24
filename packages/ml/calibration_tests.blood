@@ -1,0 +1,131 @@
+namespace bml.ml
+
+test "IsotonicRegression PAVA pools violators, handles ties/bounds and interpolates" {
+    // Classic PAVA example: x = [0, 1, 2, 3, 4], y = [1.0, 3.0, 2.0, 2.0, 5.0]
+    // Violator pool on indices 1..3: (3 + 2 + 2) / 3 = 7/3
+    let x = bml.array.Vector.from_f64([0.0, 1.0, 2.0, 3.0, 4.0])
+    let y = bml.array.Vector.from_f64([1.0, 3.0, 2.0, 2.0, 5.0])
+    let iso = (IsotonicRegression {}).fit(x, y)?
+    let fitted = iso.predict(x)?
+    assert (fitted.get(0)? - 1.0).abs() < 1e-12
+    assert (fitted.get(1)? - (7.0 / 3.0)).abs() < 1e-12
+    assert (fitted.get(2)? - (7.0 / 3.0)).abs() < 1e-12
+    assert (fitted.get(3)? - (7.0 / 3.0)).abs() < 1e-12
+    assert (fitted.get(4)? - 5.0).abs() < 1e-12
+
+    // Piecewise-linear interpolation and out-of-bounds Clip
+    let query = bml.array.Vector.from_f64([-2.0, 0.5, 3.5, 10.0])
+    let q_pred = iso.predict(query)?
+    assert (q_pred.get(0)? - 1.0).abs() < 1e-12
+    assert (q_pred.get(1)? - (1.0 + 7.0 / 3.0) * 0.5).abs() < 1e-12
+    assert (q_pred.get(2)? - (7.0 / 3.0 + 5.0) * 0.5).abs() < 1e-12
+    assert (q_pred.get(3)? - 5.0).abs() < 1e-12
+
+    // Duplicate x values + probability calibration bounds [0.0, 1.0]
+    let x_dup = bml.array.Vector.from_f64([0.2, 0.2, 0.5, 0.8])
+    let y_dup = bml.array.Vector.from_f64([-0.4, 0.2, 0.6, 1.4])
+    let cal = (IsotonicRegression {
+        increasing: true
+        has_bounds: true
+        y_min: 0.0
+        y_max: 1.0
+        out_of_bounds: .Fail
+    }).fit(x_dup, y_dup)?
+    let cal_p = cal.transform(bml.array.Vector.from_f64([0.2, 0.5, 0.8]))?
+    assert cal_p.get(0)? == 0.0
+    assert (cal_p.get(1)? - 0.6).abs() < 1e-12
+    assert cal_p.get(2)? == 1.0
+    let oob_err = try {
+        let _ = cal.predict(bml.array.Vector.from_f64([0.9]))?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: _ } => true,
+        _ => false,
+    }
+    assert oob_err
+
+    // Decreasing mode (`increasing: false`)
+    let y_dec = bml.array.Vector.from_f64([5.0, 2.0, 4.0, 1.0])
+    let x_dec = bml.array.Vector.from_f64([0.0, 1.0, 2.0, 3.0])
+    let iso_dec = (IsotonicRegression { increasing: false }).fit(x_dec, y_dec)?
+    let p_dec = iso_dec.predict(x_dec)?
+    assert (p_dec.get(0)? - 5.0).abs() < 1e-12
+    assert (p_dec.get(1)? - 3.0).abs() < 1e-12
+    assert (p_dec.get(2)? - 3.0).abs() < 1e-12
+    assert (p_dec.get(3)? - 1.0).abs() < 1e-12
+}
+
+test "GaussianMixture EM recovers components under Full and Diag covariance" {
+    // Two well-separated 2D Gaussian clusters:
+    // Cluster A centered at (-4, -4) with correlated orientation; Cluster B centered at (6, 6)
+    let x = bml.array.Array.from_f64(10, 2, [
+        -4.4, -4.3,
+        -4.1, -3.9,
+        -4.0, -4.0,
+        -3.9, -4.1,
+        -3.6, -3.7,
+         5.6,  5.8,
+         5.9,  6.1,
+         6.0,  6.0,
+         6.1,  5.9,
+         6.4,  6.2,
+    ])?
+
+    // Full covariance EM
+    let gmm_full = (GaussianMixture {
+        n_components: 2
+        covariance_type: .Full
+        max_iter: 100
+        tol: 1e-6
+        reg_covar: 1e-4
+        seed: 42
+    }).fit(x)?
+    assert gmm_full.converged()
+    assert gmm_full.lower_bound().is_finite()
+    let w_full = gmm_full.weights()
+    assert (w_full.get(0)? - 0.5).abs() < 1e-4
+    assert (w_full.get(1)? - 0.5).abs() < 1e-4
+    let labels = gmm_full.predict(x)?
+    let c_first = labels.get(0)?
+    let c_second = labels.get(5)?
+    assert c_first != c_second
+    for i in 0..5 {
+        assert labels.get(i)? == c_first
+        assert labels.get(i + 5)? == c_second
+    }
+    let proba = gmm_full.predict_proba(x)?
+    for i in 0..10 {
+        let p0 = proba.get(i, 0)?
+        let p1 = proba.get(i, 1)?
+        assert (p0 + p1 - 1.0).abs() < 1e-12
+        assert p0 > 0.999 || p1 > 0.999
+    }
+    let c0_cov = gmm_full.component_covariance(0)?
+    assert c0_cov.shape() == (2, 2)
+    assert c0_cov.get(0, 0)? > 0.0 && (c0_cov.get(0, 1)? - c0_cov.get(1, 0)?).abs() < 1e-12
+
+    // Diagonal covariance EM + determinism check
+    let gmm_diag1 = (GaussianMixture {
+        n_components: 2
+        covariance_type: .Diag
+        max_iter: 100
+        tol: 1e-6
+        reg_covar: 1e-4
+        seed: 7
+    }).fit(x)?
+    let gmm_diag2 = (GaussianMixture {
+        n_components: 2
+        covariance_type: .Diag
+        max_iter: 100
+        tol: 1e-6
+        reg_covar: 1e-4
+        seed: 7
+    }).fit(x)?
+    assert gmm_diag1.converged()
+    assert std.f64.to_bits(gmm_diag1.score(x)?) == std.f64.to_bits(gmm_diag2.score(x)?)
+    assert gmm_diag1.covariances()?.shape() == (2, 2)
+    // Out-of-distribution point has much lower log-density than cluster centers
+    let centers_vs_far = bml.array.Array.from_f64(2, 2, [-4.0, -4.0, 20.0, -20.0])?
+    let ll = gmm_diag1.score_samples(centers_vs_far)?
+    assert ll.get(0)? > ll.get(1)? + 50.0
+}

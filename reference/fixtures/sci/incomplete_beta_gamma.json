@@ -1,0 +1,112 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "sci/incomplete_beta_gamma",
+  "module": "sci",
+  "upstream": {
+    "package": "scipy",
+    "version": "1.18.1",
+    "function": "scipy.special.betainc"
+  },
+  "operation": "incomplete_beta_gamma",
+  "inputs": {
+    "beta_x": {
+      "dtype": "f64",
+      "shape": [
+        5
+      ],
+      "data": [
+        0.1,
+        0.25,
+        0.5,
+        0.75,
+        0.9
+      ]
+    },
+    "gamma_x": {
+      "dtype": "f64",
+      "shape": [
+        4
+      ],
+      "data": [
+        0.5,
+        1.5,
+        3.0,
+        6.0
+      ]
+    }
+  },
+  "options": {
+    "a_beta": 2.5,
+    "b_beta": 3.5,
+    "a_gamma": 2.5
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "betainc": {
+        "dtype": "f64",
+        "shape": [
+          5
+        ],
+        "data": [
+          0.028575668042355416,
+          0.20928433186343018,
+          0.6697652726313549,
+          0.9561143367631078,
+          0.9978262271572729
+        ]
+      },
+      "gammainc_p": {
+        "dtype": "f64",
+        "shape": [
+          4
+        ],
+        "data": [
+          0.03743422675270361,
+          0.3000141641213724,
+          0.6937810815867212,
+          0.9652122194937581
+        ]
+      },
+      "gammainc_q": {
+        "dtype": "f64",
+        "shape": [
+          4
+        ],
+        "data": [
+          0.9625657732472964,
+          0.6999858358786276,
+          0.30621891841327875,
+          0.03478778050624185
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "betainc": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "gammainc_p": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "gammainc_q": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-10,
+    "atol": 1e-12
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_numeric_core.py",
+    "recipe": "scipy.special.betainc(2.5, 3.5, x), gammainc(2.5, x), and gammaincc(2.5, x).",
+    "notes": "regularized incomplete beta and lower/upper incomplete gamma",
+    "generated_on": "2026-12-23"
+  }
+}

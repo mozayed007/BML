@@ -1,0 +1,264 @@
+namespace bml.frame
+
+// Versioned, CRC-32 checksummed binary persistence for DataFrame via
+// `bml.core.seal` and `bml.core.unseal`.
+//
+// Inner payload layout (wrapped inside `bml.core.seal`):
+// - Magic: 4 bytes "BMDF" (0x42, 0x4D, 0x44, 0x46)
+// - Codec version: u32 LE = 1
+// - nrows: u64 LE
+// - ncols: u64 LE
+// - Repeated `ncols` column records:
+//   1. name_len: u64 LE, followed by `name_len` UTF-8 bytes
+//   2. dtype tag: u8 (0 = F64, 1 = F32, 2 = I64, 3 = Bool, 4 = Str)
+//   3. col_len: u64 LE (must equal `nrows`)
+//   4. validity mask: `col_len` bytes, each 0u8 (null) or 1u8 (valid)
+//   5. values:
+//      - F64: `col_len` x u64 LE IEEE-754 bits
+//      - F32: `col_len` x u32 LE IEEE-754 bits
+//      - I64: `col_len` x u64 LE two's-complement bits
+//      - Bool: `col_len` x u8 (0 or 1)
+//      - Str: `col_len` x (slen: u64 LE, `slen` UTF-8 bytes)
+
+priv const FRAME_CODEC_VERSION: u32 = 1
+
+priv const DTYPE_TAG_F64: u8 = 0
+priv const DTYPE_TAG_F32: u8 = 1
+priv const DTYPE_TAG_I64: u8 = 2
+priv const DTYPE_TAG_BOOL: u8 = 3
+priv const DTYPE_TAG_STR: u8 = 4
+
+priv fn codec_need(bytes: [u8], at: u64, n: u64) -> () fails { bml.core.Error } {
+    let len = bytes.len()
+    if at > len || n > len - at {
+        fail bml.core.Error.InvalidFormat
+    }
+}
+
+priv fn codec_read_bool_byte(bytes: [u8], at: u64) -> bool fails { bml.core.Error } {
+    codec_need(bytes, at, 1)?
+    let b = bytes[at]
+    if b == 0 {
+        false
+    } else if b == 1 {
+        true
+    } else {
+        fail bml.core.Error.InvalidFormat
+    }
+}
+
+priv fn codec_read_str(bytes: [u8], start: u64) -> (str, u64) fails { bml.core.Error } {
+    codec_need(bytes, start, 8)?
+    let slen = bml.core.read_u64_le(bytes, start)
+    let body = start + 8
+    codec_need(bytes, body, slen)?
+    let text = try { std.text.from_utf8_slice(bytes[body..(body + slen)])? } catch { std.Malformed { .. } => fail bml.core.Error.InvalidFormat }
+    (text, body + slen)
+}
+
+priv fn codec_write_str(mut out: Vec<u8>, s: str) {
+    let raw = std.bytes.of_str(s)
+    bml.core.push_u64_le(mut out, raw.len())
+    out.push_bytes(raw)
+}
+
+priv fn codec_encode_column(mut out: Vec<u8>, c: Column) {
+    codec_write_str(mut out, c.name())
+    let tag: u8 = match c.dtype() {
+        .F64 => DTYPE_TAG_F64
+        .F32 => DTYPE_TAG_F32
+        .I64 => DTYPE_TAG_I64
+        .Bool => DTYPE_TAG_BOOL
+        .Str => DTYPE_TAG_STR
+    }
+    out.push(tag)
+    bml.core.push_u64_le(mut out, c.len)
+    for i in 0..c.len {
+        out.push(if c.valid[i] { 1u8 } else { 0u8 })
+    }
+    match c.data {
+        .F64(xs) => {
+            for i in 0..c.len {
+                let v = if c.valid[i] { xs[i] } else { 0.0 }
+                bml.core.push_u64_le(mut out, std.f64.to_bits(v))
+            }
+        }
+        .F32(xs) => {
+            for i in 0..c.len {
+                let v = if c.valid[i] { xs[i] } else { 0.0f32 }
+                bml.core.push_u32_le(mut out, std.f32.to_bits(v))
+            }
+        }
+        .I64(xs) => {
+            for i in 0..c.len {
+                let v = if c.valid[i] { xs[i] } else { 0 }
+                bml.core.push_u64_le(mut out, std.i64.cast_unsigned(v))
+            }
+        }
+        .Bool(xs) => {
+            for i in 0..c.len {
+                let b: u8 = if c.valid[i] && xs[i] { 1u8 } else { 0u8 }
+                out.push(b)
+            }
+        }
+        .Str(xs) => {
+            for i in 0..c.len {
+                if c.valid[i] {
+                    codec_write_str(mut out, xs[i])
+                } else {
+                    codec_write_str(mut out, "")
+                }
+            }
+        }
+    }
+}
+
+priv fn codec_decode_column(bytes: [u8], start: u64, expected_rows: u64) -> (Column, u64) fails { bml.core.Error } {
+    let (name, after_name) = codec_read_str(bytes, start)?
+    let at = after_name
+    codec_need(bytes, at, 9)?
+    let tag = bytes[at]
+    at += 1
+    let col_len = bml.core.read_u64_le(bytes, at)
+    at += 8
+    if col_len != expected_rows {
+        fail bml.core.Error.InvalidFormat
+    }
+    codec_need(bytes, at, col_len)?
+    let mask: Vec<bool> = []
+    for i in 0..col_len {
+        mask.push(codec_read_bool_byte(bytes, at + i)?)
+    }
+    at += col_len
+
+    let rem = bytes.len() - at
+    if tag == DTYPE_TAG_F64 {
+        if col_len > rem / 8 {
+            fail bml.core.Error.InvalidFormat
+        }
+        let xs: Vec<f64> = []
+        for i in 0..col_len {
+            let bits = bml.core.read_u64_le(bytes, at + i * 8)
+            xs.push(std.f64.from_bits(bits))
+        }
+        at += col_len * 8
+        let col = Column.from_f64_masked(name, xs, mask)?
+        (col, at)
+    } else if tag == DTYPE_TAG_F32 {
+        if col_len > rem / 4 {
+            fail bml.core.Error.InvalidFormat
+        }
+        let xs: Vec<f32> = []
+        for i in 0..col_len {
+            let bits = bml.core.read_u32_le(bytes, at + i * 4)
+            xs.push(std.f32.from_bits(bits))
+        }
+        at += col_len * 4
+        let col = Column.from_f32_masked(name, xs, mask)?
+        (col, at)
+    } else if tag == DTYPE_TAG_I64 {
+        if col_len > rem / 8 {
+            fail bml.core.Error.InvalidFormat
+        }
+        let xs: Vec<i64> = []
+        for i in 0..col_len {
+            let bits = bml.core.read_u64_le(bytes, at + i * 8)
+            xs.push(std.u64.cast_signed(bits))
+        }
+        at += col_len * 8
+        let col = Column.from_i64_masked(name, xs, mask)?
+        (col, at)
+    } else if tag == DTYPE_TAG_BOOL {
+        if col_len > rem {
+            fail bml.core.Error.InvalidFormat
+        }
+        let xs: Vec<bool> = []
+        for i in 0..col_len {
+            xs.push(codec_read_bool_byte(bytes, at + i)?)
+        }
+        at += col_len
+        let col = Column.from_bool_masked(name, xs, mask)?
+        (col, at)
+    } else if tag == DTYPE_TAG_STR {
+        let xs: Vec<str> = []
+        for _ in 0..col_len {
+            let (s, next) = codec_read_str(bytes, at)?
+            xs.push(s)
+            at = next
+        }
+        let col = Column.from_str_masked(name, xs, mask)?
+        (col, at)
+    } else {
+        fail bml.core.Error.InvalidFormat
+    }
+}
+
+/// Serialize `df` into a versioned, CRC-32 checksummed byte vector via `bml.core.seal`.
+/// Preserves exact schema names, column order, all five dtypes (`F64`, `F32`,
+/// `I64`, `Bool`, `Str`), row count (including 0-row and 0-column frames),
+/// validity masks, and IEEE-754 float bit patterns.
+pub fn DataFrame.to_bytes(df: DataFrame) -> Vec<u8> {
+    let payload: Vec<u8> = []
+    payload.push('B')
+    payload.push('M')
+    payload.push('D')
+    payload.push('F')
+    bml.core.push_u32_le(mut payload, FRAME_CODEC_VERSION)
+    bml.core.push_u64_le(mut payload, df.nrows)
+    bml.core.push_u64_le(mut payload, df.cols.len())
+    for j in 0..df.cols.len() {
+        codec_encode_column(mut payload, df.cols[j])
+    }
+    let out: Vec<u8> = []
+    bml.core.seal(payload, mut out)
+    out
+}
+
+/// Deserialize a sealed `DataFrame` byte envelope written by `DataFrame.to_bytes`.
+/// Fails `ChecksumMismatch` on CRC-32 payload corruption and `InvalidFormat` on
+/// truncation, trailing bytes, bad magic/version, invalid UTF-8, invalid dtype/mask
+/// tags, duplicate column names, or length mismatches.
+pub fn DataFrame.from_bytes(bytes: [u8]) -> DataFrame fails { bml.core.Error } {
+    let payload = bml.core.unseal(bytes)?
+    if payload.len() < 24 {
+        fail bml.core.Error.InvalidFormat
+    }
+    if payload[0] != 'B' || payload[1] != 'M' || payload[2] != 'D' || payload[3] != 'F' {
+        fail bml.core.Error.InvalidFormat
+    }
+    if bml.core.read_u32_le(payload, 4) != FRAME_CODEC_VERSION {
+        fail bml.core.Error.InvalidFormat
+    }
+    let nrows = bml.core.read_u64_le(payload, 8)
+    let ncols = bml.core.read_u64_le(payload, 16)
+    let at: u64 = 24
+    if ncols > payload.len() - at {
+        fail bml.core.Error.InvalidFormat
+    }
+    let cols: Vec<Column> = []
+    for j in 0..ncols {
+        let (col, next) = codec_decode_column(payload, at, nrows)?
+        let nm = col.name()
+        for k in 0..j {
+            if cols[k].name() == nm {
+                fail bml.core.Error.InvalidFormat
+            }
+        }
+        cols.push(col)
+        at = next
+    }
+    if at != payload.len() {
+        fail bml.core.Error.InvalidFormat
+    }
+    df_raw(cols, nrows)
+}
+
+/// Free-function alias of `DataFrame.to_bytes`.
+pub fn encode_dataframe(df: DataFrame) -> Vec<u8> {
+    df.to_bytes()
+}
+
+/// Free-function alias of `DataFrame.from_bytes`.
+pub fn decode_dataframe(bytes: [u8]) -> DataFrame fails { bml.core.Error } {
+    DataFrame.from_bytes(bytes)?
+}

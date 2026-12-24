@@ -1,0 +1,121 @@
+namespace bml.linalg
+
+priv fn eig_t_random(n: u64, seed: u64) -> bml.array.Array fails { bml.core.Error } {
+    let rng = bml.core.SplitMix64.new(seed)
+    let vals: Vec<f64> = []
+    for _ in 0..(n * n) {
+        vals.push(4.0 * rng.next_f64() - 2.0)
+    }
+    bml.array.Array.from_f64(n, n, vals)?
+}
+
+priv fn eig_t_check_trace_and_det(a: bml.array.Array, vals: Vec<(f64, f64)>, tol: f64) fails { bml.core.Error } {
+    let n = a.rows()
+    assert vals.len() == n
+    let sum_re: f64 = 0.0
+    let sum_im: f64 = 0.0
+    let prod_re: f64 = 1.0
+    let prod_im: f64 = 0.0
+    for i in 0..n {
+        let (re, im) = vals[i]
+        sum_re += re
+        sum_im += im
+        let next_re = prod_re * re - prod_im * im
+        let next_im = prod_re * im + prod_im * re
+        prod_re = next_re
+        prod_im = next_im
+    }
+    let tr = a.trace()?
+    let dt = det(a)?
+    assert (sum_re - tr).abs() <= tol
+    assert sum_im.abs() <= tol
+    assert (prod_re - dt).abs() <= tol * (1.0 + dt.abs())
+    assert prod_im.abs() <= tol * (1.0 + dt.abs())
+}
+
+test "eig agrees with eigh on symmetric matrices and preserves Hessenberg invariants" {
+    let sym = bml.array.Array.from_f64(
+        4,
+        4,
+        [4.0, 1.0, -2.0, 2.0, 1.0, 2.0, 0.0, 1.0, -2.0, 0.0, 3.0, -2.0, 2.0, 1.0, -2.0, -1.0],
+    )?
+    let h = hessenberg(sym)?
+    assert h.get(2, 0)?.abs() < 1e-12
+    assert h.get(3, 0)?.abs() < 1e-12
+    assert h.get(3, 1)?.abs() < 1e-12
+    assert (h.trace()? - sym.trace()?).abs() < 1e-11
+
+    let ev_gen = eig(sym)?
+    let ev_sym = eigh(sym)?.values
+    for i in 0..4 {
+        assert (ev_gen[i].0 - ev_sym.get(i)?).abs() < 1e-9
+        assert ev_gen[i].1.abs() < 1e-10
+    }
+    eig_t_check_trace_and_det(sym, ev_gen, 1e-9)?
+}
+
+test "eig computes complex-conjugate pairs on rotation, cyclic permutation, and companion matrices" {
+    // 2D rotation by 60 deg (pi/3): cos = 0.5, sin = sqrt(3)/2 -> 0.5 +- i*sqrt(3)/2
+    let three: f64 = 3.0
+    let s3_half = 0.5 * three.sqrt()
+    let rot2 = bml.array.Array.from_f64(2, 2, [0.5, -s3_half, s3_half, 0.5])?
+    let ev_rot = eig(rot2)?
+    assert (ev_rot[0].0 - 0.5).abs() < 1e-12
+    assert (ev_rot[0].1 - s3_half).abs() < 1e-12
+    assert (ev_rot[1].0 - 0.5).abs() < 1e-12
+    assert (ev_rot[1].1 + s3_half).abs() < 1e-12
+
+    // 3x3 cyclic permutation matrix (tests exceptional shift on zero-diagonal cyclic block!):
+    // roots of lambda^3 - 1 = 0 are -0.5 + i*sqrt(3)/2, -0.5 - i*sqrt(3)/2, 1.0
+    let cyc = bml.array.Array.from_f64(3, 3, [0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0])?
+    let ev_cyc = eig(cyc)?
+    eig_t_check_trace_and_det(cyc, ev_cyc, 1e-10)?
+    assert (ev_cyc[0].0 + 0.5).abs() < 1e-10 && (ev_cyc[0].1 - s3_half).abs() < 1e-10
+    assert (ev_cyc[1].0 + 0.5).abs() < 1e-10 && (ev_cyc[1].1 + s3_half).abs() < 1e-10
+    assert (ev_cyc[2].0 - 1.0).abs() < 1e-10 && ev_cyc[2].1.abs() < 1e-10
+
+    // 4x4 block-diagonal mixed real + complex non-symmetric matrix with eigenvalues (-2, 3, 1+2i, 1-2i):
+    // Companion of (x + 2)(x - 3) = x^2 - x - 6 and [[1, -2], [2, 1]] coupled by upper triangular entries
+    let mixed = bml.array.Array.from_f64(
+        4,
+        4,
+        [0.0, 1.0, 1.5, -0.5, 6.0, 1.0, 0.25, 2.0, 0.0, 0.0, 1.0, -2.0, 0.0, 0.0, 2.0, 1.0],
+    )?
+    let ev_m = eig(mixed)?
+    eig_t_check_trace_and_det(mixed, ev_m, 1e-10)?
+    assert (ev_m[0].0 + 2.0).abs() < 1e-10 && ev_m[0].1.abs() < 1e-10
+    assert (ev_m[1].0 - 1.0).abs() < 1e-10 && (ev_m[1].1 - 2.0).abs() < 1e-10
+    assert (ev_m[2].0 - 1.0).abs() < 1e-10 && (ev_m[2].1 + 2.0).abs() < 1e-10
+    assert (ev_m[3].0 - 3.0).abs() < 1e-10 && ev_m[3].1.abs() < 1e-10
+}
+
+test "eig matches trace and determinant invariants on random non-symmetric matrices" {
+    for s in 0..5 {
+        let n: u64 = 3 + s
+        let a = eig_t_random(n, 900 + s * 37)?
+        let ev = eig(a)?
+        eig_t_check_trace_and_det(a, ev, 1e-8)?
+    }
+}
+
+test "eig edge cases and typed errors" {
+    let one = bml.array.Array.from_f64(1, 1, [-7.25])?
+    let e1 = eig(one)?
+    assert e1.len() == 1 && e1[0].0 == -7.25 && e1[0].1 == 0.0
+
+    let z = bml.array.Array.zeros(.F64, 3, 3)?
+    let ez = eig(z)?
+    assert ez.len() == 3 && ez[0].0 == 0.0 && ez[2].0 == 0.0
+
+    let rect = bml.array.Array.from_f64(2, 3, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0])?
+    let bad_shape = try { eig(rect)?; false } catch { bml.core.Error.InvalidShape { rows: 2, cols: 3 } => true, _ => false }
+    assert bad_shape
+
+    let empty = bml.array.Array.from_f64(0, 0, [])?
+    let bad_empty = try { eig(empty)?; false } catch { bml.core.Error.EmptyInput => true, _ => false }
+    assert bad_empty
+
+    let nan_m = bml.array.Array.from_f64(2, 2, [1.0, 2.0, std.f64.NAN, 4.0])?
+    let bad_nan = try { eig(nan_m)?; false } catch { bml.core.Error.NonFinite { index: 2 } => true, _ => false }
+    assert bad_nan
+}

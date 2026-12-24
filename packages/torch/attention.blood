@@ -1,0 +1,667 @@
+namespace bml.torch
+
+// Scaled dot-product attention, multi-head attention, and post-norm Transformer
+// encoder blocks over 2D `(S, D)`, 3D `(B, S, D)`, and 4D `(B, H, S, D_h)` tensors.
+
+/// Mask specification for `scaled_dot_product_attention`, `MultiHeadAttention`,
+/// and `TransformerEncoderLayer`.
+@derive(Copy, Eq)
+pub enum AttentionMask {
+    None
+    Causal
+    Additive(u64)
+}
+
+priv struct SdpaDims {
+    slices: u64
+    heads: u64
+    s_q: u64
+    s_k: u64
+    d_k: u64
+    d_v: u64
+    out_shape: TensorShape
+}
+
+priv fn parse_sdpa_dims(q_sh: TensorShape, k_sh: TensorShape, v_sh: TensorShape) -> SdpaDims fails { bml.core.Error } {
+    let rank = q_sh.ndim()
+    if k_sh.ndim() != rank || v_sh.ndim() != rank {
+        fail bml.core.Error.InvalidConfig { code: ERR_ATTN_CONFIG }
+    }
+    if rank == 2 {
+        let s_q = q_sh.dims[0]
+        let d_k = q_sh.dims[1]
+        let s_k = k_sh.dims[0]
+        if k_sh.dims[1] != d_k {
+            fail bml.core.Error.DimensionMismatch { lhs: d_k, rhs: k_sh.dims[1] }
+        }
+        if v_sh.dims[0] != s_k {
+            fail bml.core.Error.DimensionMismatch { lhs: s_k, rhs: v_sh.dims[0] }
+        }
+        let d_v = v_sh.dims[1]
+        let out_shape = TensorShape.d2(s_q, d_v)?
+        SdpaDims { slices: 1, heads: 1, s_q, s_k, d_k, d_v, out_shape }
+    } else if rank == 3 {
+        let b = q_sh.dims[0]
+        if k_sh.dims[0] != b || v_sh.dims[0] != b {
+            fail bml.core.Error.DimensionMismatch { lhs: b, rhs: k_sh.dims[0] }
+        }
+        let s_q = q_sh.dims[1]
+        let d_k = q_sh.dims[2]
+        let s_k = k_sh.dims[1]
+        if k_sh.dims[2] != d_k {
+            fail bml.core.Error.DimensionMismatch { lhs: d_k, rhs: k_sh.dims[2] }
+        }
+        if v_sh.dims[1] != s_k {
+            fail bml.core.Error.DimensionMismatch { lhs: s_k, rhs: v_sh.dims[1] }
+        }
+        let d_v = v_sh.dims[2]
+        let out_shape = TensorShape.d3(b, s_q, d_v)?
+        SdpaDims { slices: b, heads: 1, s_q, s_k, d_k, d_v, out_shape }
+    } else if rank == 4 {
+        let b = q_sh.dims[0]
+        let h = q_sh.dims[1]
+        if k_sh.dims[0] != b || k_sh.dims[1] != h || v_sh.dims[0] != b || v_sh.dims[1] != h {
+            fail bml.core.Error.InvalidConfig { code: ERR_ATTN_CONFIG }
+        }
+        let s_q = q_sh.dims[2]
+        let d_k = q_sh.dims[3]
+        let s_k = k_sh.dims[2]
+        if k_sh.dims[3] != d_k {
+            fail bml.core.Error.DimensionMismatch { lhs: d_k, rhs: k_sh.dims[3] }
+        }
+        if v_sh.dims[2] != s_k {
+            fail bml.core.Error.DimensionMismatch { lhs: s_k, rhs: v_sh.dims[2] }
+        }
+        let d_v = v_sh.dims[3]
+        let out_shape = TensorShape.d4(b, h, s_q, d_v)?
+        SdpaDims { slices: b * h, heads: h, s_q, s_k, d_k, d_v, out_shape }
+    } else {
+        fail bml.core.Error.InvalidConfig { code: ERR_ATTN_CONFIG }
+    }
+}
+
+priv fn validate_additive_mask_slices(mask_sh: TensorShape, dims: SdpaDims) -> u64 fails { bml.core.Error } {
+    let mr = mask_sh.ndim()
+    if mr < 2 || mr > 4 {
+        fail bml.core.Error.InvalidConfig { code: ERR_ATTN_CONFIG }
+    }
+    if mask_sh.dims[mr - 2] != dims.s_q || mask_sh.dims[mr - 1] != dims.s_k {
+        fail bml.core.Error.InvalidConfig { code: ERR_ATTN_CONFIG }
+    }
+    let mask_slices = mask_sh.numel() / (dims.s_q * dims.s_k)
+    if mask_slices == 1 || mask_slices == dims.slices || (dims.heads > 1 && mask_slices * dims.heads == dims.slices) {
+        mask_slices
+    } else {
+        fail bml.core.Error.InvalidConfig { code: ERR_ATTN_CONFIG }
+    }
+}
+
+priv fn resolve_mask_slice(m_idx: u64, mask_slices: u64, total_slices: u64, heads: u64) -> u64 {
+    if mask_slices == 1 {
+        0
+    } else if mask_slices == total_slices {
+        m_idx
+    } else {
+        m_idx / heads
+    }
+}
+
+/// Scaled dot-product attention:
+/// `Attention(Q, K, V) = softmax((Q @ K^T) / sqrt(d_k) + mask) @ V`
+/// Supports 2D `(S, D)`, 3D `(B, S, D)`, and 4D `(B, H, S, D_h)` inputs with
+/// `.None`, `.Causal` (`j > i` masked to `-infinity`), or `.Additive(mask_id)`.
+pub fn scaled_dot_product_attention(
+    mut s: Session,
+    q_id: u64,
+    k_id: u64,
+    v_id: u64,
+    mask: AttentionMask,
+) -> u64 fails { bml.core.Error } {
+    let q_sh = s.shape_nd(q_id)?
+    let k_sh = s.shape_nd(k_id)?
+    let v_sh = s.shape_nd(v_id)?
+    let dims = parse_sdpa_dims(q_sh, k_sh, v_sh)?
+
+    let is_causal = match mask {
+        .Causal => true,
+        _ => false,
+    }
+    let mask_vec: Vec<f64> = []
+    let mask_slices: u64 = 0
+    let has_additive = match mask {
+        .Additive(mid) => {
+            let m_sh = s.shape_nd(mid)?
+            mask_slices = validate_additive_mask_slices(m_sh, dims.clone())?
+            mask_vec = s.tensor_vec(mid)?
+            true
+        }
+        _ => false,
+    }
+
+    let qv = s.tensor_vec(q_id)?
+    let kv = s.tensor_vec(k_id)?
+    let vv = s.tensor_vec(v_id)?
+
+    let scale = 1.0 / dims.d_k.to_f64().sqrt()
+    let q_stride = dims.s_q * dims.d_k
+    let k_stride = dims.s_k * dims.d_k
+    let v_stride = dims.s_k * dims.d_v
+    let m_stride = dims.s_q * dims.s_k
+    let out_vals: Vec<f64> = []
+
+    for m in 0..dims.slices {
+        let q_base = m * q_stride
+        let k_base = m * k_stride
+        let v_base = m * v_stride
+        let m_base = if has_additive {
+            resolve_mask_slice(m, mask_slices, dims.slices, dims.heads) * m_stride
+        } else {
+            0
+        }
+
+        for i in 0..dims.s_q {
+            let valid_k = if is_causal {
+                if i + 1 < dims.s_k { i + 1 } else { dims.s_k }
+            } else {
+                dims.s_k
+            }
+            let scores: Vec<f64> = []
+            let mx: f64 = 0.0
+            for j in 0..valid_k {
+                let dot: f64 = 0.0
+                let qi = q_base + i * dims.d_k
+                let kj = k_base + j * dims.d_k
+                for d in 0..dims.d_k {
+                    dot += qv[qi + d] * kv[kj + d]
+                }
+                let sc = dot * scale + (if has_additive { mask_vec[m_base + i * dims.s_k + j] } else { 0.0 })
+                if j == 0 || sc > mx {
+                    mx = sc
+                }
+                scores.push(sc)
+            }
+            let probs: Vec<f64> = []
+            let exp_sum: f64 = 0.0
+            for j in 0..valid_k {
+                let e = (scores[j] - mx).exp()
+                probs.push(e)
+                exp_sum += e
+            }
+            for j in 0..valid_k {
+                probs[j] = probs[j] / exp_sum
+            }
+            for dv_i in 0..dims.d_v {
+                let acc: f64 = 0.0
+                for j in 0..valid_k {
+                    acc += probs[j] * vv[v_base + j * dims.d_v + dv_i]
+                }
+                out_vals.push(acc)
+            }
+        }
+    }
+
+    let out_shape = dims.out_shape
+    let storage = out_shape.as_2d_storage()
+    let out_arr = bml.array.Array.from_f64(storage.0, storage.1, out_vals)?
+    out_arr.require_finite()?
+    match mask {
+        .None => push_node_shaped(mut s, move out_arr, move out_shape, Op.Sdpa(q_id, k_id, v_id, 0)),
+        .Causal => push_node_shaped(mut s, move out_arr, move out_shape, Op.Sdpa(q_id, k_id, v_id, 1)),
+        .Additive(mid) => push_node_shaped(mut s, move out_arr, move out_shape, Op.SdpaMasked(q_id, k_id, v_id, mid)),
+    }
+}
+
+priv fn sdpa_backward_arrays(
+    q_val: bml.array.Array,
+    q_sh: TensorShape,
+    k_val: bml.array.Array,
+    k_sh: TensorShape,
+    v_val: bml.array.Array,
+    v_sh: TensorShape,
+    g_val: bml.array.Array,
+    is_causal: bool,
+    mask_opt: Option<(bml.array.Array, TensorShape)>,
+) -> (bml.array.Array, bml.array.Array, bml.array.Array, Option<bml.array.Array>) fails { bml.core.Error } {
+    let dims = parse_sdpa_dims(q_sh, k_sh, v_sh)?
+    let qv = q_val.to_f64_vec()
+    let kv = k_val.to_f64_vec()
+    let vv = v_val.to_f64_vec()
+    let gv = g_val.to_f64_vec()
+
+    let dq: Vec<f64> = []
+    for _ in 0..qv.len() {
+        dq.push(0.0)
+    }
+    let dk: Vec<f64> = []
+    for _ in 0..kv.len() {
+        dk.push(0.0)
+    }
+    let dv: Vec<f64> = []
+    for _ in 0..vv.len() {
+        dv.push(0.0)
+    }
+
+    let has_additive = false
+    let mask_vec: Vec<f64> = []
+    let mask_slices: u64 = 0
+    let dmask: Vec<f64> = []
+    let mask_rows: u64 = 0
+    let mask_cols: u64 = 0
+    if mask_opt is .Some(mp) {
+        has_additive = true
+        mask_rows = mp.0.rows()
+        mask_cols = mp.0.cols()
+        mask_vec = mp.0.to_f64_vec()
+        mask_slices = validate_additive_mask_slices(mp.1, dims.clone())?
+        for _ in 0..mask_vec.len() {
+            dmask.push(0.0)
+        }
+    }
+
+    let scale = 1.0 / dims.d_k.to_f64().sqrt()
+    let q_stride = dims.s_q * dims.d_k
+    let k_stride = dims.s_k * dims.d_k
+    let v_stride = dims.s_k * dims.d_v
+    let o_stride = dims.s_q * dims.d_v
+    let m_stride = dims.s_q * dims.s_k
+
+    for m in 0..dims.slices {
+        let q_base = m * q_stride
+        let k_base = m * k_stride
+        let v_base = m * v_stride
+        let o_base = m * o_stride
+        let m_base = if has_additive {
+            resolve_mask_slice(m, mask_slices, dims.slices, dims.heads) * m_stride
+        } else {
+            0
+        }
+
+        for i in 0..dims.s_q {
+            let valid_k = if is_causal {
+                if i + 1 < dims.s_k { i + 1 } else { dims.s_k }
+            } else {
+                dims.s_k
+            }
+            let qi = q_base + i * dims.d_k
+            let oi = o_base + i * dims.d_v
+
+            // Recompute row attention probabilities P[i, 0..valid_k].
+            let scores: Vec<f64> = []
+            let mx: f64 = 0.0
+            for j in 0..valid_k {
+                let kj = k_base + j * dims.d_k
+                let dot: f64 = 0.0
+                for d in 0..dims.d_k {
+                    dot += qv[qi + d] * kv[kj + d]
+                }
+                let sc = dot * scale + (if has_additive { mask_vec[m_base + i * dims.s_k + j] } else { 0.0 })
+                if j == 0 || sc > mx {
+                    mx = sc
+                }
+                scores.push(sc)
+            }
+            let probs: Vec<f64> = []
+            let exp_sum: f64 = 0.0
+            for j in 0..valid_k {
+                let e = (scores[j] - mx).exp()
+                probs.push(e)
+                exp_sum += e
+            }
+            for j in 0..valid_k {
+                probs[j] = probs[j] / exp_sum
+            }
+
+            // dV += P^T @ dO and dP = dO @ V^T for row i.
+            let dp_row: Vec<f64> = []
+            let row_dot: f64 = 0.0
+            for j in 0..valid_k {
+                let p_ij = probs[j]
+                let vj = v_base + j * dims.d_v
+                let dp_ij: f64 = 0.0
+                for dv_i in 0..dims.d_v {
+                    let go = gv[oi + dv_i]
+                    dv[vj + dv_i] += p_ij * go
+                    dp_ij += go * vv[vj + dv_i]
+                }
+                dp_row.push(dp_ij)
+                row_dot += p_ij * dp_ij
+            }
+
+            // Softmax backward: dS_ij = P_ij * (dP_ij - sum_l P_il * dP_il).
+            for j in 0..valid_k {
+                let ds_ij = probs[j] * (dp_row[j] - row_dot)
+                if has_additive {
+                    dmask[m_base + i * dims.s_k + j] += ds_ij
+                }
+                let ds_scaled = ds_ij * scale
+                let kj = k_base + j * dims.d_k
+                for d in 0..dims.d_k {
+                    dq[qi + d] += ds_scaled * kv[kj + d]
+                    dk[kj + d] += ds_scaled * qv[qi + d]
+                }
+            }
+        }
+    }
+
+    let dq_arr = bml.array.Array.from_f64(q_val.rows(), q_val.cols(), dq)?
+    let dk_arr = bml.array.Array.from_f64(k_val.rows(), k_val.cols(), dk)?
+    let dv_arr = bml.array.Array.from_f64(v_val.rows(), v_val.cols(), dv)?
+    let dm_opt: Option<bml.array.Array> = if has_additive {
+        .Some(bml.array.Array.from_f64(mask_rows, mask_cols, dmask)?)
+    } else {
+        .None
+    }
+    (dq_arr, dk_arr, dv_arr, dm_opt)
+}
+
+// Permute `(B, S, H, D_h)` -> `(B, H, S, D_h)`.
+priv fn split_heads_permute(xs: Vec<f64>, b: u64, seq_len: u64, num_heads: u64, head_dim: u64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let d_model = num_heads * head_dim
+    let s_stride = seq_len * d_model
+    for bi in 0..b {
+        let b_base = bi * s_stride
+        for hi in 0..num_heads {
+            for si in 0..seq_len {
+                let src = b_base + si * d_model + hi * head_dim
+                for di in 0..head_dim {
+                    out.push(xs[src + di])
+                }
+            }
+        }
+    }
+    out
+}
+
+// Permute `(B, H, S, D_h)` -> `(B, S, H, D_h)`.
+priv fn merge_heads_permute(xs: Vec<f64>, b: u64, seq_len: u64, num_heads: u64, head_dim: u64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let h_stride = seq_len * head_dim
+    let b_stride = num_heads * h_stride
+    for bi in 0..b {
+        let b_base = bi * b_stride
+        for si in 0..seq_len {
+            for hi in 0..num_heads {
+                let src = b_base + hi * h_stride + si * head_dim
+                for di in 0..head_dim {
+                    out.push(xs[src + di])
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Split a 3D `(B, S, num_heads * head_dim)` tensor into 4D `(B, num_heads, S, head_dim)`.
+pub fn split_heads(mut s: Session, x_id: u64, num_heads: u64) -> u64 fails { bml.core.Error } {
+    if num_heads == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_ATTN_CONFIG }
+    }
+    let bsd = s.shape_3d(x_id)?
+    let b = bsd.0
+    let seq_len = bsd.1
+    let d_model = bsd.2
+    if d_model % num_heads != 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_ATTN_CONFIG }
+    }
+    let head_dim = d_model / num_heads
+    let xv = s.tensor_vec(x_id)?
+    let permuted = split_heads_permute(xv, b, seq_len, num_heads, head_dim)
+    let out_shape = TensorShape.d4(b, num_heads, seq_len, head_dim)?
+    let storage = out_shape.as_2d_storage()
+    let out_arr = bml.array.Array.from_f64(storage.0, storage.1, permuted)?
+    push_node_shaped(mut s, move out_arr, move out_shape, Op.SplitHeads(x_id, b, seq_len, num_heads, head_dim))
+}
+
+/// Merge a 4D `(B, num_heads, S, head_dim)` tensor back into 3D `(B, S, num_heads * head_dim)`.
+pub fn merge_heads(mut s: Session, x_id: u64) -> u64 fails { bml.core.Error } {
+    let bhsd = s.shape_4d(x_id)?
+    let b = bhsd.0
+    let num_heads = bhsd.1
+    let seq_len = bhsd.2
+    let head_dim = bhsd.3
+    let xv = s.tensor_vec(x_id)?
+    let permuted = merge_heads_permute(xv, b, seq_len, num_heads, head_dim)
+    let out_shape = TensorShape.d3(b, seq_len, num_heads * head_dim)?
+    let storage = out_shape.as_2d_storage()
+    let out_arr = bml.array.Array.from_f64(storage.0, storage.1, permuted)?
+    push_node_shaped(mut s, move out_arr, move out_shape, Op.MergeHeads(x_id, b, seq_len, num_heads, head_dim))
+}
+
+/// Multi-head scaled dot-product attention with Q, K, V, and output `Linear` projections.
+@derive(Copy, Eq)
+pub struct MultiHeadAttention {
+    pub q_proj: Linear
+    pub k_proj: Linear
+    pub v_proj: Linear
+    pub out_proj: Linear
+    pub embed_dim: u64
+    pub num_heads: u64
+    pub head_dim: u64
+}
+
+pub fn MultiHeadAttention.new(
+    mut s: Session,
+    seed: u64,
+    embed_dim: u64,
+    num_heads: u64,
+) -> MultiHeadAttention fails { bml.core.Error } {
+    if embed_dim == 0 || num_heads == 0 || embed_dim % num_heads != 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_ATTN_CONFIG }
+    }
+    let rng = bml.core.SplitMix64.new(seed)
+    let sq = rng.next_u64()
+    let sk = rng.next_u64()
+    let sv = rng.next_u64()
+    let so = rng.next_u64()
+    let q_proj = Linear.new(mut s, sq, embed_dim, embed_dim)?
+    let k_proj = Linear.new(mut s, sk, embed_dim, embed_dim)?
+    let v_proj = Linear.new(mut s, sv, embed_dim, embed_dim)?
+    let out_proj = Linear.new(mut s, so, embed_dim, embed_dim)?
+    MultiHeadAttention {
+        q_proj,
+        k_proj,
+        v_proj,
+        out_proj,
+        embed_dim,
+        num_heads,
+        head_dim: embed_dim / num_heads,
+    }
+}
+
+/// Parameter IDs `[q_w, q_b, k_w, k_b, v_w, v_b, out_w, out_b]`.
+pub fn MultiHeadAttention.parameters(mha: MultiHeadAttention) -> Vec<u64> {
+    let out: Vec<u64> = []
+    out.push(mha.q_proj.weight)
+    out.push(mha.q_proj.bias)
+    out.push(mha.k_proj.weight)
+    out.push(mha.k_proj.bias)
+    out.push(mha.v_proj.weight)
+    out.push(mha.v_proj.bias)
+    out.push(mha.out_proj.weight)
+    out.push(mha.out_proj.bias)
+    out
+}
+
+/// Forward pass for general cross/self attention over 3D `(B, S, embed_dim)` or
+/// 2D `(S, embed_dim)` query, key, and value tensors.
+pub fn MultiHeadAttention.forward(
+    mha: MultiHeadAttention,
+    mut s: Session,
+    q_id: u64,
+    k_id: u64,
+    v_id: u64,
+    mask: AttentionMask,
+) -> u64 fails { bml.core.Error } {
+    let q_sh = s.shape_nd(q_id)?
+    let k_sh = s.shape_nd(k_id)?
+    let v_sh = s.shape_nd(v_id)?
+    let rank = q_sh.ndim()
+    if k_sh.ndim() != rank || v_sh.ndim() != rank || (rank != 2 && rank != 3) {
+        fail bml.core.Error.InvalidConfig { code: ERR_ATTN_CONFIG }
+    }
+    let b: u64 = if rank == 3 { q_sh.dims[0] } else { 1 }
+    let s_q: u64 = if rank == 3 { q_sh.dims[1] } else { q_sh.dims[0] }
+    let d_q: u64 = if rank == 3 { q_sh.dims[2] } else { q_sh.dims[1] }
+    let b_k: u64 = if rank == 3 { k_sh.dims[0] } else { 1 }
+    let s_k: u64 = if rank == 3 { k_sh.dims[1] } else { k_sh.dims[0] }
+    let d_k: u64 = if rank == 3 { k_sh.dims[2] } else { k_sh.dims[1] }
+    let b_v: u64 = if rank == 3 { v_sh.dims[0] } else { 1 }
+    let s_v: u64 = if rank == 3 { v_sh.dims[1] } else { v_sh.dims[0] }
+    let d_v: u64 = if rank == 3 { v_sh.dims[2] } else { v_sh.dims[1] }
+
+    if b != b_k || b != b_v || s_k != s_v {
+        fail bml.core.Error.InvalidConfig { code: ERR_ATTN_CONFIG }
+    }
+    if d_q != mha.embed_dim || d_k != mha.embed_dim || d_v != mha.embed_dim {
+        fail bml.core.Error.DimensionMismatch { lhs: d_q, rhs: mha.embed_dim }
+    }
+
+    let q_2d = reshape(mut s, q_id, b * s_q, mha.embed_dim)?
+    let k_2d = reshape(mut s, k_id, b * s_k, mha.embed_dim)?
+    let v_2d = reshape(mut s, v_id, b * s_k, mha.embed_dim)?
+
+    let q_lin = Linear.forward(mha.q_proj, mut s, q_2d)?
+    let k_lin = Linear.forward(mha.k_proj, mut s, k_2d)?
+    let v_lin = Linear.forward(mha.v_proj, mut s, v_2d)?
+
+    let q_3d = reshape_3d(mut s, q_lin, b, s_q, mha.embed_dim)?
+    let k_3d = reshape_3d(mut s, k_lin, b, s_k, mha.embed_dim)?
+    let v_3d = reshape_3d(mut s, v_lin, b, s_k, mha.embed_dim)?
+
+    let q_heads = split_heads(mut s, q_3d, mha.num_heads)?
+    let k_heads = split_heads(mut s, k_3d, mha.num_heads)?
+    let v_heads = split_heads(mut s, v_3d, mha.num_heads)?
+
+    let attn_heads = scaled_dot_product_attention(mut s, q_heads, k_heads, v_heads, mask)?
+    let merged_3d = merge_heads(mut s, attn_heads)?
+    let merged_2d = reshape(mut s, merged_3d, b * s_q, mha.embed_dim)?
+    let out_2d = Linear.forward(mha.out_proj, mut s, merged_2d)?
+
+    if rank == 3 {
+        reshape_3d(mut s, out_2d, b, s_q, mha.embed_dim)?
+    } else {
+        out_2d
+    }
+}
+
+/// Convenience self-attention forward where `Q = K = V = x_id`.
+pub fn MultiHeadAttention.forward_self(
+    mha: MultiHeadAttention,
+    mut s: Session,
+    x_id: u64,
+    mask: AttentionMask,
+) -> u64 fails { bml.core.Error } {
+    MultiHeadAttention.forward(mha, mut s, x_id, x_id, x_id, mask)?
+}
+
+/// Post-LN Transformer encoder layer:
+/// `x1 = LayerNorm(x + MultiHeadSelfAttention(x))`
+/// `x2 = LayerNorm(x1 + Linear2(ReLU(Linear1(x1))))`.
+@derive(Copy)
+pub struct TransformerEncoderLayer {
+    pub self_attn: MultiHeadAttention
+    pub norm1_gamma: u64
+    pub norm1_beta: u64
+    pub ffn1: Linear
+    pub ffn2: Linear
+    pub norm2_gamma: u64
+    pub norm2_beta: u64
+    pub d_model: u64
+    pub num_heads: u64
+    pub dim_feedforward: u64
+    pub eps: f64
+}
+
+pub fn TransformerEncoderLayer.new(
+    mut s: Session,
+    seed: u64,
+    d_model: u64,
+    num_heads: u64,
+    dim_feedforward: u64,
+) -> TransformerEncoderLayer fails { bml.core.Error } {
+    if d_model == 0 || num_heads == 0 || dim_feedforward == 0 || d_model % num_heads != 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_ATTN_CONFIG }
+    }
+    let rng = bml.core.SplitMix64.new(seed)
+    let s_attn = rng.next_u64()
+    let s_ffn1 = rng.next_u64()
+    let s_ffn2 = rng.next_u64()
+
+    let self_attn = MultiHeadAttention.new(mut s, s_attn, d_model, num_heads)?
+    let ones: Vec<f64> = []
+    for _ in 0..d_model {
+        ones.push(1.0)
+    }
+    let norm1_gamma = Session.param(mut s, bml.array.Array.from_f64(1, d_model, ones.clone())?)?
+    let norm1_beta = Session.param(mut s, bml.array.Array.zeros(.F64, 1, d_model)?)?
+    let ffn1 = Linear.new(mut s, s_ffn1, d_model, dim_feedforward)?
+    let ffn2 = Linear.new(mut s, s_ffn2, dim_feedforward, d_model)?
+    let norm2_gamma = Session.param(mut s, bml.array.Array.from_f64(1, d_model, ones)?)?
+    let norm2_beta = Session.param(mut s, bml.array.Array.zeros(.F64, 1, d_model)?)?
+
+    TransformerEncoderLayer {
+        self_attn,
+        norm1_gamma,
+        norm1_beta,
+        ffn1,
+        ffn2,
+        norm2_gamma,
+        norm2_beta,
+        d_model,
+        num_heads,
+        dim_feedforward,
+        eps: 1.0e-5,
+    }
+}
+
+/// All 16 tracked parameter IDs of `TransformerEncoderLayer` in creation order.
+pub fn TransformerEncoderLayer.parameters(layer: TransformerEncoderLayer) -> Vec<u64> {
+    let out = MultiHeadAttention.parameters(layer.self_attn)
+    out.push(layer.norm1_gamma)
+    out.push(layer.norm1_beta)
+    out.push(layer.ffn1.weight)
+    out.push(layer.ffn1.bias)
+    out.push(layer.ffn2.weight)
+    out.push(layer.ffn2.bias)
+    out.push(layer.norm2_gamma)
+    out.push(layer.norm2_beta)
+    out
+}
+
+/// Forward pass over a 3D `(B, S, d_model)` or 2D `(S, d_model)` sequence node.
+pub fn TransformerEncoderLayer.forward(
+    layer: TransformerEncoderLayer,
+    mut s: Session,
+    x_id: u64,
+    mask: AttentionMask,
+) -> u64 fails { bml.core.Error } {
+    let x_sh = s.shape_nd(x_id)?
+    let rank = x_sh.ndim()
+    if rank != 2 && rank != 3 {
+        fail bml.core.Error.InvalidConfig { code: ERR_ATTN_CONFIG }
+    }
+    let b: u64 = if rank == 3 { x_sh.dims[0] } else { 1 }
+    let seq_len: u64 = if rank == 3 { x_sh.dims[1] } else { x_sh.dims[0] }
+    let d_in: u64 = if rank == 3 { x_sh.dims[2] } else { x_sh.dims[1] }
+    if d_in != layer.d_model {
+        fail bml.core.Error.DimensionMismatch { lhs: d_in, rhs: layer.d_model }
+    }
+
+    let attn_out = MultiHeadAttention.forward_self(layer.self_attn, mut s, x_id, mask)?
+    let res1 = add(mut s, x_id, attn_out)?
+    let res1_2d = reshape(mut s, res1, b * seq_len, layer.d_model)?
+    let ln1_2d = layer_norm_affine(mut s, res1_2d, layer.norm1_gamma, layer.norm1_beta, layer.eps)?
+
+    let ffn_pre = Linear.forward(layer.ffn1, mut s, ln1_2d)?
+    let ffn_act = relu(mut s, ffn_pre)?
+    let ffn_out = Linear.forward(layer.ffn2, mut s, ffn_act)?
+    let res2_2d = add(mut s, ln1_2d, ffn_out)?
+    let ln2_2d = layer_norm_affine(mut s, res2_2d, layer.norm2_gamma, layer.norm2_beta, layer.eps)?
+
+    if rank == 3 {
+        reshape_3d(mut s, ln2_2d, b, seq_len, layer.d_model)?
+    } else {
+        ln2_2d
+    }
+}

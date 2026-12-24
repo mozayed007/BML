@@ -1,0 +1,74 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "torch/sqrt_forward",
+  "module": "torch",
+  "upstream": {
+    "package": "torch",
+    "version": "2.16.0+cpu",
+    "function": "torch.sqrt"
+  },
+  "operation": "sqrt",
+  "inputs": {
+    "a": {
+      "dtype": "f64",
+      "shape": [
+        2,
+        3
+      ],
+      "data": [
+        [
+          0.5,
+          1.5,
+          2.5
+        ],
+        [
+          1.0,
+          2.0,
+          0.25
+        ]
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "out": {
+        "dtype": "f64",
+        "shape": [
+          2,
+          3
+        ],
+        "data": [
+          [
+            0.7071067811865476,
+            1.224744871391589,
+            1.5811388300841898
+          ],
+          [
+            1.0,
+            1.4142135623730951,
+            0.5
+          ]
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "out": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-10,
+    "atol": 1e-12
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_torch.py",
+    "recipe": "torch.sqrt(a).",
+    "notes": "PyTorch CPU f64 oracle; Blood explicit Session/Tape f64 semantics.",
+    "generated_on": "2026-12-23"
+  }
+}

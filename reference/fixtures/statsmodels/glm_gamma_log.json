@@ -1,0 +1,240 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "statsmodels/glm_gamma_log",
+  "module": "statsmodels",
+  "upstream": {
+    "package": "statsmodels",
+    "version": "0.15.0",
+    "function": "statsmodels.api.GLM"
+  },
+  "operation": "glm",
+  "inputs": {
+    "X": {
+      "dtype": "f64",
+      "shape": [
+        7,
+        1
+      ],
+      "data": [
+        [
+          0.0
+        ],
+        [
+          1.0
+        ],
+        [
+          2.0
+        ],
+        [
+          3.0
+        ],
+        [
+          4.0
+        ],
+        [
+          5.0
+        ],
+        [
+          6.0
+        ]
+      ]
+    },
+    "y": {
+      "dtype": "f64",
+      "shape": [
+        7
+      ],
+      "data": [
+        1.0,
+        1.2,
+        1.8,
+        2.7,
+        3.9,
+        5.8,
+        8.1
+      ]
+    }
+  },
+  "options": {
+    "family": "Gamma",
+    "link": "Log",
+    "add_intercept": true,
+    "tol": 1e-12,
+    "max_iter": 200
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "params": {
+        "dtype": "f64",
+        "shape": [
+          2
+        ],
+        "data": [
+          -0.09290229009147649,
+          0.36353536800089314
+        ]
+      },
+      "bse": {
+        "dtype": "f64",
+        "shape": [
+          2
+        ],
+        "data": [
+          0.04280958069905865,
+          0.01187324140704381
+        ]
+      },
+      "zvalues": {
+        "dtype": "f64",
+        "shape": [
+          2
+        ],
+        "data": [
+          -2.1701284753185948,
+          30.618038961561542
+        ]
+      },
+      "pvalues": {
+        "dtype": "f64",
+        "shape": [
+          2
+        ],
+        "data": [
+          0.029997114564065397,
+          7.042263631076997e-206
+        ]
+      },
+      "fitted": {
+        "dtype": "f64",
+        "shape": [
+          7
+        ],
+        "data": [
+          0.9112825372795286,
+          1.3107940228533126,
+          1.8854536327199831,
+          2.7120473080878584,
+          3.901024386739162,
+          5.611255828963828,
+          8.071262534300542
+        ]
+      },
+      "pearson_residuals": {
+        "dtype": "f64",
+        "shape": [
+          7
+        ],
+        "data": [
+          0.09735450762100806,
+          -0.0845243576959088,
+          -0.04532258509943117,
+          -0.004442145257544296,
+          -0.000262594292577197,
+          0.03363670750171893,
+          0.0035604672227339002
+        ]
+      },
+      "deviance_residuals": {
+        "dtype": "f64",
+        "shape": [
+          7
+        ],
+        "data": [
+          0.09436331415896233,
+          -0.08703060863343776,
+          -0.04602599067395954,
+          -0.00444873990594116,
+          -0.0002626172815361226,
+          0.03326679612870358,
+          0.0035562503352044132
+        ]
+      },
+      "nobs": 7,
+      "df_resid": 5,
+      "llf": 3.462629607471399,
+      "aic": -2.9252592149427983,
+      "bic": -3.033438916832172,
+      "deviance": 0.019736340611391682,
+      "scale": 0.003947268122278312
+    }
+  },
+  "comparators": {
+    "params": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "bse": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "zvalues": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "pvalues": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "fitted": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "pearson_residuals": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "deviance_residuals": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "nobs": {
+      "kind": "int_exact"
+    },
+    "df_resid": {
+      "kind": "int_exact"
+    },
+    "llf": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "aic": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "bic": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "deviance": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "scale": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-08,
+    "atol": 1e-10
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_statsmodels.py",
+    "recipe": "sm.GLM(y, sm.add_constant(x), family=Gamma(Log())).fit(scale='dev', tol=1e-13, maxiter=200).",
+    "notes": "Fisher-scoring IRLS general GLM parity: params, bse, z, p, fitted, Pearson/deviance residuals, llf, deviance, scale, AIC, BIC (-2*llf + k*ln(n)).",
+    "generated_on": "2026-12-23"
+  }
+}

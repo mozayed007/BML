@@ -1,0 +1,143 @@
+namespace bml.linalg
+
+/// Symmetric eigendecomposition A = V diag(values) V^T.
+/// `values` are sorted ascending and columns of `vectors` are orthonormal eigenvectors.
+pub struct Eigen {
+    pub values: bml.array.Vector
+    pub vectors: bml.array.Array
+}
+
+/// Symmetric eigendecomposition by cyclic Jacobi rotations in f64.
+/// `a` must be square and symmetric within SYMMETRY_TOL * max_abs(A) (1e-10
+/// relative), otherwise fails InvalidConfig { code: NOT_SYMMETRIC }. Also fails
+/// InvalidShape for non-square input, EmptyInput for 0 x 0, NonFinite for
+/// non-finite entries, and NoConvergence { iterations: 100 } if 100 sweeps do
+/// not reduce the largest off-diagonal magnitude to 1e-15 * max_abs(A).
+/// Returns Eigen { values, vectors } with values ascending; column j of
+/// `vectors` is the unit eigenvector for values[j], and A V = V diag(values).
+/// f32 inputs are promoted to f64 outputs.
+pub fn eigh(a: bml.array.Array) -> Eigen fails { bml.core.Error } {
+    let n = a.rows()
+    let acols = a.cols()
+    if acols != n {
+        fail bml.core.Error.InvalidShape { rows: n, cols: acols }
+    }
+    if n == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let av = a.to_f64_vec()
+    check_finite(av)?
+    let amax = max_abs(av)
+    check_symmetric(av, n, amax)?
+    // Symmetric working copy and identity eigenvector matrix, both row-major.
+    let s: Vec<f64> = []
+    for i in 0..n {
+        for j in 0..n {
+            s.push(0.5 * (av[i * n + j] + av[j * n + i]))
+        }
+    }
+    let v: Vec<f64> = []
+    for i in 0..n {
+        for j in 0..n {
+            if i == j {
+                v.push(1.0)
+            } else {
+                v.push(0.0)
+            }
+        }
+    }
+    let max_sweeps: u64 = 100
+    let eps = 1e-15 * amax
+    let converged = false
+    let sweeps = 0
+    while sweeps < max_sweeps && !converged {
+        let off: f64 = 0.0
+        for p in 0..n {
+            for q in p + 1..n {
+                let ax = s[p * n + q].abs()
+                if ax > off {
+                    off = ax
+                }
+            }
+        }
+        if off <= eps {
+            converged = true
+        } else {
+            for p in 0..(n - 1) {
+                for q in p + 1..n {
+                    let apq = s[p * n + q]
+                    if apq != 0.0 {
+                        let app = s[p * n + p]
+                        let aqq = s[q * n + q]
+                        let tau = (aqq - app) / (2.0 * apq)
+                        let t: f64 = if tau == 0.0 {
+                            1.0
+                        } else if tau.abs() > 1e150 {
+                            0.5 / tau
+                        } else if tau > 0.0 {
+                            1.0 / (tau + (1.0 + tau * tau).sqrt())
+                        } else {
+                            -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+                        }
+                        let c = 1.0 / (1.0 + t * t).sqrt()
+                        let sn = t * c
+                        s[p * n + p] = app - t * apq
+                        s[q * n + q] = aqq + t * apq
+                        s[p * n + q] = 0.0
+                        s[q * n + p] = 0.0
+                        for r in 0..n {
+                            if r != p && r != q {
+                                let arp = s[r * n + p]
+                                let arq = s[r * n + q]
+                                let nrp = c * arp - sn * arq
+                                let nrq = sn * arp + c * arq
+                                s[r * n + p] = nrp
+                                s[p * n + r] = nrp
+                                s[r * n + q] = nrq
+                                s[q * n + r] = nrq
+                            }
+                        }
+                        for r in 0..n {
+                            let vrp = v[r * n + p]
+                            let vrq = v[r * n + q]
+                            v[r * n + p] = c * vrp - sn * vrq
+                            v[r * n + q] = sn * vrp + c * vrq
+                        }
+                    }
+                }
+            }
+            sweeps += 1
+        }
+    }
+    if !converged {
+        fail bml.core.Error.NoConvergence { iterations: max_sweeps }
+    }
+    let vals: Vec<f64> = []
+    for i in 0..n {
+        vals.push(s[i * n + i])
+    }
+    // Selection sort ascending, permuting eigenvector columns with the values.
+    for i in 0..n {
+        let min_idx = i
+        let min_val = vals[i]
+        for j in i + 1..n {
+            if vals[j] < min_val {
+                min_idx = j
+                min_val = vals[j]
+            }
+        }
+        if min_idx != i {
+            let old_i = vals[i]
+            vals[i] = vals[min_idx]
+            vals[min_idx] = old_i
+            for r in 0..n {
+                let tmp = v[r * n + i]
+                v[r * n + i] = v[r * n + min_idx]
+                v[r * n + min_idx] = tmp
+            }
+        }
+    }
+    let eigvals = bml.array.Vector.from_f64(vals)
+    let eigvecs = bml.array.Array.from_f64(n, n, v)?
+    Eigen { values: eigvals, vectors: eigvecs }
+}

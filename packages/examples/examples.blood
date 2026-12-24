@@ -1,0 +1,441 @@
+namespace bml.examples
+
+/// Result of the end-to-end tabular regression workflow.
+pub struct RegressionResult {
+    pub train_rows: u64
+    pub test_rows: u64
+    pub test_predictions: Vec<f64>
+    pub test_score: f64
+    pub test_mse: f64
+    pub reload_identical: bool
+    pub model_bytes: Vec<u8>
+}
+
+/// Result of the end-to-end binary classification workflow.
+pub struct ClassificationResult {
+    pub train_rows: u64
+    pub test_rows: u64
+    pub test_predictions: Vec<f64>
+    pub positive_probabilities: Vec<f64>
+    pub test_accuracy: f64
+    pub reload_identical: bool
+}
+
+priv fn synthetic_features() -> bml.array.Array fails { bml.core.Error } {
+    bml.array.Array.from_f64(12, 2, [
+        1.0, 2.0,
+        2.0, 1.0,
+        2.0, 3.0,
+        3.0, 2.0,
+        3.0, 4.0,
+        4.0, 3.0,
+        5.0, 6.0,
+        6.0, 5.0,
+        6.0, 7.0,
+        7.0, 6.0,
+        8.0, 8.0,
+        9.0, 7.0,
+    ])?
+}
+
+priv fn synthetic_regression_targets() -> bml.array.Vector {
+    bml.array.Vector.from_f64([
+        2.05, 4.71, 3.27, 5.97, 4.54, 7.23,
+        7.03, 9.70, 8.29, 10.98, 11.55, 14.22,
+    ])
+}
+
+priv fn synthetic_classification_targets() -> bml.array.Vector {
+    bml.array.Vector.from_f64([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0])
+}
+
+/// Parse a numeric CSV with header `x1,x2,y` and no missing values.
+pub fn parse_feature_csv(text: str) -> (bml.array.Array, bml.array.Vector) fails { bml.core.Error, std.Malformed } {
+    let lines = text.trim().lines()
+    if lines.len() < 2 {
+        fail std.Malformed { at: 0 }
+    }
+    let features: Vec<f64> = []
+    let target: Vec<f64> = []
+    let rows: u64 = 0
+    for idx in 1..lines.len() {
+        let line = lines[idx].trim()
+        if line.is_empty() { continue }
+        let parts = line.split(",")
+        if parts.len() != 3 {
+            fail bml.core.Error.InvalidConfig { code: 601 }
+        }
+        features.push(std.num.parse_f64(parts[0].trim())?)
+        features.push(std.num.parse_f64(parts[1].trim())?)
+        target.push(std.num.parse_f64(parts[2].trim())?)
+        rows += 1
+    }
+    if rows < 2 {
+        fail bml.core.Error.EmptyInput
+    }
+    let x = bml.array.Array.from_f64(rows, 2, features)?
+    (x, bml.array.Vector.from_f64(target))
+}
+
+priv fn regression_pipeline() -> bml.ml.Pipeline {
+    let stages: Vec<bml.ml.Stage> = []
+    stages.push(bml.ml.Stage.Scaler(bml.ml.StandardScaler {}))
+    stages.push(bml.ml.Stage.Ridge(bml.ml.Ridge { alpha: 0.05, fit_intercept: true }))
+    bml.ml.Pipeline.new(stages)
+}
+
+/// Fit scaler + ridge on an 75/25 chronological split, score, persist, reload, and predict again.
+pub fn run_regression(x: bml.array.Array, y: bml.array.Vector) -> RegressionResult fails { bml.core.Error } {
+    let split = bml.ml.train_test_split(x, y, 0.25, false, 0)?
+    let fitted = regression_pipeline().fit(split.x_train, split.y_train)?
+    let predictions = fitted.predict(split.x_test)?
+    let score = fitted.score(split.x_test, split.y_test)?
+    let mse = bml.ml.mean_squared_error(split.y_test, predictions)?
+    let bytes = fitted.to_bytes()
+    let reloaded = bml.ml.FittedPipeline.from_bytes(bytes)?
+    let predictions_again = reloaded.predict(split.x_test)?
+    let identical = predictions_again.len() == predictions.len()
+    for i in 0..predictions.len() {
+        if std.f64.to_bits(predictions.get(i)?) != std.f64.to_bits(predictions_again.get(i)?) {
+            identical = false
+        }
+    }
+    RegressionResult {
+        train_rows: split.x_train.rows(),
+        test_rows: split.x_test.rows(),
+        test_predictions: predictions.to_f64_vec(),
+        test_score: score,
+        test_mse: mse,
+        reload_identical: identical,
+        model_bytes: bytes,
+    }
+}
+
+/// Synthetic regression workflow; no file or Python dependency.
+pub fn run_synthetic_regression() -> RegressionResult fails { bml.core.Error } {
+    run_regression(synthetic_features()?, synthetic_regression_targets())?
+}
+
+/// CSV regression workflow from an in-memory numeric CSV string.
+pub fn run_csv_regression(text: str) -> RegressionResult fails { bml.core.Error, std.Malformed } {
+    let (x, y) = parse_feature_csv(text)?
+    run_regression(x, y)?
+}
+
+/// Fit scaler + logistic regression, score, persist, reload, and predict again.
+pub fn run_logistic_classification(x: bml.array.Array, y: bml.array.Vector) -> ClassificationResult fails { bml.core.Error } {
+    let split = bml.ml.train_test_split(x, y, 0.25, false, 0)?
+    let stages: Vec<bml.ml.Stage> = []
+    stages.push(bml.ml.Stage.Scaler(bml.ml.StandardScaler {}))
+    stages.push(bml.ml.Stage.Logistic(bml.ml.LogisticRegression { C: 1.0, fit_intercept: true, max_iter: 200, tol: 1e-10 }))
+    let fitted = bml.ml.Pipeline.new(stages).fit(split.x_train, split.y_train)?
+    let predictions = fitted.predict(split.x_test)?
+    let accuracy = bml.ml.accuracy_score(split.y_test, predictions)?
+    let proba = fitted.predict_proba(split.x_test)?
+    let positive: Vec<f64> = []
+    for i in 0..proba.rows() { positive.push(proba.get(i, 1)?) }
+    let bytes = fitted.to_bytes()
+    let reloaded = bml.ml.FittedPipeline.from_bytes(bytes)?
+    let predictions_again = reloaded.predict(split.x_test)?
+    let identical = predictions_again.len() == predictions.len()
+    for i in 0..predictions.len() {
+        if std.f64.to_bits(predictions.get(i)?) != std.f64.to_bits(predictions_again.get(i)?) {
+            identical = false
+        }
+    }
+    ClassificationResult {
+        train_rows: split.x_train.rows(),
+        test_rows: split.x_test.rows(),
+        test_predictions: predictions.to_f64_vec(),
+        positive_probabilities: positive,
+        test_accuracy: accuracy,
+        reload_identical: identical,
+    }
+}
+
+pub fn run_synthetic_classification() -> ClassificationResult fails { bml.core.Error } {
+    run_logistic_classification(synthetic_features()?, synthetic_classification_targets())?
+}
+
+fn format_regression(title: str, r: RegressionResult) -> str {
+    let out = "$title\n"
+    out.push("  rows: train=${r.train_rows}, test=${r.test_rows}\n")
+    out.push("  predictions: [")
+    for i in 0..r.test_predictions.len() {
+        if i > 0 { out.push(", ") }
+        std.text.push_f64_shortest(mut out, r.test_predictions[i])
+    }
+    out.push("]\n")
+    out.push("  R2: ")
+    std.text.push_f64_shortest(mut out, r.test_score)
+    out.push(", MSE: ")
+    std.text.push_f64_shortest(mut out, r.test_mse)
+    out.push(", reload_identical=${r.reload_identical}, sealed_bytes=${r.model_bytes.len()}\n")
+    out
+}
+
+fn format_classification(title: str, r: ClassificationResult) -> str {
+    let out = "$title\n"
+    out.push("  rows: train=${r.train_rows}, test=${r.test_rows}, accuracy=")
+    std.text.push_f64_shortest(mut out, r.test_accuracy)
+    out.push("\n  predictions: [")
+    for i in 0..r.test_predictions.len() {
+        if i > 0 { out.push(", ") }
+        std.text.push_f64_shortest(mut out, r.test_predictions[i])
+    }
+    out.push("]\n  positive probability: [")
+    for i in 0..r.positive_probabilities.len() {
+        if i > 0 { out.push(", ") }
+        std.text.push_f64_shortest(mut out, r.positive_probabilities[i])
+    }
+    out.push("]\n  reload_identical=${r.reload_identical}\n")
+    out
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let outcome = try {
+            let syn = run_synthetic_regression()?
+            let clf = run_synthetic_classification()?
+            let csv_text = std.sys.Fs.read_text("packages/examples/data/linear.csv")?
+            let csv = run_csv_regression(csv_text)?
+            std.sys.Fs.make_dir_all("artifacts")?
+            std.sys.Fs.write("artifacts/ridge_pipeline.bml", csv.model_bytes)?
+            let report = ""
+            report.push(format_regression("Synthetic regression", syn))
+            report.push(format_regression("CSV regression", csv))
+            report.push(format_classification("Synthetic classification", clf))
+            let xor = run_torch_xor()?
+            report.push("Torch XOR MLP\n")
+            report.push("  BCE loss: initial=")
+            std.text.push_f64_shortest(mut report, xor.initial_loss)
+            report.push(" final=")
+            std.text.push_f64_shortest(mut report, xor.final_loss)
+            report.push(" accuracy=")
+            std.text.push_f64_shortest(mut report, xor.accuracy)
+            report.push(" reload_identical=${xor.reload_identical}")
+            report.push(" sealed_bytes=${xor.param_bytes}\n")
+
+            let ml3 = run_ml_wave3_demo()?
+            report.push("ML Wave 3 (Pipeline + RandomForest + RBF SVM + BMW3)\n")
+            report.push("  accuracy: pipeline=")
+            std.text.push_f64_shortest(mut report, ml3.pipeline_accuracy)
+            report.push(" rf=")
+            std.text.push_f64_shortest(mut report, ml3.rf_accuracy)
+            report.push(" svm=")
+            std.text.push_f64_shortest(mut report, ml3.svm_accuracy)
+            report.push(" bmw3_reload=(rf=${ml3.rf_bmw3_identical}, svm=${ml3.svm_bmw3_identical})")
+            report.push(" bytes=(${ml3.rf_bytes}, ${ml3.svm_bytes})\n")
+
+            let frm = run_frame_demo()?
+            report.push("Frame workflow (CSV/TSV -> left_join -> groupby -> rolling -> pivot -> BMDF)\n")
+            report.push("  joined_rows=${frm.joined_rows} groups=${frm.group_rows} pivot=${frm.pivot_rows}x${frm.pivot_cols} rolling_last=")
+            std.text.push_f64_shortest(mut report, frm.rolling_last)
+            report.push(" bmdf_identical=${frm.bmdf_identical} bytes=${frm.bmdf_bytes}\n")
+
+            let sm = run_statsmodels_demo()?
+            report.push("Statsmodels workflow (OLS + diagnostics + Poisson GLM + AutoReg + BMSM)\n")
+            report.push("  ols_r2=")
+            std.text.push_f64_shortest(mut report, sm.ols_r2)
+            report.push(" hat_sum=")
+            std.text.push_f64_shortest(mut report, sm.hat_sum)
+            report.push(" dw=")
+            std.text.push_f64_shortest(mut report, sm.durbin_watson_stat)
+            report.push(" hc1_bse=")
+            std.text.push_f64_shortest(mut report, sm.hc1_bse_slope)
+            report.push(" glm_dev=")
+            std.text.push_f64_shortest(mut report, sm.glm_deviance)
+            report.push(" ar_fc4=")
+            std.text.push_f64_shortest(mut report, sm.ar_forecast_last)
+            report.push(" bmsm_identical=${sm.bmsm_identical} bytes=${sm.bmsm_bytes}\n")
+
+            let sci = run_sci_linalg_demo()?
+            report.push("Sci & Linalg workflow (CSR CG + FFT + CubicSpline + brentq + expm + eig)\n")
+            report.push("  cg_iters=${sci.cg_iters} fft_err=")
+            std.text.push_f64_shortest(mut report, sci.fft_roundtrip_err)
+            report.push(" spline(1.5)=")
+            std.text.push_f64_shortest(mut report, sci.spline_mid)
+            report.push(" brentq_root=")
+            std.text.push_f64_shortest(mut report, sci.brentq_root)
+            report.push(" expm_tr=")
+            std.text.push_f64_shortest(mut report, sci.expm_trace)
+            report.push(" |eig_im|=")
+            std.text.push_f64_shortest(mut report, sci.eig_imag_abs)
+            report.push("\n")
+
+            let tb = run_torch_conv_and_transformer()?
+            report.push("Torch Conv2d & TransformerEncoderLayer (BMT2)\n")
+            report.push("  conv_mse: ")
+            std.text.push_f64_shortest(mut report, tb.conv_loss_before)
+            report.push(" -> ")
+            std.text.push_f64_shortest(mut report, tb.conv_loss_after)
+            report.push(" bmt2_identical=${tb.conv_bmt2_identical} (${tb.conv_bytes}B); seq_mse: ")
+            std.text.push_f64_shortest(mut report, tb.seq_loss_before)
+            report.push(" -> ")
+            std.text.push_f64_shortest(mut report, tb.seq_loss_after)
+            report.push(" bmt2_identical=${tb.seq_bmt2_identical} (${tb.seq_bytes}B)\n")
+
+            let vis = run_vision_demo()?
+            report.push("Vision workflow (PPM round-trip + resize_bilinear + box_iou/nms)\n")
+            report.push("  ppm_bytes=${vis.ppm_bytes} exact=${vis.ppm_roundtrip_exact} resized=${vis.resized_shape.0}x${vis.resized_shape.1}x${vis.resized_shape.2} iou=")
+            std.text.push_f64_shortest(mut report, vis.top_iou)
+            report.push(" nms_kept=${vis.nms_kept}\n")
+
+            let aud = run_audio_demo()?
+            report.push("Audio workflow (WAV PCM16 round-trip + mel_spectrogram + MFCC)\n")
+            report.push("  wav_bytes=${aud.wav_bytes} frames=${aud.wav_frames} max_err=")
+            std.text.push_f64_shortest(mut report, aud.wav_max_err)
+            report.push(" mel=${aud.mel_shape.0}x${aud.mel_shape.1} mfcc=${aud.mfcc_shape.0}x${aud.mfcc_shape.1}\n")
+
+            let iris_csv = std.sys.Fs.read_text("datasets/iris.csv")?
+            let iris = run_iris_ml_and_frame_demo(iris_csv)?
+            report.push("Dataset Iris (bml.frame + RandomForest + RBF SVM + BMDF/BMW3)\n")
+            report.push("  rows=${iris.rows} groups=${iris.species_groups} rf_acc=")
+            std.text.push_f64_shortest(mut report, iris.rf_accuracy)
+            report.push(" svm_acc=")
+            std.text.push_f64_shortest(mut report, iris.svm_accuracy)
+            report.push(" bmdf_identical=${iris.bmdf_identical} bmw3_identical=${iris.bmw3_identical}\n")
+
+            let diab_csv = std.sys.Fs.read_text("datasets/diabetes.csv")?
+            let diab = run_diabetes_regression_and_stats_demo(diab_csv)?
+            report.push("Dataset Diabetes (Ridge + Lasso + GridSearchCV + OLS/RLM + BMSM)\n")
+            report.push("  rows=${diab.rows} ridge_r2=")
+            std.text.push_f64_shortest(mut report, diab.ridge_r2)
+            report.push(" lasso_r2=")
+            std.text.push_f64_shortest(mut report, diab.lasso_r2)
+            report.push(" gs_alpha=")
+            std.text.push_f64_shortest(mut report, diab.grid_best_alpha)
+            report.push(" gs_r2=")
+            std.text.push_f64_shortest(mut report, diab.grid_test_r2)
+            report.push(" ols_r2=")
+            std.text.push_f64_shortest(mut report, diab.ols_r2)
+            report.push(" dw=")
+            std.text.push_f64_shortest(mut report, diab.durbin_watson_stat)
+            report.push(" rlm_conv=${diab.rlm_converged} bmsm_identical=${diab.bmsm_identical}\n")
+
+            let wine_csv = std.sys.Fs.read_text("datasets/wine.csv")?
+            let wine = run_wine_torch_demo(wine_csv)?
+            report.push("Dataset Wine (bml.torch 13->16->3 MLP + DataLoader + Adam + BMT2)\n")
+            report.push("  rows=${wine.rows} ce_loss: ")
+            std.text.push_f64_shortest(mut report, wine.initial_loss)
+            report.push(" -> ")
+            std.text.push_f64_shortest(mut report, wine.final_loss)
+            report.push(" test_acc=")
+            std.text.push_f64_shortest(mut report, wine.test_accuracy)
+            report.push(" bmt2_identical=${wine.bmt2_identical}\n")
+
+            let pax_csv = std.sys.Fs.read_text("datasets/air_passengers.csv")?
+            let pax = run_air_passengers_tsa_demo(pax_csv)?
+            report.push("Dataset Air Passengers (parse_iso_date + rolling/EWM + decompose + AutoReg/ADF/LB)\n")
+            report.push("  rows=${pax.rows} span=${pax.year_start}-${pax.year_end} roll12=")
+            std.text.push_f64_shortest(mut report, pax.rolling12_last)
+            report.push(" ewm=")
+            std.text.push_f64_shortest(mut report, pax.ewm_last)
+            report.push(" ar_lag=${pax.selected_lag} fc6=")
+            std.text.push_f64_shortest(mut report, pax.forecast_last)
+            report.push(" adf=")
+            std.text.push_f64_shortest(mut report, pax.adf_stat)
+            report.push(" lb=")
+            std.text.push_f64_shortest(mut report, pax.ljung_box_stat)
+            report.push("\n")
+
+            let dig_labels = std.sys.Fs.read_text("datasets/digits/labels.csv")?
+            let dig_bytes = load_digit_bytes(dig_labels)?
+            let dig = run_digits_vision_demo(dig_labels, dig_bytes)?
+            report.push("Dataset Digits PGM (bml.vision SmallConvNet + BMV1)\n")
+            report.push("  images=${dig.images} loss: ")
+            std.text.push_f64_shortest(mut report, dig.initial_loss)
+            report.push(" -> ")
+            std.text.push_f64_shortest(mut report, dig.final_loss)
+            report.push(" test_acc=")
+            std.text.push_f64_shortest(mut report, dig.test_accuracy)
+            report.push(" bmv1_identical=${dig.bmv1_identical}\n")
+
+            let aud_labels = std.sys.Fs.read_text("datasets/audio/labels.csv")?
+            let aud_bytes = load_audio_bytes(aud_labels)?
+            let aclip = run_audio_clips_demo(aud_labels, aud_bytes)?
+            report.push("Dataset Audio WAV (periodogram + MFCC + AudioClassifier + BMA1)\n")
+            report.push("  clips=${aclip.clips} peak_hz=")
+            std.text.push_f64_shortest(mut report, aclip.peak_freq_hz)
+            report.push(" loss: ")
+            std.text.push_f64_shortest(mut report, aclip.initial_loss)
+            report.push(" -> ")
+            std.text.push_f64_shortest(mut report, aclip.final_loss)
+            report.push(" train_acc=")
+            std.text.push_f64_shortest(mut report, aclip.train_accuracy)
+            report.push(" bma1_identical=${aclip.bma1_identical}\n")
+
+            report.push("Saved sealed model: artifacts/ridge_pipeline.bml\n")
+            std.sys.Stdio.write_out(std.bytes.of_str(report))?
+            0u8
+        } catch {
+            std.Malformed { .. } => {
+                std.sys.Stdio.write_out(std.bytes.of_str("workflow failed: malformed input\n")) ?? ()
+                2u8
+            }
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.write_out(std.bytes.of_str("workflow failed: I/O error\n")) ?? ()
+                3u8
+            }
+            bml.core.Error.ShapeMismatch { .. }
+            | bml.core.Error.DimensionMismatch { .. }
+            | bml.core.Error.BroadcastMismatch { .. }
+            | bml.core.Error.InvalidShape { .. }
+            | bml.core.Error.InvalidConfig { .. }
+            | bml.core.Error.IndexOutOfBounds { .. }
+            | bml.core.Error.NonFinite { .. }
+            | bml.core.Error.Singular { .. }
+            | bml.core.Error.NoConvergence { .. }
+            | bml.core.Error.InvalidLabels
+            | bml.core.Error.UnsupportedMulticlass
+            | bml.core.Error.EmptyInput
+            | bml.core.Error.InvalidFormat
+            | bml.core.Error.ChecksumMismatch => {
+                std.sys.Stdio.write_out(std.bytes.of_str("workflow failed: core error\n")) ?? ()
+                1u8
+            }
+        }
+        outcome
+    }
+}
+
+test "synthetic regression workflow is accurate and reload-stable" {
+    let r = run_synthetic_regression()?
+    assert r.train_rows == 9 && r.test_rows == 3
+    assert r.test_score > 0.99
+    assert r.test_mse < 0.5
+    assert r.reload_identical
+    assert r.model_bytes.len() > 32
+    assert r.test_predictions.len() == 3
+}
+
+test "CSV regression workflow matches synthetic data" {
+    let csv = "x1,x2,y\n1.0,2.0,2.05\n2.0,1.0,4.71\n2.0,3.0,3.27\n3.0,2.0,5.97\n3.0,4.0,4.54\n4.0,3.0,7.23\n5.0,6.0,7.03\n6.0,5.0,9.70\n6.0,7.0,8.29\n7.0,6.0,10.98\n8.0,8.0,11.55\n9.0,7.0,14.22\n"
+    let r = run_csv_regression(csv)?
+    let syn = run_synthetic_regression()?
+    assert r.test_predictions.len() == syn.test_predictions.len()
+    for i in 0..r.test_predictions.len() {
+        assert std.f64.to_bits(r.test_predictions[i]) == std.f64.to_bits(syn.test_predictions[i])
+    }
+    assert r.reload_identical
+}
+
+test "synthetic logistic workflow classifies and reloads" {
+    let r = run_synthetic_classification()?
+    assert r.train_rows == 9 && r.test_rows == 3
+    assert r.test_accuracy == 1.0
+    assert r.reload_identical
+    assert r.positive_probabilities.len() == 3
+    for p in r.positive_probabilities { assert p > 0.5 && p <= 1.0 }
+}
+
+test "persistence file round trip through MemFs" {
+    provide { std.sys.MemFs } {
+        let r = run_synthetic_regression()?
+        std.sys.Fs.make_dir_all("artifacts")?
+        std.sys.Fs.write("artifacts/model.bml", r.model_bytes)?
+        let bytes = std.sys.Fs.read("artifacts/model.bml")?
+        let model = bml.ml.FittedPipeline.from_bytes(bytes)?
+        let _ = model
+    }
+}

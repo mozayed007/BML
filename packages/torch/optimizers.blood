@@ -1,0 +1,223 @@
+namespace bml.torch
+
+/// RMSprop with L2 weight decay added to the gradient.
+/// Update: cache = alpha * cache + (1 - alpha) * g^2; param -= lr * g / (sqrt(cache) + eps).
+/// No bias correction and no momentum (centered RMSprop is not provided).
+/// Gradients are not zeroed by step; call Session.zero_grad explicitly.
+@derive(Copy)
+pub struct Rmsprop {
+    pub lr: f64 = 0.001
+    pub alpha: f64 = 0.99
+    pub eps: f64 = 1.0e-8
+    pub weight_decay: f64 = 0.0
+}
+
+/// Per-parameter squared-gradient caches and the parameter IDs they belong to.
+pub struct RmspropState {
+    priv cache: Vec<bml.array.Array>
+    priv ids: Vec<u64>
+}
+
+/// Create an empty state; the first `step` lazily allocates zero caches.
+pub fn RmspropState.new() -> RmspropState {
+    RmspropState { cache: [], ids: [] }
+}
+
+/// Allocate zero caches matching the current parameter shapes.
+pub fn Rmsprop.init(o: Rmsprop, session: Session, params: Vec<u64>) -> RmspropState {
+    let cache: Vec<bml.array.Array> = []
+    let ids: Vec<u64> = []
+    let node_count = session.nodes.len()
+    for i in 0..params.len() {
+        let id = params[i]
+        ids.push(id)
+        if id < node_count {
+            let zero = session.nodes[id].value.scale(0.0)
+            cache.push(zero)
+        }
+    }
+    RmspropState { cache, ids }
+}
+
+/// Apply one RMSprop update to every tracked parameter leaf in `params`.
+pub fn Rmsprop.step(o: Rmsprop, mut session: Session, params: Vec<u64>, mut state: RmspropState) -> () fails { bml.core.Error } {
+    if !o.lr.is_finite() || o.lr < 0.0
+        || !o.alpha.is_finite() || o.alpha < 0.0 || o.alpha >= 1.0
+        || !o.eps.is_finite() || o.eps <= 0.0
+        || !o.weight_decay.is_finite() || o.weight_decay < 0.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_OPTIM_CONFIG }
+    }
+    let n = params.len()
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if params[i] == params[j] {
+                fail bml.core.Error.InvalidConfig { code: ERR_DUPLICATE_PARAM }
+            }
+        }
+    }
+    for i in 0..n {
+        valid_id(session, params[i])?
+        ensure_param(session, params[i])?
+    }
+    if state.cache.len() == 0 && state.ids.len() == 0 && n > 0 {
+        for i in 0..n {
+            let id = params[i]
+            let zero = session.nodes[id].value.scale(0.0)
+            state.ids.push(id)
+            state.cache.push(zero)
+        }
+    }
+    if state.ids.len() != n || state.cache.len() != n {
+        fail bml.core.Error.InvalidConfig { code: ERR_STATE_MISMATCH }
+    }
+    let one_minus_alpha = 1.0 - o.alpha
+    for i in 0..n {
+        let id = params[i]
+        if state.ids[i] != id {
+            fail bml.core.Error.InvalidConfig { code: ERR_STATE_MISMATCH }
+        }
+        let value = session.nodes[id].value.clone()
+        let grad = session.nodes[id].grad.clone()
+        if grad.rows() != value.rows() || grad.cols() != value.cols() {
+            fail bml.core.Error.ShapeMismatch { rows: value.rows(), cols: value.cols(), len: grad.len() }
+        }
+        let c_prev = state.cache[i].clone()
+        if c_prev.rows() != value.rows() || c_prev.cols() != value.cols() {
+            fail bml.core.Error.ShapeMismatch { rows: value.rows(), cols: value.cols(), len: c_prev.len() }
+        }
+        let g = if o.weight_decay > 0.0 {
+            let penalty = value.scale(o.weight_decay)
+            grad.add(penalty)?
+        } else {
+            grad
+        }
+        let g_sq = g.mul(g)?
+        let cache_new = c_prev.scale(o.alpha).add(g_sq.scale(one_minus_alpha))?
+        cache_new.require_finite()?
+        let gv = g.to_f64_vec()
+        let cv = cache_new.to_f64_vec()
+        let delta: Vec<f64> = []
+        for k in 0..gv.len() {
+            delta.push(o.lr * gv[k] / (cv[k].sqrt() + o.eps))
+        }
+        let step_arr = bml.array.Array.from_f64(value.rows(), value.cols(), delta)?
+        let next_value = value.sub(step_arr)?
+        next_value.require_finite()?
+        state.cache[i] = cache_new
+        session.nodes[id].value = next_value
+    }
+}
+
+/// Copy of this RMSprop config with the learning rate replaced.
+pub fn Rmsprop.with_lr(opt: Rmsprop, lr: f64) -> Rmsprop {
+    Rmsprop { lr, alpha: opt.alpha, eps: opt.eps, weight_decay: opt.weight_decay }
+}
+
+/// Adagrad with L2 weight decay added to the gradient.
+/// Update: acc += g^2; param -= lr * g / (sqrt(acc) + eps).
+/// Gradients are not zeroed by step; call Session.zero_grad explicitly.
+@derive(Copy)
+pub struct Adagrad {
+    pub lr: f64 = 0.01
+    pub eps: f64 = 1.0e-8
+    pub weight_decay: f64 = 0.0
+}
+
+/// Per-parameter accumulated squared gradients and their parameter IDs.
+pub struct AdagradState {
+    priv acc: Vec<bml.array.Array>
+    priv ids: Vec<u64>
+}
+
+/// Create an empty state; the first `step` lazily allocates zero accumulators.
+pub fn AdagradState.new() -> AdagradState {
+    AdagradState { acc: [], ids: [] }
+}
+
+/// Allocate zero accumulators matching the current parameter shapes.
+pub fn Adagrad.init(o: Adagrad, session: Session, params: Vec<u64>) -> AdagradState {
+    let acc: Vec<bml.array.Array> = []
+    let ids: Vec<u64> = []
+    let node_count = session.nodes.len()
+    for i in 0..params.len() {
+        let id = params[i]
+        ids.push(id)
+        if id < node_count {
+            let zero = session.nodes[id].value.scale(0.0)
+            acc.push(zero)
+        }
+    }
+    AdagradState { acc, ids }
+}
+
+/// Apply one Adagrad update to every tracked parameter leaf in `params`.
+pub fn Adagrad.step(o: Adagrad, mut session: Session, params: Vec<u64>, mut state: AdagradState) -> () fails { bml.core.Error } {
+    if !o.lr.is_finite() || o.lr < 0.0
+        || !o.eps.is_finite() || o.eps <= 0.0
+        || !o.weight_decay.is_finite() || o.weight_decay < 0.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_OPTIM_CONFIG }
+    }
+    let n = params.len()
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if params[i] == params[j] {
+                fail bml.core.Error.InvalidConfig { code: ERR_DUPLICATE_PARAM }
+            }
+        }
+    }
+    for i in 0..n {
+        valid_id(session, params[i])?
+        ensure_param(session, params[i])?
+    }
+    if state.acc.len() == 0 && state.ids.len() == 0 && n > 0 {
+        for i in 0..n {
+            let id = params[i]
+            let zero = session.nodes[id].value.scale(0.0)
+            state.ids.push(id)
+            state.acc.push(zero)
+        }
+    }
+    if state.ids.len() != n || state.acc.len() != n {
+        fail bml.core.Error.InvalidConfig { code: ERR_STATE_MISMATCH }
+    }
+    for i in 0..n {
+        let id = params[i]
+        if state.ids[i] != id {
+            fail bml.core.Error.InvalidConfig { code: ERR_STATE_MISMATCH }
+        }
+        let value = session.nodes[id].value.clone()
+        let grad = session.nodes[id].grad.clone()
+        if grad.rows() != value.rows() || grad.cols() != value.cols() {
+            fail bml.core.Error.ShapeMismatch { rows: value.rows(), cols: value.cols(), len: grad.len() }
+        }
+        let a_prev = state.acc[i].clone()
+        if a_prev.rows() != value.rows() || a_prev.cols() != value.cols() {
+            fail bml.core.Error.ShapeMismatch { rows: value.rows(), cols: value.cols(), len: a_prev.len() }
+        }
+        let g = if o.weight_decay > 0.0 {
+            let penalty = value.scale(o.weight_decay)
+            grad.add(penalty)?
+        } else {
+            grad
+        }
+        let g_sq = g.mul(g)?
+        let acc_new = a_prev.add(g_sq)?
+        acc_new.require_finite()?
+        let gv = g.to_f64_vec()
+        let av = acc_new.to_f64_vec()
+        let delta: Vec<f64> = []
+        for k in 0..gv.len() {
+            delta.push(o.lr * gv[k] / (av[k].sqrt() + o.eps))
+        }
+        let step_arr = bml.array.Array.from_f64(value.rows(), value.cols(), delta)?
+        let next_value = value.sub(step_arr)?
+        next_value.require_finite()?
+        state.acc[i] = acc_new
+        session.nodes[id].value = next_value
+    }
+}
+
+/// Copy of this Adagrad config with the learning rate replaced.
+pub fn Adagrad.with_lr(opt: Adagrad, lr: f64) -> Adagrad {
+    Adagrad { lr, eps: opt.eps, weight_decay: opt.weight_decay }
+}

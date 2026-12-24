@@ -1,0 +1,435 @@
+namespace bml.vision
+
+// Local image dataset/batching adapter and pure-Blood SmallConvNet classifier
+// with sealed "BMV1" weight persistence over bml.torch.ParamMap.
+
+priv const VISION_MODEL_CODEC_VERSION: u32 = 1
+
+/// Materialized mini-batch of 4D NCHW image values and target class labels.
+pub struct ImageBatch {
+    pub batch_size: u64
+    pub channels: u64
+    pub height: u64
+    pub width: u64
+    pub num_classes: u64
+    pub nchw_values: Vec<f64>
+    pub labels: Vec<u64>
+    pub one_hot_targets: bml.array.Array
+    pub indices: Vec<u64>
+}
+
+/// Append `(x_id, targets_id)` leaves on `s`: `x_id` is a 4D `(N, C, H, W)` leaf
+/// and `targets_id` is a 2D `(N, num_classes)` one-hot target leaf.
+pub fn ImageBatch.to_leaves(batch: ImageBatch, mut s: bml.torch.Session) -> (u64, u64) fails { bml.core.Error } {
+    let x_id = bml.torch.Session.leaf_4d(
+        mut s,
+        batch.batch_size,
+        batch.channels,
+        batch.height,
+        batch.width,
+        batch.nchw_values,
+    )?
+    let y_id = bml.torch.Session.leaf(mut s, batch.one_hot_targets.clone())?
+    (x_id, y_id)
+}
+
+/// In-memory labeled image dataset with uniform `[C, H, W]` sample geometry.
+pub struct ImageDataset {
+    pub images: Vec<ImageTensor>
+    pub labels: Vec<u64>
+    pub channels: u64
+    pub height: u64
+    pub width: u64
+    pub num_classes: u64
+}
+
+/// Build a validated `ImageDataset` from labeled `ImageTensor` samples.
+pub fn ImageDataset.from_samples(
+    images: Vec<ImageTensor>,
+    labels: Vec<u64>,
+    num_classes: u64,
+) -> ImageDataset fails { bml.core.Error } {
+    if images.is_empty() {
+        fail bml.core.Error.EmptyInput
+    }
+    if images.len() != labels.len() {
+        fail bml.core.Error.DimensionMismatch { lhs: images.len(), rhs: labels.len() }
+    }
+    if num_classes == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_VISION_MODEL_CONFIG }
+    }
+    let c = images[0].channels
+    let h = images[0].height
+    let w = images[0].width
+    let chw = checked_chw_len(c, h, w)?
+    for i in 0..images.len() {
+        let _ = validate_image(images[i])?
+        if images[i].channels != c || images[i].height != h || images[i].width != w || images[i].data.len() != chw {
+            fail bml.core.Error.DimensionMismatch { lhs: chw, rhs: images[i].data.len() }
+        }
+        if labels[i] >= num_classes {
+            fail bml.core.Error.InvalidLabels
+        }
+    }
+    ImageDataset {
+        images: images.clone(),
+        labels: labels.clone(),
+        channels: c,
+        height: h,
+        width: w,
+        num_classes,
+    }
+}
+
+/// Number of samples in the dataset.
+pub fn ImageDataset.len(ds: ImageDataset) -> u64 {
+    ds.images.len()
+}
+
+/// Number of batches for `batch_size` and `drop_last`.
+pub fn ImageDataset.num_batches(ds: ImageDataset, batch_size: u64, drop_last: bool) -> u64 fails { bml.core.Error } {
+    if batch_size == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_VISION_MODEL_CONFIG }
+    }
+    let n = ds.images.len()
+    if drop_last {
+        n / batch_size
+    } else {
+        (n + batch_size - 1) / batch_size
+    }
+}
+
+/// Materialize an `ImageBatch` from explicit dataset `indices` (supports
+/// sequential, `SplitMix64`-shuffled, or oracle-injected permutations).
+pub fn ImageDataset.batch_from_indices(ds: ImageDataset, indices: [u64]) -> ImageBatch fails { bml.core.Error } {
+    if indices.is_empty() {
+        fail bml.core.Error.EmptyInput
+    }
+    let bsz = indices.len()
+    let chw = ds.channels * ds.height * ds.width
+    let nchw: Vec<f64> = []
+    let batch_labels: Vec<u64> = []
+    let one_hot: Vec<f64> = []
+    let copied_indices: Vec<u64> = []
+    for k in 0..bsz {
+        let idx = indices[k]
+        if idx >= ds.images.len() {
+            fail bml.core.Error.IndexOutOfBounds { index: idx, len: ds.images.len() }
+        }
+        copied_indices.push(idx)
+        for p in 0..chw {
+            nchw.push(ds.images[idx].data[p])
+        }
+        let lbl = ds.labels[idx]
+        batch_labels.push(lbl)
+        for cls in 0..ds.num_classes {
+            one_hot.push(if cls == lbl { 1.0 } else { 0.0 })
+        }
+    }
+    let target_arr = bml.array.Array.from_f64(bsz, ds.num_classes, one_hot)?
+    ImageBatch {
+        batch_size: bsz,
+        channels: ds.channels,
+        height: ds.height,
+        width: ds.width,
+        num_classes: ds.num_classes,
+        nchw_values: nchw,
+        labels: batch_labels,
+        one_hot_targets: target_arr,
+        indices: copied_indices,
+    }
+}
+
+/// Materialize sequential mini-batch `batch_idx` of size `batch_size`.
+pub fn ImageDataset.batch_at(
+    ds: ImageDataset,
+    batch_size: u64,
+    batch_idx: u64,
+    drop_last: bool,
+) -> ImageBatch fails { bml.core.Error } {
+    let total = ImageDataset.num_batches(ds, batch_size, drop_last)?
+    if batch_idx >= total {
+        fail bml.core.Error.IndexOutOfBounds { index: batch_idx, len: total }
+    }
+    let start = batch_idx * batch_size
+    let end_raw = start + batch_size
+    let end = if end_raw < ds.images.len() { end_raw } else { ds.images.len() }
+    let idxs: Vec<u64> = []
+    for i in start..end {
+        idxs.push(i)
+    }
+    ImageDataset.batch_from_indices(ds, idxs)?
+}
+
+/// Pure-Blood convolutional classifier:
+/// `Conv2d -> ReLU -> MaxPool2d -> Flatten -> Linear`.
+@derive(Copy, Eq)
+pub struct SmallConvNet {
+    pub conv: bml.torch.Conv2d
+    pub pool: bml.torch.MaxPool2d
+    pub flat: bml.torch.Flatten
+    pub head: bml.torch.Linear
+    pub in_channels: u64
+    pub conv_channels: u64
+    pub kernel_size: u64
+    pub stride: u64
+    pub padding: u64
+    pub pool_size: u64
+    pub in_height: u64
+    pub in_width: u64
+    pub num_classes: u64
+}
+
+priv fn checked_conv_pool_features(
+    in_channels: u64,
+    in_height: u64,
+    in_width: u64,
+    conv_channels: u64,
+    kernel_size: u64,
+    stride: u64,
+    padding: u64,
+    pool_size: u64,
+    num_classes: u64,
+) -> u64 fails { bml.core.Error } {
+    if in_channels == 0 || in_height == 0 || in_width == 0 || conv_channels == 0
+        || kernel_size == 0 || stride == 0 || pool_size == 0 || num_classes == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_VISION_MODEL_CONFIG }
+    }
+    let pad_h = in_height + 2 * padding
+    let pad_w = in_width + 2 * padding
+    if pad_h < kernel_size || pad_w < kernel_size {
+        fail bml.core.Error.InvalidConfig { code: ERR_VISION_MODEL_CONFIG }
+    }
+    let conv_h = (pad_h - kernel_size) / stride + 1
+    let conv_w = (pad_w - kernel_size) / stride + 1
+    if conv_h < pool_size || conv_w < pool_size {
+        fail bml.core.Error.InvalidConfig { code: ERR_VISION_MODEL_CONFIG }
+    }
+    let pool_h = (conv_h - pool_size) / pool_size + 1
+    let pool_w = (conv_w - pool_size) / pool_size + 1
+    let hw = pool_h.checked_mul(pool_w) ?? 0
+    if hw == 0 || hw / pool_h != pool_w {
+        fail bml.core.Error.InvalidConfig { code: ERR_VISION_MODEL_CONFIG }
+    }
+    let feat = conv_channels.checked_mul(hw) ?? 0
+    if feat == 0 || feat / conv_channels != hw {
+        fail bml.core.Error.InvalidConfig { code: ERR_VISION_MODEL_CONFIG }
+    }
+    feat
+}
+
+/// Construct a `SmallConvNet` on `s` with Glorot-uniform parameters initialized
+/// deterministically from `SplitMix64(seed)`.
+pub fn SmallConvNet.new(
+    mut s: bml.torch.Session,
+    seed: u64,
+    in_channels: u64,
+    in_height: u64,
+    in_width: u64,
+    conv_channels: u64,
+    kernel_size: u64,
+    stride: u64,
+    padding: u64,
+    pool_size: u64,
+    num_classes: u64,
+) -> SmallConvNet fails { bml.core.Error } {
+    let flat_features = checked_conv_pool_features(
+        in_channels,
+        in_height,
+        in_width,
+        conv_channels,
+        kernel_size,
+        stride,
+        padding,
+        pool_size,
+        num_classes,
+    )?
+    let rng = bml.core.SplitMix64.new(seed)
+    let conv_seed = rng.next_u64()
+    let head_seed = rng.next_u64()
+    let conv = bml.torch.Conv2d.new(
+        mut s,
+        conv_seed,
+        in_channels,
+        conv_channels,
+        kernel_size,
+        stride,
+        padding,
+        true,
+    )?
+    let pool = bml.torch.MaxPool2d.new(pool_size, pool_size, 0)?
+    let flat = bml.torch.Flatten.new()
+    let head = bml.torch.Linear.new(mut s, head_seed, flat_features, num_classes)?
+    SmallConvNet {
+        conv,
+        pool,
+        flat,
+        head,
+        in_channels,
+        conv_channels,
+        kernel_size,
+        stride,
+        padding,
+        pool_size,
+        in_height,
+        in_width,
+        num_classes,
+    }
+}
+
+/// Canonical parameter names for `"BMV1"` / `ParamMap` serialization.
+pub fn SmallConvNet.param_names() -> Vec<str> {
+    ["conv.weight", "conv.bias", "head.weight", "head.bias"]
+}
+
+/// Tracked parameter IDs `[conv.weight, conv.bias, head.weight, head.bias]`.
+pub fn SmallConvNet.parameters(net: SmallConvNet) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    let conv_ids = bml.torch.Conv2d.parameters(net.conv)
+    for id in conv_ids {
+        ids.push(id)
+    }
+    ids.push(net.head.weight)
+    ids.push(net.head.bias)
+    ids
+}
+
+/// Forward pass returning raw class logits `(N, num_classes)` for a 4D
+/// `(N, in_channels, in_height, in_width)` input leaf/node `x_id`.
+pub fn SmallConvNet.forward(net: SmallConvNet, mut s: bml.torch.Session, x_id: u64) -> u64 fails { bml.core.Error } {
+    let x_sh = bml.torch.Session.shape_4d(s, x_id)?
+    if x_sh.1 != net.in_channels || x_sh.2 != net.in_height || x_sh.3 != net.in_width {
+        fail bml.core.Error.InvalidConfig { code: ERR_VISION_MODEL_CONFIG }
+    }
+    let c_id = bml.torch.Conv2d.forward(net.conv, mut s, x_id)?
+    let r_id = bml.torch.relu(mut s, c_id)?
+    let p_id = bml.torch.MaxPool2d.forward(net.pool, mut s, r_id)?
+    let f_id = bml.torch.Flatten.forward(net.flat, mut s, p_id)?
+    bml.torch.Linear.forward(net.head, mut s, f_id)?
+}
+
+/// Predict argmax class labels for a 4D input node without recording autograd edges.
+pub fn SmallConvNet.predict_classes(
+    net: SmallConvNet,
+    mut s: bml.torch.Session,
+    x_id: u64,
+) -> Vec<u64> fails { bml.core.Error } {
+    let guard = bml.torch.no_grad_enter(mut s)
+    let logits_res = try SmallConvNet.forward(net, mut s, x_id)
+    bml.torch.no_grad_exit(mut s, guard)
+    let logits_id = logits_res?
+    let logits = bml.torch.Session.tensor(s, logits_id)?
+    let preds: Vec<u64> = []
+    for r in 0..logits.rows() {
+        let row = logits.row(r)?
+        preds.push(row.argmax()?)
+    }
+    preds
+}
+
+/// Run one Adam training step (zero_grad -> forward -> cross_entropy_logits ->
+/// backward -> Adam.step -> compact_tape) on `batch`, returning scalar loss.
+pub fn SmallConvNet.train_step(
+    net: SmallConvNet,
+    mut s: bml.torch.Session,
+    batch: ImageBatch,
+    opt: bml.torch.Adam,
+    mut opt_state: bml.torch.AdamState,
+) -> f64 fails { bml.core.Error } {
+    bml.torch.Session.zero_grad(mut s)
+    let leaves = ImageBatch.to_leaves(batch, mut s)?
+    let logits_id = SmallConvNet.forward(net, mut s, leaves.0)?
+    let loss_id = bml.torch.cross_entropy_logits(mut s, logits_id, leaves.1)?
+    let loss_val = bml.torch.Session.tensor(s, loss_id)?.get(0, 0)?
+    bml.torch.Session.backward(mut s, loss_id)?
+    bml.torch.Adam.step(opt, mut s, SmallConvNet.parameters(net), mut opt_state)?
+    bml.torch.compact_tape(mut s)
+    loss_val
+}
+
+/// Export structured named `bml.torch.ParamMap` for `net`.
+pub fn SmallConvNet.param_map(net: SmallConvNet, s: bml.torch.Session) -> bml.torch.ParamMap fails { bml.core.Error } {
+    let names = SmallConvNet.param_names()
+    let ids = SmallConvNet.parameters(net)
+    if names.len() != ids.len() {
+        fail bml.core.Error.DimensionMismatch { lhs: names.len(), rhs: ids.len() }
+    }
+    let entries: Vec<bml.torch.ParamEntry> = []
+    for i in 0..ids.len() {
+        let sh = bml.torch.Session.shape_nd(s, ids[i])?
+        let vals = bml.torch.Session.tensor_vec(s, ids[i])?
+        entries.push(bml.torch.ParamEntry {
+            name: names[i].clone(),
+            shape: sh,
+            values: vals,
+        })
+    }
+    bml.torch.ParamMap { entries }
+}
+
+/// Encode `SmallConvNet` architecture metadata and `bml.torch.encode_param_map`
+/// weights into a CRC-32 sealed `"BMV1"` envelope via `bml.core.seal`.
+///
+/// Inner payload layout inside `bml.core.seal`:
+/// `"BMV1" | version u32 = 1 | 9 * arch u64 LE | param_map_len u64 LE | param_map_bytes`.
+pub fn SmallConvNet.encode(net: SmallConvNet, s: bml.torch.Session) -> Vec<u8> fails { bml.core.Error } {
+    let pmap = SmallConvNet.param_map(net, s)?
+    let param_bytes = bml.torch.encode_param_map(pmap)?
+    let payload: Vec<u8> = []
+    payload.push('B')
+    payload.push('M')
+    payload.push('V')
+    payload.push('1')
+    bml.core.push_u32_le(mut payload, VISION_MODEL_CODEC_VERSION)
+    bml.core.push_u64_le(mut payload, net.in_channels)
+    bml.core.push_u64_le(mut payload, net.conv_channels)
+    bml.core.push_u64_le(mut payload, net.kernel_size)
+    bml.core.push_u64_le(mut payload, net.stride)
+    bml.core.push_u64_le(mut payload, net.padding)
+    bml.core.push_u64_le(mut payload, net.pool_size)
+    bml.core.push_u64_le(mut payload, net.in_height)
+    bml.core.push_u64_le(mut payload, net.in_width)
+    bml.core.push_u64_le(mut payload, net.num_classes)
+    bml.core.push_u64_le(mut payload, param_bytes.len())
+    payload.push_bytes(param_bytes)
+
+    let sealed: Vec<u8> = []
+    bml.core.seal(payload, mut sealed)
+    sealed
+}
+
+/// Unseal and validate a `"BMV1"` checkpoint buffer via `bml.core.unseal` and
+/// `bml.torch.decode_param_map`, then atomically load weights into `net`.
+pub fn SmallConvNet.load(net: SmallConvNet, mut s: bml.torch.Session, bytes: [u8]) -> () fails { bml.core.Error } {
+    let payload = bml.core.unseal(bytes)?
+    // Header size: 4 ("BMV1") + 4 (version) + 9 * 8 (arch) + 8 (blob_len) = 88 bytes.
+    if payload.len() < 88 {
+        fail bml.core.Error.InvalidFormat
+    }
+    if payload[0] != 'B' || payload[1] != 'M' || payload[2] != 'V' || payload[3] != '1' {
+        fail bml.core.Error.InvalidFormat
+    }
+    if bml.core.read_u32_le(payload, 4) != VISION_MODEL_CODEC_VERSION {
+        fail bml.core.Error.InvalidFormat
+    }
+    let in_c = bml.core.read_u64_le(payload, 8)
+    let conv_c = bml.core.read_u64_le(payload, 16)
+    let ksz = bml.core.read_u64_le(payload, 24)
+    let strd = bml.core.read_u64_le(payload, 32)
+    let pad = bml.core.read_u64_le(payload, 40)
+    let psz = bml.core.read_u64_le(payload, 48)
+    let ih = bml.core.read_u64_le(payload, 56)
+    let iw = bml.core.read_u64_le(payload, 64)
+    let ncls = bml.core.read_u64_le(payload, 72)
+    let blob_len = bml.core.read_u64_le(payload, 80)
+    if payload.len() - 88 != blob_len {
+        fail bml.core.Error.InvalidFormat
+    }
+    if in_c != net.in_channels || conv_c != net.conv_channels || ksz != net.kernel_size
+        || strd != net.stride || pad != net.padding || psz != net.pool_size
+        || ih != net.in_height || iw != net.in_width || ncls != net.num_classes {
+        fail bml.core.Error.InvalidConfig { code: ERR_VISION_MODEL_CONFIG }
+    }
+    let pmap = bml.torch.decode_param_map(payload[88..payload.len()])?
+    bml.torch.Session.load_param_map(mut s, SmallConvNet.param_names(), SmallConvNet.parameters(net), pmap)?
+}

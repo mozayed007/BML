@@ -1,0 +1,67 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "linalg/svd_singular_values_3x2",
+  "module": "linalg",
+  "upstream": {
+    "package": "numpy",
+    "version": "2.5.5",
+    "function": "numpy.linalg.svd"
+  },
+  "operation": "svd_singular_values",
+  "inputs": {
+    "a": {
+      "dtype": "f64",
+      "shape": [
+        3,
+        2
+      ],
+      "data": [
+        [
+          1.0,
+          2.0
+        ],
+        [
+          3.0,
+          4.0
+        ],
+        [
+          5.0,
+          6.0
+        ]
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "s": {
+        "dtype": "f64",
+        "shape": [
+          2
+        ],
+        "data": [
+          9.52551809156511,
+          0.514300580658644
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "s": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-09,
+    "atol": 1e-10
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_numeric_core.py",
+    "recipe": "numpy.linalg.svd(A, compute_uv=False).",
+    "notes": "singular values sorted descending, unique",
+    "generated_on": "2026-12-23"
+  }
+}

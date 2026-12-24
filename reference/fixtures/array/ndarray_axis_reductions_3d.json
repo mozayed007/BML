@@ -1,0 +1,286 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "array/ndarray_axis_reductions_3d",
+  "module": "array",
+  "upstream": {
+    "package": "numpy",
+    "version": "2.5.5",
+    "function": "numpy.sum"
+  },
+  "operation": "ndarray_reductions",
+  "inputs": {
+    "a": {
+      "dtype": "f64",
+      "shape": [
+        2,
+        3,
+        4
+      ],
+      "data": [
+        [
+          [
+            1.0,
+            -2.0,
+            3.5,
+            0.5
+          ],
+          [
+            4.0,
+            0.0,
+            -1.5,
+            2.5
+          ],
+          [
+            -3.0,
+            5.0,
+            1.0,
+            -0.5
+          ]
+        ],
+        [
+          [
+            2.0,
+            1.5,
+            -4.0,
+            3.0
+          ],
+          [
+            -1.0,
+            2.5,
+            0.5,
+            -2.0
+          ],
+          [
+            3.5,
+            -0.5,
+            2.0,
+            1.0
+          ]
+        ]
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "sum_all": 19.0,
+      "mean_all": 0.7916666666666666,
+      "sum_ax0": {
+        "dtype": "f64",
+        "shape": [
+          3,
+          4
+        ],
+        "data": [
+          [
+            3.0,
+            -0.5,
+            -0.5,
+            3.5
+          ],
+          [
+            3.0,
+            2.5,
+            -1.0,
+            0.5
+          ],
+          [
+            0.5,
+            4.5,
+            3.0,
+            0.5
+          ]
+        ]
+      },
+      "sum_ax2_keep": {
+        "dtype": "f64",
+        "shape": [
+          2,
+          3,
+          1
+        ],
+        "data": [
+          [
+            [
+              3.0
+            ],
+            [
+              5.0
+            ],
+            [
+              2.5
+            ]
+          ],
+          [
+            [
+              2.5
+            ],
+            [
+              0.0
+            ],
+            [
+              6.0
+            ]
+          ]
+        ]
+      },
+      "mean_ax1": {
+        "dtype": "f64",
+        "shape": [
+          2,
+          4
+        ],
+        "data": [
+          [
+            0.6666666666666666,
+            1.0,
+            1.0,
+            0.8333333333333334
+          ],
+          [
+            1.5,
+            1.1666666666666667,
+            -0.5,
+            0.6666666666666666
+          ]
+        ]
+      },
+      "mean_ax0_keep": {
+        "dtype": "f64",
+        "shape": [
+          1,
+          3,
+          4
+        ],
+        "data": [
+          [
+            [
+              1.5,
+              -0.25,
+              -0.25,
+              1.75
+            ],
+            [
+              1.5,
+              1.25,
+              -0.5,
+              0.25
+            ],
+            [
+              0.25,
+              2.25,
+              1.5,
+              0.25
+            ]
+          ]
+        ]
+      },
+      "min_ax1": {
+        "dtype": "f64",
+        "shape": [
+          2,
+          4
+        ],
+        "data": [
+          [
+            -3.0,
+            -2.0,
+            -1.5,
+            -0.5
+          ],
+          [
+            -1.0,
+            -0.5,
+            -4.0,
+            -2.0
+          ]
+        ]
+      },
+      "max_ax2_keep": {
+        "dtype": "f64",
+        "shape": [
+          2,
+          3,
+          1
+        ],
+        "data": [
+          [
+            [
+              3.5
+            ],
+            [
+              4.0
+            ],
+            [
+              5.0
+            ]
+          ],
+          [
+            [
+              3.0
+            ],
+            [
+              2.5
+            ],
+            [
+              3.5
+            ]
+          ]
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "sum_all": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    },
+    "mean_all": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    },
+    "sum_ax0": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    },
+    "sum_ax2_keep": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    },
+    "mean_ax1": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    },
+    "mean_ax0_keep": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    },
+    "min_ax1": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    },
+    "max_ax2_keep": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-12,
+    "atol": 1e-12
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_array.py",
+    "recipe": "3-D (2,3,4) sum/mean/min/max reductions across axes 0, 1, 2 with keepdims False and True.",
+    "notes": "NdArray axis reductions",
+    "generated_on": "2026-12-23"
+  }
+}

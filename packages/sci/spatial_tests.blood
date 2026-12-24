@@ -1,0 +1,39 @@
+namespace bml.sci
+
+test "pdist, squareform, and cdist cover all five distance metrics" {
+    let pts = bml.array.Array.from_f64(3, 2, [0.0, 0.0, 3.0, 4.0, 3.0, 0.0])?
+    let pd_euc = pdist(pts, .Euclidean)?
+    assert pd_euc.len() == 3
+    assert (pd_euc.get(0)? - 5.0).abs() < 1e-14
+    assert (pd_euc.get(1)? - 3.0).abs() < 1e-14
+    assert (pd_euc.get(2)? - 4.0).abs() < 1e-14
+
+    let sq = squareform(pd_euc)?
+    assert sq.shape() == (3, 3)
+    assert sq.get(0, 0)? == 0.0 && sq.get(0, 1)? == 5.0 && sq.get(2, 1)? == 4.0
+
+    assert pdist(pts, .SqEuclidean)?.to_f64_vec() == [25.0, 9.0, 16.0]
+    assert pdist(pts, .Manhattan)?.to_f64_vec() == [7.0, 3.0, 4.0]
+    assert pdist(pts, .Chebyshev)?.to_f64_vec() == [4.0, 3.0, 4.0]
+
+    let cos_pts = bml.array.Array.from_f64(3, 2, [1.0, 0.0, 2.0, 0.0, 0.0, 5.0])?
+    let cd_cos = cdist(cos_pts, cos_pts, .Cosine)?
+    assert cd_cos.get(0, 1)?.abs() < 1e-15
+    assert (cd_cos.get(0, 2)? - 1.0).abs() < 1e-15
+}
+
+test "spatial_knn finds nearest neighbors and breaks ties deterministically" {
+    // Equidistant points at (-1, 0), (1, 0), (0, 1), (0, -1) from origin query (0, 0)
+    let train = bml.array.Array.from_f64(5, 2, [-1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, -1.0, 2.0, 2.0])?
+    let queries = bml.array.Array.from_f64(2, 2, [0.0, 0.0, 1.9, 2.0])?
+    let res = spatial_knn(train, queries, 3, .Euclidean)?
+    assert res.indices.len() == 2
+    assert res.indices[0] == [0u64, 1, 2]
+    assert (res.distances.get(0, 0)? - 1.0).abs() < 1e-15
+    assert (res.distances.get(0, 2)? - 1.0).abs() < 1e-15
+    assert res.indices[1][0] == 4
+    assert (res.distances.get(1, 0)? - 0.1).abs() < 1e-14
+
+    let bad_k = try { spatial_knn(train, queries, 6, .Euclidean)?; false } catch { bml.core.Error.InvalidConfig { code: 921 } => true, _ => false }
+    assert bad_k
+}

@@ -1,0 +1,155 @@
+namespace bml.torch
+
+test "Linear Glorot initialization is deterministic and bounded" {
+    let s1 = Session.new()
+    let l1 = Linear.new(mut s1, 42, 3, 4)?
+    let s2 = Session.new()
+    let l2 = Linear.new(mut s2, 42, 3, 4)?
+    let s3 = Session.new()
+    let l3 = Linear.new(mut s3, 43, 3, 4)?
+    assert l1.in_features == 3 && l1.out_features == 4
+    assert l1.weight == l2.weight && l1.bias == l2.bias
+    let w1 = s1.tensor(l1.weight)?
+    let w2 = s2.tensor(l2.weight)?
+    let w3 = s3.tensor(l3.weight)?
+    let b1 = s1.tensor(l1.bias)?
+    assert w1.shape() == (3, 4)
+    assert b1.shape() == (1, 4) && b1.sum() == 0.0
+    let limit: f64 = (6.0f64 / 7.0).sqrt()
+    let max_abs: f64 = 0.0
+    let any_diff: bool = false
+    for i in 0..3 {
+        for j in 0..4 {
+            let a = w1.get(i, j)?
+            let b = w2.get(i, j)?
+            assert std.f64.to_bits(a) == std.f64.to_bits(b)
+            assert a.abs() <= limit + 1.0e-12
+            if a.abs() > max_abs {
+                max_abs = a.abs()
+            }
+            if std.f64.to_bits(a) != std.f64.to_bits(w3.get(i, j)?) {
+                any_diff = true
+            }
+        }
+    }
+    assert max_abs > 0.05
+    assert any_diff
+    let params = s1.parameters()
+    assert params.len() == 2
+    assert params[0] == l1.weight && params[1] == l1.bias
+    // Bias values are exactly zero.
+    for j in 0..4 {
+        assert b1.get(0, j)? == 0.0
+    }
+    // Zero dimensions fail typed.
+    let s4 = Session.new()
+    let bad_in = try { Linear.new(mut s4, 1, 0, 4)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => false }
+    assert bad_in
+    let bad_out = try { Linear.new(mut s4, 1, 3, 0)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => false }
+    assert bad_out
+}
+
+test "Linear forward matches manual matmul plus bias and validates shapes" {
+    let s = Session.new()
+    let layer = Linear.new(mut s, 5, 3, 2)?
+    let x = s.leaf(bml.array.Array.from_f64(2, 3, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?)?
+    let y = layer.forward(mut s, x)?
+    let out = s.tensor(y)?
+    let xv = s.tensor(x)?
+    let w = s.tensor(layer.weight)?
+    let b = s.tensor(layer.bias)?
+    assert out.shape() == (2, 2)
+    for i in 0..2 {
+        for j in 0..2 {
+            let expected = b.get(0, j)? + xv.get(i, 0)? * w.get(0, j)? + xv.get(i, 1)? * w.get(1, j)? + xv.get(i, 2)? * w.get(2, j)?
+            assert (out.get(i, j)? - expected).abs() <= 1.0e-12
+        }
+    }
+    let bad_x = s.leaf(bml.array.Array.from_f64(2, 2, [1.0, 2.0, 3.0, 4.0])?)?
+    let bad_dim = try { layer.forward(mut s, bad_x)?; false } catch { bml.core.Error.DimensionMismatch { lhs: 2, rhs: 3 } => true, _ => false }
+    assert bad_dim
+}
+
+test "Mlp builds four parameters and forward produces logits of the right shape" {
+    let s = Session.new()
+    let m = Mlp.new(mut s, 9, 2, 5, 3)?
+    let params = m.parameters()
+    assert params.len() == 4
+    assert params[0] == m.layers[0].weight && params[1] == m.layers[0].bias
+    assert params[2] == m.layers[1].weight && params[3] == m.layers[1].bias
+    let x = s.leaf(bml.array.Array.from_f64(4, 2, [0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0])?)?
+    let logits = m.forward(mut s, x)?
+    assert s.tensor(logits)?.shape() == (4, 3)
+    // Deterministic across sessions.
+    let s2 = Session.new()
+    let m2 = Mlp.new(mut s2, 9, 2, 5, 3)?
+    for k in 0..4 {
+        let a = s.tensor(params[k])?
+        let b = s2.tensor(m2.parameters()[k])?
+        assert a.shape() == b.shape()
+        for i in 0..a.len() {
+            assert std.f64.to_bits(a.get_linear(i)?) == std.f64.to_bits(b.get_linear(i)?)
+        }
+    }
+    let bad_hidden = try { Mlp.new(mut s2, 9, 2, 0, 3)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => false }
+    assert bad_hidden
+    let empty_layers: Vec<Linear> = []
+    let empty_mlp = Mlp { layers: empty_layers }
+    let bad_forward = try { empty_mlp.forward(mut s2, x)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => false }
+    assert bad_forward
+}
+
+priv fn test_xor_run(seed: u64, hidden: u64, lr: f64, momentum: f64, iters: u64) -> (f64, f64, f64, bml.array.Array) fails { bml.core.Error } {
+    let s = Session.new()
+    let x = s.leaf(bml.array.Array.from_f64(4, 2, [0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0])?)?
+    let y = s.leaf(bml.array.Array.from_f64(4, 1, [0.0, 1.0, 1.0, 0.0])?)?
+    let m = Mlp.new(mut s, seed, 2, hidden, 1)?
+    let params = m.parameters()
+    let opt = Sgd { lr, momentum, weight_decay: 0.0 }
+    let state = Sgd.init(opt, s, params)
+    let logits0 = m.forward(mut s, x)?
+    let loss0 = bce_with_logits(mut s, logits0, y)?
+    let initial = s.tensor(loss0)?.get(0, 0)?
+    for _ in 0..iters {
+        let logits = m.forward(mut s, x)?
+        let loss = bce_with_logits(mut s, logits, y)?
+        s.zero_grad()
+        s.backward(loss)?
+        Sgd.step(opt, mut s, params, mut state)?
+    }
+    let logits_f = m.forward(mut s, x)?
+    let loss_f = bce_with_logits(mut s, logits_f, y)?
+    let final_loss = s.tensor(loss_f)?.get(0, 0)?
+    let lv = s.tensor(logits_f)?
+    let yv = s.tensor(y)?
+    let correct: u64 = 0
+    for i in 0..4 {
+        let pred = if lv.get(i, 0)? > 0.0 { 1.0 } else { 0.0 }
+        if pred == yv.get(i, 0)? {
+            correct += 1
+        }
+    }
+    let acc = correct.to_f64() / 4.0
+    let weights = s.tensor(params[0])?
+    (initial, final_loss, acc, weights)
+}
+
+test "Mlp XOR with SGD and bce_with_logits converges deterministically" {
+    let first = test_xor_run(7, 8, 0.3, 0.9, 300)?
+    let second = test_xor_run(7, 8, 0.3, 0.9, 300)?
+    let initial = first.0
+    let final_loss = first.1
+    let acc = first.2
+    assert initial > 0.5
+    assert final_loss < 0.05
+    assert final_loss < initial * 0.1
+    assert acc >= 0.99
+    assert std.f64.to_bits(final_loss) == std.f64.to_bits(second.1)
+    assert acc == second.2
+    let w1 = first.3
+    let w2 = second.3
+    assert w1.shape() == w2.shape()
+    for i in 0..w1.len() {
+        assert std.f64.to_bits(w1.get_linear(i)?) == std.f64.to_bits(w2.get_linear(i)?)
+    }
+}

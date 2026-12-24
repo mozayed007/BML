@@ -1,0 +1,90 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "sci/brentq_roots",
+  "module": "sci",
+  "upstream": {
+    "package": "scipy",
+    "version": "1.18.1",
+    "function": "scipy.optimize.brentq"
+  },
+  "operation": "brentq_roots",
+  "inputs": {
+    "brackets": {
+      "dtype": "f64",
+      "shape": [
+        4,
+        2
+      ],
+      "data": [
+        [
+          1.0,
+          2.0
+        ],
+        [
+          0.0,
+          1.0
+        ],
+        [
+          0.0,
+          3.0
+        ],
+        [
+          2.0,
+          3.0
+        ]
+      ]
+    }
+  },
+  "options": {
+    "poly_coeffs": [
+      -2.0,
+      -1.0,
+      0.0,
+      1.0
+    ],
+    "exp_c": 5.0,
+    "xtol": 1e-13,
+    "max_iter": 100
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "root_poly": 1.5213797068045676,
+      "root_dottie": 0.7390851332151612,
+      "root_exp": 1.6094379124341003,
+      "root_closure": 2.094551481542327
+    }
+  },
+  "comparators": {
+    "root_poly": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "root_dottie": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "root_exp": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "root_closure": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-10,
+    "atol": 1e-12
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_numeric_core.py",
+    "recipe": "scipy.optimize.brentq on x^3-x-2, cos(x)-x, exp(x)-5, and Wallis cubic x^3-2x-5.",
+    "notes": "Brent inverse-quadratic/secant/bisection root finding via ScalarFn and direct closure",
+    "generated_on": "2026-12-23"
+  }
+}

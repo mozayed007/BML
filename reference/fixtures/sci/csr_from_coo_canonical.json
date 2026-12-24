@@ -1,0 +1,181 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "sci/csr_from_coo_canonical",
+  "module": "sci",
+  "upstream": {
+    "package": "scipy",
+    "version": "1.18.1",
+    "function": "scipy.sparse.coo_matrix"
+  },
+  "operation": "csr_from_coo",
+  "inputs": {
+    "row_idx": {
+      "dtype": "i64",
+      "shape": [
+        6
+      ],
+      "data": [
+        0,
+        0,
+        1,
+        2,
+        2,
+        0
+      ]
+    },
+    "col_idx": {
+      "dtype": "i64",
+      "shape": [
+        6
+      ],
+      "data": [
+        2,
+        2,
+        1,
+        0,
+        3,
+        1
+      ]
+    },
+    "values": {
+      "dtype": "f64",
+      "shape": [
+        6
+      ],
+      "data": [
+        1.5,
+        0.5,
+        3.0,
+        -2.0,
+        4.0,
+        0.0
+      ]
+    }
+  },
+  "options": {
+    "rows": 3,
+    "cols": 4
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "nnz": 4,
+      "indptr": {
+        "dtype": "i64",
+        "shape": [
+          4
+        ],
+        "data": [
+          0,
+          1,
+          2,
+          4
+        ]
+      },
+      "indices": {
+        "dtype": "i64",
+        "shape": [
+          4
+        ],
+        "data": [
+          2,
+          1,
+          0,
+          3
+        ]
+      },
+      "data": {
+        "dtype": "f64",
+        "shape": [
+          4
+        ],
+        "data": [
+          2.0,
+          3.0,
+          -2.0,
+          4.0
+        ]
+      },
+      "dense": {
+        "dtype": "f64",
+        "shape": [
+          3,
+          4
+        ],
+        "data": [
+          [
+            0.0,
+            0.0,
+            2.0,
+            0.0
+          ],
+          [
+            0.0,
+            3.0,
+            0.0,
+            0.0
+          ],
+          [
+            -2.0,
+            0.0,
+            0.0,
+            4.0
+          ]
+        ]
+      },
+      "diagonal": {
+        "dtype": "f64",
+        "shape": [
+          3
+        ],
+        "data": [
+          0.0,
+          3.0,
+          0.0
+        ]
+      },
+      "data_sum": 7.0
+    }
+  },
+  "comparators": {
+    "nnz": {
+      "kind": "int_exact"
+    },
+    "indptr": {
+      "kind": "int_exact"
+    },
+    "indices": {
+      "kind": "int_exact"
+    },
+    "data": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    },
+    "dense": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    },
+    "diagonal": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    },
+    "data_sum": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-12,
+    "atol": 1e-12
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_numeric_core.py",
+    "recipe": "scipy.sparse.coo_matrix((values, (row_idx, col_idx)), shape=(3, 4)).tocsr() with sum_duplicates + eliminate_zeros.",
+    "notes": "duplicate COO entries summed and exact zero omitted in canonical CSR",
+    "generated_on": "2026-12-23"
+  }
+}

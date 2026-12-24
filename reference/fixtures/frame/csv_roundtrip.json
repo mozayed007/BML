@@ -1,0 +1,36 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "frame/csv_roundtrip",
+  "module": "frame",
+  "upstream": {
+    "package": "pandas",
+    "version": "3.1.2",
+    "function": "pandas.DataFrame.to_csv"
+  },
+  "operation": "to_csv",
+  "inputs": {
+    "csv": "id,name,score\n1,alice,1.5\n2,bob,\n3,\"carol, jr\",2.25\n"
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "csv": "id,name,score\n1,alice,1.5\n2,bob,\n3,\"carol, jr\",2.25"
+    }
+  },
+  "comparators": {
+    "csv": {
+      "kind": "exact"
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-12,
+    "atol": 1e-12
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_frame.py",
+    "recipe": "pandas.read_csv then DataFrame.to_csv(index=False, lineterminator='\\n') with trailing newline stripped.",
+    "notes": "pandas oracle for bml.frame; string outputs summarize schemas/keys/masks, numeric arrays compare values.",
+    "generated_on": "2026-12-23"
+  }
+}

@@ -1,0 +1,280 @@
+namespace bml.torch
+
+// Normalization tape ops. LayerNorm normalizes each row over its last
+// dimension; BatchNorm normalizes each feature column over the batch rows.
+// Both use biased (population) variance and support optional affine
+// parameters gamma (1 x cols, init 1) and beta (1 x cols, init 0) held in
+// ordinary parameter leaves, plus a train/inference BatchNorm layer that
+// tracks running statistics outside the tape.
+
+priv fn norm_eps_ok(eps: f64) -> () fails { bml.core.Error } {
+    if !eps.is_finite() || eps <= 0.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_NORM_CONFIG }
+    }
+}
+
+priv fn affine_shape_ok(w: bml.array.Array, cols: u64) -> () fails { bml.core.Error } {
+    if w.rows() != 1 || w.cols() != cols {
+        fail bml.core.Error.InvalidConfig { code: ERR_NORM_CONFIG }
+    }
+}
+
+// Row-normalized values xhat for a 2-D array (LayerNorm forward core).
+priv fn layer_norm_values(x: bml.array.Array, eps: f64) -> bml.array.Array fails { bml.core.Error } {
+    let rows = x.rows()
+    let cols = x.cols()
+    let xv = x.to_f64_vec()
+    let ys: Vec<f64> = []
+    for i in 0..rows {
+        let base = i * cols
+        let mean: f64 = 0.0
+        for j in 0..cols {
+            mean += xv[base + j]
+        }
+        let mu = mean / cols.to_f64()
+        let var: f64 = 0.0
+        for j in 0..cols {
+            let d = xv[base + j] - mu
+            var += d * d
+        }
+        let std = (var / cols.to_f64() + eps).sqrt()
+        for j in 0..cols {
+            ys.push((xv[base + j] - mu) / std)
+        }
+    }
+    bml.array.Array.from_f64(rows, cols, ys)?
+}
+
+// Column-normalized values xhat for a 2-D array (BatchNorm forward core).
+priv fn batch_norm_values(x: bml.array.Array, eps: f64) -> bml.array.Array fails { bml.core.Error } {
+    let rows = x.rows()
+    let cols = x.cols()
+    let xv = x.to_f64_vec()
+    let means: Vec<f64> = []
+    let stds: Vec<f64> = []
+    for j in 0..cols {
+        let mean: f64 = 0.0
+        for i in 0..rows {
+            mean += xv[i * cols + j]
+        }
+        let mu = mean / rows.to_f64()
+        means.push(mu)
+        let var: f64 = 0.0
+        for i in 0..rows {
+            let d = xv[i * cols + j] - mu
+            var += d * d
+        }
+        stds.push((var / rows.to_f64() + eps).sqrt())
+    }
+    let ys: Vec<f64> = []
+    for i in 0..rows {
+        for j in 0..cols {
+            ys.push((xv[i * cols + j] - means[j]) / stds[j])
+        }
+    }
+    bml.array.Array.from_f64(rows, cols, ys)?
+}
+
+/// LayerNorm over each row (last dimension) with no affine parameters:
+/// y = (x - row_mean) / sqrt(row_var + eps), biased variance.
+pub fn layer_norm(mut s: Session, a_id: u64, eps: f64) -> u64 fails { bml.core.Error } {
+    norm_eps_ok(eps)?
+    let x = s.tensor(a_id)?
+    if x.rows() == 0 || x.cols() == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let out = layer_norm_values(x, eps)?
+    out.require_finite()?
+    push_node(mut s, move out, Op.LayerNorm(a_id, std.f64.to_bits(eps)))
+}
+
+/// LayerNorm with affine parameters: y = xhat * gamma + beta, where gamma
+/// and beta are (1 x cols) nodes (typically parameter leaves).
+pub fn layer_norm_affine(mut s: Session, a_id: u64, gamma_id: u64, beta_id: u64, eps: f64) -> u64 fails { bml.core.Error } {
+    norm_eps_ok(eps)?
+    let x = s.tensor(a_id)?
+    if x.rows() == 0 || x.cols() == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let gamma = s.tensor(gamma_id)?
+    let beta = s.tensor(beta_id)?
+    affine_shape_ok(gamma, x.cols())?
+    affine_shape_ok(beta, x.cols())?
+    let xhat = layer_norm_values(x, eps)?
+    let out = xhat.mul(gamma)?.add(beta)?
+    out.require_finite()?
+    push_node(mut s, move out, Op.LayerNormAffine(a_id, gamma_id, beta_id, std.f64.to_bits(eps)))
+}
+
+/// BatchNorm in train mode: normalize each feature column over the batch
+/// rows using batch statistics, then apply gamma/beta. Running statistics
+/// are not updated by this op; use BatchNorm.forward_train for that.
+pub fn batch_norm_train(mut s: Session, a_id: u64, gamma_id: u64, beta_id: u64, eps: f64) -> u64 fails { bml.core.Error } {
+    norm_eps_ok(eps)?
+    let x = s.tensor(a_id)?
+    if x.rows() == 0 || x.cols() == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let gamma = s.tensor(gamma_id)?
+    let beta = s.tensor(beta_id)?
+    affine_shape_ok(gamma, x.cols())?
+    affine_shape_ok(beta, x.cols())?
+    let xhat = batch_norm_values(x, eps)?
+    let out = xhat.mul(gamma)?.add(beta)?
+    out.require_finite()?
+    push_node(mut s, move out, Op.BatchNormTrain(a_id, gamma_id, beta_id, std.f64.to_bits(eps)))
+}
+
+/// BatchNorm in inference mode: normalize with fixed per-feature mean/var
+/// nodes (each 1 x cols), then apply gamma/beta.
+pub fn batch_norm_infer(mut s: Session, a_id: u64, gamma_id: u64, beta_id: u64, mean_id: u64, var_id: u64, eps: f64) -> u64 fails { bml.core.Error } {
+    norm_eps_ok(eps)?
+    let x = s.tensor(a_id)?
+    if x.rows() == 0 || x.cols() == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let gamma = s.tensor(gamma_id)?
+    let beta = s.tensor(beta_id)?
+    let mean = s.tensor(mean_id)?
+    let var = s.tensor(var_id)?
+    affine_shape_ok(gamma, x.cols())?
+    affine_shape_ok(beta, x.cols())?
+    affine_shape_ok(mean, x.cols())?
+    affine_shape_ok(var, x.cols())?
+    let mv = mean.to_f64_vec()
+    let vv = var.to_f64_vec()
+    for v in vv {
+        if v < 0.0 {
+            fail bml.core.Error.InvalidConfig { code: ERR_NORM_CONFIG }
+        }
+    }
+    let rows = x.rows()
+    let cols = x.cols()
+    let xv = x.to_f64_vec()
+    let ys: Vec<f64> = []
+    for i in 0..rows {
+        for j in 0..cols {
+            let std = (vv[j] + eps).sqrt()
+            ys.push((xv[i * cols + j] - mv[j]) / std)
+        }
+    }
+    let xhat = bml.array.Array.from_f64(rows, cols, ys)?
+    let out = xhat.mul(gamma)?.add(beta)?
+    out.require_finite()?
+    push_node(mut s, move out, Op.BatchNormInfer(a_id, gamma_id, beta_id, mean_id, var_id, std.f64.to_bits(eps)))
+}
+
+// Per-feature batch mean and biased variance of an array, as (1 x cols) arrays.
+priv fn batch_stats(x: bml.array.Array) -> (bml.array.Array, bml.array.Array) fails { bml.core.Error } {
+    let rows = x.rows()
+    let cols = x.cols()
+    let xv = x.to_f64_vec()
+    let means: Vec<f64> = []
+    let vars: Vec<f64> = []
+    for j in 0..cols {
+        let mean: f64 = 0.0
+        for i in 0..rows {
+            mean += xv[i * cols + j]
+        }
+        let mu = mean / rows.to_f64()
+        means.push(mu)
+        let var: f64 = 0.0
+        for i in 0..rows {
+            let d = xv[i * cols + j] - mu
+            var += d * d
+        }
+        vars.push(var / rows.to_f64())
+    }
+    let mean_arr = bml.array.Array.from_f64(1, cols, means)?
+    let var_arr = bml.array.Array.from_f64(1, cols, vars)?
+    (mean_arr, var_arr)
+}
+
+/// BatchNorm layer: gamma/beta parameter leaves plus running mean/variance
+/// kept as owned arrays outside the tape (not differentiable). Train forward
+/// updates running statistics with the given momentum; inference forward
+/// normalizes with the running statistics.
+pub struct BatchNorm {
+    pub gamma: u64
+    pub beta: u64
+    pub features: u64
+    pub momentum: f64
+    pub eps: f64
+    priv running_mean: bml.array.Array
+    priv running_var: bml.array.Array
+}
+
+/// Create a BatchNorm layer with gamma = 1, beta = 0, running mean = 0,
+/// running variance = 1, momentum = 0.1, eps = 1e-5.
+pub fn BatchNorm.new(mut s: Session, features: u64) -> BatchNorm fails { bml.core.Error } {
+    if features == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_NORM_CONFIG }
+    }
+    let ones: Vec<f64> = []
+    for _ in 0..features {
+        ones.push(1.0)
+    }
+    let gamma_id = Session.param(mut s, bml.array.Array.from_f64(1, features, ones)?)?
+    let beta_id = Session.param(mut s, bml.array.Array.zeros(.F64, 1, features)?)?
+    BatchNorm {
+        gamma: gamma_id,
+        beta: beta_id,
+        features,
+        momentum: 0.1,
+        eps: 1.0e-5,
+        running_mean: bml.array.Array.zeros(.F64, 1, features)?,
+        running_var: bml.array.Array.filled(.F64, 1, features, 1.0)?,
+    }
+}
+
+/// Owned copy of the current running mean (1 x features).
+pub fn BatchNorm.running_mean(bn: BatchNorm) -> bml.array.Array {
+    bn.running_mean.clone()
+}
+
+/// Owned copy of the current running variance (1 x features).
+pub fn BatchNorm.running_var(bn: BatchNorm) -> bml.array.Array {
+    bn.running_var.clone()
+}
+
+/// Parameter IDs [gamma, beta].
+pub fn BatchNorm.parameters(bn: BatchNorm) -> Vec<u64> {
+    let out: Vec<u64> = []
+    out.push(bn.gamma)
+    out.push(bn.beta)
+    out
+}
+
+/// Train-mode forward: update running statistics from this batch
+/// (running = (1 - momentum) * running + momentum * batch_stat), then
+/// normalize with batch statistics via the BatchNormTrain tape op.
+pub fn BatchNorm.forward_train(mut bn: BatchNorm, mut s: Session, x_id: u64) -> u64 fails { bml.core.Error } {
+    if !bn.momentum.is_finite() || bn.momentum < 0.0 || bn.momentum > 1.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_NORM_CONFIG }
+    }
+    norm_eps_ok(bn.eps)?
+    let x = s.tensor(x_id)?
+    if x.cols() != bn.features || x.rows() == 0 {
+        fail bml.core.Error.DimensionMismatch { lhs: x.cols(), rhs: bn.features }
+    }
+    let stats = batch_stats(x)?
+    let batch_mean = stats.0
+    let batch_var = stats.1
+    let keep = 1.0 - bn.momentum
+    bn.running_mean = bn.running_mean.scale(keep).add(batch_mean.scale(bn.momentum))?
+    bn.running_var = bn.running_var.scale(keep).add(batch_var.scale(bn.momentum))?
+    batch_norm_train(mut s, x_id, bn.gamma, bn.beta, bn.eps)?
+}
+
+/// Inference-mode forward: normalize with the running statistics via the
+/// BatchNormInfer tape op. Running statistics are unchanged.
+pub fn BatchNorm.forward_infer(bn: BatchNorm, mut s: Session, x_id: u64) -> u64 fails { bml.core.Error } {
+    norm_eps_ok(bn.eps)?
+    let x = s.tensor(x_id)?
+    if x.cols() != bn.features || x.rows() == 0 {
+        fail bml.core.Error.DimensionMismatch { lhs: x.cols(), rhs: bn.features }
+    }
+    let mean_id = Session.leaf(mut s, bn.running_mean.clone())?
+    let var_id = Session.leaf(mut s, bn.running_var.clone())?
+    batch_norm_infer(mut s, x_id, bn.gamma, bn.beta, mean_id, var_id, bn.eps)?
+}

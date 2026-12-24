@@ -1,0 +1,84 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "linalg/cholesky_3x3",
+  "module": "linalg",
+  "upstream": {
+    "package": "numpy",
+    "version": "2.5.5",
+    "function": "numpy.linalg.cholesky"
+  },
+  "operation": "cholesky",
+  "inputs": {
+    "a": {
+      "dtype": "f64",
+      "shape": [
+        3,
+        3
+      ],
+      "data": [
+        [
+          4.0,
+          1.0,
+          2.0
+        ],
+        [
+          1.0,
+          3.0,
+          0.5
+        ],
+        [
+          2.0,
+          0.5,
+          6.0
+        ]
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "l": {
+        "dtype": "f64",
+        "shape": [
+          3,
+          3
+        ],
+        "data": [
+          [
+            2.0,
+            0.0,
+            0.0
+          ],
+          [
+            0.5,
+            1.6583123951777,
+            0.0
+          ],
+          [
+            1.0,
+            0.0,
+            2.23606797749979
+          ]
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "l": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-09,
+    "atol": 1e-10
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_numeric_core.py",
+    "recipe": "numpy.linalg.cholesky(A) lower factor.",
+    "notes": "positive diagonal unique",
+    "generated_on": "2026-12-23"
+  }
+}

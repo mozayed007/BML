@@ -1,0 +1,392 @@
+namespace bml.sci
+
+@derive(Copy, Eq)
+struct QuadPanel {
+    left: f64
+    right: f64
+    f_left: f64
+    f_mid: f64
+    f_right: f64
+    simpson: f64
+    tol: f64
+    depth: u64
+}
+
+/// Closed ODE system family for `solve_ivp_rk4` (storable without heap closures).
+pub enum OdeSystem {
+    /// Decoupled linear decay `y_i' = -rates[i] * y_i`.
+    LinearDecay { rates: Vec<f64> }
+    /// Damped harmonic oscillator `[x, v]` with `x' = v`, `v' = -omega^2 * x - 2 * damping * omega * v`.
+    HarmonicOscillator { omega: f64, damping: f64 }
+    /// Lotka-Volterra predator-prey `[u, v]`: `u' = alpha*u - beta*u*v`, `v' = delta*u*v - gamma*v`.
+    LotkaVolterra { alpha: f64, beta: f64, delta: f64, gamma: f64 }
+    /// Autonomous linear system `y' = A y`.
+    LinearMatrix { a: bml.array.Array }
+}
+
+pub fn OdeSystem.eval(sys: OdeSystem, _t: f64, y: bml.array.Vector) -> bml.array.Vector fails { bml.core.Error } {
+    match sys {
+        .LinearDecay { rates } => {
+            if y.len() != rates.len() {
+                fail bml.core.Error.DimensionMismatch { lhs: rates.len(), rhs: y.len() }
+            }
+            let out: Vec<f64> = []
+            for i in 0..rates.len() {
+                out.push(-rates[i] * y.get(i)?)
+            }
+            bml.array.Vector.from_f64(out)
+        }
+        .HarmonicOscillator { omega, damping } => {
+            if y.len() != 2 {
+                fail bml.core.Error.DimensionMismatch { lhs: 2, rhs: y.len() }
+            }
+            let pos = y.get(0)?
+            let vel = y.get(1)?
+            let acc = -(omega * omega) * pos - 2.0 * damping * omega * vel
+            bml.array.Vector.from_f64([vel, acc])
+        }
+        .LotkaVolterra { alpha, beta, delta, gamma } => {
+            if y.len() != 2 {
+                fail bml.core.Error.DimensionMismatch { lhs: 2, rhs: y.len() }
+            }
+            let prey = y.get(0)?
+            let pred = y.get(1)?
+            bml.array.Vector.from_f64([
+                alpha * prey - beta * prey * pred,
+                delta * prey * pred - gamma * pred,
+            ])
+        }
+        .LinearMatrix { a } => a.matvec(y)?,
+    }
+}
+
+/// Trajectory returned by `solve_ivp_rk4`: `t` has length `steps + 1` and `y` has shape `(steps + 1) x dim`.
+pub struct OdeSolution {
+    pub t: bml.array.Vector
+    pub y: bml.array.Array
+}
+
+priv fn validate_xy(x: bml.array.Vector, y: bml.array.Vector) -> () fails { bml.core.Error } {
+    if x.len() != y.len() { fail bml.core.Error.DimensionMismatch { lhs: x.len(), rhs: y.len() } }
+    if x.len() < 2 { fail bml.core.Error.EmptyInput }
+    x.require_finite()?
+    y.require_finite()?
+    for i in 1..x.len() {
+        if !((x.get(i)?) > (x.get(i - 1)?)) { fail bml.core.Error.InvalidConfig { code: 701 } }
+    }
+}
+
+/// Trapezoidal integral over strictly increasing samples.
+pub fn integrate_trapezoid(x: bml.array.Vector, y: bml.array.Vector) -> f64 fails { bml.core.Error } {
+    validate_xy(x, y)?
+    let acc: f64 = 0.0
+    for i in 1..x.len() {
+        let dx = x.get(i)? - x.get(i - 1)?
+        acc += dx * 0.5 * (y.get(i - 1)? + y.get(i)?)
+    }
+    acc
+}
+
+/// Cumulative trapezoidal integrals with the same length as the input; first element is zero.
+pub fn cumulative_trapezoid(x: bml.array.Vector, y: bml.array.Vector) -> bml.array.Vector fails { bml.core.Error } {
+    validate_xy(x, y)?
+    let out: Vec<f64> = [0.0]
+    let acc: f64 = 0.0
+    for i in 1..x.len() {
+        let dx = x.get(i)? - x.get(i - 1)?
+        acc += dx * 0.5 * (y.get(i - 1)? + y.get(i)?)
+        out.push(acc)
+    }
+    bml.array.Vector.from_f64(out)
+}
+
+/// Simpson integral for uniformly spaced samples. Odd sample counts use Simpson on triples;
+/// an even trailing interval is handled by one trapezoid panel (documented behavior).
+pub fn integrate_simpson(x: bml.array.Vector, y: bml.array.Vector) -> f64 fails { bml.core.Error } {
+    validate_xy(x, y)?
+    let n = x.len()
+    let h0 = x.get(1)? - x.get(0)?
+    for i in 2..n {
+        let h = x.get(i)? - x.get(i - 1)?
+        if std.f64.abs(h - h0) > 1e-12 * (1.0 + std.f64.abs(h0)) {
+            fail bml.core.Error.InvalidConfig { code: 702 }
+        }
+    }
+    let acc: f64 = 0.0
+    let i: u64 = 0
+    while i + 2 < n {
+        acc += (h0 / 3.0) * (y.get(i)? + 4.0 * y.get(i + 1)? + y.get(i + 2)?)
+        i += 2
+    }
+    if i + 1 < n {
+        acc += h0 * 0.5 * (y.get(i)? + y.get(i + 1)?)
+    }
+    acc
+}
+
+/// Linear interpolation at new points. Points outside the sample range fail InvalidConfig.
+pub fn interp_linear(x: bml.array.Vector, y: bml.array.Vector, x_new: bml.array.Vector) -> bml.array.Vector fails { bml.core.Error } {
+    validate_xy(x, y)?
+    x_new.require_finite()?
+    let out: Vec<f64> = []
+    for q in 0..x_new.len() {
+        let xv = x_new.get(q)?
+        if xv < (x.get(0)?) || xv > (x.get(x.len() - 1)?) {
+            fail bml.core.Error.InvalidConfig { code: 703 }
+        }
+        let lo: u64 = 0
+        let hi: u64 = x.len() - 1
+        while lo + 1 < hi {
+            let mid = (lo + hi) / 2
+            if (x.get(mid)?) <= xv { lo = mid } else { hi = mid }
+        }
+        let x0 = x.get(lo)?
+        let x1 = x.get(hi)?
+        let y0 = y.get(lo)?
+        let y1 = y.get(hi)?
+        out.push(y0 + (xv - x0) * (y1 - y0) / (x1 - x0))
+    }
+    bml.array.Vector.from_f64(out)
+}
+
+/// Polynomial least-squares fit evaluated at x_new. degree must be < len(x).
+pub fn polyfit_eval(x: bml.array.Vector, y: bml.array.Vector, degree: u64, x_new: bml.array.Vector) -> bml.array.Vector fails { bml.core.Error } {
+    validate_xy(x, y)?
+    x_new.require_finite()?
+    let n = x.len()
+    if degree >= n { fail bml.core.Error.InvalidConfig { code: 704 } }
+    let p = degree + 1
+    let design_vals: Vec<f64> = []
+    for i in 0..n {
+        let xv = x.get(i)?
+        let power: f64 = 1.0
+        for _ in 0..p {
+            design_vals.push(power)
+            power *= xv
+        }
+    }
+    let design = bml.array.Array.from_f64(n, p, design_vals)?
+    let coef = least_squares(design, y.clone())?
+    let out: Vec<f64> = []
+    for q in 0..x_new.len() {
+        let xv = x_new.get(q)?
+        let power: f64 = 1.0
+        let acc: f64 = 0.0
+        for j in 0..p {
+            acc += coef.get(j)? * power
+            power *= xv
+        }
+        out.push(acc)
+    }
+    bml.array.Vector.from_f64(out)
+}
+
+/// Iterative Adaptive Simpson quadrature of `f` over `[a, b]` with Lyness-Richardson extrapolation.
+/// Returns `(integral_estimate, a_posteriori_error_estimate)`.
+pub fn quad(
+    f: f64 -> f64,
+    a: f64,
+    b: f64,
+    tol: f64,
+    max_subdivisions: u64,
+) -> (f64, f64) fails { bml.core.Error } {
+    if !std.f64.is_finite(a) || !std.f64.is_finite(b) || !std.f64.is_finite(tol) || tol <= 0.0 || max_subdivisions == 0 {
+        fail bml.core.Error.InvalidConfig { code: 705 }
+    }
+    if a == b {
+        return (0.0, 0.0)
+    }
+    let sign = if a < b { 1.0 } else { -1.0 }
+    let left0 = if a < b { a } else { b }
+    let right0 = if a < b { b } else { a }
+    let mid0 = 0.5 * (left0 + right0)
+    let fl0 = f(left0)
+    let fm0 = f(mid0)
+    let fr0 = f(right0)
+    if !std.f64.is_finite(fl0) || !std.f64.is_finite(fm0) || !std.f64.is_finite(fr0) {
+        fail bml.core.Error.NonFinite { index: 0 }
+    }
+    let s0 = ((right0 - left0) / 6.0) * (fl0 + 4.0 * fm0 + fr0)
+    let stack: Vec<QuadPanel> = [QuadPanel {
+        left: left0,
+        right: right0,
+        f_left: fl0,
+        f_mid: fm0,
+        f_right: fr0,
+        simpson: s0,
+        tol,
+        depth: 0,
+    }]
+    let total_val: f64 = 0.0
+    let total_err: f64 = 0.0
+    let splits: u64 = 0
+
+    while !stack.is_empty() {
+        let p = stack.pop() ?? s0_dummy_panel()
+        let mid = 0.5 * (p.left + p.right)
+        let lmid = 0.5 * (p.left + mid)
+        let rmid = 0.5 * (mid + p.right)
+        let flm = f(lmid)
+        let frm = f(rmid)
+        if !std.f64.is_finite(flm) || !std.f64.is_finite(frm) {
+            fail bml.core.Error.NonFinite { index: splits + 1 }
+        }
+        let h_half = mid - p.left
+        let s_left = (h_half / 6.0) * (p.f_left + 4.0 * flm + p.f_mid)
+        let s_right = (h_half / 6.0) * (p.f_mid + 4.0 * frm + p.f_right)
+        let s_two = s_left + s_right
+        let diff = s_two - p.simpson
+        let err = diff.abs() / 15.0
+        if err <= p.tol || p.depth >= 48 || splits >= max_subdivisions {
+            total_val += s_two + diff / 15.0
+            total_err += err
+        } else {
+            splits += 1
+            let half_tol = 0.5 * p.tol
+            stack.push(QuadPanel {
+                left: mid,
+                right: p.right,
+                f_left: p.f_mid,
+                f_mid: frm,
+                f_right: p.f_right,
+                simpson: s_right,
+                tol: half_tol,
+                depth: p.depth + 1,
+            })
+            stack.push(QuadPanel {
+                left: p.left,
+                right: mid,
+                f_left: p.f_left,
+                f_mid: flm,
+                f_right: p.f_mid,
+                simpson: s_left,
+                tol: half_tol,
+                depth: p.depth + 1,
+            })
+        }
+    }
+    (sign * total_val, total_err)
+}
+
+priv fn s0_dummy_panel() -> QuadPanel {
+    QuadPanel { left: 0.0, right: 0.0, f_left: 0.0, f_mid: 0.0, f_right: 0.0, simpson: 0.0, tol: 1.0, depth: 0 }
+}
+
+/// Adaptive Simpson quadrature specialized to a closed `ScalarFn` specification.
+pub fn quad_fn(
+    spec: ScalarFn,
+    a: f64,
+    b: f64,
+    tol: f64,
+    max_subdivisions: u64,
+) -> (f64, f64) fails { bml.core.Error } {
+    quad({ x => spec.eval(x) }, a, b, tol, max_subdivisions)?
+}
+
+/// Classical 4th-order Runge-Kutta IVP solver on `[t0, t1]` with `steps >= 1` uniform steps
+/// for a closed `OdeSystem` right-hand side.
+pub fn solve_ivp_rk4(
+    sys: OdeSystem,
+    t0: f64,
+    t1: f64,
+    y0: bml.array.Vector,
+    steps: u64,
+) -> OdeSolution fails { bml.core.Error } {
+    let dim = y0.len()
+    if dim == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    if !std.f64.is_finite(t0) || !std.f64.is_finite(t1) || steps == 0 {
+        fail bml.core.Error.InvalidConfig { code: 706 }
+    }
+    y0.require_finite()?
+    let h = (t1 - t0) / steps.to_f64()
+    let t_vals: Vec<f64> = [t0]
+    let y_all: Vec<f64> = []
+    let cur: Vec<f64> = []
+    for j in 0..dim {
+        let v = y0.get(j)?
+        cur.push(v)
+        y_all.push(v)
+    }
+
+    for step in 0..steps {
+        let tc = t0 + step.to_f64() * h
+        let y_vec = bml.array.Vector.from_f64(cur.clone())
+        let k1 = sys.eval(tc, y_vec)?
+
+        let y2_vals: Vec<f64> = []
+        for j in 0..dim { y2_vals.push(cur[j] + 0.5 * h * k1.get(j)?) }
+        let k2 = sys.eval(tc + 0.5 * h, bml.array.Vector.from_f64(y2_vals))?
+
+        let y3_vals: Vec<f64> = []
+        for j in 0..dim { y3_vals.push(cur[j] + 0.5 * h * k2.get(j)?) }
+        let k3 = sys.eval(tc + 0.5 * h, bml.array.Vector.from_f64(y3_vals))?
+
+        let y4_vals: Vec<f64> = []
+        for j in 0..dim { y4_vals.push(cur[j] + h * k3.get(j)?) }
+        let k4 = sys.eval(tc + h, bml.array.Vector.from_f64(y4_vals))?
+
+        for j in 0..dim {
+            let next_j = cur[j] + (h / 6.0) * (k1.get(j)? + 2.0 * k2.get(j)? + 2.0 * k3.get(j)? + k4.get(j)?)
+            if !std.f64.is_finite(next_j) {
+                fail bml.core.Error.NonFinite { index: (step + 1) * dim + j }
+            }
+            cur[j] = next_j
+            y_all.push(next_j)
+        }
+        t_vals.push(t0 + (step + 1).to_f64() * h)
+    }
+    OdeSolution {
+        t: bml.array.Vector.from_f64(t_vals),
+        y: bml.array.Array.from_f64(steps + 1, dim, y_all)?,
+    }
+}
+
+test "trapezoid, cumulative, and Simpson integrals" {
+    let x = bml.array.Vector.from_f64([0.0, 0.5, 1.0, 1.5, 2.0])
+    let y = bml.array.Vector.from_f64([0.0, 0.25, 1.0, 2.25, 4.0])
+    assert (integrate_trapezoid(x.clone(), y.clone())? - 2.75).abs() < 1e-12
+    let c = cumulative_trapezoid(x.clone(), y.clone())?
+    assert c.len() == 5 && c.get(0)? == 0.0
+    assert (c.get(4)? - integrate_trapezoid(x.clone(), y.clone())?).abs() < 1e-15
+    assert (integrate_simpson(x.clone(), y.clone())? - 8.0 / 3.0).abs() < 1e-12
+    let bad_x = bml.array.Vector.from_f64([0.0, 0.0, 1.0])
+    let bad_y = bml.array.Vector.from_f64([0.0, 1.0, 4.0])
+    let bad = try { integrate_trapezoid(bad_x, bad_y)?; false } catch { bml.core.Error.InvalidConfig { code: 701 } => true, _ => false }
+    assert bad
+}
+
+test "linear interpolation and polynomial fit" {
+    let x = bml.array.Vector.from_f64([0.0, 1.0, 2.0, 4.0])
+    let y = bml.array.Vector.from_f64([0.0, 1.0, 4.0, 16.0])
+    let got = interp_linear(x.clone(), y.clone(), bml.array.Vector.from_f64([0.5, 1.5, 3.0]))?
+    assert got.to_f64_vec() == [0.5, 2.5, 10.0]
+    let outside = try { interp_linear(x.clone(), y.clone(), bml.array.Vector.from_f64([5.0]))?; false } catch { bml.core.Error.InvalidConfig { code: 703 } => true, _ => false }
+    assert outside
+    let fitted = polyfit_eval(x.clone(), y.clone(), 2, bml.array.Vector.from_f64([3.0, 5.0]))?
+    assert (fitted.get(0)? - 9.0).abs() < 1e-8
+    assert (fitted.get(1)? - 25.0).abs() < 1e-8
+}
+
+test "adaptive quad and solve_ivp_rk4 match analytical integrals and ODE trajectories" {
+    // Integral of sin(x) on [0, pi] == 2.0
+    let (val_sin, err_sin) = quad_fn(ScalarFn.SinWave { freq: 1.0, phase: 0.0, bias: 0.0 }, 0.0, PI, 1e-12, 2000)?
+    assert (val_sin - 2.0).abs() < 1e-11 && err_sin < 1e-11
+
+    // Integral of 1 / (1 + x^2) on [0, 1] == pi / 4
+    let (val_atan, _) = quad({ x => 1.0 / (1.0 + x * x) }, 0.0, 1.0, 1e-12, 2000)?
+    assert (val_atan - 0.25 * PI).abs() < 1e-11
+
+    // Undamped harmonic oscillator x'' + 4*x = 0, x(0) = 1, v(0) = 0 -> x(t) = cos(2*t), v(t) = -2*sin(2*t)
+    let sol = solve_ivp_rk4(
+        OdeSystem.HarmonicOscillator { omega: 2.0, damping: 0.0 },
+        0.0,
+        1.5,
+        bml.array.Vector.from_f64([1.0, 0.0]),
+        150,
+    )?
+    assert sol.t.len() == 151 && sol.y.shape() == (151, 2)
+    assert (sol.y.get(150, 0)? - (3.0f64).cos()).abs() < 1e-7
+    assert (sol.y.get(150, 1)? + 2.0 * (3.0f64).sin()).abs() < 1e-7
+}

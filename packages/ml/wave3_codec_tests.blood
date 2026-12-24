@@ -1,0 +1,280 @@
+namespace bml.ml
+
+priv fn w3c_test_reseal(payload: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    bml.core.seal(payload, mut out)
+    out
+}
+
+priv fn w3c_assert_vec_bits_eq(a: bml.array.Vector, b: bml.array.Vector) -> () fails { bml.core.Error } {
+    assert a.len() == b.len()
+    for i in 0..a.len() {
+        assert std.f64.to_bits(a.get(i)?) == std.f64.to_bits(b.get(i)?)
+    }
+}
+
+priv fn w3c_assert_arr_bits_eq(a: bml.array.Array, b: bml.array.Array) -> () fails { bml.core.Error } {
+    assert a.shape() == b.shape()
+    for i in 0..a.rows() {
+        for j in 0..a.cols() {
+            assert std.f64.to_bits(a.get(i, j)?) == std.f64.to_bits(b.get(i, j)?)
+        }
+    }
+}
+
+test "wave3 codec: KNN classifier (f64 + f32) and regressor round trip and corruption" {
+    let x = bml.array.Array.from_f64(6, 2, [
+        0.0, 0.0,
+        0.1, 0.2,
+        0.2, 0.1,
+        4.0, 4.0,
+        4.1, 3.9,
+        3.9, 4.2,
+    ])?
+    let y_cls = bml.array.Vector.from_f64([0.0, 0.0, 0.0, 1.0, 1.0, 1.0])
+    let y_reg = bml.array.Vector.from_f64([1.0, 1.2, 1.1, 8.0, 8.2, 7.9])
+    let q = bml.array.Array.from_f64(2, 2, [0.05, 0.1, 4.05, 4.0])?
+
+    let kc = (KNeighborsClassifier { k: 3 }).fit(x, y_cls)?
+    let kc_bytes = kc.to_bytes()
+    let kc2 = FittedKNeighborsClassifier.from_bytes(kc_bytes)?
+    assert kc2.k() == 3
+    w3c_assert_vec_bits_eq(kc.predict(q)?, kc2.predict(q)?)?
+    w3c_assert_arr_bits_eq(kc.predict_proba(q)?, kc2.predict_proba(q)?)?
+
+    // f32 training array round-trip
+    let x32 = bml.array.Array.from_f32(4, 1, [0.0f32, 0.5f32, 5.0f32, 5.5f32])?
+    let y32 = bml.array.Vector.from_f64([0.0, 0.0, 1.0, 1.0])
+    let kc32 = (KNeighborsClassifier { k: 2 }).fit(x32, y32)?
+    let kc32_back = FittedKNeighborsClassifier.from_bytes(kc32.to_bytes())?
+    let q32 = bml.array.Array.from_f64(2, 1, [0.1, 5.2])?
+    w3c_assert_vec_bits_eq(kc32.predict(q32)?, kc32_back.predict(q32)?)?
+
+    let kr = (KNeighborsRegressor { k: 2 }).fit(x, y_reg)?
+    let kr_bytes = kr.to_bytes()
+    let kr2 = FittedKNeighborsRegressor.from_bytes(kr_bytes)?
+    w3c_assert_vec_bits_eq(kr.predict(q)?, kr2.predict(q)?)?
+
+    // Bit flip -> ChecksumMismatch; truncation & cross-tag -> InvalidFormat
+    let bad_crc = kc_bytes.clone()
+    bad_crc[kc_bytes.len() - 1] ^= 1
+    let crc_ok = try {
+        let _ = FittedKNeighborsClassifier.from_bytes(bad_crc)?
+        false
+    } catch {
+        bml.core.Error.ChecksumMismatch => true,
+        _ => false,
+    }
+    assert crc_ok
+
+    let trunc = kc_bytes.slice(0, kc_bytes.len() - 4)
+    let trunc_ok = try {
+        let _ = FittedKNeighborsClassifier.from_bytes(trunc)?
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true,
+        _ => false,
+    }
+    assert trunc_ok
+
+    let cross_ok = try {
+        let _ = FittedKNeighborsRegressor.from_bytes(kc_bytes)?
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true,
+        _ => false,
+    }
+    assert cross_ok
+}
+
+test "wave3 codec: DecisionTree classifier and regressor round trip and cycle rejection" {
+    let x = bml.array.Array.from_f64(8, 2, [
+        -2.0, -2.0,
+        -1.5, -1.0,
+        -2.0,  2.0,
+        -1.0,  1.5,
+         1.0, -2.0,
+         2.0, -1.0,
+         1.5,  1.5,
+         2.0,  2.0,
+    ])?
+    let y_cls = bml.array.Vector.from_f64([0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 2.0, 2.0])
+    let y_reg = bml.array.Vector.from_f64([1.0, 1.5, 4.0, 4.5, 5.0, 5.5, 9.0, 9.5])
+
+    let dtc = (DecisionTreeClassifier { max_depth: 3 }).fit(x, y_cls)?
+    let dtc_bytes = dtc.to_bytes()
+    let dtc2 = FittedDecisionTreeClassifier.from_bytes(dtc_bytes)?
+    assert dtc2.depth() == dtc.depth() && dtc2.n_leaves() == dtc.n_leaves()
+    w3c_assert_vec_bits_eq(dtc.predict(x)?, dtc2.predict(x)?)?
+    w3c_assert_vec_bits_eq(dtc.feature_importances(), dtc2.feature_importances())?
+
+    let dtr = (DecisionTreeRegressor { max_depth: 3 }).fit(x, y_reg)?
+    let dtr_bytes = dtr.to_bytes()
+    let dtr2 = FittedDecisionTreeRegressor.from_bytes(dtr_bytes)?
+    assert dtr2.depth() == dtr.depth() && dtr2.n_leaves() == dtr.n_leaves()
+    w3c_assert_vec_bits_eq(dtr.predict(x)?, dtr2.predict(x)?)?
+    w3c_assert_vec_bits_eq(dtr.feature_importances(), dtr2.feature_importances())?
+
+    let payload = bml.core.unseal(dtr_bytes)?
+    let trailing = payload.clone()
+    trailing.push(0)
+    let trail_err = try {
+        let _ = FittedDecisionTreeRegressor.from_bytes(w3c_test_reseal(trailing))?
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true,
+        _ => false,
+    }
+    assert trail_err
+}
+
+test "wave3 codec: MultinomialNB, BernoulliNB and SVM (all kernels + regressor) round trip" {
+    let x_nb = bml.array.Array.from_f64(6, 3, [
+        3.0, 0.0, 1.0,
+        2.0, 0.0, 2.0,
+        4.0, 0.0, 0.0,
+        0.0, 3.0, 1.0,
+        0.0, 4.0, 2.0,
+        1.0, 5.0, 0.0,
+    ])?
+    let y_nb = bml.array.Vector.from_f64([0.0, 0.0, 0.0, 1.0, 1.0, 1.0])
+
+    let mnb = (MultinomialNB { alpha: 0.5 }).fit(x_nb, y_nb)?
+    let mnb2 = FittedMultinomialNB.from_bytes(mnb.to_bytes())?
+    w3c_assert_vec_bits_eq(mnb.predict(x_nb)?, mnb2.predict(x_nb)?)?
+    w3c_assert_arr_bits_eq(mnb.predict_proba(x_nb)?, mnb2.predict_proba(x_nb)?)?
+
+    let bnb = (BernoulliNB { alpha: 0.5 }).fit(x_nb, y_nb)?
+    let bnb_bytes = bnb.to_bytes()
+    let bnb2 = FittedBernoulliNB.from_bytes(bnb_bytes)?
+    w3c_assert_vec_bits_eq(bnb.predict(x_nb)?, bnb2.predict(x_nb)?)?
+    w3c_assert_arr_bits_eq(bnb.predict_proba(x_nb)?, bnb2.predict_proba(x_nb)?)?
+
+    // SVM across all 4 Kernel variants + SvmRegressor
+    let x_svm = bml.array.Array.from_f64(6, 2, [
+        -2.0, -1.0,
+        -1.5, -2.0,
+        -1.0, -1.5,
+         1.0,  1.5,
+         1.5,  2.0,
+         2.0,  1.0,
+    ])?
+    let y_svm = bml.array.Vector.from_f64([-1.0, -1.0, -1.0, 1.0, 1.0, 1.0])
+    let kernels: Vec<Kernel> = [
+        .Linear,
+        .Rbf { gamma: 0.5 },
+        .Polynomial { degree: 2, coef0: 1.0, gamma: 0.5 },
+        .Sigmoid { gamma: 0.2, coef0: 0.0 },
+    ]
+    for k_idx in 0..kernels.len() {
+        let sc = (SvmClassifier { C: 2.0, kernel: kernels[k_idx], max_iter: 300 }).fit(x_svm, y_svm)?
+        let sc_bytes = sc.to_bytes()
+        let sc2 = FittedSvmClassifier.from_bytes(sc_bytes)?
+        assert sc2.n_support_vectors() == sc.n_support_vectors()
+        w3c_assert_vec_bits_eq(sc.decision_function(x_svm)?, sc2.decision_function(x_svm)?)?
+        w3c_assert_vec_bits_eq(sc.predict(x_svm)?, sc2.predict(x_svm)?)?
+    }
+
+    let sr = (SvmRegressor { C: 3.0, epsilon: 0.1, max_iter: 500 }).fit(x_svm, y_svm)?
+    let sr_bytes = sr.to_bytes()
+    let sr2 = FittedSvmRegressor.from_bytes(sr_bytes)?
+    assert sr2.n_iter() == sr.n_iter()
+    w3c_assert_vec_bits_eq(sr.predict(x_svm)?, sr2.predict(x_svm)?)?
+
+    let bad_sr = sr_bytes.clone()
+    bad_sr[25] ^= 0xFF
+    let crc_sr = try {
+        let _ = FittedSvmRegressor.from_bytes(bad_sr)?
+        false
+    } catch {
+        bml.core.Error.ChecksumMismatch => true,
+        _ => false,
+    }
+    assert crc_sr
+}
+
+test "wave3 codec: all 6 Ensembles and GaussianProcessRegressor round trip and validation" {
+    let x = bml.array.Array.from_f64(8, 2, [
+        -2.0, -1.0,
+        -1.5, -2.0,
+        -1.0,  1.0,
+        -0.5,  2.0,
+         0.5, -2.0,
+         1.0, -1.0,
+         1.5,  2.0,
+         2.0,  1.0,
+    ])?
+    let y_cls = bml.array.Vector.from_f64([0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0])
+    let y_reg = bml.array.Vector.from_f64([-3.0, -3.5, 0.0, 1.5, -1.5, 0.0, 3.5, 3.0])
+
+    let bc = (BaggingClassifier { n_estimators: 5, seed: 3 }).fit(x, y_cls)?
+    let bc2 = FittedBaggingClassifier.from_bytes(bc.to_bytes())?
+    w3c_assert_vec_bits_eq(bc.predict(x)?, bc2.predict(x)?)?
+    w3c_assert_arr_bits_eq(bc.predict_proba(x)?, bc2.predict_proba(x)?)?
+
+    let br = (BaggingRegressor { n_estimators: 5, seed: 3 }).fit(x, y_reg)?
+    let br2 = FittedBaggingRegressor.from_bytes(br.to_bytes())?
+    w3c_assert_vec_bits_eq(br.predict(x)?, br2.predict(x)?)?
+
+    let rfc = (RandomForestClassifier { n_estimators: 6, seed: 5 }).fit(x, y_cls)?
+    let rfc2 = FittedRandomForestClassifier.from_bytes(rfc.to_bytes())?
+    w3c_assert_vec_bits_eq(rfc.predict(x)?, rfc2.predict(x)?)?
+    w3c_assert_vec_bits_eq(rfc.feature_importances(), rfc2.feature_importances())?
+
+    let rfr = (RandomForestRegressor { n_estimators: 6, seed: 5 }).fit(x, y_reg)?
+    let rfr2 = FittedRandomForestRegressor.from_bytes(rfr.to_bytes())?
+    w3c_assert_vec_bits_eq(rfr.predict(x)?, rfr2.predict(x)?)?
+    w3c_assert_vec_bits_eq(rfr.feature_importances(), rfr2.feature_importances())?
+
+    let ada = (AdaBoostClassifier { n_estimators: 8, learning_rate: 0.7 }).fit(x, y_cls)?
+    let ada_bytes = ada.to_bytes()
+    let ada2 = FittedAdaBoostClassifier.from_bytes(ada_bytes)?
+    w3c_assert_vec_bits_eq(ada.predict(x)?, ada2.predict(x)?)?
+    w3c_assert_arr_bits_eq(ada.predict_proba(x)?, ada2.predict_proba(x)?)?
+
+    let gbr = (GradientBoostingRegressor { n_estimators: 10, learning_rate: 0.15, max_depth: 2 }).fit(x, y_reg)?
+    let gbr2 = FittedGradientBoostingRegressor.from_bytes(gbr.to_bytes())?
+    w3c_assert_vec_bits_eq(gbr.predict(x)?, gbr2.predict(x)?)?
+    w3c_assert_vec_bits_eq(gbr.feature_importances(), gbr2.feature_importances())?
+
+    let gp = (GaussianProcessRegressor { length_scale: 1.1, alpha: 1e-6, normalize_y: true }).fit(x, y_reg)?
+    let gp_bytes = gp.to_bytes()
+    let gp2 = FittedGaussianProcessRegressor.from_bytes(gp_bytes)?
+    assert std.f64.to_bits(gp.log_marginal_likelihood()) == std.f64.to_bits(gp2.log_marginal_likelihood())
+    let (m1, s1) = gp.predict(x)?
+    let (m2, s2) = gp2.predict(x)?
+    w3c_assert_vec_bits_eq(m1, m2)?
+    w3c_assert_vec_bits_eq(s1, s2)?
+
+    // Truncation, bad magic, and cross-tag rejection on GP
+    let short_gp = gp_bytes.slice(0, 18)
+    let trunc_gp = try {
+        let _ = FittedGaussianProcessRegressor.from_bytes(short_gp)?
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true,
+        _ => false,
+    }
+    assert trunc_gp
+
+    let gp_payload = bml.core.unseal(gp_bytes)?
+    let bad_ver = gp_payload.clone()
+    bad_ver[4] = 99
+    let ver_err = try {
+        let _ = FittedGaussianProcessRegressor.from_bytes(w3c_test_reseal(bad_ver))?
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true,
+        _ => false,
+    }
+    assert ver_err
+
+    let cross_gp = try {
+        let _ = FittedGaussianProcessRegressor.from_bytes(ada_bytes)?
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true,
+        _ => false,
+    }
+    assert cross_gp
+}

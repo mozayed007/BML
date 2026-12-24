@@ -1,0 +1,178 @@
+namespace bml.vision
+
+/// Axis-aligned 2D bounding box in `(x1, y1, x2, y2)` corner format
+/// with `x2 >= x1` and `y2 >= y1`.
+@derive(Copy, Eq, Show)
+pub struct Box {
+    pub x1: f64
+    pub y1: f64
+    pub x2: f64
+    pub y2: f64
+}
+
+priv fn validate_box(b: Box) -> () fails { bml.core.Error } {
+    if !b.x1.is_finite() || !b.y1.is_finite() || !b.x2.is_finite() || !b.y2.is_finite() {
+        fail bml.core.Error.NonFinite { index: 0 }
+    }
+    if b.x2 < b.x1 || b.y2 < b.y1 {
+        fail bml.core.Error.InvalidConfig { code: ERR_DETECTION_CONFIG }
+    }
+}
+
+/// Construct a validated bounding box with `x1 <= x2` and `y1 <= y2`.
+pub fn Box.new(x1: f64, y1: f64, x2: f64, y2: f64) -> Box fails { bml.core.Error } {
+    let b = Box { x1, y1, x2, y2 }
+    validate_box(b)?
+    b
+}
+
+/// Non-negative Euclidean area `(x2 - x1) * (y2 - y1)`.
+pub fn box_area(b: Box) -> f64 fails { bml.core.Error } {
+    validate_box(b)?
+    (b.x2 - b.x1) * (b.y2 - b.y1)
+}
+
+priv fn pair_iou_unchecked(a: Box, area_a: f64, b: Box, area_b: f64) -> f64 {
+    let ix1 = if a.x1 > b.x1 { a.x1 } else { b.x1 }
+    let iy1 = if a.y1 > b.y1 { a.y1 } else { b.y1 }
+    let ix2 = if a.x2 < b.x2 { a.x2 } else { b.x2 }
+    let iy2 = if a.y2 < b.y2 { a.y2 } else { b.y2 }
+    let iw = if ix2 > ix1 { ix2 - ix1 } else { 0.0 }
+    let ih = if iy2 > iy1 { iy2 - iy1 } else { 0.0 }
+    let inter = iw * ih
+    let union = area_a + area_b - inter
+    if union <= 0.0 {
+        0.0
+    } else {
+        inter / union
+    }
+}
+
+/// Pairwise Intersection-over-Union `(N x M)` matrix between `boxes1` (`N`)
+/// and `boxes2` (`M`), matching `torchvision.ops.box_iou`.
+pub fn box_iou(boxes1: [Box], boxes2: [Box]) -> bml.array.Array fails { bml.core.Error } {
+    let n = boxes1.len()
+    let m = boxes2.len()
+    let areas1: Vec<f64> = []
+    for i in 0..n {
+        areas1.push(box_area(boxes1[i])?)
+    }
+    let areas2: Vec<f64> = []
+    for j in 0..m {
+        areas2.push(box_area(boxes2[j])?)
+    }
+    let out: Vec<f64> = []
+    for i in 0..n {
+        for j in 0..m {
+            out.push(pair_iou_unchecked(boxes1[i], areas1[i], boxes2[j], areas2[j]))
+        }
+    }
+    bml.array.Array.from_f64(n, m, out)?
+}
+
+priv fn score_comes_before(scores: [f64], a: u64, b: u64) -> bool {
+    let sa = scores[a]
+    let sb = scores[b]
+    sa > sb || (sa == sb && a < b)
+}
+
+priv fn sort_indices_score_desc(scores: [f64]) -> Vec<u64> {
+    let n = scores.len()
+    let order: Vec<u64> = []
+    let scratch: Vec<u64> = []
+    for i in 0..n {
+        order.push(i)
+        scratch.push(i)
+    }
+    let width: u64 = 1
+    while width < n {
+        let left: u64 = 0
+        while left < n {
+            let mid_raw = left + width
+            let mid = if mid_raw < n { mid_raw } else { n }
+            let right_raw = left + 2 * width
+            let right = if right_raw < n { right_raw } else { n }
+            let i = left
+            let j = mid
+            let k = left
+            while i < mid && j < right {
+                if score_comes_before(scores, order[i], order[j]) {
+                    scratch[k] = order[i]
+                    i += 1
+                } else {
+                    scratch[k] = order[j]
+                    j += 1
+                }
+                k += 1
+            }
+            while i < mid {
+                scratch[k] = order[i]
+                i += 1
+                k += 1
+            }
+            while j < right {
+                scratch[k] = order[j]
+                j += 1
+                k += 1
+            }
+            for p in left..right {
+                order[p] = scratch[p]
+            }
+            left += 2 * width
+        }
+        width *= 2
+    }
+    order
+}
+
+/// Non-Maximum Suppression matching `torchvision.ops.nms`:
+/// sorts candidate boxes by descending score with deterministic lowest-index
+/// tie-breaking, and greedily suppresses subsequent boxes whose IoU with a kept
+/// box strictly exceeds `iou_threshold` (`iou > iou_threshold`).
+pub fn nms(boxes: [Box], scores: [f64], iou_threshold: f64) -> Vec<u64> fails { bml.core.Error } {
+    if boxes.len() != scores.len() {
+        fail bml.core.Error.DimensionMismatch { lhs: boxes.len(), rhs: scores.len() }
+    }
+    if !iou_threshold.is_finite() {
+        fail bml.core.Error.NonFinite { index: 0 }
+    }
+    if iou_threshold < 0.0 || iou_threshold > 1.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_DETECTION_CONFIG }
+    }
+    let n = boxes.len()
+    let areas: Vec<f64> = []
+    for i in 0..n {
+        if !scores[i].is_finite() {
+            fail bml.core.Error.NonFinite { index: i }
+        }
+        areas.push(box_area(boxes[i])?)
+    }
+    if n == 0 {
+        let empty: Vec<u64> = []
+        return empty
+    }
+
+    let order = sort_indices_score_desc(scores)
+    let suppressed: Vec<bool> = []
+    for _ in 0..n {
+        suppressed.push(false)
+    }
+    let keep: Vec<u64> = []
+    for pos in 0..n {
+        let idx = order[pos]
+        if suppressed[idx] {
+            continue
+        }
+        keep.push(idx)
+        for next_pos in (pos + 1)..n {
+            let cand = order[next_pos]
+            if !suppressed[cand] {
+                let iou = pair_iou_unchecked(boxes[idx], areas[idx], boxes[cand], areas[cand])
+                if iou > iou_threshold {
+                    suppressed[cand] = true
+                }
+            }
+        }
+    }
+    keep
+}

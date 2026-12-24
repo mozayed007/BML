@@ -1,0 +1,183 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "statsmodels/logit_overlap",
+  "module": "statsmodels",
+  "upstream": {
+    "package": "statsmodels",
+    "version": "0.15.0",
+    "function": "statsmodels.api.Logit"
+  },
+  "operation": "logit",
+  "inputs": {
+    "X": {
+      "dtype": "f64",
+      "shape": [
+        8,
+        1
+      ],
+      "data": [
+        [
+          -3.0
+        ],
+        [
+          -2.0
+        ],
+        [
+          -1.5
+        ],
+        [
+          -1.0
+        ],
+        [
+          1.0
+        ],
+        [
+          1.5
+        ],
+        [
+          2.0
+        ],
+        [
+          3.0
+        ]
+      ]
+    },
+    "y": {
+      "dtype": "f64",
+      "shape": [
+        8
+      ],
+      "data": [
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        1.0
+      ]
+    }
+  },
+  "options": {
+    "add_intercept": true,
+    "tol": 1e-10,
+    "max_iter": 100
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "params": {
+        "dtype": "f64",
+        "shape": [
+          2
+        ],
+        "data": [
+          -1.190290022622876e-16,
+          0.9459091809071335
+        ]
+      },
+      "bse": {
+        "dtype": "f64",
+        "shape": [
+          2
+        ],
+        "data": [
+          0.9763890791613351,
+          0.5811906715682347
+        ]
+      },
+      "zvalues": {
+        "dtype": "f64",
+        "shape": [
+          2
+        ],
+        "data": [
+          -1.2190734698151991e-16,
+          1.6275367571794879
+        ]
+      },
+      "pvalues": {
+        "dtype": "f64",
+        "shape": [
+          2
+        ],
+        "data": [
+          0.9999999999999999,
+          0.10362314852704384
+        ]
+      },
+      "fitted": {
+        "dtype": "f64",
+        "shape": [
+          8
+        ],
+        "data": [
+          0.05531917410875038,
+          0.13103727997465342,
+          0.19483977019573764,
+          0.2797082624308356,
+          0.7202917375691643,
+          0.8051602298042623,
+          0.8689627200253465,
+          0.9446808258912497
+        ]
+      },
+      "llf": -3.376170660849637,
+      "aic": 10.752341321699273,
+      "bic": 10.911224405058945
+    }
+  },
+  "comparators": {
+    "params": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "bse": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "zvalues": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "pvalues": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "fitted": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "llf": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "aic": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "bic": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-08,
+    "atol": 1e-10
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_statsmodels.py",
+    "recipe": "sm.Logit(y, sm.add_constant(x)).fit(disp=False, tol=1e-10, maxiter=200) on non-separable 8x1 data.",
+    "notes": "GLM/discrete fit: parameters, standard errors, z/t values, p-values, fitted means, log-likelihood, AIC/BIC.",
+    "generated_on": "2026-12-23"
+  }
+}

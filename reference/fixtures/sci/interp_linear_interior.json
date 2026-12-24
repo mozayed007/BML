@@ -1,0 +1,88 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "sci/interp_linear_interior",
+  "module": "sci",
+  "upstream": {
+    "package": "scipy",
+    "version": "1.18.1",
+    "function": "scipy.interpolate.interp1d"
+  },
+  "operation": "interp_linear",
+  "inputs": {
+    "x": {
+      "dtype": "f64",
+      "shape": [
+        5
+      ],
+      "data": [
+        0.0,
+        0.5,
+        1.5,
+        3.0,
+        4.0
+      ]
+    },
+    "y": {
+      "dtype": "f64",
+      "shape": [
+        5
+      ],
+      "data": [
+        1.0,
+        2.2,
+        0.8,
+        3.5,
+        2.0
+      ]
+    },
+    "x_new": {
+      "dtype": "f64",
+      "shape": [
+        5
+      ],
+      "data": [
+        0.0,
+        0.25,
+        1.0,
+        2.25,
+        4.0
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "y_new": {
+        "dtype": "f64",
+        "shape": [
+          5
+        ],
+        "data": [
+          1.0,
+          1.6,
+          1.5,
+          2.1500000000000004,
+          2.0
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "y_new": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-12,
+    "atol": 1e-12
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_numeric_core.py",
+    "recipe": "scipy.interpolate.interp1d(x, y, kind='linear')(x_new).",
+    "notes": "piecewise linear interpolation including knots and midpoints",
+    "generated_on": "2026-12-23"
+  }
+}

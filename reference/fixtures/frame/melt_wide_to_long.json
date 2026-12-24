@@ -1,0 +1,95 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "frame/melt_wide_to_long",
+  "module": "frame",
+  "upstream": {
+    "package": "pandas",
+    "version": "3.1.2",
+    "function": "pandas.melt"
+  },
+  "operation": "melt",
+  "inputs": {
+    "frame": "{\"columns\":[{\"name\":\"id\",\"dtype\":\"i64\",\"data\":[10,20,30],\"valid\":[true,true,true]},{\"name\":\"tag\",\"dtype\":\"str\",\"data\":[\"x\",\"y\",\"z\"],\"valid\":[true,true,true]},{\"name\":\"q1\",\"dtype\":\"f64\",\"data\":[1.5,2.5,3.5],\"valid\":[true,true,true]},{\"name\":\"q2\",\"dtype\":\"f64\",\"data\":[4.0,0.0,6.0],\"valid\":[true,false,true]}]}"
+  },
+  "options": {
+    "id_vars": [
+      "id",
+      "tag"
+    ],
+    "value_vars": [
+      "q1",
+      "q2"
+    ],
+    "var_name": "quarter",
+    "value_name": "amount"
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "columns": "id|tag|quarter|amount",
+      "ids": {
+        "dtype": "i64",
+        "shape": [
+          6
+        ],
+        "data": [
+          10,
+          20,
+          30,
+          10,
+          20,
+          30
+        ]
+      },
+      "tags": "x|y|z|x|y|z",
+      "quarters": "q1|q1|q1|q2|q2|q2",
+      "amounts": {
+        "dtype": "f64",
+        "shape": [
+          6
+        ],
+        "data": [
+          1.5,
+          2.5,
+          3.5,
+          4.0,
+          0.0,
+          6.0
+        ]
+      },
+      "amounts_valid": "1|1|1|1|0|1"
+    }
+  },
+  "comparators": {
+    "columns": {
+      "kind": "exact"
+    },
+    "ids": {
+      "kind": "int_exact"
+    },
+    "tags": {
+      "kind": "exact"
+    },
+    "quarters": {
+      "kind": "exact"
+    },
+    "amounts": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    },
+    "amounts_valid": {
+      "kind": "exact"
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-12,
+    "atol": 1e-12
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_frame.py",
+    "recipe": "pd.melt(df, id_vars=['id','tag'], value_vars=['q1','q2'], var_name='quarter', value_name='amount').",
+    "notes": "pandas oracle for bml.frame; string outputs summarize schemas/keys/masks, numeric arrays compare values.",
+    "generated_on": "2026-12-23"
+  }
+}

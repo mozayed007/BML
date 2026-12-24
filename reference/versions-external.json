@@ -1,0 +1,24 @@
+{
+  "description": "Pinned versions of non-Stage-1 oracle environments. Each package is installed in its own dev-only venv; Python runtime never uses these.",
+  "packages": {
+    "torch": "2.16.0+cpu",
+    "pandas": "3.1.2",
+    "statsmodels": "0.15.0",
+    "torchvision": "0.29.2+cpu",
+    "torchaudio": "2.11.1+cpu"
+  },
+  "environments": {
+    "torch": {"venv": "reference/.venv-torch", "python": "3.12.3", "numpy": "2.5.5", "generator": "reference/oracles/gen_torch.py"},
+    "pandas": {"venv": "reference/.venv-frame", "python": "3.12.3", "numpy": "2.5.5"},
+    "statsmodels": {"venv": "reference/.venv-statsmodels", "python": "3.12.3", "status": "installed", "generator": "reference/oracles/gen_statsmodels.py"},
+    "vision_audio": {
+      "venv": "reference/.venv-vision-audio",
+      "python": "3.12.3",
+      "numpy": "2.5.5",
+      "torch": "2.16.0+cpu",
+      "torchvision": "0.29.2+cpu",
+      "torchaudio": "2.11.1+cpu",
+      "pillow": "13.0.0"
+    }
+  }
+}

@@ -1,0 +1,393 @@
+namespace bml.gpu
+
+priv fn assert_arrays_bit_identical(actual: bml.array.Array, expected: bml.array.Array) {
+    assert actual.shape() == expected.shape()
+    assert actual.dtype() == expected.dtype()
+    match expected.dtype() {
+        .F64 => {
+            let av = actual.to_f64_vec()
+            let ev = expected.to_f64_vec()
+            assert av.len() == ev.len()
+            for i in 0..ev.len() {
+                assert std.f64.to_bits(av[i]) == std.f64.to_bits(ev[i])
+            }
+        }
+        .F32 => {
+            let av = actual.to_f32_vec()
+            let ev = expected.to_f32_vec()
+            assert av.len() == ev.len()
+            for i in 0..ev.len() {
+                assert std.f32.to_bits(av[i]) == std.f32.to_bits(ev[i])
+            }
+        }
+    }
+}
+
+priv fn assert_close_f64(actual: bml.array.Array, expected: bml.array.Array) {
+    assert actual.shape() == expected.shape()
+    assert actual.dtype() == .F64 && expected.dtype() == .F64
+    let av = actual.to_f64_vec()
+    let ev = expected.to_f64_vec()
+    let atol = 1e-12
+    let rtol = 1e-9
+    for i in 0..ev.len() {
+        let diff = (av[i] - ev[i]).abs()
+        let bound = atol + rtol * ev[i].abs()
+        assert diff <= bound
+    }
+}
+
+priv fn assert_close_f32(actual: bml.array.Array, expected: bml.array.Array) {
+    assert actual.shape() == expected.shape()
+    assert actual.dtype() == .F32 && expected.dtype() == .F32
+    let av = actual.to_f32_vec()
+    let ev = expected.to_f32_vec()
+    let atol = 1e-6
+    let rtol = 1e-5
+    for i in 0..ev.len() {
+        let a64 = av[i].to_f64()
+        let e64 = ev[i].to_f64()
+        let diff = (a64 - e64).abs()
+        let bound = atol + rtol * e64.abs()
+        assert diff <= bound
+    }
+}
+
+priv fn random_f64_array(rows: u64, cols: u64, mut rng: bml.core.SplitMix64) -> bml.array.Array fails { bml.core.Error } {
+    let vals: Vec<f64> = []
+    for _ in 0..(rows * cols) {
+        vals.push(rng.next_f64() * 4.0 - 2.0)
+    }
+    bml.array.Array.from_f64(rows, cols, vals)?
+}
+
+priv fn random_f32_array(rows: u64, cols: u64, mut rng: bml.core.SplitMix64) -> bml.array.Array fails { bml.core.Error } {
+    let vals: Vec<f32> = []
+    for _ in 0..(rows * cols) {
+        vals.push(rng.next_f32() * 4.0f32 - 2.0f32)
+    }
+    bml.array.Array.from_f32(rows, cols, vals)?
+}
+
+priv fn str_contains(haystack: str, needle: str) -> bool {
+    let hb = std.bytes.of_str(haystack)
+    let nb = std.bytes.of_str(needle)
+    if nb.len() == 0 { return true }
+    if hb.len() < nb.len() { return false }
+    let limit = hb.len() - nb.len()
+    let i: u64 = 0
+    while i <= limit {
+        let matched = true
+        for j in 0..nb.len() {
+            if hb[i + j] != nb[j] {
+                matched = false
+                break
+            }
+        }
+        if matched { return true }
+        i += 1
+    }
+    false
+}
+
+test "default backend is Cpu and embedded PTX kernels are present" {
+    assert Backend.default() == Backend.Cpu
+    assert !Backend.default().is_cuda()
+    assert Backend.Cuda.is_cuda()
+    assert str_contains(PTX_MODULE, ".version 7.0")
+    assert str_contains(PTX_MODULE, ".target sm_70")
+    assert str_contains(PTX_MODULE, KERNEL_VEC_ADD_F64)
+    assert str_contains(PTX_MODULE, KERNEL_VEC_MUL_F64)
+    assert str_contains(PTX_MODULE, KERNEL_VEC_RELU_F64)
+    assert str_contains(PTX_MODULE, KERNEL_MATMUL_F64)
+    assert str_contains(PTX_MODULE, KERNEL_MATMUL_F32)
+}
+
+test "Backend.Cpu matches bml.array bit-for-bit without any GPU libraries" {
+    let rng = bml.core.SplitMix64.new(101)
+    let a64 = random_f64_array(17, 23, mut rng)?
+    let b64 = random_f64_array(17, 23, mut rng)?
+    let bias64 = random_f64_array(1, 23, mut rng)?
+    let m64 = random_f64_array(23, 19, mut rng)?
+
+    let a32 = random_f32_array(11, 13, mut rng)?
+    let b32 = random_f32_array(11, 13, mut rng)?
+    let m32 = random_f32_array(13, 9, mut rng)?
+
+    // Needs-free pure CPU entry points
+    assert_arrays_bit_identical(cpu_add(a64, b64)?, a64.add(b64)?)
+    assert_arrays_bit_identical(cpu_mul(a64, b64)?, a64.mul(b64)?)
+    assert_arrays_bit_identical(cpu_matmul(a64, m64)?, a64.matmul(m64)?)
+
+    // Backend.Cpu with zero-FFI CudaDriver.Disabled layer
+    provide { CudaDriver.Disabled } {
+        assert_arrays_bit_identical(add(a64, b64, Backend.Cpu)?, a64.add(b64)?)
+        assert_arrays_bit_identical(add(a64, bias64, Backend.Cpu)?, a64.add(bias64)?)
+        assert_arrays_bit_identical(mul(a64, b64, Backend.Cpu)?, a64.mul(b64)?)
+        assert_arrays_bit_identical(matmul(a64, m64, Backend.Cpu)?, a64.matmul(m64)?)
+
+        assert_arrays_bit_identical(add(a32, b32, Backend.Cpu)?, a32.add(b32)?)
+        assert_arrays_bit_identical(mul(a32, b32, Backend.Cpu)?, a32.mul(b32)?)
+        assert_arrays_bit_identical(matmul(a32, m32, Backend.Cpu)?, a32.matmul(m32)?)
+
+        let mixed = add(a32, random_f64_array(11, 13, mut rng)?, Backend.Cpu)?
+        assert mixed.dtype() == .F64
+
+        let rx = bml.array.Array.from_f64(2, 3, [-3.5, -0.0, 0.0, 1.25, -100.0, 42.0])?
+        let ry = relu(rx, Backend.Cpu)?
+        let expected_ry = bml.array.Array.from_f64(2, 3, [0.0, 0.0, 0.0, 1.25, 0.0, 42.0])?
+        assert_arrays_bit_identical(ry, expected_ry)
+    }
+}
+
+test "probe_cuda reports consistent CUDA device metadata via runtime dlopen" {
+    provide { LiveCuda } {
+        let info = probe_cuda()
+        if info.available {
+            assert info.device_name != ""
+            assert info.total_mem_bytes > 0u64
+            assert info.driver_version >= 11000i32
+        } else {
+            assert info.device_name == ""
+            assert info.total_mem_bytes == 0u64
+            assert info.driver_version == 0i32
+        }
+    }
+}
+
+test "Backend.Cuda executes PTX elementwise kernels (add, mul, relu) matching CPU" {
+    provide { LiveCuda } {
+        if !probe_cuda().available { return }
+        let rng = bml.core.SplitMix64.new(2026)
+        // 128 x 33 = 4224 elements (spans 17 CTAs of 256 threads with unaligned tail)
+        let a64 = random_f64_array(128, 33, mut rng)?
+        let b64 = random_f64_array(128, 33, mut rng)?
+        let row_bias = random_f64_array(1, 33, mut rng)?
+        let col_bias = random_f64_array(128, 1, mut rng)?
+
+        let gpu_add = add(a64, b64, Backend.Cuda)?
+        let cpu_add_ref = a64.add(b64)?
+        assert_close_f64(gpu_add, cpu_add_ref)
+        assert_arrays_bit_identical(gpu_add, cpu_add_ref)
+
+        // 2D broadcasting on Backend.Cuda
+        assert_close_f64(add(a64, row_bias, Backend.Cuda)?, a64.add(row_bias)?)
+        assert_close_f64(mul(a64, col_bias, Backend.Cuda)?, a64.mul(col_bias)?)
+
+        let gpu_mul = mul(a64, b64, Backend.Cuda)?
+        let cpu_mul_ref = a64.mul(b64)?
+        assert_close_f64(gpu_mul, cpu_mul_ref)
+        assert_arrays_bit_identical(gpu_mul, cpu_mul_ref)
+
+        let gpu_relu = relu(a64, Backend.Cuda)?
+        let cpu_relu_ref = cpu_relu(a64)?
+        assert_close_f64(gpu_relu, cpu_relu_ref)
+        assert_arrays_bit_identical(gpu_relu, cpu_relu_ref)
+
+        // Exact signed-zero check on PTX vec_relu_f64
+        let signed_zeros = bml.array.Array.from_f64(1, 4, [-2.5, -0.0, 0.0, 3.75])?
+        assert_arrays_bit_identical(relu(signed_zeros, Backend.Cuda)?, cpu_relu(signed_zeros)?)
+
+        // f32 elementwise PTX kernels
+        let a32 = random_f32_array(31, 19, mut rng)?
+        let b32 = random_f32_array(31, 19, mut rng)?
+        assert_close_f32(add(a32, b32, Backend.Cuda)?, a32.add(b32)?)
+        assert_close_f32(mul(a32, b32, Backend.Cuda)?, a32.mul(b32)?)
+        assert_close_f32(relu(a32, Backend.Cuda)?, cpu_relu(a32)?)
+
+        // 1D Vector wrappers exercising vec_add_f64 / vec_mul_f64 / vec_relu_f64
+        let v1 = bml.array.Vector.from_f64([-4.0, -0.5, 0.0, 1.5, 8.25])
+        let v2 = bml.array.Vector.from_f64([1.0, 2.0, -3.0, 4.0, -0.25])
+        let v_sum = vec_add(v1, v2, Backend.Cuda)?
+        let v_prod = vec_mul(v1, v2, Backend.Cuda)?
+        let v_rl = vec_relu(v1, Backend.Cuda)?
+        assert v_sum.to_f64_vec() == v1.add(v2)?.to_f64_vec()
+        assert v_prod.to_f64_vec() == v1.mul(v2)?.to_f64_vec()
+        assert v_rl.to_f64_vec() == [0.0, 0.0, 0.0, 1.5, 8.25]
+    }
+}
+
+test "Backend.Cuda executes PTX matmul_f64 and matmul_f32 within default tolerances" {
+    provide { LiveCuda } {
+        if !probe_cuda().available { return }
+        let rng = bml.core.SplitMix64.new(4070)
+
+        // Non-trivial 64x48 @ 48x32 in f64
+        let a64 = random_f64_array(64, 48, mut rng)?
+        let b64 = random_f64_array(48, 32, mut rng)?
+        let gpu_mm64 = matmul(a64, b64, Backend.Cuda)?
+        let cpu_mm64 = a64.matmul(b64)?
+        assert_close_f64(gpu_mm64, cpu_mm64)
+
+        // Non-multiple-of-16 tile dimensions 37x53 @ 53x29 in f64
+        let odd_a64 = random_f64_array(37, 53, mut rng)?
+        let odd_b64 = random_f64_array(53, 29, mut rng)?
+        assert_close_f64(matmul(odd_a64, odd_b64, Backend.Cuda)?, odd_a64.matmul(odd_b64)?)
+
+        // Non-trivial 64x48 @ 48x32 in f32
+        let a32 = random_f32_array(64, 48, mut rng)?
+        let b32 = random_f32_array(48, 32, mut rng)?
+        let gpu_mm32 = matmul(a32, b32, Backend.Cuda)?
+        let cpu_mm32 = a32.matmul(b32)?
+        assert gpu_mm32.dtype() == .F32
+        assert_close_f32(gpu_mm32, cpu_mm32)
+
+        // Non-multiple-of-16 tile dimensions 41x39 @ 39x27 in f32
+        let odd_a32 = random_f32_array(41, 39, mut rng)?
+        let odd_b32 = random_f32_array(39, 27, mut rng)?
+        assert_close_f32(matmul(odd_a32, odd_b32, Backend.Cuda)?, odd_a32.matmul(odd_b32)?)
+
+        // Mixed dtype promotion (f32 @ f64 -> f64)
+        let mix_a = random_f32_array(18, 21, mut rng)?
+        let mix_b = random_f64_array(21, 15, mut rng)?
+        let gpu_mix = matmul(mix_a, mix_b, Backend.Cuda)?
+        assert gpu_mix.dtype() == .F64
+        assert_close_f64(gpu_mix, mix_a.matmul(mix_b)?)
+
+        // Empty boundary cases (0x4 @ 4x3 -> 0x3 and 2x0 @ 0x3 -> 2x3 zeros)
+        let empty_a = bml.array.Array.zeros(.F64, 0, 4)?
+        let empty_b = bml.array.Array.zeros(.F64, 4, 3)?
+        assert matmul(empty_a, empty_b, Backend.Cuda)?.shape() == (0, 3)
+
+        let zero_k_a = bml.array.Array.zeros(.F64, 2, 0)?
+        let zero_k_b = bml.array.Array.zeros(.F64, 0, 3)?
+        let zero_k_c = matmul(zero_k_a, zero_k_b, Backend.Cuda)?
+        assert zero_k_c.shape() == (2, 3) && zero_k_c.sum() == 0.0
+    }
+}
+
+test "chained two-layer ReLU MLP forward pass on Backend.Cuda matches Backend.Cpu" {
+    provide { LiveCuda } {
+        if !probe_cuda().available { return }
+        let rng = bml.core.SplitMix64.new(89)
+        let x = random_f64_array(32, 48, mut rng)?
+        let w1 = random_f64_array(48, 24, mut rng)?
+        let b1 = random_f64_array(1, 24, mut rng)?
+        let w2 = random_f64_array(24, 10, mut rng)?
+        let b2 = random_f64_array(1, 10, mut rng)?
+
+        let h_gpu = relu(add(matmul(x, w1, Backend.Cuda)?, b1, Backend.Cuda)?, Backend.Cuda)?
+        let out_gpu = add(matmul(h_gpu, w2, Backend.Cuda)?, b2, Backend.Cuda)?
+
+        let h_cpu = relu(add(matmul(x, w1, Backend.Cpu)?, b1, Backend.Cpu)?, Backend.Cpu)?
+        let out_cpu = add(matmul(h_cpu, w2, Backend.Cpu)?, b2, Backend.Cpu)?
+
+        assert_close_f64(out_gpu, out_cpu)
+    }
+}
+
+test "missing libcuda.so.1 fails explicitly without fallback and falls back cleanly with fallback" {
+    let rng = bml.core.SplitMix64.new(777)
+    let a = random_f64_array(12, 16, mut rng)?
+    let b = random_f64_array(12, 16, mut rng)?
+    let m = random_f64_array(16, 10, mut rng)?
+
+    // 1. Real runtime dlopen miss via MissingCuda ("libcuda_nonexistent_bml_test.so.1")
+    provide { MissingCuda } {
+        let info = probe_cuda()
+        assert !info.available
+        assert info.device_name == ""
+        assert info.total_mem_bytes == 0u64
+        assert info.driver_version == 0i32
+
+        let add_failed = try {
+            let _ = add(a, b, Backend.Cuda)?
+            false
+        } catch {
+            bml.core.Error.InvalidConfig { code } => code == ERR_CUDA_UNAVAILABLE,
+            _ => ?,
+        }
+        assert add_failed
+
+        let mm_failed = try {
+            let _ = matmul(a, m, Backend.Cuda)?
+            false
+        } catch {
+            bml.core.Error.InvalidConfig { code } => code == ERR_CUDA_UNAVAILABLE,
+            _ => ?,
+        }
+        assert mm_failed
+
+        // Fallback transparently runs pure-Blood CPU and matches bit-for-bit
+        assert_arrays_bit_identical(add_with_fallback(a, b, Backend.Cuda)?, a.add(b)?)
+        assert_arrays_bit_identical(mul_with_fallback(a, b, Backend.Cuda)?, a.mul(b)?)
+        assert_arrays_bit_identical(relu_with_fallback(a, Backend.Cuda)?, cpu_relu(a)?)
+        assert_arrays_bit_identical(matmul_with_fallback(a, m, Backend.Cuda)?, a.matmul(m)?)
+    }
+
+    // 2. Pure-Blood Disabled layer (zero FFI)
+    provide { CudaDriver.Disabled } {
+        assert !probe_cuda().available
+        assert_arrays_bit_identical(add_with_fallback(a, b, Backend.Cuda)?, a.add(b)?)
+        assert_arrays_bit_identical(matmul_with_fallback(a, m, Backend.Cuda)?, a.matmul(m)?)
+        let v1 = bml.array.Vector.from_f64([1.5, -2.5, 3.0])
+        let v2 = bml.array.Vector.from_f64([0.5, 2.5, -1.0])
+        assert vec_add_with_fallback(v1, v2, Backend.Cuda)?.to_f64_vec() == [2.0, 0.0, 2.0]
+    }
+}
+
+test "shape mismatches and non-finite inputs fail with typed errors across backends and fallback" {
+    let a23 = bml.array.Array.from_f64(2, 3, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
+    let b22 = bml.array.Array.from_f64(2, 2, [1.0, 2.0, 3.0, 4.0])?
+    let nan_arr = bml.array.Array.from_f64(2, 2, [1.0, 2.0, std.f64.NAN, 4.0])?
+    let inf_arr = bml.array.Array.from_f64(2, 2, [1.0, std.f64.INFINITY, 3.0, 4.0])?
+
+    provide { LiveCuda } {
+        let bad_bcast = try {
+            let _ = add(a23, b22, Backend.Cuda)?
+            false
+        } catch {
+            bml.core.Error.BroadcastMismatch { lhs_rows: 2, lhs_cols: 3, rhs_rows: 2, rhs_cols: 2 } => true,
+            _ => ?,
+        }
+        assert bad_bcast
+
+        // Fallback must NOT mask shape errors
+        let bad_bcast_fb = try {
+            let _ = add_with_fallback(a23, b22, Backend.Cuda)?
+            false
+        } catch {
+            bml.core.Error.BroadcastMismatch { lhs_rows: 2, lhs_cols: 3, rhs_rows: 2, rhs_cols: 2 } => true,
+            _ => ?,
+        }
+        assert bad_bcast_fb
+
+        let bad_mm = try {
+            let _ = matmul_with_fallback(a23, b22, Backend.Cuda)?
+            false
+        } catch {
+            bml.core.Error.DimensionMismatch { lhs: 3, rhs: 2 } => true,
+            _ => ?,
+        }
+        assert bad_mm
+
+        let bad_nan = try {
+            let _ = relu(nan_arr, Backend.Cuda)?
+            false
+        } catch {
+            bml.core.Error.NonFinite { index: 2 } => true,
+            _ => ?,
+        }
+        assert bad_nan
+
+        let bad_inf_fb = try {
+            let _ = matmul_with_fallback(b22, inf_arr, Backend.Cuda)?
+            false
+        } catch {
+            bml.core.Error.NonFinite { index: 1 } => true,
+            _ => ?,
+        }
+        assert bad_inf_fb
+
+        let v2 = bml.array.Vector.from_f64([1.0, 2.0])
+        let v3 = bml.array.Vector.from_f64([1.0, 2.0, 3.0])
+        let bad_vec = try {
+            let _ = vec_add(v2, v3, Backend.Cuda)?
+            false
+        } catch {
+            bml.core.Error.DimensionMismatch { lhs: 2, rhs: 3 } => true,
+            _ => ?,
+        }
+        assert bad_vec
+    }
+}

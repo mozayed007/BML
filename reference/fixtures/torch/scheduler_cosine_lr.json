@@ -1,0 +1,65 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "torch/scheduler_cosine_lr",
+  "module": "torch",
+  "upstream": {
+    "package": "torch",
+    "version": "2.16.0+cpu",
+    "function": "torch.optim.lr_scheduler.CosineAnnealingLR"
+  },
+  "operation": "scheduler_cosine_lr",
+  "inputs": {
+    "a": {
+      "dtype": "f64",
+      "shape": [
+        1,
+        1
+      ],
+      "data": [
+        [
+          1.0
+        ]
+      ]
+    }
+  },
+  "options": {
+    "base_lr": 1.0,
+    "t_max": 10,
+    "eta_min": 0.1,
+    "step": 5
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "out": {
+        "dtype": "f64",
+        "shape": [
+          1,
+          1
+        ],
+        "data": [
+          [
+            0.55
+          ]
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "out": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-10,
+    "atol": 1e-12
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_torch.py",
+    "recipe": "CosineAnnealingLR(base=1.0, T_max=10, eta_min=0.1) lr at step 5.",
+    "notes": "PyTorch CPU f64 oracle; Blood explicit Session/Tape f64 semantics.",
+    "generated_on": "2026-12-23"
+  }
+}

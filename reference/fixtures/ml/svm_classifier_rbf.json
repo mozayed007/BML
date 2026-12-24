@@ -1,0 +1,188 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "ml/svm_classifier_rbf",
+  "module": "ml",
+  "upstream": {
+    "package": "scikit-learn",
+    "version": "1.10.0",
+    "function": "sklearn.svm.SVC"
+  },
+  "operation": "svm_classifier",
+  "inputs": {
+    "X": {
+      "dtype": "f64",
+      "shape": [
+        8,
+        2
+      ],
+      "data": [
+        [
+          0.2,
+          0.1
+        ],
+        [
+          -0.2,
+          0.15
+        ],
+        [
+          0.1,
+          -0.25
+        ],
+        [
+          -0.15,
+          -0.1
+        ],
+        [
+          2.0,
+          0.0
+        ],
+        [
+          -2.0,
+          0.0
+        ],
+        [
+          0.0,
+          2.0
+        ],
+        [
+          0.0,
+          -2.0
+        ]
+      ]
+    },
+    "y": {
+      "dtype": "i64",
+      "shape": [
+        8
+      ],
+      "data": [
+        0,
+        0,
+        0,
+        0,
+        1,
+        1,
+        1,
+        1
+      ]
+    },
+    "X_eval": {
+      "dtype": "f64",
+      "shape": [
+        4,
+        2
+      ],
+      "data": [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          0.15,
+          -0.1
+        ],
+        [
+          1.8,
+          0.2
+        ],
+        [
+          -0.2,
+          -1.9
+        ]
+      ]
+    },
+    "y_eval": {
+      "dtype": "i64",
+      "shape": [
+        4
+      ],
+      "data": [
+        0,
+        0,
+        1,
+        1
+      ]
+    }
+  },
+  "options": {
+    "C": 2.0,
+    "kernel": "rbf",
+    "gamma": 0.5,
+    "max_iter": 2000,
+    "tol": 1e-06
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "classes": {
+        "dtype": "i64",
+        "shape": [
+          2
+        ],
+        "data": [
+          0,
+          1
+        ]
+      },
+      "intercept": 0.7398401107350717,
+      "decision_function": {
+        "dtype": "f64",
+        "shape": [
+          4
+        ],
+        "data": [
+          -1.071508455765755,
+          -1.0347025536094439,
+          0.8730538661233097,
+          0.9347713867402035
+        ]
+      },
+      "predict": {
+        "dtype": "i64",
+        "shape": [
+          4
+        ],
+        "data": [
+          0,
+          0,
+          1,
+          1
+        ]
+      },
+      "score": 1.0
+    }
+  },
+  "comparators": {
+    "classes": {
+      "kind": "int_exact"
+    },
+    "intercept": {
+      "kind": "close",
+      "rtol": 0.002,
+      "atol": 0.002
+    },
+    "decision_function": {
+      "kind": "close",
+      "rtol": 0.002,
+      "atol": 0.002
+    },
+    "predict": {
+      "kind": "int_exact"
+    },
+    "score": {
+      "kind": "close",
+      "rtol": 0.002,
+      "atol": 0.002
+    }
+  },
+  "tolerance": {
+    "rtol": 0.002,
+    "atol": 0.002
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_ml_wave3.py",
+    "recipe": "SVC(C=2.0, kernel='rbf', gamma=0.5, tol=1e-7) on 8x2 concentric inner/outer ring data.",
+    "notes": "Wave 3 deterministic scikit-learn 1.10.0 oracle for bml.ml.",
+    "generated_on": "2026-12-23"
+  }
+}

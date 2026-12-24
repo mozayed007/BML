@@ -1,0 +1,120 @@
+namespace bml.linalg
+
+/// Build the `m x m` permutation matrix `P` from a row permutation `p_perm` of `0..m`,
+/// such that `(P A)[i, j] == A[p_perm[i], j]`.
+pub fn perm_matrix(p_perm: [u64]) -> bml.array.Array fails { bml.core.Error } {
+    let m = p_perm.len()
+    if m == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let seen: Vec<bool> = []
+    for _ in 0..m {
+        seen.push(false)
+    }
+    for i in 0..m {
+        let idx = p_perm[i]
+        if idx >= m {
+            fail bml.core.Error.IndexOutOfBounds { index: idx, len: m }
+        }
+        if seen[idx] {
+            fail bml.core.Error.InvalidConfig { code: 4 }
+        }
+        seen[idx] = true
+    }
+    let vals: Vec<f64> = []
+    for i in 0..m {
+        let target = p_perm[i]
+        for j in 0..m {
+            vals.push(if j == target { 1.0 } else { 0.0 })
+        }
+    }
+    bml.array.Array.from_f64(m, m, vals)?
+}
+
+/// Partial-pivoting LU factorization `P A = L U` for any non-empty `m x n` matrix `a`.
+/// Returns `(p_perm, l, u)` with `k = min(m, n)`:
+/// - `p_perm`: length-`m` permutation vector of `0..m` (`(P A)[i, :] = A[p_perm[i], :]`),
+/// - `l`: `m x k` unit lower triangular/trapezoidal matrix (`l[i, i] == 1.0` for `i < k`),
+/// - `u`: `k x n` upper triangular/trapezoidal matrix (`u[i, j] == 0.0` for `i > j`).
+/// Singular and rectangular inputs succeed with exact zero pivots in `u`.
+pub fn lu(a: bml.array.Array) -> (Vec<u64>, bml.array.Array, bml.array.Array) fails { bml.core.Error } {
+    let m = a.rows()
+    let n = a.cols()
+    if m == 0 || n == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let av = a.to_f64_vec()
+    check_finite(av)?
+    let k_min = if m < n { m } else { n }
+
+    let work: Vec<f64> = []
+    for i in 0..(m * n) {
+        work.push(av[i])
+    }
+    let perm: Vec<u64> = []
+    for i in 0..m {
+        perm.push(i)
+    }
+
+    for k in 0..k_min {
+        let piv = k
+        let best = work[k * n + k].abs()
+        for i in (k + 1)..m {
+            let cand = work[i * n + k].abs()
+            if cand > best {
+                best = cand
+                piv = i
+            }
+        }
+        if piv != k {
+            let tmp_p = perm[k]
+            perm[k] = perm[piv]
+            perm[piv] = tmp_p
+            for j in 0..n {
+                let tmp = work[k * n + j]
+                work[k * n + j] = work[piv * n + j]
+                work[piv * n + j] = tmp
+            }
+        }
+        let diag = work[k * n + k]
+        if diag != 0.0 {
+            for i in (k + 1)..m {
+                let mult = work[i * n + k] / diag
+                work[i * n + k] = mult
+                if mult != 0.0 {
+                    for j in (k + 1)..n {
+                        work[i * n + j] = work[i * n + j] - mult * work[k * n + j]
+                    }
+                }
+            }
+        }
+    }
+
+    let l_vals: Vec<f64> = []
+    for i in 0..m {
+        for j in 0..k_min {
+            if j < i {
+                l_vals.push(work[i * n + j])
+            } else if j == i {
+                l_vals.push(1.0)
+            } else {
+                l_vals.push(0.0)
+            }
+        }
+    }
+
+    let u_vals: Vec<f64> = []
+    for i in 0..k_min {
+        for j in 0..n {
+            if i <= j {
+                u_vals.push(work[i * n + j])
+            } else {
+                u_vals.push(0.0)
+            }
+        }
+    }
+
+    let l_mat = bml.array.Array.from_f64(m, k_min, l_vals)?
+    let u_mat = bml.array.Array.from_f64(k_min, n, u_vals)?
+    (perm, l_mat, u_mat)
+}

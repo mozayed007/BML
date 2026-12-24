@@ -1,0 +1,162 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "torch/sgd_two_steps",
+  "module": "torch",
+  "upstream": {
+    "package": "torch",
+    "version": "2.16.0+cpu",
+    "function": "torch.optim.SGD"
+  },
+  "operation": "sgd_two_steps",
+  "inputs": {
+    "X": {
+      "dtype": "f64",
+      "shape": [
+        4,
+        2
+      ],
+      "data": [
+        [
+          1.0,
+          2.0
+        ],
+        [
+          3.0,
+          -1.0
+        ],
+        [
+          0.5,
+          0.25
+        ],
+        [
+          -2.0,
+          1.5
+        ]
+      ]
+    },
+    "y": {
+      "dtype": "f64",
+      "shape": [
+        4,
+        2
+      ],
+      "data": [
+        [
+          3.0,
+          1.5
+        ],
+        [
+          1.0,
+          0.5
+        ],
+        [
+          2.0,
+          1.0
+        ],
+        [
+          -0.5,
+          -0.25
+        ]
+      ]
+    },
+    "W0": {
+      "dtype": "f64",
+      "shape": [
+        2,
+        2
+      ],
+      "data": [
+        [
+          0.2,
+          -0.1
+        ],
+        [
+          0.3,
+          0.4
+        ]
+      ]
+    },
+    "b0": {
+      "dtype": "f64",
+      "shape": [
+        1,
+        2
+      ],
+      "data": [
+        [
+          0.05,
+          -0.02
+        ]
+      ]
+    }
+  },
+  "options": {
+    "lr": 0.1,
+    "momentum": 0.5,
+    "weight_decay": 0.01,
+    "steps": 2
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "W": {
+        "dtype": "f64",
+        "shape": [
+          2,
+          2
+        ],
+        "data": [
+          [
+            0.53252607890625,
+            0.27126368906250004
+          ],
+          [
+            0.49237562226562503,
+            0.36159149765625004
+          ]
+        ]
+      },
+      "b": {
+        "dtype": "f64",
+        "shape": [
+          1,
+          2
+        ],
+        "data": [
+          [
+            0.2731565734375,
+            0.08935996437499999
+          ]
+        ]
+      },
+      "loss": 0.5441616962074344
+    }
+  },
+  "comparators": {
+    "W": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "b": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "loss": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-08,
+    "atol": 1e-10
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_torch.py",
+    "recipe": "Two SGD steps (lr=0.1, momentum=0.5, weight_decay=0.01) on MSE(X@W+b, y).",
+    "notes": "PyTorch CPU f64 oracle; Blood explicit Session/Tape f64 semantics.",
+    "generated_on": "2026-12-23"
+  }
+}

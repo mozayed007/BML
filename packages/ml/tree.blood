@@ -1,0 +1,624 @@
+namespace bml.ml
+
+/// CART decision tree classifier.
+/// `criterion`: 0 = gini, 1 = entropy (log base 2). `max_depth == 0` means
+/// unlimited depth. Splits are midpoints between sorted unique feature values,
+/// searched in ascending feature order and ascending threshold order; ties
+/// keep the lowest feature index and lowest threshold. Leaf predictions use
+/// majority vote with ties going to the lower class index (classes sorted
+/// ascending).
+@derive(Copy)
+pub struct DecisionTreeClassifier {
+    pub criterion: u64 = 0
+    pub max_depth: u64 = 0
+    pub min_samples_split: u64 = 2
+    pub min_samples_leaf: u64 = 1
+}
+
+/// CART decision tree regressor using squared error (variance) impurity.
+/// `max_depth == 0` means unlimited depth; split tie-breaking matches the
+/// classifier. Leaf predictions are the mean training target in the leaf.
+@derive(Copy)
+pub struct DecisionTreeRegressor {
+    pub max_depth: u64 = 0
+    pub min_samples_split: u64 = 2
+    pub min_samples_leaf: u64 = 1
+}
+
+@derive(Copy)
+struct TreeNode {
+    is_leaf: bool
+    feature: u64
+    threshold: f64
+    left: u64
+    right: u64
+    value: f64
+}
+
+struct TreeTask {
+    node: u64
+    indices: Vec<u64>
+    depth: u64
+}
+
+/// Fitted CART classification tree.
+pub struct FittedDecisionTreeClassifier {
+    priv nodes: Vec<TreeNode>
+    priv classes: Vec<f64>
+    priv n_features: u64
+    priv depth: u64
+    priv n_leaves: u64
+    priv importances: Vec<f64>
+}
+
+/// Fitted CART regression tree.
+pub struct FittedDecisionTreeRegressor {
+    priv nodes: Vec<TreeNode>
+    priv n_features: u64
+    priv depth: u64
+    priv n_leaves: u64
+    priv importances: Vec<f64>
+}
+
+priv fn tree_check_shared(min_samples_split: u64, min_samples_leaf: u64) -> () fails { bml.core.Error } {
+    if min_samples_split < 2 {
+        fail bml.core.Error.InvalidConfig { code: 2 }
+    }
+    if min_samples_leaf < 1 {
+        fail bml.core.Error.InvalidConfig { code: 3 }
+    }
+}
+
+priv fn tree_gini(counts: [u64], total: u64) -> f64 {
+    let t = total.to_f64()
+    let sum_sq: f64 = 0.0
+    for c in 0..counts.len() {
+        let p = counts[c].to_f64() / t
+        sum_sq += p * p
+    }
+    1.0 - sum_sq
+}
+
+priv fn tree_entropy(counts: [u64], total: u64) -> f64 {
+    let t = total.to_f64()
+    let inv_ln2 = 1.0 / 2.0f64.ln()
+    let acc: f64 = 0.0
+    for c in 0..counts.len() {
+        if counts[c] > 0 {
+            let p = counts[c].to_f64() / t
+            acc -= p * p.ln() * inv_ln2
+        }
+    }
+    acc
+}
+
+priv fn tree_majority(counts: [u64]) -> u64 {
+    let best: u64 = 0
+    for c in 1..counts.len() {
+        if counts[c] > counts[best] {
+            best = c
+        }
+    }
+    best
+}
+
+/// Best (feature, threshold) by weighted child impurity. Strict `<` on score
+/// while scanning ascending feature then ascending threshold keeps the lowest
+/// feature index and lowest threshold on ties.
+priv fn tree_best_split_classifier(x: bml.array.Array, y_class: [u64], indices: [u64], nc: u64, criterion: u64, min_leaf: u64) -> Option<(u64, f64)> fails { bml.core.Error } {
+    let m = indices.len()
+    let p = x.cols()
+    let found = false
+    let best_feature: u64 = 0
+    let best_threshold: f64 = 0.0
+    let best_score: f64 = 0.0
+    for j in 0..p {
+        let order: Vec<u64> = []
+        for t in 0..m {
+            order.push(indices[t])
+        }
+        order.sort_by { a, b =>
+            let va = x.get(a, j) ?? 0.0
+            let vb = x.get(b, j) ?? 0.0
+            if va < vb { .Less } else if va > vb { .Greater } else if a < b { .Less } else if a > b { .Greater } else { .Equal }
+        }
+        let total_counts: Vec<u64> = []
+        for _ in 0..nc {
+            total_counts.push(0)
+        }
+        for t in 0..m {
+            total_counts[y_class[order[t]]] += 1
+        }
+        let left_counts: Vec<u64> = []
+        for _ in 0..nc {
+            left_counts.push(0)
+        }
+        let right_counts = total_counts.clone()
+        let left_n: u64 = 0
+        let t: u64 = 0
+        while t < m {
+            let v = x.get(order[t], j)?
+            let group_start = t
+            t += 1
+            while t < m {
+                let nv = x.get(order[t], j)?
+                if nv != v {
+                    break
+                }
+                t += 1
+            }
+            for s in group_start..t {
+                let c = y_class[order[s]]
+                left_counts[c] += 1
+                right_counts[c] -= 1
+            }
+            left_n += t - group_start
+            if t < m {
+                let right_n = m - left_n
+                if left_n >= min_leaf && right_n >= min_leaf {
+                    let next_v = x.get(order[t], j)?
+                    let threshold = v + (next_v - v) * 0.5
+                    let imp_left = if criterion == 0 { tree_gini(left_counts, left_n) } else { tree_entropy(left_counts, left_n) }
+                    let imp_right = if criterion == 0 { tree_gini(right_counts, right_n) } else { tree_entropy(right_counts, right_n) }
+                    let score = (left_n.to_f64() * imp_left + right_n.to_f64() * imp_right) / m.to_f64()
+                    if !found || score < best_score {
+                        found = true
+                        best_score = score
+                        best_feature = j
+                        best_threshold = threshold
+                    }
+                }
+            }
+        }
+    }
+    if found {
+        .Some((best_feature, best_threshold))
+    } else {
+        .None
+    }
+}
+
+/// Best (feature, threshold) for squared-error regression. Minimizes the sum
+/// of child squared errors; tie-breaking matches the classifier helper.
+priv fn tree_best_split_regressor(x: bml.array.Array, yv: [f64], indices: [u64], min_leaf: u64) -> Option<(u64, f64)> fails { bml.core.Error } {
+    let m = indices.len()
+    let p = x.cols()
+    let total_sum: f64 = 0.0
+    let total_sq: f64 = 0.0
+    for t in 0..m {
+        let val = yv[indices[t]]
+        total_sum += val
+        total_sq += val * val
+    }
+    let found = false
+    let best_feature: u64 = 0
+    let best_threshold: f64 = 0.0
+    let best_score: f64 = 0.0
+    for j in 0..p {
+        let order: Vec<u64> = []
+        for t in 0..m {
+            order.push(indices[t])
+        }
+        order.sort_by { a, b =>
+            let va = x.get(a, j) ?? 0.0
+            let vb = x.get(b, j) ?? 0.0
+            if va < vb { .Less } else if va > vb { .Greater } else if a < b { .Less } else if a > b { .Greater } else { .Equal }
+        }
+        let left_sum: f64 = 0.0
+        let left_sq: f64 = 0.0
+        let left_n: u64 = 0
+        let t: u64 = 0
+        while t < m {
+            let v = x.get(order[t], j)?
+            let group_start = t
+            t += 1
+            while t < m {
+                let nv = x.get(order[t], j)?
+                if nv != v {
+                    break
+                }
+                t += 1
+            }
+            for s in group_start..t {
+                let val = yv[order[s]]
+                left_sum += val
+                left_sq += val * val
+            }
+            left_n += t - group_start
+            if t < m {
+                let right_n = m - left_n
+                if left_n >= min_leaf && right_n >= min_leaf {
+                    let next_v = x.get(order[t], j)?
+                    let threshold = v + (next_v - v) * 0.5
+                    let right_sum = total_sum - left_sum
+                    let right_sq = total_sq - left_sq
+                    let sse_l_raw = left_sq - left_sum * left_sum / left_n.to_f64()
+                    let sse_r_raw = right_sq - right_sum * right_sum / right_n.to_f64()
+                    let sse_l = if sse_l_raw > 0.0 { sse_l_raw } else { 0.0 }
+                    let sse_r = if sse_r_raw > 0.0 { sse_r_raw } else { 0.0 }
+                    let score = sse_l + sse_r
+                    if !found || score < best_score {
+                        found = true
+                        best_score = score
+                        best_feature = j
+                        best_threshold = threshold
+                    }
+                }
+            }
+        }
+    }
+    if found {
+        .Some((best_feature, best_threshold))
+    } else {
+        .None
+    }
+}
+
+pub fn DecisionTreeClassifier.fit(model: DecisionTreeClassifier, x: bml.array.Array, y: bml.array.Vector) -> FittedDecisionTreeClassifier fails { bml.core.Error } {
+    if model.criterion > 1 {
+        fail bml.core.Error.InvalidConfig { code: 1 }
+    }
+    tree_check_shared(model.min_samples_split, model.min_samples_leaf)?
+    validate_targets(x, y)?
+    let n = x.rows()
+    let p = x.cols()
+    let yv = s4_vector_values(y)
+    let classes = s4_sorted_unique(yv)
+    let nc = classes.len()
+    let y_class: Vec<u64> = []
+    for i in 0..n {
+        let idx: u64 = 0
+        for c in 0..nc {
+            if classes[c] == yv[i] {
+                idx = c
+            }
+        }
+        y_class.push(idx)
+    }
+    let importances: Vec<f64> = []
+    for _ in 0..p {
+        importances.push(0.0)
+    }
+    let nodes: Vec<TreeNode> = []
+    nodes.push(TreeNode { is_leaf: true, feature: 0, threshold: 0.0, left: 0, right: 0, value: classes[0] })
+    let root_indices: Vec<u64> = []
+    for i in 0..n {
+        root_indices.push(i)
+    }
+    let tasks: Vec<TreeTask> = []
+    tasks.push(TreeTask { node: 0, indices: root_indices, depth: 0 })
+    let cursor: u64 = 0
+    let depth_max: u64 = 0
+    let leaves: u64 = 0
+    while cursor < tasks.len() {
+        let task = tasks[cursor].clone()
+        cursor += 1
+        let indices = task.indices
+        let m = indices.len()
+        let counts: Vec<u64> = []
+        for _ in 0..nc {
+            counts.push(0)
+        }
+        for t in 0..m {
+            counts[y_class[indices[t]]] += 1
+        }
+        let majority = tree_majority(counts)
+        let pure = false
+        for c in 0..nc {
+            if counts[c] == m {
+                pure = true
+            }
+        }
+        let too_small = false
+        if m < model.min_samples_leaf {
+            too_small = true
+        } else if m - model.min_samples_leaf < model.min_samples_leaf {
+            too_small = true
+        }
+        let depth_stop = model.max_depth > 0 && task.depth >= model.max_depth
+        let stop = pure || m < model.min_samples_split || too_small || depth_stop
+        let split_found = false
+        let split_feature: u64 = 0
+        let split_threshold: f64 = 0.0
+        if !stop {
+            let candidate = tree_best_split_classifier(x, y_class, indices, nc, model.criterion, model.min_samples_leaf)?
+            match candidate {
+                .Some(pair) => {
+                    split_found = true
+                    split_feature = pair.0
+                    split_threshold = pair.1
+                }
+                .None => {}
+            }
+        }
+        if !split_found {
+            nodes[task.node] = TreeNode {
+                is_leaf: true
+                feature: 0
+                threshold: 0.0
+                left: 0
+                right: 0
+                value: classes[majority]
+            }
+            if task.depth > depth_max {
+                depth_max = task.depth
+            }
+            leaves += 1
+        } else {
+            let parent_imp = if model.criterion == 0 { tree_gini(counts, m) } else { tree_entropy(counts, m) }
+            let left_idx: Vec<u64> = []
+            let right_idx: Vec<u64> = []
+            for t in 0..m {
+                let i = indices[t]
+                if (x.get(i, split_feature)?) <= split_threshold {
+                    left_idx.push(i)
+                } else {
+                    right_idx.push(i)
+                }
+            }
+            let ml = left_idx.len()
+            let mr = right_idx.len()
+            let left_counts: Vec<u64> = []
+            for _ in 0..nc {
+                left_counts.push(0)
+            }
+            for t in 0..ml {
+                left_counts[y_class[left_idx[t]]] += 1
+            }
+            let right_counts: Vec<u64> = []
+            for c in 0..nc {
+                right_counts.push(counts[c] - left_counts[c])
+            }
+            let imp_l = if model.criterion == 0 { tree_gini(left_counts, ml) } else { tree_entropy(left_counts, ml) }
+            let imp_r = if model.criterion == 0 { tree_gini(right_counts, mr) } else { tree_entropy(right_counts, mr) }
+            let decrease = m.to_f64() * parent_imp - (ml.to_f64() * imp_l + mr.to_f64() * imp_r)
+            if decrease > 0.0 {
+                importances[split_feature] += decrease
+            }
+            let left_node = nodes.len()
+            nodes.push(TreeNode { is_leaf: true, feature: 0, threshold: 0.0, left: 0, right: 0, value: 0.0 })
+            let right_node = nodes.len()
+            nodes.push(TreeNode { is_leaf: true, feature: 0, threshold: 0.0, left: 0, right: 0, value: 0.0 })
+            nodes[task.node] = TreeNode {
+                is_leaf: false
+                feature: split_feature
+                threshold: split_threshold
+                left: left_node
+                right: right_node
+                value: 0.0
+            }
+            tasks.push(TreeTask { node: right_node, indices: right_idx, depth: task.depth + 1 })
+            tasks.push(TreeTask { node: left_node, indices: left_idx, depth: task.depth + 1 })
+        }
+    }
+    let total_importance: f64 = 0.0
+    for j in 0..p {
+        total_importance += importances[j]
+    }
+    if total_importance > 0.0 {
+        for j in 0..p {
+            importances[j] /= total_importance
+        }
+    }
+    FittedDecisionTreeClassifier {
+        nodes
+        classes
+        n_features: p
+        depth: depth_max
+        n_leaves: leaves
+        importances
+    }
+}
+
+pub fn DecisionTreeRegressor.fit(model: DecisionTreeRegressor, x: bml.array.Array, y: bml.array.Vector) -> FittedDecisionTreeRegressor fails { bml.core.Error } {
+    tree_check_shared(model.min_samples_split, model.min_samples_leaf)?
+    validate_targets(x, y)?
+    let n = x.rows()
+    let p = x.cols()
+    let yv = s4_vector_values(y)
+    let importances: Vec<f64> = []
+    for _ in 0..p {
+        importances.push(0.0)
+    }
+    let nodes: Vec<TreeNode> = []
+    nodes.push(TreeNode { is_leaf: true, feature: 0, threshold: 0.0, left: 0, right: 0, value: yv[0] })
+    let root_indices: Vec<u64> = []
+    for i in 0..n {
+        root_indices.push(i)
+    }
+    let tasks: Vec<TreeTask> = []
+    tasks.push(TreeTask { node: 0, indices: root_indices, depth: 0 })
+    let cursor: u64 = 0
+    let depth_max: u64 = 0
+    let leaves: u64 = 0
+    while cursor < tasks.len() {
+        let task = tasks[cursor].clone()
+        cursor += 1
+        let indices = task.indices
+        let m = indices.len()
+        let sum_y: f64 = 0.0
+        let sum_sq: f64 = 0.0
+        for t in 0..m {
+            let val = yv[indices[t]]
+            sum_y += val
+            sum_sq += val * val
+        }
+        let leaf_value = sum_y / m.to_f64()
+        let pure = false
+        let first = yv[indices[0]]
+        pure = true
+        for t in 1..m {
+            if yv[indices[t]] != first {
+                pure = false
+            }
+        }
+        let too_small = false
+        if m < model.min_samples_leaf {
+            too_small = true
+        } else if m - model.min_samples_leaf < model.min_samples_leaf {
+            too_small = true
+        }
+        let depth_stop = model.max_depth > 0 && task.depth >= model.max_depth
+        let stop = pure || m < model.min_samples_split || too_small || depth_stop
+        let split_found = false
+        let split_feature: u64 = 0
+        let split_threshold: f64 = 0.0
+        if !stop {
+            let candidate = tree_best_split_regressor(x, yv, indices, model.min_samples_leaf)?
+            match candidate {
+                .Some(pair) => {
+                    split_found = true
+                    split_feature = pair.0
+                    split_threshold = pair.1
+                }
+                .None => {}
+            }
+        }
+        if !split_found {
+            nodes[task.node] = TreeNode {
+                is_leaf: true
+                feature: 0
+                threshold: 0.0
+                left: 0
+                right: 0
+                value: leaf_value
+            }
+            if task.depth > depth_max {
+                depth_max = task.depth
+            }
+            leaves += 1
+        } else {
+            let left_idx: Vec<u64> = []
+            let right_idx: Vec<u64> = []
+            for t in 0..m {
+                let i = indices[t]
+                if (x.get(i, split_feature)?) <= split_threshold {
+                    left_idx.push(i)
+                } else {
+                    right_idx.push(i)
+                }
+            }
+            let ml = left_idx.len()
+            let mr = right_idx.len()
+            let lsum: f64 = 0.0
+            let lsq: f64 = 0.0
+            for t in 0..ml {
+                let val = yv[left_idx[t]]
+                lsum += val
+                lsq += val * val
+            }
+            let rsum = sum_y - lsum
+            let rsq = sum_sq - lsq
+            let parent_raw = sum_sq - sum_y * sum_y / m.to_f64()
+            let parent_sse = if parent_raw > 0.0 { parent_raw } else { 0.0 }
+            let sl_raw = lsq - lsum * lsum / ml.to_f64()
+            let sr_raw = rsq - rsum * rsum / mr.to_f64()
+            let sse_l = if sl_raw > 0.0 { sl_raw } else { 0.0 }
+            let sse_r = if sr_raw > 0.0 { sr_raw } else { 0.0 }
+            let decrease = parent_sse - sse_l - sse_r
+            if decrease > 0.0 {
+                importances[split_feature] += decrease
+            }
+            let left_node = nodes.len()
+            nodes.push(TreeNode { is_leaf: true, feature: 0, threshold: 0.0, left: 0, right: 0, value: 0.0 })
+            let right_node = nodes.len()
+            nodes.push(TreeNode { is_leaf: true, feature: 0, threshold: 0.0, left: 0, right: 0, value: 0.0 })
+            nodes[task.node] = TreeNode {
+                is_leaf: false
+                feature: split_feature
+                threshold: split_threshold
+                left: left_node
+                right: right_node
+                value: 0.0
+            }
+            tasks.push(TreeTask { node: right_node, indices: right_idx, depth: task.depth + 1 })
+            tasks.push(TreeTask { node: left_node, indices: left_idx, depth: task.depth + 1 })
+        }
+    }
+    let total_importance: f64 = 0.0
+    for j in 0..p {
+        total_importance += importances[j]
+    }
+    if total_importance > 0.0 {
+        for j in 0..p {
+            importances[j] /= total_importance
+        }
+    }
+    FittedDecisionTreeRegressor {
+        nodes
+        n_features: p
+        depth: depth_max
+        n_leaves: leaves
+        importances
+    }
+}
+
+priv fn tree_predict_core(nodes: [TreeNode], p: u64, x: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
+    s4_check_predict_x(x, p)?
+    let out: Vec<f64> = []
+    for i in 0..x.rows() {
+        let idx: u64 = 0
+        let walking = true
+        while walking {
+            let node = nodes[idx]
+            if node.is_leaf {
+                out.push(node.value)
+                walking = false
+            } else {
+                let v = x.get(i, node.feature)?
+                if v <= node.threshold {
+                    idx = node.left
+                } else {
+                    idx = node.right
+                }
+            }
+        }
+    }
+    bml.array.Vector.from_f64(out)
+}
+
+pub fn FittedDecisionTreeClassifier.predict(f: FittedDecisionTreeClassifier, x: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
+    tree_predict_core(f.nodes, f.n_features, x)?
+}
+
+pub fn FittedDecisionTreeClassifier.score(f: FittedDecisionTreeClassifier, x: bml.array.Array, y: bml.array.Vector) -> f64 fails { bml.core.Error } {
+    let pred = f.predict(x)?
+    accuracy_score(y, pred)?
+}
+
+pub fn FittedDecisionTreeClassifier.depth(f: FittedDecisionTreeClassifier) -> u64 {
+    f.depth
+}
+
+pub fn FittedDecisionTreeClassifier.n_leaves(f: FittedDecisionTreeClassifier) -> u64 {
+    f.n_leaves
+}
+
+pub fn FittedDecisionTreeClassifier.feature_importances(f: FittedDecisionTreeClassifier) -> bml.array.Vector {
+    bml.array.Vector.from_f64(f.importances.clone())
+}
+
+pub fn FittedDecisionTreeClassifier.classes(f: FittedDecisionTreeClassifier) -> bml.array.Vector {
+    bml.array.Vector.from_f64(f.classes.clone())
+}
+
+pub fn FittedDecisionTreeRegressor.predict(f: FittedDecisionTreeRegressor, x: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
+    tree_predict_core(f.nodes, f.n_features, x)?
+}
+
+pub fn FittedDecisionTreeRegressor.score(f: FittedDecisionTreeRegressor, x: bml.array.Array, y: bml.array.Vector) -> f64 fails { bml.core.Error } {
+    let pred = f.predict(x)?
+    r2_score(y, pred)?
+}
+
+pub fn FittedDecisionTreeRegressor.depth(f: FittedDecisionTreeRegressor) -> u64 {
+    f.depth
+}
+
+pub fn FittedDecisionTreeRegressor.n_leaves(f: FittedDecisionTreeRegressor) -> u64 {
+    f.n_leaves
+}
+
+pub fn FittedDecisionTreeRegressor.feature_importances(f: FittedDecisionTreeRegressor) -> bml.array.Vector {
+    bml.array.Vector.from_f64(f.importances.clone())
+}

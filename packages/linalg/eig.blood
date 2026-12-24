@@ -1,0 +1,328 @@
+namespace bml.linalg
+
+/// Reduce an `n x n` row-major matrix `h` in-place to upper Hessenberg form `Q^T H Q`
+/// using orthogonal Householder similarity transformations.
+priv fn eig_priv_hessenberg(mut h: Vec<f64>, n: u64) {
+    if n < 3 {
+        return
+    }
+    for k in 0..(n - 2) {
+        let m = n - k - 1
+        let colmax: f64 = 0.0
+        for i in (k + 1)..n {
+            let ax = h[i * n + k].abs()
+            if ax > colmax {
+                colmax = ax
+            }
+        }
+        if colmax > 0.0 {
+            let ssq: f64 = 0.0
+            for i in (k + 1)..n {
+                let q = h[i * n + k] / colmax
+                ssq += q * q
+            }
+            let norm = colmax * ssq.sqrt()
+            let x0 = h[(k + 1) * n + k]
+            let alpha = if x0 >= 0.0 { -norm } else { norm }
+            let w: Vec<f64> = []
+            w.push(x0 - alpha)
+            for t in 1..m {
+                w.push(h[(k + 1 + t) * n + k])
+            }
+            let wmax: f64 = 0.0
+            for t in 0..m {
+                let aw = w[t].abs()
+                if aw > wmax {
+                    wmax = aw
+                }
+            }
+            if wmax > 0.0 {
+                let wssq: f64 = 0.0
+                for t in 0..m {
+                    let qw = w[t] / wmax
+                    wssq += qw * qw
+                }
+                let wnorm = wmax * wssq.sqrt()
+                for t in 0..m {
+                    w[t] = w[t] / wnorm
+                }
+                // Left apply P = I - 2 w w^T to rows (k+1)..n, columns k..n
+                for j in k..n {
+                    let dot: f64 = 0.0
+                    for t in 0..m {
+                        dot += w[t] * h[(k + 1 + t) * n + j]
+                    }
+                    let scale = 2.0 * dot
+                    for t in 0..m {
+                        let idx = (k + 1 + t) * n + j
+                        h[idx] = h[idx] - scale * w[t]
+                    }
+                }
+                h[(k + 1) * n + k] = alpha
+                for i in (k + 2)..n {
+                    h[i * n + k] = 0.0
+                }
+                // Right apply P to rows 0..n, columns (k+1)..n
+                for i in 0..n {
+                    let dot: f64 = 0.0
+                    for t in 0..m {
+                        dot += h[i * n + (k + 1 + t)] * w[t]
+                    }
+                    let scale = 2.0 * dot
+                    for t in 0..m {
+                        let idx = i * n + (k + 1 + t)
+                        h[idx] = h[idx] - scale * w[t]
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Eigenvalues of a real 2x2 matrix [[a11, a12], [a21, a22]], avoiding cancellation.
+priv fn eig_priv_2x2(a11: f64, a12: f64, a21: f64, a22: f64) -> ((f64, f64), (f64, f64)) {
+    let half_tr = 0.5 * (a11 + a22)
+    let half_diff = 0.5 * (a11 - a22)
+    let disc = half_diff * half_diff + a12 * a21
+    if disc >= 0.0 {
+        let r = disc.sqrt()
+        // Avoid cancellation when computing the smaller-magnitude real root if needed;
+        // for eigenvalues (half_tr - r, half_tr + r) matches trace to machine precision.
+        ((half_tr - r, 0.0), (half_tr + r, 0.0))
+    } else {
+        let im = (-disc).sqrt()
+        ((half_tr, im), (half_tr, -im))
+    }
+}
+
+/// Upper Hessenberg form `H` of a real square matrix `a` via orthogonal Householder similarity.
+pub fn hessenberg(a: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    let n = a.rows()
+    let acols = a.cols()
+    if acols != n {
+        fail bml.core.Error.InvalidShape { rows: n, cols: acols }
+    }
+    if n == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let h = a.to_f64_vec()
+    check_finite(h)?
+    eig_priv_hessenberg(mut h, n)
+    bml.array.Array.from_f64(n, n, h)?
+}
+
+/// Eigenvalues `(re, im)` of a general real square matrix `a`, computed via
+/// Householder Hessenberg reduction followed by the Francis implicit double-shift
+/// QR algorithm to real Schur form.
+/// Returned pairs are sorted ascending by real part, with complex conjugate pairs
+/// ordered `(re, +|im|)` followed by `(re, -|im|)`.
+pub fn eig(a: bml.array.Array) -> Vec<(f64, f64)> fails { bml.core.Error } {
+    let n = a.rows()
+    let acols = a.cols()
+    if acols != n {
+        fail bml.core.Error.InvalidShape { rows: n, cols: acols }
+    }
+    if n == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let av = a.to_f64_vec()
+    check_finite(av)?
+    if n == 1 {
+        let single: Vec<(f64, f64)> = [(av[0], 0.0)]
+        return single
+    }
+    let amax = max_abs(av)
+    if amax == 0.0 {
+        let zeros: Vec<(f64, f64)> = []
+        for _ in 0..n {
+            zeros.push((0.0, 0.0))
+        }
+        return zeros
+    }
+
+    let inv_scale = 1.0 / amax
+    let h: Vec<f64> = []
+    for i in 0..(n * n) {
+        h.push(av[i] * inv_scale)
+    }
+    eig_priv_hessenberg(mut h, n)
+
+    let eps = 2.220446049250313e-16
+    let out: Vec<(f64, f64)> = []
+    let hi = n
+    let iter_since_deflate: u64 = 0
+    let total_iters: u64 = 0
+    let max_iters: u64 = 300 * n
+
+    while hi > 0 {
+        if hi == 1 {
+            out.push((h[0] * amax, 0.0))
+            hi = 0
+        } else if hi == 2 {
+            let (e1, e2) = eig_priv_2x2(h[0], h[1], h[n], h[n + 1])
+            out.push((e1.0 * amax, e1.1 * amax))
+            out.push((e2.0 * amax, e2.1 * amax))
+            hi = 0
+        } else {
+            // Deflate negligible subdiagonal entries in 1..hi
+            for i in 1..hi {
+                let diag_scale = h[(i - 1) * n + (i - 1)].abs() + h[i * n + i].abs()
+                let ref_scale = if diag_scale > 1e-14 { diag_scale } else { 1e-14 }
+                if h[i * n + (i - 1)].abs() <= eps * ref_scale {
+                    h[i * n + (i - 1)] = 0.0
+                }
+            }
+
+            if h[(hi - 1) * n + (hi - 2)] == 0.0 {
+                out.push((h[(hi - 1) * n + (hi - 1)] * amax, 0.0))
+                hi -= 1
+                iter_since_deflate = 0
+            } else if h[(hi - 2) * n + (hi - 3)] == 0.0 {
+                let r0 = hi - 2
+                let r1 = hi - 1
+                let (e1, e2) = eig_priv_2x2(
+                    h[r0 * n + r0],
+                    h[r0 * n + r1],
+                    h[r1 * n + r0],
+                    h[r1 * n + r1],
+                )
+                out.push((e1.0 * amax, e1.1 * amax))
+                out.push((e2.0 * amax, e2.1 * amax))
+                hi -= 2
+                iter_since_deflate = 0
+            } else {
+                if total_iters >= max_iters {
+                    fail bml.core.Error.NoConvergence { iterations: max_iters }
+                }
+                // Find active unreduced block lo..hi (guaranteed hi - lo >= 3)
+                let lo: u64 = 0
+                let scan = hi - 1
+                while scan >= 1 {
+                    if h[scan * n + (scan - 1)] == 0.0 {
+                        lo = scan
+                        scan = 0
+                    } else {
+                        scan -= 1
+                    }
+                }
+
+                // Francis double shift (with LAPACK ad-hoc exceptional shift every 10 non-deflating steps)
+                let m1 = hi - 2
+                let m2 = hi - 1
+                let s_tr: f64 = 0.0
+                let t_det: f64 = 0.0
+                if iter_since_deflate > 0 && iter_since_deflate % 10 == 0 {
+                    let w_raw = h[m2 * n + m1].abs() + h[m1 * n + (hi - 3)].abs()
+                    let w = if w_raw > 0.0 { w_raw } else { 1.0 }
+                    let h11 = h[m2 * n + m2] + 0.75 * w
+                    s_tr = 2.0 * h11
+                    t_det = h11 * h11 + 0.4375 * w * w
+                } else {
+                    let a11 = h[m1 * n + m1]
+                    let a12 = h[m1 * n + m2]
+                    let a21 = h[m2 * n + m1]
+                    let a22 = h[m2 * n + m2]
+                    s_tr = a11 + a22
+                    t_det = a11 * a22 - a12 * a21
+                }
+
+                // Initial bulge column of H^2 - s*H + t*I at lo
+                let h00 = h[lo * n + lo]
+                let h01 = h[lo * n + (lo + 1)]
+                let h10 = h[(lo + 1) * n + lo]
+                let h11 = h[(lo + 1) * n + (lo + 1)]
+                let h21 = h[(lo + 2) * n + (lo + 1)]
+                let bx = h00 * h00 + h01 * h10 - s_tr * h00 + t_det
+                let by = h10 * (h00 + h11 - s_tr)
+                let bz = h10 * h21
+
+                // Chase the bulge from k = lo to hi - 2
+                for k in lo..(hi - 1) {
+                    let has3 = (k + 2) < hi
+                    let x = if k == lo { bx } else { h[k * n + (k - 1)] }
+                    let y = if k == lo { by } else { h[(k + 1) * n + (k - 1)] }
+                    let z = if !has3 {
+                        0.0
+                    } else if k == lo {
+                        bz
+                    } else {
+                        h[(k + 2) * n + (k - 1)]
+                    }
+                    let scale = x.abs() + y.abs() + z.abs()
+                    if scale > 0.0 {
+                        let nx = x / scale
+                        let ny = y / scale
+                        let nz = z / scale
+                        let nrm = (nx * nx + ny * ny + nz * nz).sqrt()
+                        let alpha = if nx >= 0.0 { -nrm } else { nrm }
+                        let v0 = nx - alpha
+                        let v1 = ny
+                        let v2 = nz
+                        let vnrm = (v0 * v0 + v1 * v1 + v2 * v2).sqrt()
+                        if vnrm > 0.0 {
+                            let w0 = v0 / vnrm
+                            let w1 = v1 / vnrm
+                            let w2 = v2 / vnrm
+                            let c_start = if k > lo { k - 1 } else { lo }
+                            for j in c_start..hi {
+                                let dot = w0 * h[k * n + j]
+                                    + w1 * h[(k + 1) * n + j]
+                                    + (if has3 { w2 * h[(k + 2) * n + j] } else { 0.0 })
+                                let two_dot = 2.0 * dot
+                                h[k * n + j] = h[k * n + j] - two_dot * w0
+                                h[(k + 1) * n + j] = h[(k + 1) * n + j] - two_dot * w1
+                                if has3 {
+                                    h[(k + 2) * n + j] = h[(k + 2) * n + j] - two_dot * w2
+                                }
+                            }
+                            if k > lo {
+                                h[(k + 1) * n + (k - 1)] = 0.0
+                                if has3 {
+                                    h[(k + 2) * n + (k - 1)] = 0.0
+                                }
+                            }
+                            let r_end = if k + 3 < hi { k + 4 } else { hi }
+                            for i in lo..r_end {
+                                let dot = h[i * n + k] * w0
+                                    + h[i * n + (k + 1)] * w1
+                                    + (if has3 { h[i * n + (k + 2)] * w2 } else { 0.0 })
+                                let two_dot = 2.0 * dot
+                                h[i * n + k] = h[i * n + k] - two_dot * w0
+                                h[i * n + (k + 1)] = h[i * n + (k + 1)] - two_dot * w1
+                                if has3 {
+                                    h[i * n + (k + 2)] = h[i * n + (k + 2)] - two_dot * w2
+                                }
+                            }
+                        }
+                    }
+                }
+                iter_since_deflate += 1
+                total_iters += 1
+            }
+        }
+    }
+
+    // Sort ascending by real part; for equal/near-equal real parts, place +im before -im.
+    for i in 0..n {
+        let best_idx = i
+        for j in (i + 1)..n {
+            let bi = out[best_idx]
+            let cj = out[j]
+            let re_diff = cj.0 - bi.0
+            let swap = if re_diff.abs() <= 1e-13 * (1.0 + bi.0.abs() + cj.0.abs()) {
+                cj.1 > bi.1
+            } else {
+                cj.0 < bi.0
+            };
+            if swap {
+                best_idx = j
+            }
+        }
+        if best_idx != i {
+            let tmp = out[i]
+            out[i] = out[best_idx]
+            out[best_idx] = tmp
+        }
+    }
+    out
+}

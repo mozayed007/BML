@@ -1,0 +1,388 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "pipeline/scaler_logistic",
+  "module": "pipeline",
+  "upstream": {
+    "package": "scikit-learn",
+    "version": "1.10.0",
+    "function": "sklearn.pipeline.Pipeline"
+  },
+  "operation": "pipeline_scaler_logistic",
+  "inputs": {
+    "X_train": {
+      "dtype": "f64",
+      "shape": [
+        16,
+        2
+      ],
+      "data": [
+        [
+          -0.9257,
+          0.0104
+        ],
+        [
+          -0.9453,
+          1.2081
+        ],
+        [
+          1.5626,
+          -0.5722
+        ],
+        [
+          -1.709,
+          0.0384
+        ],
+        [
+          0.5461,
+          0.9924
+        ],
+        [
+          -0.1517,
+          -1.5581
+        ],
+        [
+          0.535,
+          -0.9987
+        ],
+        [
+          -1.7754,
+          -0.8877
+        ],
+        [
+          -0.2238,
+          -1.4684
+        ],
+        [
+          0.9349,
+          0.3733
+        ],
+        [
+          -1.2364,
+          -1.2529
+        ],
+        [
+          -0.0504,
+          -0.051
+        ],
+        [
+          0.8644,
+          -0.995
+        ],
+        [
+          1.1483,
+          0.2032
+        ],
+        [
+          -1.0092,
+          1.2128
+        ],
+        [
+          -0.5484,
+          0.9827
+        ]
+      ]
+    },
+    "y_train": {
+      "dtype": "i64",
+      "shape": [
+        16
+      ],
+      "data": [
+        1,
+        0,
+        1,
+        0,
+        1,
+        1,
+        1,
+        0,
+        1,
+        1,
+        1,
+        0,
+        1,
+        1,
+        0,
+        0
+      ]
+    },
+    "X_eval": {
+      "dtype": "f64",
+      "shape": [
+        6,
+        2
+      ],
+      "data": [
+        [
+          -0.9,
+          1.2
+        ],
+        [
+          1.1,
+          0.9
+        ],
+        [
+          -1.0,
+          0.8
+        ],
+        [
+          1.3,
+          -1.1
+        ],
+        [
+          0.2,
+          -0.4
+        ],
+        [
+          -1.5,
+          2.0
+        ]
+      ]
+    },
+    "y_eval": {
+      "dtype": "i64",
+      "shape": [
+        6
+      ],
+      "data": [
+        0,
+        1,
+        0,
+        1,
+        1,
+        0
+      ]
+    }
+  },
+  "options": {
+    "steps": [
+      "standard_scaler",
+      "logistic_regression"
+    ],
+    "scaler": {
+      "with_mean": true,
+      "with_std": true
+    },
+    "model": {
+      "C": 1.0,
+      "alpha": 1.0,
+      "fit_intercept": true,
+      "penalty": "l2",
+      "l1_ratio": 0.0,
+      "solver": "lbfgs",
+      "tol": 1e-10,
+      "max_iter": 1000
+    },
+    "save_reload_check": true
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "scaler_mean": {
+        "dtype": "f64",
+        "shape": [
+          2
+        ],
+        "data": [
+          -0.1865,
+          -0.17266875000000004
+        ]
+      },
+      "scaler_scale": {
+        "dtype": "f64",
+        "shape": [
+          2
+        ],
+        "data": [
+          1.0048713107905909,
+          0.9302292995000949
+        ]
+      },
+      "coef": {
+        "dtype": "f64",
+        "shape": [
+          1,
+          2
+        ],
+        "data": [
+          [
+            1.223216591079477,
+            -0.9098954816292601
+          ]
+        ]
+      },
+      "intercept": {
+        "dtype": "f64",
+        "shape": [
+          1
+        ],
+        "data": [
+          0.7842787584114324
+        ]
+      },
+      "decision_function": {
+        "dtype": "f64",
+        "shape": [
+          6
+        ],
+        "data": [
+          -1.426919058409923,
+          1.3010968797808369,
+          -1.1573913115947376,
+          3.500836379955828,
+          1.4771221419202427,
+          -2.939803999010653
+        ]
+      },
+      "predict_proba": {
+        "dtype": "f64",
+        "shape": [
+          6,
+          2
+        ],
+        "data": [
+          [
+            0.8064208154277888,
+            0.1935791845722112
+          ],
+          [
+            0.21398047176483326,
+            0.7860195282351667
+          ],
+          [
+            0.7608583794604618,
+            0.2391416205395382
+          ],
+          [
+            0.02928844257866814,
+            0.9707115574213319
+          ],
+          [
+            0.18586249632490048,
+            0.8141375036750995
+          ],
+          [
+            0.9497793786786171,
+            0.05022062132138293
+          ]
+        ]
+      },
+      "predict": {
+        "dtype": "i64",
+        "shape": [
+          6
+        ],
+        "data": [
+          0,
+          1,
+          0,
+          1,
+          1,
+          0
+        ]
+      },
+      "score": 1.0
+    }
+  },
+  "comparators": {
+    "scaler_mean": {
+      "kind": "close",
+      "rtol": 1e-06,
+      "atol": 1e-07
+    },
+    "scaler_scale": {
+      "kind": "close",
+      "rtol": 1e-06,
+      "atol": 1e-07
+    },
+    "coef": {
+      "kind": "close",
+      "rtol": 1e-06,
+      "atol": 1e-07
+    },
+    "intercept": {
+      "kind": "close",
+      "rtol": 1e-06,
+      "atol": 1e-07
+    },
+    "decision_function": {
+      "kind": "close",
+      "rtol": 1e-06,
+      "atol": 1e-07
+    },
+    "predict_proba": {
+      "kind": "close",
+      "rtol": 1e-06,
+      "atol": 1e-07
+    },
+    "predict": {
+      "kind": "int_exact"
+    },
+    "score": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-09
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-06,
+    "atol": 1e-07
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_pipeline.py",
+    "recipe": "Pipeline([('scaler', StandardScaler()), ('logistic', LogisticRegression(alpha=1.0 (=1/C for C=1.0), l1_ratio=0.0, fit_intercept=True, solver='lbfgs', tol=1e-10, max_iter=1000))]).fit(X_train, y_train); evaluate decision_function/predict_proba/predict/score on deterministic 6x2 X_eval; coef/intercept are weights on standardized features; scaler_mean/scaler_scale from the fitted scaler. Scaled training problem verified against SciPy objective.",
+    "notes": "End-to-end pipeline: scaler is fit on X_train only, then logistic regression on scaled X_train; evaluation uses the fitted scaler on X_eval. Save/reload must be bit-identical (see metadata.save_reload).",
+    "generated_on": "2026-12-23"
+  },
+  "metadata": {
+    "dataset_seed": 5201,
+    "class_counts": [
+      6,
+      10
+    ],
+    "design_condition_number": 1.0860312021061291,
+    "eval_recipe": "Hard-coded 6x2 X_eval=[[-0.9,1.2],[1.1,0.9],[-1.0,0.8],[1.3,-1.1],[0.2,-0.4],[-1.5,2.0]]; y_eval=(1.4*X_eval0 - 1.1*X_eval1 + 0.35 > 0)",
+    "min_abs_decision_on_eval": 1.1573913115947376,
+    "objective": "sum_i log(1 + exp(-y_i * (x_i . w + b))) + (1 / (2C)) * ||w||^2, y_i = +1 if class 1 else -1, intercept b unpenalized",
+    "objective_check": {
+      "objective": "sum_i log(1 + exp(-y_i * (x_i . w + b))) + (1 / (2C)) * ||w||^2, y_i = +1 if class 1 else -1, intercept b unpenalized",
+      "reference_minimizer": "scipy.optimize.minimize(method='BFGS', jac=True, gtol=1e-12, maxiter=5000) started from zeros",
+      "scipy_success": true,
+      "scipy_message": "Optimization terminated successfully.",
+      "scipy_grad_inf_norm": 6.104006189389111e-13,
+      "finite_difference_gradient_max_abs_err": 1.8766619369614546e-09,
+      "max_abs_diff_coef": 1.2598393439589017e-09,
+      "max_abs_diff_intercept": 6.953178033342056e-10,
+      "objective_at_sklearn": 6.332737730514536,
+      "objective_at_scipy": 6.332737730514535,
+      "objective_gap": 8.881784197001252e-16,
+      "grad_inf_norm_at_sklearn": 3.6054024210585567e-09,
+      "matches_task_objective": true,
+      "sklearn_effective_scaling": "scikit-learn 1.10 minimizes (1/n) * sum loss + alpha/(2n) * ||w||^2 with l1_ratio=0, i.e. (1/n) * [sum loss + (alpha/2) * ||w||^2]. With alpha = 1/C (the 1.10 replacement for deprecated C) this is (1/n) times the Blood objective, so it has the same minimizer and C is used unchanged.",
+      "sklearn_alpha_used": 1.0
+    },
+    "sklearn_1_10_api": {
+      "note": "scikit-learn 1.10.0 deprecated C in favor of alpha = 1/C with l1_ratio=0; C=1.0 maps to alpha=1.0, so the fixture uses the supported alpha path.",
+      "legacy_C": 1.0,
+      "alpha": 1.0
+    },
+    "coef_definition": "logistic weights on standardized features (w_scaled)",
+    "predict_proba_definition": "sigmoid(decision_function) for column 1, 1 - p for column 0",
+    "score_definition": "accuracy on (X_eval, y_eval)",
+    "save_reload": {
+      "required": true,
+      "expectation": "bit_identical",
+      "description": "The conformance binary must fit the pipeline, emit outputs, serialize the fitted pipeline with Blood's own save format, reload it, and recompute all outputs. Reloaded outputs must be bit-identical to the pre-save outputs and match the expected values within tolerance.",
+      "fields_checked": [
+        "scaler_mean",
+        "scaler_scale",
+        "coef",
+        "intercept",
+        "decision_function",
+        "predict_proba",
+        "predict",
+        "score"
+      ]
+    }
+  }
+}

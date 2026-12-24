@@ -1,0 +1,127 @@
+namespace bml.statsmodels
+
+test "Huber RLM resists gross vertical outlier and downweights contaminated row" {
+    // True line y = 1.0 + 2.0 * x across 9 points, with row 8 contaminated (19.0 -> 100.0).
+    let x = bml.array.Array.from_f64(9, 1, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0])?
+    let y = bml.array.Vector.from_f64([3.02, 4.98, 7.01, 8.99, 11.03, 12.97, 15.01, 16.99, 100.0])
+
+    let ols = Ols.fit(Ols {}, x.clone(), y.clone())?
+    let rlm = Rlm.fit(Rlm { add_intercept: true, huber_t: 1.345, max_iter: 50, tol: 1.0e-9 }, x.clone(), y)?
+
+    assert rlm.converged()
+    assert rlm.iterations() >= 1 && rlm.iterations() <= 50
+    assert rlm.nobs() == 9 && rlm.df_resid() == 7
+
+    // OLS slope is severely pulled upward (> 6.0), whereas Huber RLM stays near 2.0.
+    assert ols.params().get(1)? > 6.0
+    assert (rlm.params().get(0)? - 1.0).abs() < 0.15
+    assert (rlm.params().get(1)? - 2.0).abs() < 0.05
+
+    // Inlier weights are 1.0 (or near 1.0); gross outlier weight is tiny (< 0.05).
+    let w = rlm.weights()
+    for i in 0..8 {
+        assert w.get(i)? > 0.5
+    }
+    assert w.get(8)? < 0.02
+
+    // Residuals + fitted reconstruct y, and bse is finite and smaller than OLS bse.
+    let y_check: Vec<f64> = [3.02, 4.98, 7.01, 8.99, 11.03, 12.97, 15.01, 16.99, 100.0]
+    for i in 0..9 {
+        assert (rlm.fitted().get(i)? + rlm.residuals().get(i)? - y_check[i]).abs() < 1.0e-12
+    }
+    assert rlm.bse().get(0)? > 0.0 && rlm.bse().get(0)? < ols.bse().get(0)?
+    assert rlm.bse().get(1)? > 0.0 && rlm.bse().get(1)? < ols.bse().get(1)?
+    assert rlm.pvalues().get(1)? < 1.0e-6
+
+    let pred = rlm.predict(bml.array.Array.from_f64(2, 1, [5.0, 10.0])?)?
+    assert (pred.get(0)? - 11.0).abs() < 0.2
+    assert (pred.get(1)? - 21.0).abs() < 0.4
+}
+
+test "Huber RLM with large tuning threshold matches OLS params and bse" {
+    let x = bml.array.Array.from_f64(6, 1, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
+    let y = bml.array.Vector.from_f64([2.5, 4.8, 7.2, 9.9, 12.1, 14.8])
+    let ols = Ols.fit(Ols {}, x.clone(), y.clone())?
+    // With huge huber_t, all weights equal 1.0, m = 1.0, kappa = 1.0, and H1 == OLS covariance.
+    let rlm = Rlm.fit(Rlm { add_intercept: true, huber_t: 1000.0, max_iter: 50, tol: 1.0e-12 }, x.clone(), y)?
+    assert rlm.converged()
+    for j in 0..2 {
+        assert (rlm.params().get(j)? - ols.params().get(j)?).abs() < 1.0e-10
+        assert (rlm.bse().get(j)? - ols.bse().get(j)?).abs() < 1.0e-10
+    }
+    for i in 0..6 {
+        assert (rlm.weights().get(i)? - 1.0).abs() < 1.0e-15
+    }
+
+    // Exact noiseless line also converges in 1 step with zero scale and zero bse.
+    let y_exact = bml.array.Vector.from_f64([3.0, 5.0, 7.0, 9.0, 11.0, 13.0])
+    let r_exact = Rlm.fit(Rlm {}, x.clone(), y_exact)?
+    assert r_exact.converged()
+    assert r_exact.scale() == 0.0
+    assert (r_exact.params().get(0)? - 1.0).abs() < 1.0e-12
+    assert (r_exact.params().get(1)? - 2.0).abs() < 1.0e-12
+    assert r_exact.bse().get(0)? == 0.0 && r_exact.bse().get(1)? == 0.0
+
+    // Error paths: bad huber_t and bad config.
+    let bad_t = try { Rlm.fit(Rlm { huber_t: 0.0 }, x.clone(), bml.array.Vector.from_f64([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]))?; false } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_HUBER_T } => true, _ => false }
+    assert bad_t
+    let bad_cfg = try { Rlm.fit(Rlm { max_iter: 0 }, x, bml.array.Vector.from_f64([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]))?; false } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_CONFIG } => true, _ => false }
+    assert bad_cfg
+}
+
+test "RidgeOls equals OLS at alpha zero, shrinks slopes monotonically, and stabilizes collinearity" {
+    let x = bml.array.Array.from_f64(6, 1, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
+    let y = bml.array.Vector.from_f64([2.5, 4.8, 7.2, 9.9, 12.1, 14.8])
+
+    let ols = Ols.fit(Ols {}, x.clone(), y.clone())?
+    let r0 = RidgeOls.fit(RidgeOls { alpha: 0.0, add_intercept: true, penalize_intercept: false }, x.clone(), y.clone())?
+
+    for j in 0..2 {
+        assert (r0.params().get(j)? - ols.params().get(j)?).abs() < 1.0e-10
+        assert (r0.bse().get(j)? - ols.bse().get(j)?).abs() < 1.0e-10
+    }
+    assert (r0.rss() - ols.ssr()).abs() < 1.0e-11
+    assert (r0.sigma2() - ols.ssr() / 4.0).abs() < 1.0e-11
+    assert (r0.r2() - ols.r2()).abs() < 1.0e-11
+    assert (r0.effective_df() - 2.0).abs() < 1.0e-11
+
+    // Exact closed-form check for centered x = [-2.5, -1.5, -0.5, 0.5, 1.5, 2.5] (ss_x = 17.5):
+    // When intercept is unpenalized and x is centered, beta_0 = mean(y) regardless of alpha,
+    // and beta_1(alpha) = (x^T y) / (17.5 + alpha).
+    let xc = bml.array.Array.from_f64(6, 1, [-2.5, -1.5, -0.5, 0.5, 1.5, 2.5])?
+    let r_pen = RidgeOls.fit(RidgeOls { alpha: 2.5 }, xc.clone(), y.clone())?
+    let r_ols_c = Ols.fit(Ols {}, xc.clone(), y.clone())?
+    assert (r_pen.params().get(0)? - y.mean()?).abs() < 1.0e-12
+    let expected_slope = r_ols_c.params().get(1)? * (17.5 / (17.5 + 2.5))
+    assert (r_pen.params().get(1)? - expected_slope).abs() < 1.0e-12
+    // Unpenalized RSS and sigma2 = RSS / (n - k) = RSS / 4.
+    let manual_rss: f64 = 0.0
+    for i in 0..6 {
+        let e = y.get(i)? - r_pen.fitted().get(i)?
+        assert (e - r_pen.residuals().get(i)?).abs() < 1.0e-14
+        manual_rss += e * e
+    }
+    assert (r_pen.rss() - manual_rss).abs() < 1.0e-12
+    assert (r_pen.sigma2() - manual_rss / 4.0).abs() < 1.0e-12
+    // Effective df = 1 + 17.5 / (17.5 + 2.5) = 1.875.
+    assert (r_pen.effective_df() - 1.875).abs() < 1.0e-12
+
+    // Perfectly collinear predictors: OLS fails Singular, RidgeOls succeeds cleanly!
+    let x_col = bml.array.Array.from_f64(6, 2, [
+        1.0, 1.0,
+        2.0, 2.0,
+        3.0, 3.0,
+        4.0, 4.0,
+        5.0, 5.0,
+        6.0, 6.0,
+    ])?
+    let ols_sing = try { Ols.fit(Ols {}, x_col.clone(), y.clone())?; false } catch { bml.core.Error.Singular { pivot: _ } => true, _ => false }
+    assert ols_sing
+    let r_col = RidgeOls.fit(RidgeOls { alpha: 1.0 }, x_col, y.clone())?
+    // By symmetry of equal penalty on identical columns, beta_1 == beta_2.
+    assert (r_col.params().get(1)? - r_col.params().get(2)?).abs() < 1.0e-11
+    assert r_col.sigma2() > 0.0
+
+    let bad_alpha = try { RidgeOls.fit(RidgeOls { alpha: -0.1 }, x, y)?; false } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_RIDGE_ALPHA } => true, _ => false }
+    assert bad_alpha
+}

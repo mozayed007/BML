@@ -1,0 +1,317 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "sci/dist_expon_gamma_beta",
+  "module": "sci",
+  "upstream": {
+    "package": "scipy",
+    "version": "1.18.1",
+    "function": "scipy.stats.gamma"
+  },
+  "operation": "dist_expon_gamma_beta",
+  "inputs": {
+    "pos_x": {
+      "dtype": "f64",
+      "shape": [
+        4
+      ],
+      "data": [
+        0.25,
+        1.0,
+        2.5,
+        5.0
+      ]
+    },
+    "unit_x": {
+      "dtype": "f64",
+      "shape": [
+        4
+      ],
+      "data": [
+        0.1,
+        0.35,
+        0.65,
+        0.9
+      ]
+    },
+    "p": {
+      "dtype": "f64",
+      "shape": [
+        5
+      ],
+      "data": [
+        0.05,
+        0.25,
+        0.5,
+        0.75,
+        0.95
+      ]
+    }
+  },
+  "options": {
+    "expon_scale": 2.5,
+    "gamma_shape": 2.4,
+    "gamma_scale": 1.5,
+    "beta_a": 2.2,
+    "beta_b": 3.8
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "expon_pdf": {
+        "dtype": "f64",
+        "shape": [
+          4
+        ],
+        "data": [
+          0.3619349672143838,
+          0.2681280184142557,
+          0.14715177646857694,
+          0.054134113294645084
+        ]
+      },
+      "expon_logpdf": {
+        "dtype": "f64",
+        "shape": [
+          4
+        ],
+        "data": [
+          -1.0162907318741552,
+          -1.316290731874155,
+          -1.916290731874155,
+          -2.916290731874155
+        ]
+      },
+      "expon_cdf": {
+        "dtype": "f64",
+        "shape": [
+          4
+        ],
+        "data": [
+          0.09516258196404044,
+          0.3296799539643607,
+          0.6321205588285577,
+          0.8646647167633873
+        ]
+      },
+      "expon_ppf": {
+        "dtype": "f64",
+        "shape": [
+          5
+        ],
+        "data": [
+          0.12823323596887634,
+          0.7192051811294522,
+          1.7328679513998633,
+          3.4657359027997265,
+          7.489330683884975
+        ]
+      },
+      "expon_mean": 2.5,
+      "expon_var": 6.25,
+      "gamma_pdf": {
+        "dtype": "f64",
+        "shape": [
+          4
+        ],
+        "data": [
+          0.036977178492233594,
+          0.1561962189125909,
+          0.20724881059886435,
+          0.1033022793419726
+        ]
+      },
+      "gamma_logpdf": {
+        "dtype": "f64",
+        "shape": [
+          4
+        ],
+        "data": [
+          -3.2974543541429497,
+          -1.8566422485751026,
+          -1.5738352239512858,
+          -2.2700958378340292
+        ]
+      },
+      "gamma_cdf": {
+        "dtype": "f64",
+        "shape": [
+          4
+        ],
+        "data": [
+          0.004047981270638875,
+          0.08004239188603833,
+          0.3782890782174386,
+          0.7731581860023706
+        ]
+      },
+      "gamma_ppf": {
+        "dtype": "f64",
+        "shape": [
+          5
+        ],
+        "data": [
+          0.7901910946118702,
+          1.8912245254992077,
+          3.1142355569894207,
+          4.784917053752122,
+          8.069663263183687
+        ]
+      },
+      "gamma_mean": 3.5999999999999996,
+      "gamma_var": 5.3999999999999995,
+      "beta_pdf": {
+        "dtype": "f64",
+        "shape": [
+          4
+        ],
+        "data": [
+          1.0899267709698495,
+          1.9704133683049858,
+          0.7318209629397775,
+          0.03240479697528235
+        ]
+      },
+      "beta_logpdf": {
+        "dtype": "f64",
+        "shape": [
+          4
+        ],
+        "data": [
+          0.08611051138773362,
+          0.6782433523652172,
+          -0.3122193810847409,
+          -3.429448812350217
+        ]
+      },
+      "beta_cdf": {
+        "dtype": "f64",
+        "shape": [
+          4
+        ],
+        "data": [
+          0.05459199013893653,
+          0.4980314718438883,
+          0.9233628048493007,
+          0.9991234648672217
+        ]
+      },
+      "beta_ppf": {
+        "dtype": "f64",
+        "shape": [
+          5
+        ],
+        "data": [
+          0.09570428352919888,
+          0.22512320450124762,
+          0.35099948494911815,
+          0.49317073893262753,
+          0.6915510177116264
+        ]
+      },
+      "beta_mean": 0.3666666666666667,
+      "beta_var": 0.03317460317460317
+    }
+  },
+  "comparators": {
+    "expon_pdf": {
+      "kind": "close",
+      "rtol": 1e-06,
+      "atol": 1e-07
+    },
+    "expon_logpdf": {
+      "kind": "close",
+      "rtol": 1e-06,
+      "atol": 1e-07
+    },
+    "expon_cdf": {
+      "kind": "close",
+      "rtol": 1e-06,
+      "atol": 1e-07
+    },
+    "expon_ppf": {
+      "kind": "close",
+      "rtol": 1e-06,
+      "atol": 1e-07
+    },
+    "expon_mean": {
+      "kind": "close",
+      "rtol": 1e-06,
+      "atol": 1e-07
+    },
+    "expon_var": {
+      "kind": "close",
+      "rtol": 1e-06,
+      "atol": 1e-07
+    },
+    "gamma_pdf": {
+      "kind": "close",
+      "rtol": 1e-06,
+      "atol": 1e-07
+    },
+    "gamma_logpdf": {
+      "kind": "close",
+      "rtol": 1e-06,
+      "atol": 1e-07
+    },
+    "gamma_cdf": {
+      "kind": "close",
+      "rtol": 1e-06,
+      "atol": 1e-07
+    },
+    "gamma_ppf": {
+      "kind": "close",
+      "rtol": 1e-06,
+      "atol": 1e-07
+    },
+    "gamma_mean": {
+      "kind": "close",
+      "rtol": 1e-06,
+      "atol": 1e-07
+    },
+    "gamma_var": {
+      "kind": "close",
+      "rtol": 1e-06,
+      "atol": 1e-07
+    },
+    "beta_pdf": {
+      "kind": "close",
+      "rtol": 1e-06,
+      "atol": 1e-07
+    },
+    "beta_logpdf": {
+      "kind": "close",
+      "rtol": 1e-06,
+      "atol": 1e-07
+    },
+    "beta_cdf": {
+      "kind": "close",
+      "rtol": 1e-06,
+      "atol": 1e-07
+    },
+    "beta_ppf": {
+      "kind": "close",
+      "rtol": 1e-06,
+      "atol": 1e-07
+    },
+    "beta_mean": {
+      "kind": "close",
+      "rtol": 1e-06,
+      "atol": 1e-07
+    },
+    "beta_var": {
+      "kind": "close",
+      "rtol": 1e-06,
+      "atol": 1e-07
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-06,
+    "atol": 1e-07
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_numeric_core.py",
+    "recipe": "Exponential.from_scale(2.5), GammaDist(2.4, 1.5), and BetaDist(2.2, 3.8) pdf, logpdf, cdf, ppf, mean, var.",
+    "notes": "Exponential, Gamma, and Beta distributions",
+    "generated_on": "2026-12-23"
+  }
+}

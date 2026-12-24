@@ -1,0 +1,122 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "vision/nms_with_score_ties",
+  "module": "vision",
+  "upstream": {
+    "package": "torchvision",
+    "version": "0.29.2+cpu",
+    "function": "torchvision.ops.nms"
+  },
+  "operation": "nms",
+  "inputs": {
+    "boxes": {
+      "dtype": "f64",
+      "shape": [
+        6,
+        4
+      ],
+      "data": [
+        [
+          0.0,
+          0.0,
+          10.0,
+          10.0
+        ],
+        [
+          1.0,
+          1.0,
+          10.5,
+          10.5
+        ],
+        [
+          20.0,
+          20.0,
+          30.0,
+          30.0
+        ],
+        [
+          21.0,
+          21.0,
+          30.0,
+          30.0
+        ],
+        [
+          24.0,
+          24.0,
+          34.0,
+          34.0
+        ],
+        [
+          22.0,
+          22.0,
+          32.0,
+          32.0
+        ]
+      ]
+    },
+    "scores": {
+      "dtype": "f64",
+      "shape": [
+        6
+      ],
+      "data": [
+        0.9,
+        0.75,
+        0.75,
+        0.75,
+        0.6,
+        0.4
+      ]
+    }
+  },
+  "options": {
+    "thr_hi": 0.5,
+    "thr_lo": 0.3
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "keep_0p5": {
+        "dtype": "i64",
+        "shape": [
+          4
+        ],
+        "data": [
+          0,
+          2,
+          4,
+          5
+        ]
+      },
+      "keep_0p3": {
+        "dtype": "i64",
+        "shape": [
+          3
+        ],
+        "data": [
+          0,
+          2,
+          4
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "keep_0p5": {
+      "kind": "int_exact"
+    },
+    "keep_0p3": {
+      "kind": "int_exact"
+    }
+  },
+  "tolerance": {
+    "rtol": 0.0,
+    "atol": 0.0
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_vision.py",
+    "recipe": "torchvision.ops.nms(boxes, scores, iou_threshold=0.5 and 0.3) with tied scores [0.90, 0.75, 0.75, 0.75, 0.60, 0.40].",
+    "notes": "greedy NMS with stable lowest-index tie-breaking",
+    "generated_on": "2026-12-23"
+  }
+}

@@ -1,0 +1,102 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "linalg/solve_matrix_3x2",
+  "module": "linalg",
+  "upstream": {
+    "package": "numpy",
+    "version": "2.5.5",
+    "function": "numpy.linalg.solve"
+  },
+  "operation": "solve_matrix",
+  "inputs": {
+    "a": {
+      "dtype": "f64",
+      "shape": [
+        3,
+        3
+      ],
+      "data": [
+        [
+          4.0,
+          1.0,
+          2.0
+        ],
+        [
+          1.0,
+          3.0,
+          0.0
+        ],
+        [
+          2.0,
+          0.0,
+          5.0
+        ]
+      ]
+    },
+    "b": {
+      "dtype": "f64",
+      "shape": [
+        3,
+        2
+      ],
+      "data": [
+        [
+          7.0,
+          1.0
+        ],
+        [
+          4.0,
+          2.0
+        ],
+        [
+          9.0,
+          3.0
+        ]
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "x": {
+        "dtype": "f64",
+        "shape": [
+          3,
+          2
+        ],
+        "data": [
+          [
+            0.7209302325581395,
+            -0.30232558139534893
+          ],
+          [
+            1.0930232558139534,
+            0.7674418604651164
+          ],
+          [
+            1.5116279069767442,
+            0.7209302325581396
+          ]
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "x": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-09,
+    "atol": 1e-10
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_numeric_core.py",
+    "recipe": "numpy.linalg.solve(A, B) with two RHS columns.",
+    "notes": "unique matrix solution",
+    "generated_on": "2026-12-23"
+  }
+}

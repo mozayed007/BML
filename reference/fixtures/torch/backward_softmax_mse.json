@@ -1,0 +1,99 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "torch/backward_softmax_mse",
+  "module": "torch",
+  "upstream": {
+    "package": "torch",
+    "version": "2.16.0+cpu",
+    "function": "torch.autograd"
+  },
+  "operation": "backward_softmax_mse",
+  "inputs": {
+    "logits": {
+      "dtype": "f64",
+      "shape": [
+        2,
+        3
+      ],
+      "data": [
+        [
+          0.4,
+          -1.2,
+          0.7
+        ],
+        [
+          2.0,
+          0.1,
+          -0.5
+        ]
+      ]
+    },
+    "target": {
+      "dtype": "f64",
+      "shape": [
+        2,
+        3
+      ],
+      "data": [
+        [
+          0.2,
+          0.6,
+          0.2
+        ],
+        [
+          0.7,
+          0.2,
+          0.1
+        ]
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "loss": 0.07269696297494978,
+      "grad_logits": {
+        "dtype": "f64",
+        "shape": [
+          2,
+          3
+        ],
+        "data": [
+          [
+            -0.002107441524286488,
+            -0.019223664948968953,
+            0.021331106473255437
+          ],
+          [
+            0.008880473823197494,
+            -0.006382188520124468,
+            -0.002498285303073024
+          ]
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "loss": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "grad_logits": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-08,
+    "atol": 1e-10
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_torch.py",
+    "recipe": "sm=softmax(logits,dim=1); loss=MSE(sm,target); backward; softmax Jacobian-vector product.",
+    "notes": "PyTorch CPU f64 oracle; Blood explicit Session/Tape f64 semantics.",
+    "generated_on": "2026-12-23"
+  }
+}

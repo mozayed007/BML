@@ -1,0 +1,221 @@
+namespace bml.ml
+
+test "LinearRegression exact small case with intercept" {
+    let x = bml.array.Array.from_f64(5, 2, [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 1.0])?
+    let y = bml.array.Vector.from_f64([4.0, 6.0, 1.0, 3.0, 5.0])
+    let model = LinearRegression {}
+    let fit = model.fit(x, y)?
+    let coef = fit.coefficients()
+    assert coef.dtype() == .F64
+    assert coef.len() == 2
+    assert (coef.get(0)? - 2.0).abs() < 1e-9
+    assert (coef.get(1)? + 3.0).abs() < 1e-9
+    assert (fit.intercept() - 4.0).abs() < 1e-9
+    let pred = fit.predict(x)?
+    assert pred.dtype() == .F64
+    assert pred.len() == 5
+    for i in 0..5 {
+        assert (pred.get(i)? - y.get(i)?).abs() < 1e-8
+    }
+    assert (fit.score(x, y)? - 1.0).abs() < 1e-12
+}
+
+test "LinearRegression without intercept" {
+    let x = bml.array.Array.from_f64(4, 2, [1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 1.0])?
+    let y = bml.array.Vector.from_f64([2.0, 3.0, 5.0, 7.0])
+    let model = LinearRegression { fit_intercept: false }
+    let fit = model.fit(x, y)?
+    let coef = fit.coefficients()
+    assert (coef.get(0)? - 2.0).abs() < 1e-9
+    assert (coef.get(1)? - 3.0).abs() < 1e-9
+    assert fit.intercept() == 0.0
+    let pred = fit.predict(x)?
+    for i in 0..4 {
+        assert (pred.get(i)? - y.get(i)?).abs() < 1e-8
+    }
+    assert (fit.score(x, y)? - 1.0).abs() < 1e-12
+}
+
+test "Ridge matches manual small case" {
+    let x = bml.array.Array.from_f64(4, 1, [0.0, 1.0, 2.0, 3.0])?
+    let y = bml.array.Vector.from_f64([0.0, 1.0, 2.0, 3.0])
+    let model = Ridge { alpha: 1.0 }
+    let fit = model.fit(x, y)?
+    let coef = fit.coefficients()
+    assert (coef.get(0)? - (5.0 / 6.0)).abs() < 1e-12
+    assert (fit.intercept() - 0.25).abs() < 1e-12
+    let pred = fit.predict(x)?
+    assert (pred.get(0)? - 0.25).abs() < 1e-12
+    assert (pred.get(1)? - (5.0 / 6.0 + 0.25)).abs() < 1e-12
+    assert (fit.score(x, y)? - (35.0 / 36.0)).abs() < 1e-12
+}
+
+test "Ridge without intercept matches manual case" {
+    let x = bml.array.Array.from_f64(3, 1, [0.0, 1.0, 2.0])?
+    let y = bml.array.Vector.from_f64([1.0, 2.0, 3.0])
+    let model = Ridge { alpha: 1.0, fit_intercept: false }
+    let fit = model.fit(x, y)?
+    assert (fit.coefficients().get(0)? - (4.0 / 3.0)).abs() < 1e-12
+    assert fit.intercept() == 0.0
+}
+
+test "Ridge alpha zero matches LinearRegression" {
+    let x = bml.array.Array.from_f64(5, 2, [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 1.0])?
+    let y = bml.array.Vector.from_f64([4.0, 6.0, 1.0, 3.0, 5.0])
+    let ols = (LinearRegression {}).fit(x, y)?
+    let ridge = (Ridge { alpha: 0.0 }).fit(x, y)?
+    for j in 0..2 {
+        assert (ols.coefficients().get(j)? - ridge.coefficients().get(j)?).abs() < 1e-12
+    }
+    assert (ols.intercept() - ridge.intercept()).abs() < 1e-12
+    let p1 = ols.predict(x)?
+    let p2 = ridge.predict(x)?
+    for i in 0..5 {
+        assert (p1.get(i)? - p2.get(i)?).abs() < 1e-12
+    }
+}
+
+test "Ridge regularizes a constant column" {
+    let x = bml.array.Array.from_f64(3, 2, [1.0, 2.0, 1.0, 3.0, 1.0, 4.0])?
+    let y = bml.array.Vector.from_f64([1.0, 2.0, 3.0])
+    let fit = (Ridge { alpha: 1.0 }).fit(x, y)?
+    assert fit.coefficients().len() == 2
+    assert fit.coefficients().get(0)?.abs() < 1e-12
+}
+
+test "LinearRegression singular design fails" {
+    let x = bml.array.Array.from_f64(3, 2, [1.0, 1.0, 2.0, 2.0, 3.0, 3.0])?
+    let y = bml.array.Vector.from_f64([1.0, 2.0, 3.0])
+    let singular = try {
+        let fit = (LinearRegression {}).fit(x, y)?
+        let _ = fit.intercept()
+        false
+    } catch {
+        bml.core.Error.Singular { pivot: _ } => true,
+        _ => false,
+    }
+    assert singular
+
+    let constant = bml.array.Array.from_f64(3, 2, [1.0, 2.0, 1.0, 3.0, 1.0, 4.0])?
+    let singular_constant = try {
+        let fit = (LinearRegression {}).fit(constant, y)?
+        let _ = fit.intercept()
+        false
+    } catch {
+        bml.core.Error.Singular { pivot: 0 } => true,
+        _ => false,
+    }
+    assert singular_constant
+}
+
+test "Linear and Ridge validation errors" {
+    let x = bml.array.Array.from_f64(2, 2, [1.0, 2.0, 3.0, 4.0])?
+    let wrong_y = bml.array.Vector.from_f64([1.0, 2.0, 3.0])
+    let shape = try {
+        let fit = (LinearRegression {}).fit(x, wrong_y)?
+        let _ = fit.intercept()
+        false
+    } catch {
+        bml.core.Error.ShapeMismatch { rows: 2, cols: 2, len: 3 } => true,
+        _ => false,
+    }
+    assert shape
+    let ridge_neg = try {
+        let fit = (Ridge { alpha: -1.0 }).fit(x, bml.array.Vector.from_f64([1.0, 2.0]))?
+        let _ = fit.intercept()
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: _ } => true,
+        _ => false,
+    }
+    assert ridge_neg
+    let ridge_nan = try {
+        let fit = (Ridge { alpha: std.f64.NAN }).fit(x, bml.array.Vector.from_f64([1.0, 2.0]))?
+        let _ = fit.intercept()
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: _ } => true,
+        _ => false,
+    }
+    assert ridge_nan
+    let ridge_inf = try {
+        let fit = (Ridge { alpha: std.f64.INFINITY }).fit(x, bml.array.Vector.from_f64([1.0, 2.0]))?
+        let _ = fit.intercept()
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: _ } => true,
+        _ => false,
+    }
+    assert ridge_inf
+
+    let bad_x = bml.array.Array.from_f64(2, 2, [1.0, 2.0, std.f64.NAN, 4.0])?
+    let y2 = bml.array.Vector.from_f64([1.0, 2.0])
+    let non_finite_x = try {
+        let fit = (LinearRegression {}).fit(bad_x, y2)?
+        let _ = fit.intercept()
+        false
+    } catch {
+        bml.core.Error.NonFinite { index } if index == 2 => true,
+        _ => false,
+    }
+    assert non_finite_x
+
+    let bad_y = bml.array.Vector.from_f64([1.0, std.f64.INFINITY])
+    let non_finite_y = try {
+        let fit = (LinearRegression {}).fit(x, bad_y)?
+        let _ = fit.intercept()
+        false
+    } catch {
+        bml.core.Error.NonFinite { index } if index == 1 => true,
+        _ => false,
+    }
+    assert non_finite_y
+
+    let empty = bml.array.Array.from_f64(0, 2, [])?
+    let empty_y = bml.array.Vector.from_f64([])
+    let empty_err = try {
+        let fit = (Ridge { alpha: 1.0 }).fit(empty, empty_y)?
+        let _ = fit.intercept()
+        false
+    } catch {
+        bml.core.Error.EmptyInput => true,
+        _ => false,
+    }
+    assert empty_err
+}
+
+test "FittedLinear predict and score errors" {
+    let x = bml.array.Array.from_f64(4, 1, [0.0, 1.0, 2.0, 3.0])?
+    let y = bml.array.Vector.from_f64([0.0, 1.0, 2.0, 3.0])
+    let fit = (Ridge { alpha: 1.0 }).fit(x, y)?
+    let wrong = bml.array.Array.from_f64(2, 2, [1.0, 2.0, 3.0, 4.0])?
+    let dim = try {
+        let pred = fit.predict(wrong)?
+        let _ = pred.len()
+        false
+    } catch {
+        bml.core.Error.DimensionMismatch { lhs: 2, rhs: 1 } => true,
+        _ => false,
+    }
+    assert dim
+    let bad_x = bml.array.Array.from_f64(1, 1, [std.f64.INFINITY])?
+    let non_finite = try {
+        let pred = fit.predict(bad_x)?
+        let _ = pred.len()
+        false
+    } catch {
+        bml.core.Error.NonFinite { index: 0 } => true,
+        _ => false,
+    }
+    assert non_finite
+    let short_y = bml.array.Vector.from_f64([1.0, 2.0])
+    let score_dim = try {
+        let s = fit.score(x, short_y)?
+        let _ = s
+        false
+    } catch {
+        bml.core.Error.DimensionMismatch { lhs: 2, rhs: 4 } => true,
+        _ => false,
+    }
+    assert score_dim
+}

@@ -1,0 +1,209 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "statsmodels/seasonal_decompose_add_mul",
+  "module": "statsmodels",
+  "upstream": {
+    "package": "statsmodels",
+    "version": "0.15.0",
+    "function": "statsmodels.tsa.seasonal.seasonal_decompose"
+  },
+  "operation": "seasonal_decompose",
+  "inputs": {
+    "y_add": {
+      "dtype": "f64",
+      "shape": [
+        12
+      ],
+      "data": [
+        11.6,
+        9.95,
+        9.82,
+        11.62,
+        13.54,
+        11.98,
+        11.860000000000001,
+        13.66,
+        15.51,
+        13.97,
+        13.850000000000001,
+        15.69
+      ]
+    },
+    "y_mul": {
+      "dtype": "f64",
+      "shape": [
+        12
+      ],
+      "data": [
+        12.0,
+        9.360000000000001,
+        8.64,
+        12.32,
+        13.92,
+        10.8,
+        9.920000000000002,
+        14.080000000000002,
+        15.839999999999998,
+        12.24,
+        11.200000000000001,
+        15.840000000000002
+      ]
+    }
+  },
+  "options": {
+    "period": 4,
+    "inner_start": 2,
+    "inner_end": 10
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "add_trend_inner": {
+        "dtype": "f64",
+        "shape": [
+          8
+        ],
+        "data": [
+          10.989999999999998,
+          11.48625,
+          11.995,
+          12.504999999999999,
+          13.00625,
+          13.50125,
+          13.998750000000001,
+          14.50125
+        ]
+      },
+      "add_seasonal": {
+        "dtype": "f64",
+        "shape": [
+          12
+        ],
+        "data": [
+          1.531093749999999,
+          -0.5251562499999995,
+          -1.1551562499999986,
+          0.14921874999999907,
+          1.531093749999999,
+          -0.5251562499999995,
+          -1.1551562499999986,
+          0.14921874999999907,
+          1.531093749999999,
+          -0.5251562499999995,
+          -1.1551562499999986,
+          0.14921874999999907
+        ]
+      },
+      "add_resid_inner": {
+        "dtype": "f64",
+        "shape": [
+          8
+        ],
+        "data": [
+          -0.0148437499999996,
+          -0.01546874999999992,
+          0.013906250000000897,
+          0.00015625000000096811,
+          0.008906250000000115,
+          0.009531250000000435,
+          -0.019843750000000382,
+          -0.006093750000000453
+        ]
+      },
+      "mul_trend_inner": {
+        "dtype": "f64",
+        "shape": [
+          8
+        ],
+        "data": [
+          10.82,
+          11.24,
+          11.58,
+          11.959999999999999,
+          12.420000000000002,
+          12.84,
+          13.180000000000001,
+          13.56
+        ]
+      },
+      "mul_seasonal": {
+        "dtype": "f64",
+        "shape": [
+          12
+        ],
+        "data": [
+          1.2020293777785926,
+          0.9028945231617191,
+          0.7986714136918405,
+          1.0964046853678473,
+          1.2020293777785926,
+          0.9028945231617191,
+          0.7986714136918405,
+          1.0964046853678473,
+          1.2020293777785926,
+          0.9028945231617191,
+          0.7986714136918405,
+          1.0964046853678473
+        ]
+      },
+      "mul_resid_inner": {
+        "dtype": "f64",
+        "shape": [
+          8
+        ],
+        "data": [
+          0.9998119918183397,
+          0.9997087971992101,
+          1.0000359068441327,
+          1.0001279333079711,
+          1.0000505108120339,
+          1.0001537054311636,
+          0.9998265957862406,
+          0.9997345693224023
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "add_trend_inner": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "add_seasonal": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "add_resid_inner": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "mul_trend_inner": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "mul_seasonal": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "mul_resid_inner": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-08,
+    "atol": 1e-10
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_statsmodels.py",
+    "recipe": "seasonal_decompose(period=4, model='additive' & 'multiplicative') centered 2x4 MA trend, seasonal, and interior residuals.",
+    "notes": "Wave 2 statsmodels 0.15.0 parity oracle for bml.statsmodels.",
+    "generated_on": "2026-12-23"
+  }
+}

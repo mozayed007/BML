@@ -1,0 +1,292 @@
+namespace bml.ml
+
+test "LogisticRegression converges on symmetric binary data" {
+    let x = bml.array.Array.from_f64(4, 1, [-2.0, -1.0, 1.0, 2.0])?
+    let y = bml.array.Vector.from_f64([0.0, 0.0, 1.0, 1.0])
+    let model = LogisticRegression { C: 1.0, max_iter: 100, tol: 1e-10 }
+    let fit = model.fit(x, y)?
+    let coef = fit.coefficients()
+    assert coef.dtype() == .F64
+    assert coef.len() == 1
+    assert coef.get(0)? > 0.9 && coef.get(0)? < 1.1
+    assert (coef.get(0)? - 1.0066).abs() < 0.02
+    assert fit.intercept().abs() < 1e-9
+    let classes = fit.classes()
+    assert classes.dtype() == .F64
+    assert classes.len() == 2
+    assert classes.to_f64_vec()[0] == 0.0
+    assert classes.to_f64_vec()[1] == 1.0
+    let decisions = fit.decision_function(x)?
+    assert decisions.len() == 4
+    assert decisions.get(0)? < 0.0
+    assert decisions.get(1)? < 0.0
+    assert decisions.get(2)? > 0.0
+    assert decisions.get(3)? > 0.0
+    let proba = fit.predict_proba(x)?
+    assert proba.shape() == (4, 2)
+    for i in 0..4 {
+        let p0 = proba.get(i, 0)?
+        let p1 = proba.get(i, 1)?
+        assert p0 >= 0.0 && p0 <= 1.0
+        assert p1 >= 0.0 && p1 <= 1.0
+        assert (p0 + p1 - 1.0).abs() < 1e-15
+        if i < 2 {
+            assert p1 < 0.5
+        } else {
+            assert p1 > 0.5
+        }
+    }
+    let pred = fit.predict(x)?
+    assert pred.dtype() == .F64
+    for i in 0..4 {
+        assert pred.get(i)? == y.get(i)?
+    }
+    assert (fit.score(x, y)? - 1.0).abs() < 1e-15
+    let extreme = bml.array.Array.from_f64(2, 1, [1000.0, -1000.0])?
+    let extreme_proba = fit.predict_proba(extreme)?
+    assert extreme_proba.get(0, 1)? == 1.0
+    assert extreme_proba.get(0, 0)? == 0.0
+    assert extreme_proba.get(1, 1)? == 0.0
+    assert extreme_proba.get(1, 0)? == 1.0
+    let extreme_pred = fit.predict(extreme)?
+    assert extreme_pred.get(0)? == 1.0
+    assert extreme_pred.get(1)? == 0.0
+}
+
+test "LogisticRegression sorts labels and predicts larger label as positive" {
+    let x = bml.array.Array.from_f64(4, 1, [-2.0, -1.0, 1.0, 2.0])?
+    let y = bml.array.Vector.from_f64([-1.0, -1.0, 5.0, 5.0])
+    let fit = (LogisticRegression { C: 1.0 }).fit(x, y)?
+    let classes = fit.classes().to_f64_vec()
+    assert classes[0] == -1.0
+    assert classes[1] == 5.0
+    let decisions = fit.decision_function(x)?
+    assert decisions.get(0)? < 0.0
+    assert decisions.get(3)? > 0.0
+    let pred = fit.predict(x)?
+    for i in 0..4 {
+        assert pred.get(i)? == y.get(i)?
+    }
+    let proba = fit.predict_proba(x)?
+    assert proba.get(0, 0)? > 0.5
+    assert proba.get(0, 1)? < 0.5
+    assert proba.get(3, 1)? > 0.5
+    assert proba.get(3, 0)? < 0.5
+    assert (fit.score(x, y)? - 1.0).abs() < 1e-15
+}
+
+test "LogisticRegression converges on non-separable 2D data" {
+    let x = bml.array.Array.from_f64(8, 2, [
+        0.0, 2.0,
+        0.0, 1.0,
+        1.0, 2.0,
+        0.0, 3.0,
+        2.0, 0.0,
+        1.0, 0.0,
+        2.0, 1.0,
+        3.0, 0.0,
+    ])?
+    let y = bml.array.Vector.from_f64([0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0])
+    let fit = (LogisticRegression { C: 1.0, tol: 1e-9, max_iter: 200 }).fit(x, y)?
+    assert fit.coefficients().get(0)? > 0.0
+    assert fit.coefficients().get(1)? < 0.0
+    let pred = fit.predict(x)?
+    for i in 0..8 {
+        assert pred.get(i)? == y.get(i)?
+    }
+    assert (fit.score(x, y)? - 1.0).abs() < 1e-15
+    let proba = fit.predict_proba(x)?
+    for i in 0..8 {
+        assert (proba.get(i, 0)? + proba.get(i, 1)? - 1.0).abs() < 1e-15
+    }
+}
+
+test "LogisticRegression without intercept" {
+    let x = bml.array.Array.from_f64(4, 1, [-2.0, -1.0, 1.0, 2.0])?
+    let y = bml.array.Vector.from_f64([0.0, 0.0, 1.0, 1.0])
+    let fit = (LogisticRegression { C: 1.0, fit_intercept: false, tol: 1e-10 }).fit(x, y)?
+    assert fit.intercept() == 0.0
+    assert fit.coefficients().get(0)? > 0.9
+    assert fit.coefficients().get(0)? < 1.1
+    assert (fit.score(x, y)? - 1.0).abs() < 1e-15
+}
+
+test "LogisticRegression decision tie picks classes[0]" {
+    let x = bml.array.Array.from_f64(2, 1, [0.0, 0.0])?
+    let y = bml.array.Vector.from_f64([0.0, 1.0])
+    let fit = (LogisticRegression { C: 1.0 }).fit(x, y)?
+    assert fit.coefficients().get(0)? == 0.0
+    assert fit.intercept() == 0.0
+    let test_x = bml.array.Array.from_f64(1, 1, [3.0])?
+    let decisions = fit.decision_function(test_x)?
+    assert decisions.get(0)? == 0.0
+    let pred = fit.predict(test_x)?
+    assert pred.get(0)? == 0.0
+    let proba = fit.predict_proba(test_x)?
+    assert proba.get(0, 0)? == 0.5
+    assert proba.get(0, 1)? == 0.5
+}
+
+test "LogisticRegression label and config errors" {
+    let x = bml.array.Array.from_f64(3, 1, [-1.0, 0.0, 1.0])?
+    let one_class = try {
+        let fit = (LogisticRegression {}).fit(x, bml.array.Vector.from_f64([1.0, 1.0, 1.0]))?
+        let _ = fit.intercept()
+        false
+    } catch {
+        bml.core.Error.InvalidLabels => true,
+        _ => false,
+    }
+    assert one_class
+    let three_class = try {
+        let fit = (LogisticRegression {}).fit(x, bml.array.Vector.from_f64([0.0, 1.0, 2.0]))?
+        let _ = fit.intercept()
+        false
+    } catch {
+        bml.core.Error.UnsupportedMulticlass => true,
+        _ => false,
+    }
+    assert three_class
+    let y = bml.array.Vector.from_f64([0.0, 0.0, 1.0])
+    let bad_c_zero = try {
+        let fit = (LogisticRegression { C: 0.0 }).fit(x, y)?
+        let _ = fit.intercept()
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: _ } => true,
+        _ => false,
+    }
+    assert bad_c_zero
+    let bad_c_neg = try {
+        let fit = (LogisticRegression { C: -2.0 }).fit(x, y)?
+        let _ = fit.intercept()
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: _ } => true,
+        _ => false,
+    }
+    assert bad_c_neg
+    let bad_c_nan = try {
+        let fit = (LogisticRegression { C: std.f64.NAN }).fit(x, y)?
+        let _ = fit.intercept()
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: _ } => true,
+        _ => false,
+    }
+    assert bad_c_nan
+    let bad_tol = try {
+        let fit = (LogisticRegression { tol: -1.0 }).fit(x, y)?
+        let _ = fit.intercept()
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: _ } => true,
+        _ => false,
+    }
+    assert bad_tol
+    let shape = try {
+        let fit = (LogisticRegression {}).fit(x, bml.array.Vector.from_f64([0.0, 1.0]))?
+        let _ = fit.intercept()
+        false
+    } catch {
+        bml.core.Error.ShapeMismatch { rows: 3, cols: 1, len: 2 } => true,
+        _ => false,
+    }
+    assert shape
+    let bad_x = bml.array.Array.from_f64(3, 1, [-1.0, std.f64.NAN, 1.0])?
+    let non_finite = try {
+        let fit = (LogisticRegression {}).fit(bad_x, y)?
+        let _ = fit.intercept()
+        false
+    } catch {
+        bml.core.Error.NonFinite { index } if index == 1 => true,
+        _ => false,
+    }
+    assert non_finite
+    let bad_y = try {
+        let fit = (LogisticRegression {}).fit(x, bml.array.Vector.from_f64([0.0, std.f64.INFINITY, 1.0]))?
+        let _ = fit.intercept()
+        false
+    } catch {
+        bml.core.Error.NonFinite { index } if index == 1 => true,
+        _ => false,
+    }
+    assert bad_y
+}
+
+test "LogisticRegression reports non-convergence" {
+    let x = bml.array.Array.from_f64(4, 1, [-2.0, -1.0, 1.0, 2.0])?
+    let y = bml.array.Vector.from_f64([0.0, 0.0, 1.0, 1.0])
+    let zero_iters = try {
+        let fit = (LogisticRegression { max_iter: 0 }).fit(x, y)?
+        let _ = fit.intercept()
+        false
+    } catch {
+        bml.core.Error.NoConvergence { iterations: 0 } => true,
+        _ => false,
+    }
+    assert zero_iters
+    let one_iter = try {
+        let fit = (LogisticRegression { max_iter: 1, tol: 0.0 }).fit(x, y)?
+        let _ = fit.intercept()
+        false
+    } catch {
+        bml.core.Error.NoConvergence { iterations: 1 } => true,
+        _ => false,
+    }
+    assert one_iter
+}
+
+test "FittedLogistic method validation" {
+    let x = bml.array.Array.from_f64(4, 1, [-2.0, -1.0, 1.0, 2.0])?
+    let y = bml.array.Vector.from_f64([0.0, 0.0, 1.0, 1.0])
+    let fit = (LogisticRegression { tol: 1e-10 }).fit(x, y)?
+    let wrong = bml.array.Array.from_f64(2, 2, [1.0, 2.0, 3.0, 4.0])?
+    let dim_decf = try {
+        let d = fit.decision_function(wrong)?
+        let _ = d.len()
+        false
+    } catch {
+        bml.core.Error.DimensionMismatch { lhs: 2, rhs: 1 } => true,
+        _ => false,
+    }
+    assert dim_decf
+    let dim_proba = try {
+        let p = fit.predict_proba(wrong)?
+        let _ = p.shape()
+        false
+    } catch {
+        bml.core.Error.DimensionMismatch { lhs: 2, rhs: 1 } => true,
+        _ => false,
+    }
+    assert dim_proba
+    let dim_pred = try {
+        let p = fit.predict(wrong)?
+        let _ = p.len()
+        false
+    } catch {
+        bml.core.Error.DimensionMismatch { lhs: 2, rhs: 1 } => true,
+        _ => false,
+    }
+    assert dim_pred
+    let bad_x = bml.array.Array.from_f64(1, 1, [std.f64.NAN])?
+    let non_finite = try {
+        let p = fit.predict_proba(bad_x)?
+        let _ = p.shape()
+        false
+    } catch {
+        bml.core.Error.NonFinite { index: 0 } => true,
+        _ => false,
+    }
+    assert non_finite
+    let short_y = bml.array.Vector.from_f64([0.0, 1.0])
+    let score_dim = try {
+        let s = fit.score(x, short_y)?
+        let _ = s
+        false
+    } catch {
+        bml.core.Error.DimensionMismatch { lhs: 2, rhs: 4 } => true,
+        _ => false,
+    }
+    assert score_dim
+}

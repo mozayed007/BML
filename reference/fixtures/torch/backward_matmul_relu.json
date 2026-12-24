@@ -1,0 +1,175 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "torch/backward_matmul_relu",
+  "module": "torch",
+  "upstream": {
+    "package": "torch",
+    "version": "2.16.0+cpu",
+    "function": "torch.autograd"
+  },
+  "operation": "backward_matmul_relu",
+  "inputs": {
+    "A": {
+      "dtype": "f64",
+      "shape": [
+        2,
+        3
+      ],
+      "data": [
+        [
+          1.0,
+          -0.5,
+          2.0
+        ],
+        [
+          0.3,
+          1.2,
+          -1.0
+        ]
+      ]
+    },
+    "W": {
+      "dtype": "f64",
+      "shape": [
+        3,
+        2
+      ],
+      "data": [
+        [
+          0.5,
+          -0.2
+        ],
+        [
+          0.7,
+          0.4
+        ],
+        [
+          -0.3,
+          0.8
+        ]
+      ]
+    },
+    "bias": {
+      "dtype": "f64",
+      "shape": [
+        1,
+        2
+      ],
+      "data": [
+        [
+          0.1,
+          -0.1
+        ]
+      ]
+    },
+    "target": {
+      "dtype": "f64",
+      "shape": [
+        2,
+        2
+      ],
+      "data": [
+        [
+          1.0,
+          0.0
+        ],
+        [
+          0.0,
+          1.0
+        ]
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "loss": 1.285525,
+      "grad_A": {
+        "dtype": "f64",
+        "shape": [
+          2,
+          3
+        ],
+        "data": [
+          [
+            -0.11000000000000001,
+            0.22000000000000003,
+            0.44000000000000006
+          ],
+          [
+            0.34750000000000003,
+            0.4865,
+            -0.20850000000000002
+          ]
+        ]
+      },
+      "grad_W": {
+        "dtype": "f64",
+        "shape": [
+          3,
+          2
+        ],
+        "data": [
+          [
+            0.20850000000000002,
+            0.55
+          ],
+          [
+            0.8340000000000001,
+            -0.275
+          ],
+          [
+            -0.6950000000000001,
+            1.1
+          ]
+        ]
+      },
+      "grad_bias": {
+        "dtype": "f64",
+        "shape": [
+          1,
+          2
+        ],
+        "data": [
+          [
+            0.6950000000000001,
+            0.55
+          ]
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "loss": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "grad_A": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "grad_W": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "grad_bias": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-08,
+    "atol": 1e-10
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_torch.py",
+    "recipe": "out=relu(A@W+bias); loss=MSE(out,target); backward with broadcast bias reduction.",
+    "notes": "PyTorch CPU f64 oracle; Blood explicit Session/Tape f64 semantics.",
+    "generated_on": "2026-12-23"
+  }
+}

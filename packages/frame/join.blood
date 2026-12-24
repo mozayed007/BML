@@ -1,0 +1,164 @@
+namespace bml.frame
+
+/// Join strategy: Inner keeps only matched left rows; Left keeps every left row
+/// and fills right columns with nulls when there is no match.
+@derive(Copy, Eq, Show)
+pub enum JoinKind {
+    Inner
+    Left
+}
+
+/// Join two frames on one named I64 or Str key.
+///
+/// Output schema: every left column in left order, followed by every right
+/// non-key column in right order. The key column appears once (from the left).
+/// A right non-key column whose name appears anywhere in the left frame gets
+/// `_right` appended; if that suffixed name still collides with a left or an
+/// earlier right output name, the join fails ERR_DUPLICATE_COLUMN.
+///
+/// Row order is deterministic: left rows in input order, and for each left row
+/// its matching right rows in right input order. For Left joins an unmatched
+/// left row emits one row whose right columns are null (mask false); its left
+/// columns keep their values and nullability. Null keys never match (not even
+/// two null keys); in a Left join a null-key left row is unmatched.
+///
+/// Both key columns must exist and both must have the same dtype, I64 or Str;
+/// otherwise ERR_COLUMN_NOT_FOUND or ERR_KEY_TYPE fails. Other column dtypes
+/// may differ freely.
+pub fn join(left: DataFrame, right: DataFrame, key: str, how: JoinKind) -> DataFrame fails { bml.core.Error } {
+    let lk_idx = match df_find_col(left, key) {
+        .Some(i) => i
+        .None => fail bml.core.Error.InvalidConfig { code: ERR_COLUMN_NOT_FOUND },
+    }
+    let rk_idx = match df_find_col(right, key) {
+        .Some(i) => i
+        .None => fail bml.core.Error.InvalidConfig { code: ERR_COLUMN_NOT_FOUND },
+    }
+    let lkey = left.cols[lk_idx].clone()
+    let rkey = right.cols[rk_idx].clone()
+    let ld = lkey.dtype()
+    let rd = rkey.dtype()
+    if (ld != .I64 && ld != .Str) || ld != rd {
+        fail bml.core.Error.InvalidConfig { code: ERR_KEY_TYPE }
+    }
+
+    // Choose output names for right non-key columns, suffixing collisions.
+    let left_names = left.columns()
+    let right_names: Vec<str> = []
+    for j in 0..right.cols.len() {
+        if j != rk_idx {
+            let base = right.cols[j].name()
+            let out_name = base.clone()
+            if str_list_contains(left_names, base) {
+                out_name.push("_right")
+            }
+            if str_list_contains(left_names, out_name) || str_list_contains(right_names, out_name) {
+                fail bml.core.Error.InvalidConfig { code: ERR_DUPLICATE_COLUMN }
+            }
+            right_names.push(out_name)
+        }
+    }
+
+    // Build match index lists: left row, right row (0 placeholder when absent), present flag.
+    let li: Vec<u64> = []
+    let ri: Vec<u64> = []
+    let rp: Vec<bool> = []
+    let lvalid = lkey.valid_mask()
+    let rvalid = rkey.valid_mask()
+    let lrows = left.nrows
+    let rrows = right.nrows
+    if ld == .I64 {
+        let lvals: Vec<i64> = []
+        for i in 0..lrows {
+            if lvalid[i] { lvals.push(lkey.get_i64(i)?) } else { lvals.push(0) }
+        }
+        let rvals: Vec<i64> = []
+        for j in 0..rrows {
+            if rvalid[j] { rvals.push(rkey.get_i64(j)?) } else { rvals.push(0) }
+        }
+        for i in 0..lrows {
+            let matched = false
+            if lvalid[i] {
+                for j in 0..rrows {
+                    if rvalid[j] && lvals[i] == rvals[j] {
+                        li.push(i)
+                        ri.push(j)
+                        rp.push(true)
+                        matched = true
+                    }
+                }
+            }
+            if !matched && how == .Left {
+                li.push(i)
+                ri.push(0)
+                rp.push(false)
+            }
+        }
+    } else {
+        let lvals: Vec<str> = []
+        for i in 0..lrows {
+            if lvalid[i] { lvals.push(lkey.get_str(i)?) } else { lvals.push("") }
+        }
+        let rvals: Vec<str> = []
+        for j in 0..rrows {
+            if rvalid[j] { rvals.push(rkey.get_str(j)?) } else { rvals.push("") }
+        }
+        for i in 0..lrows {
+            let matched = false
+            if lvalid[i] {
+                for j in 0..rrows {
+                    if rvalid[j] && lvals[i] == rvals[j] {
+                        li.push(i)
+                        ri.push(j)
+                        rp.push(true)
+                        matched = true
+                    }
+                }
+            }
+            if !matched && how == .Left {
+                li.push(i)
+                ri.push(0)
+                rp.push(false)
+            }
+        }
+    }
+
+    let out: Vec<Column> = []
+    for i in 0..left.cols.len() {
+        out.push(left.cols[i].take(li)?)
+    }
+    let k: u64 = 0
+    for j in 0..right.cols.len() {
+        if j != rk_idx {
+            let out_name = right_names[k].clone()
+            out.push(col_gather_named(right.cols[j], out_name, ri, rp)?)
+            k += 1
+        }
+    }
+    df_raw(out, li.len())
+}
+
+/// Inner join on one named I64 or Str key. Same rules as `join(..., .Inner)`.
+pub fn inner_join(left: DataFrame, right: DataFrame, key: str) -> DataFrame fails { bml.core.Error } {
+    join(left, right, key, .Inner)?
+}
+
+/// Left join on one named I64 or Str key. Same rules as `join(..., .Left)`.
+pub fn left_join(left: DataFrame, right: DataFrame, key: str) -> DataFrame fails { bml.core.Error } {
+    join(left, right, key, .Left)?
+}
+
+/// Method alias of `bml.frame.join`: `left.join(right, key, how)`.
+pub fn DataFrame.join(left: DataFrame, right: DataFrame, key: str, how: JoinKind) -> DataFrame fails { bml.core.Error } {
+    bml.frame.join(left, right, key, how)?
+}
+
+/// Method alias of `bml.frame.inner_join`: `left.inner_join(right, key)`.
+pub fn DataFrame.inner_join(left: DataFrame, right: DataFrame, key: str) -> DataFrame fails { bml.core.Error } {
+    bml.frame.inner_join(left, right, key)?
+}
+
+/// Method alias of `bml.frame.left_join`: `left.left_join(right, key)`.
+pub fn DataFrame.left_join(left: DataFrame, right: DataFrame, key: str) -> DataFrame fails { bml.core.Error } {
+    bml.frame.left_join(left, right, key)?
+}

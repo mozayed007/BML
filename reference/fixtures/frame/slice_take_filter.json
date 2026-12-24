@@ -1,0 +1,52 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "frame/slice_take_filter",
+  "module": "frame",
+  "upstream": {
+    "package": "pandas",
+    "version": "3.1.2",
+    "function": "pandas.DataFrame.iloc"
+  },
+  "operation": "take_filter",
+  "inputs": {
+    "frame": "{\"columns\":[{\"name\":\"id\",\"dtype\":\"i64\",\"data\":[10,20,30,40],\"valid\":[true,true,true,true]},{\"name\":\"v\",\"dtype\":\"f64\",\"data\":[1.0,2.0,3.0,4.0],\"valid\":[true,true,true,true]}]}"
+  },
+  "options": {
+    "take": [
+      2,
+      0,
+      2
+    ],
+    "mask": [
+      1,
+      0,
+      1,
+      1
+    ]
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "take_csv": "id,v\n30,3.0\n10,1.0\n30,3.0",
+      "filter_csv": "id,v\n10,1.0\n30,3.0\n40,4.0"
+    }
+  },
+  "comparators": {
+    "take_csv": {
+      "kind": "exact"
+    },
+    "filter_csv": {
+      "kind": "exact"
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-12,
+    "atol": 1e-12
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_frame.py",
+    "recipe": "df.iloc[[2,0,2]] and boolean-mask filtering.",
+    "notes": "pandas oracle for bml.frame; string outputs summarize schemas/keys/masks, numeric arrays compare values.",
+    "generated_on": "2026-12-23"
+  }
+}

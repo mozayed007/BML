@@ -1,0 +1,341 @@
+namespace bml.frame
+
+// String, categorical, and ISO YYYY-MM-DD date column/DataFrame operations.
+
+priv fn ascii_to_lower(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let buf = std.bytes.Bytes.with_capacity(bytes.len())
+    for b in bytes {
+        if b >= 'A' && b <= 'Z' {
+            buf.push_byte(b + 32)
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    buf.to_str() ?? s.clone()
+}
+
+priv fn ascii_to_upper(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let buf = std.bytes.Bytes.with_capacity(bytes.len())
+    for b in bytes {
+        if b >= 'a' && b <= 'z' {
+            buf.push_byte(b - 32)
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    buf.to_str() ?? s.clone()
+}
+
+/// Convert a `Str` column to ASCII lowercase, preserving `c.name()` and null mask.
+/// Fails `InvalidConfig { code: ERR_DTYPE }` if `c` is not `Str`.
+pub fn str_lower(c: Column) -> Column fails { bml.core.Error } {
+    match c.data {
+        .Str(xs) => {
+            let out: Vec<str> = []
+            let mask: Vec<bool> = []
+            for i in 0..c.len {
+                let ok = c.valid[i]
+                mask.push(ok)
+                if ok {
+                    out.push(ascii_to_lower(xs[i]))
+                } else {
+                    out.push("")
+                }
+            }
+            Column.from_str_masked(c.name(), out, mask)?
+        }
+        _ => fail bml.core.Error.InvalidConfig { code: ERR_DTYPE },
+    }
+}
+
+/// Convert a `Str` column to ASCII uppercase, preserving `c.name()` and null mask.
+/// Fails `InvalidConfig { code: ERR_DTYPE }` if `c` is not `Str`.
+pub fn str_upper(c: Column) -> Column fails { bml.core.Error } {
+    match c.data {
+        .Str(xs) => {
+            let out: Vec<str> = []
+            let mask: Vec<bool> = []
+            for i in 0..c.len {
+                let ok = c.valid[i]
+                mask.push(ok)
+                if ok {
+                    out.push(ascii_to_upper(xs[i]))
+                } else {
+                    out.push("")
+                }
+            }
+            Column.from_str_masked(c.name(), out, mask)?
+        }
+        _ => fail bml.core.Error.InvalidConfig { code: ERR_DTYPE },
+    }
+}
+
+/// Test each valid string cell of `c` for substring `pattern`, returning a `Bool`
+/// column with the same name and validity mask (null cells stay null).
+/// Fails `InvalidConfig { code: ERR_DTYPE }` if `c` is not `Str`.
+pub fn str_contains(c: Column, pattern: str) -> Column fails { bml.core.Error } {
+    match c.data {
+        .Str(xs) => {
+            let out: Vec<bool> = []
+            let mask: Vec<bool> = []
+            for i in 0..c.len {
+                let ok = c.valid[i]
+                mask.push(ok)
+                if ok {
+                    out.push(std.text.contains(xs[i], pattern))
+                } else {
+                    out.push(false)
+                }
+            }
+            Column.from_bool_masked(c.name(), out, mask)?
+        }
+        _ => fail bml.core.Error.InvalidConfig { code: ERR_DTYPE },
+    }
+}
+
+/// Character length (Unicode scalar count) of each valid cell in a `Str` column,
+/// returning an `I64` column with the same name and validity mask (null cells
+/// stay null). Fails `InvalidConfig { code: ERR_DTYPE }` if `c` is not `Str`.
+pub fn str_len(c: Column) -> Column fails { bml.core.Error } {
+    match c.data {
+        .Str(xs) => {
+            let out: Vec<i64> = []
+            let mask: Vec<bool> = []
+            for i in 0..c.len {
+                let ok = c.valid[i]
+                mask.push(ok)
+                if ok {
+                    let count: i64 = 0
+                    for _ in xs[i].chars() { count += 1 }
+                    out.push(count)
+                } else {
+                    out.push(0)
+                }
+            }
+            Column.from_i64_masked(c.name(), out, mask)?
+        }
+        _ => fail bml.core.Error.InvalidConfig { code: ERR_DTYPE },
+    }
+}
+
+/// Encode a `Str` or `I64` column into dense integer category codes (`I64`, all
+/// cells valid): `0..K` in ascending sorted order of unique non-null categories,
+/// and `-1` for null cells (matching `pandas.Categorical.codes`).
+/// Fails `InvalidConfig { code: ERR_DTYPE }` on `F64`, `F32`, or `Bool` columns.
+pub fn categorical_codes(c: Column) -> Column fails { bml.core.Error } {
+    let dt = c.dtype()
+    if dt == .Str {
+        let cats = unique_sorted_str(c)?
+        let codes: Vec<i64> = []
+        for i in 0..c.len {
+            if c.is_null(i)? {
+                codes.push(-1)
+            } else {
+                let v = c.get_str(i)?
+                let lo: u64 = 0
+                let hi: u64 = cats.len()
+                let found: i64 = -1
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2
+                    match std.text.cmp(cats[mid], v) {
+                        .Less => { lo = mid + 1 }
+                        .Greater => { hi = mid }
+                        .Equal => {
+                            found = mid.to_i64()
+                            break
+                        }
+                    }
+                }
+                codes.push(found)
+            }
+        }
+        Column.from_i64(c.name(), codes)
+    } else if dt == .I64 {
+        let cats = unique_sorted_i64(c)?
+        let codes: Vec<i64> = []
+        for i in 0..c.len {
+            if c.is_null(i)? {
+                codes.push(-1)
+            } else {
+                let v = c.get_i64(i)?
+                let lo: u64 = 0
+                let hi: u64 = cats.len()
+                let found: i64 = -1
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2
+                    if cats[mid] < v {
+                        lo = mid + 1
+                    } else if cats[mid] > v {
+                        hi = mid
+                    } else {
+                        found = mid.to_i64()
+                        break
+                    }
+                }
+                codes.push(found)
+            }
+        }
+        Column.from_i64(c.name(), codes)
+    } else {
+        fail bml.core.Error.InvalidConfig { code: ERR_DTYPE }
+    }
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn digit_val(b: u8) -> i64 {
+    (b - '0').to_i64()
+}
+
+priv fn days_in_gregorian_month(year: i64, month: i64) -> i64 {
+    if month == 1 || month == 3 || month == 5 || month == 7 || month == 8 || month == 10 || month == 12 {
+        31
+    } else if month == 4 || month == 6 || month == 9 || month == 11 {
+        30
+    } else {
+        let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+        if leap { 29 } else { 28 }
+    }
+}
+
+/// Parse one strict 10-byte ISO `YYYY-MM-DD` string into `(year, month, day)`.
+/// Fails `InvalidConfig { code: ERR_DATE_FORMAT }` on malformed syntax or invalid
+/// Gregorian calendar dates (including non-leap Feb 29, month 0/13, day 0/31).
+priv fn parse_one_iso_date(s: str) -> (i64, i64, i64) fails { bml.core.Error } {
+    let bytes = std.bytes.of_str(s)
+    if bytes.len() != 10 {
+        fail bml.core.Error.InvalidConfig { code: ERR_DATE_FORMAT }
+    }
+    if bytes[4] != '-' || bytes[7] != '-' {
+        fail bml.core.Error.InvalidConfig { code: ERR_DATE_FORMAT }
+    }
+    if !is_ascii_digit(bytes[0]) || !is_ascii_digit(bytes[1]) || !is_ascii_digit(bytes[2]) || !is_ascii_digit(bytes[3]) {
+        fail bml.core.Error.InvalidConfig { code: ERR_DATE_FORMAT }
+    }
+    if !is_ascii_digit(bytes[5]) || !is_ascii_digit(bytes[6]) || !is_ascii_digit(bytes[8]) || !is_ascii_digit(bytes[9]) {
+        fail bml.core.Error.InvalidConfig { code: ERR_DATE_FORMAT }
+    }
+    let year = digit_val(bytes[0]) * 1000 + digit_val(bytes[1]) * 100 + digit_val(bytes[2]) * 10 + digit_val(bytes[3])
+    let month = digit_val(bytes[5]) * 10 + digit_val(bytes[6])
+    let day = digit_val(bytes[8]) * 10 + digit_val(bytes[9])
+    if year < 1 || month < 1 || month > 12 {
+        fail bml.core.Error.InvalidConfig { code: ERR_DATE_FORMAT }
+    }
+    let max_day = days_in_gregorian_month(year, month)
+    if day < 1 || day > max_day {
+        fail bml.core.Error.InvalidConfig { code: ERR_DATE_FORMAT }
+    }
+    (year, month, day)
+}
+
+/// Parse a `Str` column of ISO `YYYY-MM-DD` dates into three `I64` columns named
+/// `<c.name>_year`, `<c.name>_month`, and `<c.name>_day` returned as a 3-column
+/// `DataFrame`. Null cells propagate as nulls in all three columns; invalid
+/// non-null dates fail `InvalidConfig { code: ERR_DATE_FORMAT }`; non-`Str`
+/// columns fail `InvalidConfig { code: ERR_DTYPE }`.
+pub fn parse_iso_date_column(c: Column) -> DataFrame fails { bml.core.Error } {
+    if c.dtype() != .Str {
+        fail bml.core.Error.InvalidConfig { code: ERR_DTYPE }
+    }
+    let years: Vec<i64> = []
+    let months: Vec<i64> = []
+    let days: Vec<i64> = []
+    let mask: Vec<bool> = []
+    for i in 0..c.len {
+        if c.is_null(i)? {
+            years.push(0)
+            months.push(0)
+            days.push(0)
+            mask.push(false)
+        } else {
+            let ymd = parse_one_iso_date(c.get_str(i)?)?
+            years.push(ymd.0)
+            months.push(ymd.1)
+            days.push(ymd.2)
+            mask.push(true)
+        }
+    }
+    let base = c.name()
+    let y_name = base.clone()
+    y_name.push("_year")
+    let m_name = base.clone()
+    m_name.push("_month")
+    let d_name = base.clone()
+    d_name.push("_day")
+    let cols: Vec<Column> = []
+    cols.push(Column.from_i64_masked(y_name, years, mask)?)
+    cols.push(Column.from_i64_masked(m_name, months, mask)?)
+    cols.push(Column.from_i64_masked(d_name, days, mask)?)
+    DataFrame.new(cols)?
+}
+
+/// Parse ISO `YYYY-MM-DD` strings in column `name` of `df` and append
+/// `<name>_year`, `<name>_month`, and `<name>_day` (`I64`) columns to `df`.
+/// Null cells propagate as nulls in all three extracted columns. Fails
+/// `ERR_COLUMN_NOT_FOUND` if `name` is absent, `ERR_DTYPE` if not `Str`,
+/// `ERR_DATE_FORMAT` on malformed or out-of-range dates, and
+/// `ERR_DUPLICATE_COLUMN` if any of `<name>_{year,month,day}` already exists.
+pub fn parse_iso_date(df: DataFrame, name: str) -> DataFrame fails { bml.core.Error } {
+    let c = df.column(name)?
+    let parts = parse_iso_date_column(c)?
+    df.hstack(parts)?
+}
+
+// --- Column & DataFrame method aliases ---
+
+pub fn Column.str_lower(c: Column) -> Column fails { bml.core.Error } {
+    bml.frame.str_lower(c)?
+}
+
+pub fn Column.str_upper(c: Column) -> Column fails { bml.core.Error } {
+    bml.frame.str_upper(c)?
+}
+
+pub fn Column.str_contains(c: Column, pattern: str) -> Column fails { bml.core.Error } {
+    bml.frame.str_contains(c, pattern)?
+}
+
+pub fn Column.str_len(c: Column) -> Column fails { bml.core.Error } {
+    bml.frame.str_len(c)?
+}
+
+pub fn Column.categorical_codes(c: Column) -> Column fails { bml.core.Error } {
+    bml.frame.categorical_codes(c)?
+}
+
+pub fn Column.parse_iso_date(c: Column) -> DataFrame fails { bml.core.Error } {
+    parse_iso_date_column(c)?
+}
+
+pub fn DataFrame.str_lower(df: DataFrame, name: str) -> DataFrame fails { bml.core.Error } {
+    let c = bml.frame.str_lower(df.column(name)?)?
+    df.with_column(c)?
+}
+
+pub fn DataFrame.str_upper(df: DataFrame, name: str) -> DataFrame fails { bml.core.Error } {
+    let c = bml.frame.str_upper(df.column(name)?)?
+    df.with_column(c)?
+}
+
+pub fn DataFrame.str_contains(df: DataFrame, name: str, pattern: str, out_name: str) -> DataFrame fails { bml.core.Error } {
+    let c = bml.frame.str_contains(df.column(name)?, pattern)?.rename(out_name)
+    df.with_column(c)?
+}
+
+pub fn DataFrame.str_len(df: DataFrame, name: str, out_name: str) -> DataFrame fails { bml.core.Error } {
+    let c = bml.frame.str_len(df.column(name)?)?.rename(out_name)
+    df.with_column(c)?
+}
+
+pub fn DataFrame.categorical_codes(df: DataFrame, name: str, out_name: str) -> DataFrame fails { bml.core.Error } {
+    let c = bml.frame.categorical_codes(df.column(name)?)?.rename(out_name)
+    df.with_column(c)?
+}
+
+pub fn DataFrame.parse_iso_date(df: DataFrame, name: str) -> DataFrame fails { bml.core.Error } {
+    bml.frame.parse_iso_date(df, name)?
+}

@@ -1,0 +1,287 @@
+namespace bml.sci
+
+/// Output length mode for 1-D `convolve_mode` and `correlate` (matching `scipy.signal`).
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    /// Full discrete linear result of length `len(a) + len(b) - 1`.
+    Full
+    /// Centered segment of length `len(a)`.
+    Same
+    /// Non-padded overlap segment of length `max(len(a), len(b)) - min(len(a), len(b)) + 1`.
+    Valid
+}
+
+priv fn sig_priv_extract_mode(full: Vec<f64>, na: u64, nb: u64, mode: Mode) -> bml.array.Vector {
+    match mode {
+        .Full => bml.array.Vector.from_f64(full),
+        .Same => {
+            let start = (nb - 1) / 2
+            let out: Vec<f64> = []
+            for i in 0..na {
+                out.push(full[start + i])
+            }
+            bml.array.Vector.from_f64(out)
+        }
+        .Valid => {
+            let min_len = if na < nb { na } else { nb }
+            let max_len = if na > nb { na } else { nb }
+            let out_len = max_len - min_len + 1
+            let start = min_len - 1
+            let out: Vec<f64> = []
+            for i in 0..out_len {
+                out.push(full[start + i])
+            }
+            bml.array.Vector.from_f64(out)
+        }
+    }
+}
+
+/// 1-D linear convolution with `Mode.{Full, Same, Valid}`.
+/// (`convolve(a, b)` in `fft.blood` computes the 2-argument `Mode.Full` case.)
+pub fn convolve_mode(a: bml.array.Vector, b: bml.array.Vector, mode: Mode) -> bml.array.Vector fails { bml.core.Error } {
+    if a.is_empty() || b.is_empty() {
+        fail bml.core.Error.EmptyInput
+    }
+    a.require_finite()?
+    b.require_finite()?
+    let na = a.len()
+    let nb = b.len()
+    let full_len = na + nb - 1
+    let full: Vec<f64> = []
+    for _ in 0..full_len {
+        full.push(0.0)
+    }
+    for i in 0..na {
+        let ai = a.get(i)?
+        for j in 0..nb {
+            full[i + j] = full[i + j] + ai * b.get(j)?
+        }
+    }
+    sig_priv_extract_mode(full, na, nb, mode)
+}
+
+/// 1-D linear cross-correlation `correlate(a, b, mode)` matching `scipy.signal.correlate`.
+pub fn correlate(a: bml.array.Vector, b: bml.array.Vector, mode: Mode) -> bml.array.Vector fails { bml.core.Error } {
+    if a.is_empty() || b.is_empty() {
+        fail bml.core.Error.EmptyInput
+    }
+    a.require_finite()?
+    b.require_finite()?
+    let na = a.len()
+    let nb = b.len()
+    let full_len = na + nb - 1
+    let full: Vec<f64> = []
+    for _ in 0..full_len {
+        full.push(0.0)
+    }
+    for i in 0..na {
+        let ai = a.get(i)?
+        for j in 0..nb {
+            // Reversed b index: nb - 1 - j
+            let bj = b.get(nb - 1 - j)?
+            full[i + j] = full[i + j] + ai * bj
+        }
+    }
+    sig_priv_extract_mode(full, na, nb, mode)
+}
+
+/// Symmetric Hann window of length `n`: `0.5 - 0.5 * cos(2*pi*k / (n - 1))`.
+pub fn hann(n: u64) -> bml.array.Vector {
+    if n == 0 {
+        return bml.array.Vector.from_f64([])
+    }
+    if n == 1 {
+        return bml.array.Vector.from_f64([1.0])
+    }
+    let denom = (n - 1).to_f64()
+    let out: Vec<f64> = []
+    for k in 0..n {
+        let angle = TAU * k.to_f64() / denom
+        out.push(0.5 - 0.5 * angle.cos())
+    }
+    bml.array.Vector.from_f64(out)
+}
+
+/// Symmetric Hamming window of length `n`: `0.54 - 0.46 * cos(2*pi*k / (n - 1))`.
+pub fn hamming(n: u64) -> bml.array.Vector {
+    if n == 0 {
+        return bml.array.Vector.from_f64([])
+    }
+    if n == 1 {
+        return bml.array.Vector.from_f64([1.0])
+    }
+    let denom = (n - 1).to_f64()
+    let out: Vec<f64> = []
+    for k in 0..n {
+        let angle = TAU * k.to_f64() / denom
+        out.push(0.54 - 0.46 * angle.cos())
+    }
+    bml.array.Vector.from_f64(out)
+}
+
+/// Symmetric Blackman window of length `n`: `0.42 - 0.5 * cos(2*pi*k/(n-1)) + 0.08 * cos(4*pi*k/(n-1))`.
+pub fn blackman(n: u64) -> bml.array.Vector {
+    if n == 0 {
+        return bml.array.Vector.from_f64([])
+    }
+    if n == 1 {
+        return bml.array.Vector.from_f64([1.0])
+    }
+    let denom = (n - 1).to_f64()
+    let out: Vec<f64> = []
+    for k in 0..n {
+        let angle = TAU * k.to_f64() / denom
+        let v = 0.42 - 0.5 * angle.cos() + 0.08 * (2.0 * angle).cos()
+        out.push(if v.abs() < 1e-16 { 0.0 } else { v })
+    }
+    bml.array.Vector.from_f64(out)
+}
+
+/// Direct-Form II Transposed 1-D IIR / FIR digital filter `a[0]*y[n] = sum b[k]*x[n-k] - sum_{k>=1} a[k]*y[n-k]`.
+pub fn lfilter(b: bml.array.Vector, a: bml.array.Vector, x: bml.array.Vector) -> bml.array.Vector fails { bml.core.Error } {
+    if b.is_empty() || a.is_empty() || x.is_empty() {
+        fail bml.core.Error.EmptyInput
+    }
+    b.require_finite()?
+    a.require_finite()?
+    x.require_finite()?
+    let a0 = a.get(0)?
+    if a0 == 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 910 }
+    }
+    let nb = b.len()
+    let na = a.len()
+    let order = if nb > na { nb } else { na }
+    let bn: Vec<f64> = []
+    let an: Vec<f64> = []
+    for k in 0..order {
+        bn.push(if k < nb { b.get(k)? / a0 } else { 0.0 })
+        an.push(if k < na { a.get(k)? / a0 } else { 0.0 })
+    }
+    let z: Vec<f64> = []
+    for _ in 0..order {
+        z.push(0.0)
+    }
+    let out: Vec<f64> = []
+    for i in 0..x.len() {
+        let xi = x.get(i)?
+        let yi = bn[0] * xi + z[0]
+        if order > 1 {
+            for m in 0..(order - 1) {
+                z[m] = bn[m + 1] * xi + z[m + 1] - an[m + 1] * yi
+            }
+        }
+        out.push(yi)
+    }
+    bml.array.Vector.from_f64(out)
+}
+
+priv fn sig_priv_segment_psd(seg: [f64], win: [f64], fs: f64) -> Vec<f64> fails { bml.core.Error } {
+    let n = seg.len()
+    let mean_acc: f64 = 0.0
+    for i in 0..n {
+        mean_acc += seg[i]
+    }
+    let mean_val = mean_acc / n.to_f64()
+    let w2: f64 = 0.0
+    let tapered: Vec<f64> = []
+    for i in 0..n {
+        let wi = win[i]
+        w2 += wi * wi
+        tapered.push((seg[i] - mean_val) * wi)
+    }
+    if w2 <= 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 911 }
+    }
+    let spec = fft(bml.array.Vector.from_f64(tapered))?
+    let n_onesided = n / 2 + 1
+    let inv_norm = 1.0 / (fs * w2)
+    let is_even = (n % 2) == 0
+    let psd: Vec<f64> = []
+    for k in 0..n_onesided {
+        let p = spec[k].abs2() * inv_norm
+        let scale = if k == 0 || (is_even && k == n / 2) { 1.0 } else { 2.0 }
+        psd.push(p * scale)
+    }
+    psd
+}
+
+/// One-sided power spectral density `(freqs, psd)` via mean-detrended rectangular-window periodogram.
+pub fn periodogram(x: bml.array.Vector, fs: f64) -> (bml.array.Vector, bml.array.Vector) fails { bml.core.Error } {
+    if x.is_empty() {
+        fail bml.core.Error.EmptyInput
+    }
+    if !std.f64.is_finite(fs) || fs <= 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 912 }
+    }
+    x.require_finite()?
+    let n = x.len()
+    let win: Vec<f64> = []
+    for _ in 0..n {
+        win.push(1.0)
+    }
+    let psd = sig_priv_segment_psd(x.to_f64_vec(), win, fs)?
+    let n_onesided = n / 2 + 1
+    let freqs: Vec<f64> = []
+    for k in 0..n_onesided {
+        freqs.push(k.to_f64() * fs / n.to_f64())
+    }
+    (bml.array.Vector.from_f64(freqs), bml.array.Vector.from_f64(psd))
+}
+
+/// Welch averaged one-sided power spectral density `(freqs, psd)` using periodic Hann windowing
+/// and per-segment constant mean detrending.
+pub fn welch(
+    x: bml.array.Vector,
+    fs: f64,
+    nperseg: u64,
+    noverlap: u64,
+) -> (bml.array.Vector, bml.array.Vector) fails { bml.core.Error } {
+    if x.is_empty() {
+        fail bml.core.Error.EmptyInput
+    }
+    if !std.f64.is_finite(fs) || fs <= 0.0 || nperseg == 0 || nperseg > x.len() || noverlap >= nperseg {
+        fail bml.core.Error.InvalidConfig { code: 913 }
+    }
+    x.require_finite()?
+    // Periodic (DFT-even) Hann window matching scipy.signal.welch
+    let win: Vec<f64> = []
+    if nperseg == 1 {
+        win.push(1.0)
+    } else {
+        let nf = nperseg.to_f64()
+        for k in 0..nperseg {
+            win.push(0.5 - 0.5 * (TAU * k.to_f64() / nf).cos())
+        }
+    }
+    let xv = x.to_f64_vec()
+    let step = nperseg - noverlap
+    let n_onesided = nperseg / 2 + 1
+    let acc: Vec<f64> = []
+    for _ in 0..n_onesided {
+        acc.push(0.0)
+    }
+    let n_segs: u64 = 0
+    let start: u64 = 0
+    while start + nperseg <= xv.len() {
+        let seg: Vec<f64> = []
+        for i in 0..nperseg {
+            seg.push(xv[start + i])
+        }
+        let p = sig_priv_segment_psd(seg, win, fs)?
+        for k in 0..n_onesided {
+            acc[k] = acc[k] + p[k]
+        }
+        n_segs += 1
+        start += step
+    }
+    let inv_segs = 1.0 / n_segs.to_f64()
+    for k in 0..n_onesided {
+        acc[k] = acc[k] * inv_segs
+    }
+    let freqs: Vec<f64> = []
+    for k in 0..n_onesided {
+        freqs.push(k.to_f64() * fs / nperseg.to_f64())
+    }
+    (bml.array.Vector.from_f64(freqs), bml.array.Vector.from_f64(acc))
+}

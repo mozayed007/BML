@@ -1,0 +1,594 @@
+namespace bml.torch
+
+// Private InvalidConfig codes shared by the bml.torch modules.
+priv const ERR_NOT_PARAM: u64 = 1
+priv const ERR_NOT_LEAF: u64 = 2
+priv const ERR_OPTIM_CONFIG: u64 = 3
+priv const ERR_DUPLICATE_PARAM: u64 = 4
+priv const ERR_STATE_MISMATCH: u64 = 5
+priv const ERR_TARGET_RANGE: u64 = 6
+priv const ERR_ZERO_DIM: u64 = 7
+priv const ERR_LAYER_SHAPE: u64 = 8
+priv const ERR_MLP_SHAPE: u64 = 9
+priv const ERR_BAD_DOMAIN: u64 = 10
+priv const ERR_SCHED_CONFIG: u64 = 11
+priv const ERR_NORM_CONFIG: u64 = 12
+priv const ERR_SHAPE_RANK: u64 = 13
+priv const ERR_CONV_CONFIG: u64 = 14
+priv const ERR_ATTN_CONFIG: u64 = 15
+priv const ERR_DATA_CONFIG: u64 = 16
+
+/// N-dimensional tensor shape metadata stored alongside every tape node.
+/// All dimensions must be >= 1 and their product equals the flat element count.
+@derive(Eq)
+pub struct TensorShape {
+    pub dims: Vec<u64>
+}
+
+priv fn checked_shape_product(dims: [u64]) -> u64 fails { bml.core.Error } {
+    if dims.len() == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_ZERO_DIM }
+    }
+    let acc: u64 = 1
+    for i in 0..dims.len() {
+        let d = dims[i]
+        if d == 0 {
+            fail bml.core.Error.InvalidConfig { code: ERR_ZERO_DIM }
+        }
+        let next = acc.checked_mul(d) ?? 0
+        if next / acc != d {
+            fail bml.core.Error.InvalidShape { rows: acc, cols: d }
+        }
+        acc = next
+    }
+    acc
+}
+
+/// Build a validated N-D tensor shape from `dims` (rank >= 1, every dim >= 1).
+pub fn TensorShape.new(dims: Vec<u64>) -> TensorShape fails { bml.core.Error } {
+    let _ = checked_shape_product(dims)?
+    let copied: Vec<u64> = []
+    for d in dims {
+        copied.push(d)
+    }
+    TensorShape { dims: copied }
+}
+
+/// Build a 1D tensor shape `(d0,)`.
+pub fn TensorShape.d1(d0: u64) -> TensorShape fails { bml.core.Error } {
+    TensorShape.new([d0])?
+}
+
+/// Build a 2D tensor shape `(rows, cols)`.
+pub fn TensorShape.d2(rows: u64, cols: u64) -> TensorShape fails { bml.core.Error } {
+    TensorShape.new([rows, cols])?
+}
+
+/// Build a 3D sequence tensor shape `(batch, seq_len, dim)`.
+pub fn TensorShape.d3(b: u64, t: u64, d: u64) -> TensorShape fails { bml.core.Error } {
+    TensorShape.new([b, t, d])?
+}
+
+/// Build a 4D NCHW spatial tensor shape `(n, c, h, w)`.
+pub fn TensorShape.d4(n: u64, c: u64, h: u64, w: u64) -> TensorShape fails { bml.core.Error } {
+    TensorShape.new([n, c, h, w])?
+}
+
+/// Number of dimensions (rank).
+pub fn TensorShape.ndim(sh: TensorShape) -> u64 {
+    sh.dims.len()
+}
+
+/// Total number of elements across all dimensions.
+pub fn TensorShape.numel(sh: TensorShape) -> u64 {
+    if sh.dims.len() == 0 {
+        return 0
+    }
+    let acc: u64 = 1
+    for d in sh.dims {
+        acc *= d
+    }
+    acc
+}
+
+/// Dimension size along `axis`.
+pub fn TensorShape.dim(sh: TensorShape, axis: u64) -> u64 fails { bml.core.Error } {
+    if axis >= sh.dims.len() {
+        fail bml.core.Error.IndexOutOfBounds { index: axis, len: sh.dims.len() }
+    }
+    sh.dims[axis]
+}
+
+/// Canonical 2D `(rows, cols)` backing storage dimensions for `bml.array.Array`:
+/// rank 1 `[d0]` -> `(1, d0)`, rank >= 2 `[d0, d1, ...]` -> `(d0, prod(d1..))`.
+pub fn TensorShape.as_2d_storage(sh: TensorShape) -> (u64, u64) {
+    let rank = sh.dims.len()
+    if rank == 0 {
+        (0, 0)
+    } else if rank == 1 {
+        (1, sh.dims[0])
+    } else {
+        let rest: u64 = 1
+        for i in 1..rank {
+            rest *= sh.dims[i]
+        }
+        (sh.dims[0], rest)
+    }
+}
+
+/// Unpack a 4D shape as `(n, c, h, w)`. Fails if rank != 4.
+pub fn TensorShape.as_nchw(sh: TensorShape) -> (u64, u64, u64, u64) fails { bml.core.Error } {
+    if sh.dims.len() != 4 {
+        fail bml.core.Error.InvalidConfig { code: ERR_SHAPE_RANK }
+    }
+    (sh.dims[0], sh.dims[1], sh.dims[2], sh.dims[3])
+}
+
+/// Unpack a 3D shape as `(b, t, d)`. Fails if rank != 3.
+pub fn TensorShape.as_btd(sh: TensorShape) -> (u64, u64, u64) fails { bml.core.Error } {
+    if sh.dims.len() != 3 {
+        fail bml.core.Error.InvalidConfig { code: ERR_SHAPE_RANK }
+    }
+    (sh.dims[0], sh.dims[1], sh.dims[2])
+}
+
+/// Guard returned by `Session.enter_no_grad` to restore the prior grad state.
+@derive(Copy, Eq)
+pub struct NoGradGuard {
+    priv prev_enabled: bool
+}
+
+/// Differentiable operation recorded on a tape node. Parent IDs refer to
+/// earlier nodes in the same Session; Leaf has no parents.
+@derive(Copy, Eq)
+pub enum Op {
+    Leaf
+    Add(u64, u64)
+    Sub(u64, u64)
+    Mul(u64, u64)
+    Matmul(u64, u64)
+    Relu(u64)
+    Sigmoid(u64)
+    Tanh(u64)
+    SoftmaxRows(u64)
+    Mse(u64, u64)
+    BceWithLogits(u64, u64)
+    Neg(u64)
+    Abs(u64)
+    Exp(u64)
+    Log(u64)
+    Sqrt(u64)
+    Power(u64, u64)
+    Clamp(u64, u64, u64)
+    Div(u64, u64)
+    SumAll(u64)
+    MeanAll(u64)
+    SumAxis0(u64)
+    MeanAxis0(u64)
+    SumAxis1(u64)
+    MeanAxis1(u64)
+    Transpose(u64)
+    Reshape(u64, u64, u64)
+    SliceRows(u64, u64, u64)
+    SliceCols(u64, u64, u64)
+    GetElem(u64, u64, u64)
+    SetElem(u64, u64, u64, u64)
+    CrossEntropyLogits(u64, u64)
+    Dropout(u64, u64)
+    LayerNorm(u64, u64)
+    LayerNormAffine(u64, u64, u64, u64)
+    BatchNormTrain(u64, u64, u64, u64)
+    BatchNormInfer(u64, u64, u64, u64, u64, u64)
+    ConcatRows(u64, u64)
+    ConcatCols(u64, u64)
+    Flatten(u64)
+    Conv2d(u64, u64, u64, u64, u64, u64)
+    Conv2dBias(u64, u64, u64, u64, u64, u64, u64)
+    MaxPool2d(u64, u64, u64, u64, u64, u64, u64)
+    AvgPool2d(u64, u64, u64, u64, u64, u64, u64, u64)
+    AdaptiveAvgPool2d(u64, u64, u64)
+    Embedding(u64, u64)
+    SplitHeads(u64, u64, u64, u64, u64)
+    MergeHeads(u64, u64, u64, u64, u64)
+    Sdpa(u64, u64, u64, u64)
+    SdpaMasked(u64, u64, u64, u64)
+}
+
+/// One tape entry: owned forward value, owned gradient buffer, logical N-D
+/// shape metadata, and its op. `stamp` records the last backward pass that
+/// wrote a non-leaf gradient.
+pub struct Node {
+    priv value: bml.array.Array
+    priv grad: bml.array.Array
+    priv shape: TensorShape
+    priv op: Op
+    priv stamp: u64
+}
+
+/// Owned arena for tensors, gradients, and parameters. There is no global
+/// graph: every node lives in this session and every forward op appends to it.
+pub struct Session {
+    priv nodes: Vec<Node>
+    priv params: Vec<u64>
+    priv index_buffers: Vec<Vec<u64>>
+    priv epoch: u64
+    priv grad_enabled: bool
+}
+
+priv fn validate_nonempty_finite(a: bml.array.Array) -> () fails { bml.core.Error } {
+    if a.rows() == 0 || a.cols() == 0 {
+        fail bml.core.Error.InvalidShape { rows: a.rows(), cols: a.cols() }
+    }
+    a.require_finite()?
+}
+
+// Copy any owned array into a fresh f64 array after validating its shape and values.
+priv fn normalize_f64(a: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    validate_nonempty_finite(a)?
+    let rows = a.rows()
+    let cols = a.cols()
+    let xs = a.to_f64_vec()
+    bml.array.Array.from_f64(rows, cols, xs)?
+}
+
+priv fn zeros_like(a: bml.array.Array) -> bml.array.Array {
+    a.scale(0.0)
+}
+
+priv fn valid_id(s: Session, id: u64) -> () fails { bml.core.Error } {
+    if id >= s.nodes.len() {
+        fail bml.core.Error.IndexOutOfBounds { index: id, len: s.nodes.len() }
+    }
+}
+
+// Validate that `id` names a tracked parameter leaf.
+priv fn ensure_param(s: Session, id: u64) -> () fails { bml.core.Error } {
+    valid_id(s, id)?
+    if !s.params.contains(id) {
+        fail bml.core.Error.InvalidConfig { code: ERR_NOT_PARAM }
+    }
+    match s.nodes[id].op {
+        .Leaf => {}
+        _ => fail bml.core.Error.InvalidConfig { code: ERR_NOT_LEAF },
+    }
+}
+
+// Append a computed f64 value with explicit logical shape and return its node ID.
+priv fn push_node_shaped(mut s: Session, move value: bml.array.Array, move shape: TensorShape, op: Op) -> u64 {
+    let grad = zeros_like(value)
+    let recorded_op = if s.grad_enabled { op } else { Op.Leaf }
+    let id = s.nodes.len()
+    s.nodes.push(Node { value, grad, shape, op: recorded_op, stamp: 0 })
+    id
+}
+
+// Append a computed 2D f64 value and return its node ID.
+priv fn push_node(mut s: Session, move value: bml.array.Array, op: Op) -> u64 {
+    let rows = value.rows()
+    let cols = value.cols()
+    let dims: Vec<u64> = [rows, cols]
+    push_node_shaped(mut s, move value, TensorShape { dims }, op)
+}
+
+priv fn unary_result_shape(s: Session, a_id: u64, out: bml.array.Array) -> TensorShape {
+    let sh = s.nodes[a_id].shape.clone()
+    if sh.numel() == out.len() {
+        sh
+    } else {
+        TensorShape { dims: [out.rows(), out.cols()] }
+    }
+}
+
+priv fn binary_result_shape(s: Session, a_id: u64, b_id: u64, out: bml.array.Array) -> TensorShape {
+    let ash = s.nodes[a_id].shape.clone()
+    let bsh = s.nodes[b_id].shape.clone()
+    if ash == bsh && ash.numel() == out.len() {
+        ash
+    } else if ash.ndim() > 2 && ash.numel() == out.len() && (bsh.numel() == 1 || bsh.numel() == out.rows()) {
+        ash
+    } else if bsh.ndim() > 2 && bsh.numel() == out.len() && (ash.numel() == 1 || ash.numel() == out.rows()) {
+        bsh
+    } else {
+        TensorShape { dims: [out.rows(), out.cols()] }
+    }
+}
+
+priv fn push_index_buffer(mut s: Session, indices: [u64]) -> u64 {
+    let buf: Vec<u64> = []
+    for idx in indices {
+        buf.push(idx)
+    }
+    let id = s.index_buffers.len()
+    s.index_buffers.push(buf)
+    id
+}
+
+/// Create an empty session with no tape nodes and no parameters.
+pub fn Session.new() -> Session {
+    Session { nodes: [], params: [], index_buffers: [], epoch: 0, grad_enabled: true }
+}
+
+/// Whether forward operations currently record autograd edges on the tape.
+pub fn Session.is_grad_enabled(s: Session) -> bool {
+    s.grad_enabled
+}
+
+/// Enable or disable autograd recording for subsequent forward operations.
+pub fn Session.set_grad_enabled(mut s: Session, enabled: bool) {
+    s.grad_enabled = enabled
+}
+
+/// Enter a no-grad region, disabling tape edge recording until `exit_no_grad`.
+pub fn Session.enter_no_grad(mut s: Session) -> NoGradGuard {
+    let prev = s.grad_enabled
+    s.grad_enabled = false
+    NoGradGuard { prev_enabled: prev }
+}
+
+/// Restore the gradient-recording mode captured by `enter_no_grad`.
+pub fn Session.exit_no_grad(mut s: Session, guard: NoGradGuard) {
+    s.grad_enabled = guard.prev_enabled
+}
+
+/// Append a non-parameter leaf (input or target) holding an owned f64 copy of `x`.
+pub fn Session.leaf(mut s: Session, x: bml.array.Array) -> u64 fails { bml.core.Error } {
+    let value = normalize_f64(x)?
+    let shape = TensorShape { dims: [value.rows(), value.cols()] }
+    push_node_shaped(mut s, move value, move shape, Op.Leaf)
+}
+
+/// Append a non-parameter leaf with explicit N-D `shape` and row-major `values`.
+pub fn Session.leaf_nd(mut s: Session, shape: TensorShape, values: [f64]) -> u64 fails { bml.core.Error } {
+    let validated = TensorShape.new(shape.dims.clone())?
+    let total = validated.numel()
+    let storage = validated.as_2d_storage()
+    if values.len() != total {
+        fail bml.core.Error.ShapeMismatch { rows: storage.0, cols: storage.1, len: values.len() }
+    }
+    let arr = bml.array.Array.from_f64(storage.0, storage.1, values)?
+    arr.require_finite()?
+    push_node_shaped(mut s, move arr, move validated, Op.Leaf)
+}
+
+/// Append a 4D NCHW `(n, c, h, w)` non-parameter leaf.
+pub fn Session.leaf_4d(mut s: Session, n: u64, c: u64, h: u64, w: u64, values: [f64]) -> u64 fails { bml.core.Error } {
+    let sh = TensorShape.d4(n, c, h, w)?
+    Session.leaf_nd(mut s, sh, values)?
+}
+
+/// Append a 3D `(b, t, d)` sequence non-parameter leaf.
+pub fn Session.leaf_3d(mut s: Session, b: u64, t: u64, d: u64, values: [f64]) -> u64 fails { bml.core.Error } {
+    let sh = TensorShape.d3(b, t, d)?
+    Session.leaf_nd(mut s, sh, values)?
+}
+
+/// Append a trainable leaf and record it in the session parameter list.
+pub fn Session.param(mut s: Session, x: bml.array.Array) -> u64 fails { bml.core.Error } {
+    let id = Session.leaf(mut s, x)?
+    s.params.push(id)
+    id
+}
+
+/// Append a trainable N-D parameter leaf and record it in the parameter list.
+pub fn Session.param_nd(mut s: Session, shape: TensorShape, values: [f64]) -> u64 fails { bml.core.Error } {
+    let id = Session.leaf_nd(mut s, shape, values)?
+    s.params.push(id)
+    id
+}
+
+/// Append a trainable 4D `(c_out, c_in, kh, kw)` parameter leaf.
+pub fn Session.param_4d(mut s: Session, n: u64, c: u64, h: u64, w: u64, values: [f64]) -> u64 fails { bml.core.Error } {
+    let sh = TensorShape.d4(n, c, h, w)?
+    Session.param_nd(mut s, sh, values)?
+}
+
+/// Append a trainable 3D `(b, t, d)` parameter leaf.
+pub fn Session.param_3d(mut s: Session, b: u64, t: u64, d: u64, values: [f64]) -> u64 fails { bml.core.Error } {
+    let sh = TensorShape.d3(b, t, d)?
+    Session.param_nd(mut s, sh, values)?
+}
+
+/// Return an owned copy of the forward value of node `id`.
+pub fn Session.tensor(s: Session, id: u64) -> bml.array.Array fails { bml.core.Error } {
+    valid_id(s, id)?
+    s.nodes[id].value.clone()
+}
+
+/// Return an owned flat f64 vector of the forward value of node `id`.
+pub fn Session.tensor_vec(s: Session, id: u64) -> Vec<f64> fails { bml.core.Error } {
+    valid_id(s, id)?
+    s.nodes[id].value.to_f64_vec()
+}
+
+/// Return an owned copy of the logical N-D shape of node `id`.
+pub fn Session.shape_nd(s: Session, id: u64) -> TensorShape fails { bml.core.Error } {
+    valid_id(s, id)?
+    s.nodes[id].shape.clone()
+}
+
+/// Return the logical rank (number of dimensions) of node `id`.
+pub fn Session.ndim(s: Session, id: u64) -> u64 fails { bml.core.Error } {
+    valid_id(s, id)?
+    s.nodes[id].shape.ndim()
+}
+
+/// Return `(n, c, h, w)` for a 4D node `id`. Fails if rank != 4.
+pub fn Session.shape_4d(s: Session, id: u64) -> (u64, u64, u64, u64) fails { bml.core.Error } {
+    valid_id(s, id)?
+    s.nodes[id].shape.as_nchw()?
+}
+
+/// Return `(b, t, d)` for a 3D node `id`. Fails if rank != 3.
+pub fn Session.shape_3d(s: Session, id: u64) -> (u64, u64, u64) fails { bml.core.Error } {
+    valid_id(s, id)?
+    s.nodes[id].shape.as_btd()?
+}
+
+/// Return an owned copy of the accumulated gradient of node `id`.
+/// Leaf gradients accumulate across backward calls; non-leaf gradients are
+/// zero until touched by the most recent backward pass.
+pub fn Session.grad(s: Session, id: u64) -> bml.array.Array fails { bml.core.Error } {
+    valid_id(s, id)?
+    match s.nodes[id].op {
+        .Leaf => s.nodes[id].grad.clone(),
+        _ => {
+            if s.nodes[id].stamp == s.epoch {
+                s.nodes[id].grad.clone()
+            } else {
+                s.nodes[id].grad.scale(0.0)
+            }
+        }
+    }
+}
+
+/// Return an owned flat f64 vector of the gradient of node `id`.
+pub fn Session.grad_vec(s: Session, id: u64) -> Vec<f64> fails { bml.core.Error } {
+    let g = Session.grad(s, id)?
+    g.to_f64_vec()
+}
+
+/// Zero the gradient of every node and invalidate non-leaf gradient stamps.
+pub fn Session.zero_grad(mut s: Session) {
+    for node in mut s.nodes {
+        let cleared = node.grad.scale(0.0)
+        node.grad = cleared
+    }
+    s.epoch += 1
+}
+
+/// Return the IDs of all tracked parameters in creation order.
+pub fn Session.parameters(s: Session) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.params.len() {
+        out.push(s.params[i])
+    }
+    out
+}
+
+/// Replace the value of a tracked parameter leaf. The gradient and N-D shape
+/// metadata are unchanged.
+pub fn Session.set_param(mut s: Session, id: u64, value: bml.array.Array) -> () fails { bml.core.Error } {
+    ensure_param(s, id)?
+    let next = normalize_f64(value)?
+    let old_rows = s.nodes[id].value.rows()
+    let old_cols = s.nodes[id].value.cols()
+    if next.rows() != old_rows || next.cols() != old_cols {
+        fail bml.core.Error.ShapeMismatch { rows: old_rows, cols: old_cols, len: next.len() }
+    }
+    s.nodes[id].value = next
+}
+
+/// Replace the value of a tracked parameter leaf from flat `values` after
+/// verifying that `shape` matches the parameter's existing N-D shape.
+pub fn Session.set_param_nd(mut s: Session, id: u64, shape: TensorShape, values: [f64]) -> () fails { bml.core.Error } {
+    ensure_param(s, id)?
+    let validated = TensorShape.new(shape.dims.clone())?
+    let old_shape = s.nodes[id].shape.clone()
+    if validated != old_shape {
+        let st = old_shape.as_2d_storage()
+        fail bml.core.Error.ShapeMismatch { rows: st.0, cols: st.1, len: values.len() }
+    }
+    let storage = old_shape.as_2d_storage()
+    if values.len() != old_shape.numel() {
+        fail bml.core.Error.ShapeMismatch { rows: storage.0, cols: storage.1, len: values.len() }
+    }
+    let arr = bml.array.Array.from_f64(storage.0, storage.1, values)?
+    arr.require_finite()?
+    s.nodes[id].value = arr
+}
+
+/// Create a detached non-parameter leaf copy of node `id` (same value and N-D
+/// shape, stopping gradient propagation across this boundary).
+pub fn Session.detach(mut s: Session, id: u64) -> u64 fails { bml.core.Error } {
+    valid_id(s, id)?
+    let value = s.nodes[id].value.clone()
+    let shape = s.nodes[id].shape.clone()
+    let grad = zeros_like(value)
+    let new_id = s.nodes.len()
+    s.nodes.push(Node { value, grad, shape, op: Op.Leaf, stamp: 0 })
+    new_id
+}
+
+/// Compact the tape while preserving all tracked parameter IDs, parameter
+/// values, N-D parameter shapes, and parameter gradients. Transient forward
+/// nodes above the highest parameter ID are truncated; any non-parameter slots
+/// below that watermark are replaced with 1x1 detached leaves so parameter IDs
+/// never shift.
+pub fn Session.compact_tape(mut s: Session) {
+    if s.params.is_empty() {
+        s.nodes.clear()
+        s.index_buffers.clear()
+        s.epoch += 1
+        return
+    }
+    let max_param: u64 = 0
+    for i in 0..s.params.len() {
+        if s.params[i] > max_param {
+            max_param = s.params[i]
+        }
+    }
+    let keep = max_param + 1
+    if keep < s.nodes.len() {
+        s.nodes.truncate(keep)
+    }
+    for idx in 0..s.nodes.len() {
+        if !s.params.contains(idx) {
+            let dummy = bml.array.Array.from_f64(1, 1, [0.0]) ?? s.nodes[idx].value.scale(0.0)
+            let zero_g = dummy.scale(0.0)
+            s.nodes[idx] = Node {
+                value: dummy,
+                grad: zero_g,
+                shape: TensorShape { dims: [1, 1] },
+                op: Op.Leaf,
+                stamp: 0,
+            }
+        }
+    }
+    s.index_buffers.clear()
+    s.epoch += 1
+}
+
+/// Alias for `compact_tape`: drop transient forward/backward tape nodes while
+/// keeping every tracked parameter leaf and its ID intact.
+pub fn Session.clear_tape(mut s: Session) {
+    Session.compact_tape(mut s)
+}
+
+/// Number of tape nodes currently held by this session.
+pub fn Session.node_count(s: Session) -> u64 {
+    s.nodes.len()
+}
+
+/// Drop every tape node, every tracked parameter, and all gradients.
+/// All previously returned node IDs become invalid.
+pub fn Session.reset(mut s: Session) {
+    s.nodes.clear()
+    s.params.clear()
+    s.index_buffers.clear()
+    s.epoch = 0
+    s.grad_enabled = true
+}
+
+/// Drop every node with ID >= `keep` and every parameter among them.
+/// IDs below `keep` are unchanged, so no remapping is needed: a kept node
+/// only ever references earlier nodes, which are all still present.
+/// Gradients of kept nodes are preserved. Fails if `keep` exceeds the
+/// current node count.
+pub fn Session.truncate(mut s: Session, keep: u64) -> () fails { bml.core.Error } {
+    let count = s.nodes.len()
+    if keep > count {
+        fail bml.core.Error.IndexOutOfBounds { index: keep, len: count }
+    }
+    s.nodes.truncate(keep)
+    if keep == 0 {
+        s.index_buffers.clear()
+    }
+    let kept_params: Vec<u64> = []
+    for i in 0..s.params.len() {
+        let id = s.params[i]
+        if id < keep {
+            kept_params.push(id)
+        }
+    }
+    s.params = kept_params
+}

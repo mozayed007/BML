@@ -1,0 +1,247 @@
+namespace bml.torch
+
+// Learning-rate schedulers as pure lr(index) functions plus explicit state
+// objects that track the current index. Schedulers never touch optimizer
+// configs: callers read the lr value and pass it to step via `with_lr`
+// copies (e.g. Sgd.with_lr(opt, lr)), so every mutation stays visible.
+
+priv fn sched_check_base(base_lr: f64) -> () fails { bml.core.Error } {
+    if !base_lr.is_finite() || base_lr < 0.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_SCHED_CONFIG }
+    }
+}
+
+priv fn sched_check_gamma(gamma: f64) -> () fails { bml.core.Error } {
+    if !gamma.is_finite() || gamma <= 0.0 || gamma > 1.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_SCHED_CONFIG }
+    }
+}
+
+/// Decay the learning rate by `gamma` every `step_size` epochs:
+/// lr(epoch) = base_lr * gamma ^ floor(epoch / step_size).
+@derive(Copy)
+pub struct StepLr {
+    pub base_lr: f64 = 0.01
+    pub step_size: u64 = 1
+    pub gamma: f64 = 0.1
+}
+
+pub fn StepLr.new(base_lr: f64, step_size: u64, gamma: f64) -> StepLr {
+    StepLr { base_lr, step_size, gamma }
+}
+
+/// Learning rate at `epoch` (0-based). Fails on invalid configuration.
+pub fn StepLr.lr_at(cfg: StepLr, epoch: u64) -> f64 fails { bml.core.Error } {
+    sched_check_base(cfg.base_lr)?
+    sched_check_gamma(cfg.gamma)?
+    if cfg.step_size == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_SCHED_CONFIG }
+    }
+    let decays = epoch / cfg.step_size
+    cfg.base_lr * cfg.gamma.pow(decays.to_f64())
+}
+
+/// Stateful StepLr: holds the current epoch, advanced explicitly.
+pub struct StepLrState {
+    priv config: StepLr
+    priv epoch: u64
+}
+
+pub fn StepLrState.new(config: StepLr) -> StepLrState {
+    StepLrState { config, epoch: 0 }
+}
+
+pub fn StepLrState.epoch(state: StepLrState) -> u64 {
+    state.epoch
+}
+
+/// Learning rate for the current epoch.
+pub fn StepLrState.lr(state: StepLrState) -> f64 fails { bml.core.Error } {
+    StepLr.lr_at(state.config, state.epoch)?
+}
+
+/// Advance one epoch and return the new learning rate.
+pub fn StepLrState.advance(mut state: StepLrState) -> f64 fails { bml.core.Error } {
+    state.epoch += 1
+    StepLr.lr_at(state.config, state.epoch)?
+}
+
+/// Restart from epoch 0.
+pub fn StepLrState.reset(mut state: StepLrState) {
+    state.epoch = 0
+}
+
+/// Decay the learning rate by `gamma` at each milestone epoch:
+/// lr(epoch) = base_lr * gamma ^ (#milestones <= epoch).
+/// Milestones must be in non-decreasing order.
+pub struct MultiStepLr {
+    pub base_lr: f64 = 0.01
+    pub milestones: Vec<u64>
+    pub gamma: f64 = 0.1
+}
+
+pub fn MultiStepLr.new(base_lr: f64, milestones: Vec<u64>, gamma: f64) -> MultiStepLr {
+    MultiStepLr { base_lr, milestones: milestones.clone(), gamma }
+}
+
+/// Learning rate at `epoch` (0-based). Fails on invalid configuration.
+pub fn MultiStepLr.lr_at(cfg: MultiStepLr, epoch: u64) -> f64 fails { bml.core.Error } {
+    sched_check_base(cfg.base_lr)?
+    sched_check_gamma(cfg.gamma)?
+    let decays: u64 = 0
+    let prev: u64 = 0
+    let first = true
+    for m in cfg.milestones {
+        if !first && m < prev {
+            fail bml.core.Error.InvalidConfig { code: ERR_SCHED_CONFIG }
+        }
+        first = false
+        prev = m
+        if m <= epoch {
+            decays += 1
+        }
+    }
+    cfg.base_lr * cfg.gamma.pow(decays.to_f64())
+}
+
+/// Stateful MultiStepLr.
+pub struct MultiStepLrState {
+    priv config: MultiStepLr
+    priv epoch: u64
+}
+
+pub fn MultiStepLrState.new(config: MultiStepLr) -> MultiStepLrState {
+    MultiStepLrState { config: config.clone(), epoch: 0 }
+}
+
+pub fn MultiStepLrState.epoch(state: MultiStepLrState) -> u64 {
+    state.epoch
+}
+
+pub fn MultiStepLrState.lr(state: MultiStepLrState) -> f64 fails { bml.core.Error } {
+    MultiStepLr.lr_at(state.config, state.epoch)?
+}
+
+pub fn MultiStepLrState.advance(mut state: MultiStepLrState) -> f64 fails { bml.core.Error } {
+    state.epoch += 1
+    MultiStepLr.lr_at(state.config, state.epoch)?
+}
+
+pub fn MultiStepLrState.reset(mut state: MultiStepLrState) {
+    state.epoch = 0
+}
+
+/// Cosine annealing from `base_lr` down to `eta_min` over `t_max` steps:
+/// lr(step) = eta_min + (base_lr - eta_min) * (1 + cos(pi*step/t_max)) / 2
+/// for step < t_max, and eta_min for step >= t_max.
+@derive(Copy)
+pub struct CosineAnnealingLr {
+    pub base_lr: f64 = 0.01
+    pub t_max: u64 = 1
+    pub eta_min: f64 = 0.0
+}
+
+pub fn CosineAnnealingLr.new(base_lr: f64, t_max: u64, eta_min: f64) -> CosineAnnealingLr {
+    CosineAnnealingLr { base_lr, t_max, eta_min }
+}
+
+/// Learning rate at `step` (0-based). Fails on invalid configuration.
+pub fn CosineAnnealingLr.lr_at(cfg: CosineAnnealingLr, step: u64) -> f64 fails { bml.core.Error } {
+    sched_check_base(cfg.base_lr)?
+    if !cfg.eta_min.is_finite() || cfg.eta_min < 0.0 || cfg.eta_min > cfg.base_lr {
+        fail bml.core.Error.InvalidConfig { code: ERR_SCHED_CONFIG }
+    }
+    if cfg.t_max == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_SCHED_CONFIG }
+    }
+    if step >= cfg.t_max {
+        return cfg.eta_min
+    }
+    let pi = 3.141592653589793
+    let angle = pi * step.to_f64() / cfg.t_max.to_f64()
+    cfg.eta_min + (cfg.base_lr - cfg.eta_min) * 0.5 * (1.0 + angle.cos())
+}
+
+/// Stateful CosineAnnealingLr.
+pub struct CosineAnnealingLrState {
+    priv config: CosineAnnealingLr
+    priv step: u64
+}
+
+pub fn CosineAnnealingLrState.new(config: CosineAnnealingLr) -> CosineAnnealingLrState {
+    CosineAnnealingLrState { config, step: 0 }
+}
+
+pub fn CosineAnnealingLrState.step(state: CosineAnnealingLrState) -> u64 {
+    state.step
+}
+
+pub fn CosineAnnealingLrState.lr(state: CosineAnnealingLrState) -> f64 fails { bml.core.Error } {
+    CosineAnnealingLr.lr_at(state.config, state.step)?
+}
+
+pub fn CosineAnnealingLrState.advance(mut state: CosineAnnealingLrState) -> f64 fails { bml.core.Error } {
+    state.step += 1
+    CosineAnnealingLr.lr_at(state.config, state.step)?
+}
+
+pub fn CosineAnnealingLrState.reset(mut state: CosineAnnealingLrState) {
+    state.step = 0
+}
+
+/// Exponential decay every step: lr(epoch) = base_lr * gamma ^ epoch.
+@derive(Copy)
+pub struct ExponentialLr {
+    pub base_lr: f64 = 0.01
+    pub gamma: f64 = 0.9
+}
+
+pub fn ExponentialLr.new(base_lr: f64, gamma: f64) -> ExponentialLr {
+    ExponentialLr { base_lr, gamma }
+}
+
+/// Learning rate at `epoch` (0-based). Fails on invalid configuration.
+pub fn ExponentialLr.lr_at(cfg: ExponentialLr, epoch: u64) -> f64 fails { bml.core.Error } {
+    sched_check_base(cfg.base_lr)?
+    sched_check_gamma(cfg.gamma)?
+    cfg.base_lr * cfg.gamma.pow(epoch.to_f64())
+}
+
+/// Stateful ExponentialLr.
+pub struct ExponentialLrState {
+    priv config: ExponentialLr
+    priv epoch: u64
+}
+
+pub fn ExponentialLrState.new(config: ExponentialLr) -> ExponentialLrState {
+    ExponentialLrState { config, epoch: 0 }
+}
+
+pub fn ExponentialLrState.epoch(state: ExponentialLrState) -> u64 {
+    state.epoch
+}
+
+pub fn ExponentialLrState.lr(state: ExponentialLrState) -> f64 fails { bml.core.Error } {
+    ExponentialLr.lr_at(state.config, state.epoch)?
+}
+
+pub fn ExponentialLrState.advance(mut state: ExponentialLrState) -> f64 fails { bml.core.Error } {
+    state.epoch += 1
+    ExponentialLr.lr_at(state.config, state.epoch)?
+}
+
+pub fn ExponentialLrState.reset(mut state: ExponentialLrState) {
+    state.epoch = 0
+}
+
+/// Copy of this SGD config with the learning rate replaced. This is the
+/// explicit integration point for schedulers: read lr from a scheduler
+/// state, then step with `opt.with_lr(lr)`.
+pub fn Sgd.with_lr(opt: Sgd, lr: f64) -> Sgd {
+    Sgd { lr, momentum: opt.momentum, weight_decay: opt.weight_decay }
+}
+
+/// Copy of this Adam config with the learning rate replaced.
+pub fn Adam.with_lr(opt: Adam, lr: f64) -> Adam {
+    Adam { lr, beta1: opt.beta1, beta2: opt.beta2, eps: opt.eps, weight_decay: opt.weight_decay }
+}

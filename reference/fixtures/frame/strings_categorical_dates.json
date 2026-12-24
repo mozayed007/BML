@@ -1,0 +1,129 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "frame/strings_categorical_dates",
+  "module": "frame",
+  "upstream": {
+    "package": "pandas",
+    "version": "3.1.2",
+    "function": "pandas.Series.str / Categorical / to_datetime"
+  },
+  "operation": "strings_categorical_dates",
+  "inputs": {
+    "frame": "{\"columns\":[{\"name\":\"text\",\"dtype\":\"str\",\"data\":[\"Alice\",\"BOB\",\"\",\"Al_Jr\"],\"valid\":[true,true,false,true]},{\"name\":\"cat\",\"dtype\":\"str\",\"data\":[\"beta\",\"\",\"alpha\",\"beta\"],\"valid\":[true,false,true,true]},{\"name\":\"dt\",\"dtype\":\"str\",\"data\":[\"2024-02-29\",\"2026-12-05\",\"\",\"1999-01-31\"],\"valid\":[true,true,false,true]}]}"
+  },
+  "options": {
+    "pattern": "Al"
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "lower": "alice|bob||al_jr",
+      "upper": "ALICE|BOB||AL_JR",
+      "contains": "true|false||true",
+      "lengths": {
+        "dtype": "i64",
+        "shape": [
+          4
+        ],
+        "data": [
+          5,
+          3,
+          0,
+          5
+        ]
+      },
+      "text_valid": "1|1|0|1",
+      "cat_codes": {
+        "dtype": "i64",
+        "shape": [
+          4
+        ],
+        "data": [
+          1,
+          -1,
+          0,
+          1
+        ]
+      },
+      "dt_year": {
+        "dtype": "i64",
+        "shape": [
+          4
+        ],
+        "data": [
+          2024,
+          2026,
+          0,
+          1999
+        ]
+      },
+      "dt_month": {
+        "dtype": "i64",
+        "shape": [
+          4
+        ],
+        "data": [
+          2,
+          12,
+          0,
+          1
+        ]
+      },
+      "dt_day": {
+        "dtype": "i64",
+        "shape": [
+          4
+        ],
+        "data": [
+          29,
+          5,
+          0,
+          31
+        ]
+      },
+      "dt_valid": "1|1|0|1"
+    }
+  },
+  "comparators": {
+    "lower": {
+      "kind": "exact"
+    },
+    "upper": {
+      "kind": "exact"
+    },
+    "contains": {
+      "kind": "exact"
+    },
+    "lengths": {
+      "kind": "int_exact"
+    },
+    "text_valid": {
+      "kind": "exact"
+    },
+    "cat_codes": {
+      "kind": "int_exact"
+    },
+    "dt_year": {
+      "kind": "int_exact"
+    },
+    "dt_month": {
+      "kind": "int_exact"
+    },
+    "dt_day": {
+      "kind": "int_exact"
+    },
+    "dt_valid": {
+      "kind": "exact"
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-12,
+    "atol": 1e-12
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_frame.py",
+    "recipe": "Series.str.{lower,upper,contains('Al'),len}, pd.Categorical.codes (-1 for null), and pd.to_datetime('%Y-%m-%d') year/month/day.",
+    "notes": "pandas oracle for bml.frame; string outputs summarize schemas/keys/masks, numeric arrays compare values.",
+    "generated_on": "2026-12-23"
+  }
+}

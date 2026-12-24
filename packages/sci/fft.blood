@@ -1,0 +1,200 @@
+namespace bml.sci
+
+const TAU: f64 = 6.28318530717958647692
+
+/// Complex number with real and imaginary parts.
+@derive(Copy, Eq, Show)
+pub struct Complex {
+    pub re: f64
+    pub im: f64
+}
+
+pub fn Complex.new(re: f64, im: f64) -> Complex { Complex { re, im } }
+pub fn Complex.zero() -> Complex { Complex { re: 0.0, im: 0.0 } }
+pub fn Complex.one() -> Complex { Complex { re: 1.0, im: 0.0 } }
+pub fn Complex.add(a: Complex, b: Complex) -> Complex { Complex { re: a.re + b.re, im: a.im + b.im } }
+pub fn Complex.sub(a: Complex, b: Complex) -> Complex { Complex { re: a.re - b.re, im: a.im - b.im } }
+pub fn Complex.mul(a: Complex, b: Complex) -> Complex { Complex { re: a.re * b.re - a.im * b.im, im: a.re * b.im + a.im * b.re } }
+pub fn Complex.div(a: Complex, b: Complex) -> Complex fails { bml.core.Error } {
+    let d = b.re * b.re + b.im * b.im
+    if d == 0.0 || !std.f64.is_finite(d) { fail bml.core.Error.InvalidConfig { code: 601 } }
+    Complex { re: (a.re * b.re + a.im * b.im) / d, im: (a.im * b.re - a.re * b.im) / d }
+}
+pub fn Complex.conj(a: Complex) -> Complex { Complex { re: a.re, im: -a.im } }
+pub fn Complex.abs2(a: Complex) -> f64 { a.re * a.re + a.im * a.im }
+pub fn Complex.abs(a: Complex) -> f64 { a.abs2().sqrt() }
+pub fn Complex.exp_imag(theta: f64) -> Complex { Complex { re: theta.cos(), im: theta.sin() } }
+pub fn Complex.scale(a: Complex, s: f64) -> Complex { Complex { re: a.re * s, im: a.im * s } }
+
+priv fn is_pow2(n: u64) -> bool {
+    if n == 0 { return false }
+    let x = n
+    while x > 1 {
+        if x % 2 == 1 { return false }
+        x /= 2
+    }
+    true
+}
+
+priv fn reverse_bits(i: u64, bits: u64) -> u64 {
+    let r: u64 = 0
+    let x = i
+    for _ in 0..bits {
+        r = (r << 1) | (x & 1)
+        x >>= 1
+    }
+    r
+}
+
+priv fn fft_radix2(values: Vec<Complex>, inverse: bool) -> Vec<Complex> {
+    let n = values.len()
+    let out: Vec<Complex> = []
+    let bits: u64 = 0
+    let tmp = n
+    while tmp > 1 {
+        bits += 1
+        tmp /= 2
+    }
+    for i in 0..n { out.push(values[reverse_bits(i, bits)]) }
+    let sign = if inverse { 1.0 } else { -1.0 }
+    let len: u64 = 2
+    while len <= n {
+        let angle = sign * TAU / len.to_f64()
+        let wlen = Complex.exp_imag(angle)
+        let half = len / 2
+        let i: u64 = 0
+        while i < n {
+            let w = Complex.one()
+            for j in 0..half {
+                let u = out[i + j]
+                let v = out[i + j + half].mul(w)
+                out[i + j] = u.add(v)
+                out[i + j + half] = u.sub(v)
+                w = w.mul(wlen)
+            }
+            i += len
+        }
+        len *= 2
+    }
+    if inverse {
+        let scale = 1.0 / n.to_f64()
+        for z in mut out { z.re *= scale; z.im *= scale }
+    }
+    out
+}
+
+priv fn dft_naive(values: Vec<Complex>, inverse: bool) -> Vec<Complex> {
+    let n = values.len()
+    let sign = if inverse { 1.0 } else { -1.0 }
+    let scale = if inverse { 1.0 / n.to_f64() } else { 1.0 }
+    let out: Vec<Complex> = []
+    for k in 0..n {
+        let sum = Complex.zero()
+        for j in 0..n {
+            let angle = sign * TAU * (k * j).to_f64() / n.to_f64()
+            sum = sum.add(values[j].mul(Complex.exp_imag(angle)))
+        }
+        out.push(sum.scale(scale))
+    }
+    out
+}
+
+/// Discrete Fourier transform. Uses radix-2 FFT for power-of-two lengths and direct DFT otherwise.
+/// Forward transform uses exp(-2*pi*i*j*k/n), matching NumPy/SciPy fft.
+pub fn fft_complex(values: Vec<Complex>) -> Vec<Complex> fails { bml.core.Error } {
+    if values.is_empty() { fail bml.core.Error.EmptyInput }
+    for z in values {
+        if !std.f64.is_finite(z.re) || !std.f64.is_finite(z.im) { fail bml.core.Error.NonFinite { index: 0 } }
+    }
+    if is_pow2(values.len()) {
+        fft_radix2(values.clone(), false)
+    } else {
+        dft_naive(values.clone(), false)
+    }
+}
+
+/// Inverse discrete Fourier transform, scaled by 1/n.
+pub fn ifft_complex(values: Vec<Complex>) -> Vec<Complex> fails { bml.core.Error } {
+    if values.is_empty() { fail bml.core.Error.EmptyInput }
+    for z in values {
+        if !std.f64.is_finite(z.re) || !std.f64.is_finite(z.im) { fail bml.core.Error.NonFinite { index: 0 } }
+    }
+    if is_pow2(values.len()) {
+        fft_radix2(values.clone(), true)
+    } else {
+        dft_naive(values.clone(), true)
+    }
+}
+
+/// Real-input FFT returning complex bins.
+pub fn fft(v: bml.array.Vector) -> Vec<Complex> fails { bml.core.Error } {
+    v.require_finite()?
+    let values: Vec<Complex> = []
+    for i in 0..v.len() { values.push(Complex { re: v.get(i)?, im: 0.0 }) }
+    fft_complex(values)?
+}
+
+/// Inverse FFT for real-valued results; imaginary parts should be near zero.
+pub fn ifft_real(values: Vec<Complex>) -> bml.array.Vector fails { bml.core.Error } {
+    let z = ifft_complex(values.clone())?
+    let out: Vec<f64> = []
+    for c in z { out.push(c.re) }
+    bml.array.Vector.from_f64(out)
+}
+
+/// Magnitude spectrum |FFT(x)|.
+pub fn fft_magnitudes(v: bml.array.Vector) -> bml.array.Vector fails { bml.core.Error } {
+    let z = fft(v.clone())?
+    let out: Vec<f64> = []
+    for c in z { out.push(c.abs()) }
+    bml.array.Vector.from_f64(out)
+}
+
+/// Full linear convolution by direct summation (exact for the sizes used in tests).
+pub fn convolve(a: bml.array.Vector, b: bml.array.Vector) -> bml.array.Vector fails { bml.core.Error } {
+    if a.is_empty() || b.is_empty() { fail bml.core.Error.EmptyInput }
+    a.require_finite()?
+    b.require_finite()?
+    let out_len = a.len() + b.len() - 1
+    let out: Vec<f64> = []
+    for _ in 0..out_len { out.push(0.0) }
+    for i in 0..a.len() {
+        for j in 0..b.len() {
+            out[i + j] += a.get(i)? * b.get(j)?
+        }
+    }
+    bml.array.Vector.from_f64(out)
+}
+
+test "complex arithmetic" {
+    let a = Complex.new(1.0, 2.0)
+    let b = Complex.new(3.0, -4.0)
+    let p = a.mul(b)
+    assert p.re == 11.0 && p.im == 2.0
+    assert (a.abs2() - 5.0).abs() < 1e-15
+    let q = p.div(b)?
+    assert (q.re - 1.0).abs() < 1e-15 && (q.im - 2.0).abs() < 1e-15
+    assert a.conj().im == -2.0
+}
+
+test "fft known transforms and roundtrip" {
+    let delta = bml.array.Vector.from_f64([1.0, 0.0, 0.0, 0.0])
+    let spectrum = fft(delta)?
+    for z in spectrum { assert (z.re - 1.0).abs() < 1e-12 && z.im.abs() < 1e-12 }
+    let constant = bml.array.Vector.from_f64([1.0, 1.0, 1.0, 1.0])
+    let bins = fft(constant)?
+    assert (bins[0].re - 4.0).abs() < 1e-12
+    for k in 1..4 { assert bins[k].abs() < 1e-12 }
+    let x = bml.array.Vector.from_f64([1.0, -2.0, 0.5, 3.25, 0.0, -1.0])
+    let y = ifft_real(fft(x.clone())?)?
+    for i in 0..x.len() { assert (y.get(i)? - x.get(i)?).abs() < 1e-10 }
+    let mags = fft_magnitudes(delta)?
+    for i in 0..4 { assert (mags.get(i)? - 1.0).abs() < 1e-12 }
+    let empty_bad = try { fft(bml.array.Vector.from_f64([]))?; false } catch { bml.core.Error.EmptyInput {} => true, _ => false }
+    assert empty_bad
+}
+
+test "convolution" {
+    let c = convolve(bml.array.Vector.from_f64([1.0, 2.0]), bml.array.Vector.from_f64([3.0, 4.0]))?
+    assert c.to_f64_vec() == [3.0, 10.0, 8.0]
+}

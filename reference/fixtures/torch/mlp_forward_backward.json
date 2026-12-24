@@ -1,0 +1,247 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "torch/mlp_forward_backward",
+  "module": "torch",
+  "upstream": {
+    "package": "torch",
+    "version": "2.16.0+cpu",
+    "function": "torch.autograd"
+  },
+  "operation": "mlp_forward_backward",
+  "inputs": {
+    "X": {
+      "dtype": "f64",
+      "shape": [
+        2,
+        2
+      ],
+      "data": [
+        [
+          0.5,
+          -1.0
+        ],
+        [
+          1.5,
+          0.25
+        ]
+      ]
+    },
+    "W1": {
+      "dtype": "f64",
+      "shape": [
+        2,
+        3
+      ],
+      "data": [
+        [
+          0.2,
+          -0.4,
+          0.6
+        ],
+        [
+          0.1,
+          0.5,
+          -0.3
+        ]
+      ]
+    },
+    "B1": {
+      "dtype": "f64",
+      "shape": [
+        1,
+        3
+      ],
+      "data": [
+        [
+          0.0,
+          0.1,
+          -0.1
+        ]
+      ]
+    },
+    "W2": {
+      "dtype": "f64",
+      "shape": [
+        3,
+        2
+      ],
+      "data": [
+        [
+          0.7,
+          -0.2
+        ],
+        [
+          0.3,
+          0.4
+        ],
+        [
+          -0.5,
+          0.8
+        ]
+      ]
+    },
+    "B2": {
+      "dtype": "f64",
+      "shape": [
+        1,
+        2
+      ],
+      "data": [
+        [
+          0.05,
+          -0.05
+        ]
+      ]
+    },
+    "target": {
+      "dtype": "f64",
+      "shape": [
+        2,
+        2
+      ],
+      "data": [
+        [
+          0.2,
+          0.8
+        ],
+        [
+          0.6,
+          0.4
+        ]
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "loss": 0.20898750000000002,
+      "grad_X": {
+        "dtype": "f64",
+        "shape": [
+          2,
+          2
+        ],
+        "data": [
+          [
+            -0.04800000000000001,
+            0.024000000000000004
+          ],
+          [
+            0.06909999999999998,
+            -0.08379999999999999
+          ]
+        ]
+      },
+      "grad_W1": {
+        "dtype": "f64",
+        "shape": [
+          2,
+          3
+        ],
+        "data": [
+          [
+            -0.3693749999999999,
+            0.0,
+            0.25587499999999996
+          ],
+          [
+            -0.061562499999999985,
+            0.0,
+            0.1293125
+          ]
+        ]
+      },
+      "grad_B1": {
+        "dtype": "f64",
+        "shape": [
+          1,
+          3
+        ],
+        "data": [
+          [
+            -0.24624999999999994,
+            0.0,
+            0.11724999999999994
+          ]
+        ]
+      },
+      "grad_W2": {
+        "dtype": "f64",
+        "shape": [
+          3,
+          2
+        ],
+        "data": [
+          [
+            -0.11131250000000001,
+            0.010562499999999985
+          ],
+          [
+            0.0,
+            0.0
+          ],
+          [
+            -0.34831249999999997,
+            -0.08893750000000004
+          ]
+        ]
+      },
+      "grad_B2": {
+        "dtype": "f64",
+        "shape": [
+          1,
+          2
+        ],
+        "data": [
+          [
+            -0.5425,
+            -0.19250000000000006
+          ]
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "loss": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "grad_X": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "grad_W1": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "grad_B1": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "grad_W2": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "grad_B2": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-08,
+    "atol": 1e-10
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_torch.py",
+    "recipe": "h=relu(X@W1+B1); out=h@W2+B2; loss=MSE(out,target); gradients for all inputs and parameters.",
+    "notes": "PyTorch CPU f64 oracle; Blood explicit Session/Tape f64 semantics.",
+    "generated_on": "2026-12-23"
+  }
+}

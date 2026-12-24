@@ -1,0 +1,570 @@
+namespace bml.array
+
+/// Dense row-major two-dimensional array.
+pub struct Array {
+    priv data: Data
+    priv rows: u64
+    priv cols: u64
+}
+
+priv fn checked_matrix_len(rows: u64, cols: u64, len: u64) -> u64 fails { bml.core.Error } {
+    let expected = rows.checked_mul(cols) ?? 0
+    if rows != 0 && expected / rows != cols {
+        fail bml.core.Error.InvalidShape { rows, cols }
+    }
+    if expected != len {
+        fail bml.core.Error.ShapeMismatch { rows, cols, len }
+    }
+    expected
+}
+
+pub fn Array.from_f64(rows: u64, cols: u64, values: [f64]) -> Array fails { bml.core.Error } {
+    let _ = checked_matrix_len(rows, cols, values.len())?
+    let data: Vec<f64> = []
+    for x in values { data.push(x) }
+    Array { data: Data.F64(move data), rows, cols }
+}
+
+pub fn Array.from_f32(rows: u64, cols: u64, values: [f32]) -> Array fails { bml.core.Error } {
+    let _ = checked_matrix_len(rows, cols, values.len())?
+    let data: Vec<f32> = []
+    for x in values { data.push(x) }
+    Array { data: Data.F32(move data), rows, cols }
+}
+
+pub fn Array.zeros(dtype: DType, rows: u64, cols: u64) -> Array fails { bml.core.Error } {
+    Array.filled(dtype, rows, cols, 0.0)?
+}
+
+pub fn Array.filled(dtype: DType, rows: u64, cols: u64, value: f64) -> Array fails { bml.core.Error } {
+    let len = rows.checked_mul(cols) ?? 0
+    if rows != 0 && len / rows != cols {
+        fail bml.core.Error.InvalidShape { rows, cols }
+    }
+    match dtype {
+        .F64 => {
+            let data: Vec<f64> = []
+            for _ in 0..len { data.push(value) }
+            Array { data: Data.F64(move data), rows, cols }
+        }
+        .F32 => {
+            let data: Vec<f32> = []
+            for _ in 0..len { data.push(value.to_f32()) }
+            Array { data: Data.F32(move data), rows, cols }
+        }
+    }
+}
+
+pub fn Array.rows(a: Array) -> u64 { a.rows }
+
+pub fn Array.cols(a: Array) -> u64 { a.cols }
+
+pub fn Array.shape(a: Array) -> (u64, u64) { (a.rows, a.cols) }
+
+pub fn Array.len(a: Array) -> u64 { a.rows * a.cols }
+
+pub fn Array.is_empty(a: Array) -> bool { a.rows == 0 || a.cols == 0 }
+
+pub fn Array.dtype(a: Array) -> DType {
+    match a.data {
+        .F64(_) => .F64,
+        .F32(_) => .F32,
+    }
+}
+
+pub fn Array.get(a: Array, row: u64, col: u64) -> f64 fails { bml.core.Error } {
+    if row >= a.rows { fail bml.core.Error.IndexOutOfBounds { index: row, len: a.rows } }
+    if col >= a.cols { fail bml.core.Error.IndexOutOfBounds { index: col, len: a.cols } }
+    let i = row * a.cols + col
+    match a.data {
+        .F64(xs) => xs[i],
+        .F32(xs) => xs[i].to_f64(),
+    }
+}
+
+pub fn Array.get_linear(a: Array, index: u64) -> f64 fails { bml.core.Error } {
+    let len = a.len()
+    let i = checked_index(index, len)?
+    match a.data {
+        .F64(xs) => xs[i],
+        .F32(xs) => xs[i].to_f64(),
+    }
+}
+
+pub fn Array.set(mut a: Array, row: u64, col: u64, value: f64) fails { bml.core.Error } {
+    if row >= a.rows { fail bml.core.Error.IndexOutOfBounds { index: row, len: a.rows } }
+    if col >= a.cols { fail bml.core.Error.IndexOutOfBounds { index: col, len: a.cols } }
+    let index = row * a.cols + col
+    let next = match a.data {
+        .F64(xs) => {
+            let ys: Vec<f64> = []
+            for i in 0..xs.len() { ys.push(if i == index { value } else { xs[i] }) }
+            Data.F64(move ys)
+        }
+        .F32(xs) => {
+            let ys: Vec<f32> = []
+            for i in 0..xs.len() { ys.push(if i == index { value.to_f32() } else { xs[i] }) }
+            Data.F32(move ys)
+        }
+    }
+    a.data = move next
+}
+
+pub fn Array.to_f64_vec(a: Array) -> Vec<f64> {
+    let out: Vec<f64> = []
+    match a.data {
+        .F64(xs) => { for x in xs { out.push(x) } }
+        .F32(xs) => { for x in xs { out.push(x.to_f64()) } }
+    }
+    out
+}
+
+pub fn Array.to_f32_vec(a: Array) -> Vec<f32> {
+    let out: Vec<f32> = []
+    match a.data {
+        .F64(xs) => { for x in xs { out.push(x.to_f32()) } }
+        .F32(xs) => { for x in xs { out.push(x) } }
+    }
+    out
+}
+
+pub fn Array.row(a: Array, row: u64) -> Vector fails { bml.core.Error } {
+    if row >= a.rows { fail bml.core.Error.IndexOutOfBounds { index: row, len: a.rows } }
+    let out: Vec<f64> = []
+    for j in 0..a.cols { out.push(a.get(row, j)?) }
+    let result = Vector { data: Data.F64(move out), len: a.cols }
+    match a.dtype() {
+        .F64 => result,
+        .F32 => Vector.from_f32(result.to_f32_vec()),
+    }
+}
+
+pub fn Array.column(a: Array, col: u64) -> Vector fails { bml.core.Error } {
+    if col >= a.cols { fail bml.core.Error.IndexOutOfBounds { index: col, len: a.cols } }
+    let out: Vec<f64> = []
+    for i in 0..a.rows { out.push(a.get(i, col)?) }
+    let result = Vector { data: Data.F64(move out), len: a.rows }
+    match a.dtype() {
+        .F64 => result,
+        .F32 => Vector.from_f32(result.to_f32_vec()),
+    }
+}
+
+pub fn Array.transpose(a: Array) -> Array {
+    let out: Vec<f64> = []
+    for j in 0..a.cols {
+        for i in 0..a.rows {
+            out.push(a.get(i, j) ?? 0.0)
+        }
+    }
+    let result = Array { data: Data.F64(move out), rows: a.cols, cols: a.rows }
+    match a.dtype() {
+        .F64 => result,
+        .F32 => Array.from_f32(a.cols, a.rows, result.to_f32_vec()) ?? result,
+    }
+}
+
+pub fn Array.reshape(a: Array, rows: u64, cols: u64) -> Array fails { bml.core.Error } {
+    let _ = checked_matrix_len(rows, cols, a.len())?
+    Array { data: a.data.clone(), rows, cols }
+}
+
+pub fn Array.slice_rows(a: Array, start: u64, end: u64) -> Array fails { bml.core.Error } {
+    if start > end || end > a.rows {
+        fail bml.core.Error.IndexOutOfBounds { index: end, len: a.rows }
+    }
+    let out: Vec<f64> = []
+    for i in start..end {
+        for j in 0..a.cols { out.push(a.get(i, j)?) }
+    }
+    let result = Array { data: Data.F64(move out), rows: end - start, cols: a.cols }
+    match a.dtype() {
+        .F64 => result,
+        .F32 => Array.from_f32(end - start, a.cols, result.to_f32_vec())?,
+    }
+}
+
+pub fn Array.slice_cols(a: Array, start: u64, end: u64) -> Array fails { bml.core.Error } {
+    if start > end || end > a.cols {
+        fail bml.core.Error.IndexOutOfBounds { index: end, len: a.cols }
+    }
+    let out: Vec<f64> = []
+    for i in 0..a.rows {
+        for j in start..end { out.push(a.get(i, j)?) }
+    }
+    let result = Array { data: Data.F64(move out), rows: a.rows, cols: end - start }
+    match a.dtype() {
+        .F64 => result,
+        .F32 => Array.from_f32(a.rows, end - start, result.to_f32_vec())?,
+    }
+}
+
+priv fn scale_impl(a: Array, s: f64) -> Array {
+    match a.data {
+        .F64(xs) => {
+            let out: Vec<f64> = []
+            for x in xs { out.push(x * s) }
+            Array { data: Data.F64(move out), rows: a.rows, cols: a.cols }
+        }
+        .F32(xs) => {
+            let sf = s.to_f32()
+            let out: Vec<f32> = []
+            for x in xs { out.push(x * sf) }
+            Array { data: Data.F32(move out), rows: a.rows, cols: a.cols }
+        }
+    }
+}
+
+pub fn Array.scale(a: Array, s: f64) -> Array { scale_impl(a, s) }
+
+pub fn Array.mul_scalar(a: Array, s: f64) -> Array { scale_impl(a, s) }
+
+pub fn Array.div_scalar(a: Array, s: f64) -> Array { scale_impl(a, 1.0 / s) }
+
+pub fn Array.add_scalar(a: Array, s: f64) -> Array {
+    match a.data {
+        .F64(xs) => {
+            let out: Vec<f64> = []
+            for x in xs { out.push(x + s) }
+            Array { data: Data.F64(move out), rows: a.rows, cols: a.cols }
+        }
+        .F32(xs) => {
+            let sf = s.to_f32()
+            let out: Vec<f32> = []
+            for x in xs { out.push(x + sf) }
+            Array { data: Data.F32(move out), rows: a.rows, cols: a.cols }
+        }
+    }
+}
+
+pub fn Array.sub_scalar(a: Array, s: f64) -> Array {
+    match a.data {
+        .F64(xs) => {
+            let out: Vec<f64> = []
+            for x in xs { out.push(x - s) }
+            Array { data: Data.F64(move out), rows: a.rows, cols: a.cols }
+        }
+        .F32(xs) => {
+            let sf = s.to_f32()
+            let out: Vec<f32> = []
+            for x in xs { out.push(x - sf) }
+            Array { data: Data.F32(move out), rows: a.rows, cols: a.cols }
+        }
+    }
+}
+
+priv fn broadcast_dim(lhs: u64, rhs: u64) -> Option<u64> {
+    if lhs == rhs { .Some(lhs) }
+    else if lhs == 1 { .Some(rhs) }
+    else if rhs == 1 { .Some(lhs) }
+    else { .None }
+}
+
+priv fn elementwise(a: Array, b: Array, op: u64) -> Array fails { bml.core.Error } {
+    let rows = match broadcast_dim(a.rows, b.rows) {
+        .Some(v) => v,
+        .None => fail bml.core.Error.BroadcastMismatch { lhs_rows: a.rows, lhs_cols: a.cols, rhs_rows: b.rows, rhs_cols: b.cols },
+    }
+    let cols = match broadcast_dim(a.cols, b.cols) {
+        .Some(v) => v,
+        .None => fail bml.core.Error.BroadcastMismatch { lhs_rows: a.rows, lhs_cols: a.cols, rhs_rows: b.rows, rhs_cols: b.cols },
+    }
+    let out_f32 = a.dtype() == .F32 && b.dtype() == .F32
+    let out64: Vec<f64> = []
+    let out32: Vec<f32> = []
+    for i in 0..rows {
+        for j in 0..cols {
+            let ai = if a.rows == 1 { 0 } else { i }
+            let aj = if a.cols == 1 { 0 } else { j }
+            let bi = if b.rows == 1 { 0 } else { i }
+            let bj = if b.cols == 1 { 0 } else { j }
+            let x = a.get(ai, aj)?
+            let y = b.get(bi, bj)?
+            let r = match op { 0 => x + y, 1 => x - y, 2 => x * y, _ => x / y }
+            if out_f32 { out32.push(r.to_f32()) } else { out64.push(r) }
+        }
+    }
+    if out_f32 {
+        Array { data: Data.F32(move out32), rows, cols }
+    } else {
+        Array { data: Data.F64(move out64), rows, cols }
+    }
+}
+
+pub fn Array.add(a: Array, b: Array) -> Array fails { bml.core.Error } { elementwise(a, b, 0)? }
+pub fn Array.sub(a: Array, b: Array) -> Array fails { bml.core.Error } { elementwise(a, b, 1)? }
+pub fn Array.mul(a: Array, b: Array) -> Array fails { bml.core.Error } { elementwise(a, b, 2)? }
+pub fn Array.div(a: Array, b: Array) -> Array fails { bml.core.Error } { elementwise(a, b, 3)? }
+
+/// Matrix product. Output is f32 only when both operands are f32; accumulation is f64.
+pub fn Array.matmul(a: Array, b: Array) -> Array fails { bml.core.Error } {
+    if a.cols != b.rows {
+        fail bml.core.Error.DimensionMismatch { lhs: a.cols, rhs: b.rows }
+    }
+    let out_f32 = a.dtype() == .F32 && b.dtype() == .F32
+    let out64: Vec<f64> = []
+    let out32: Vec<f32> = []
+    for i in 0..a.rows {
+        for j in 0..b.cols {
+            let acc: f64 = 0.0
+            for k in 0..a.cols {
+                acc += a.get(i, k)? * b.get(k, j)?
+            }
+            if out_f32 { out32.push(acc.to_f32()) } else { out64.push(acc) }
+        }
+    }
+    if out_f32 {
+        Array { data: Data.F32(move out32), rows: a.rows, cols: b.cols }
+    } else {
+        Array { data: Data.F64(move out64), rows: a.rows, cols: b.cols }
+    }
+}
+
+/// Matrix-vector product. Output is f32 only when both operands are f32.
+pub fn Array.matvec(a: Array, x: Vector) -> Vector fails { bml.core.Error } {
+    if a.cols != x.len() {
+        fail bml.core.Error.DimensionMismatch { lhs: a.cols, rhs: x.len() }
+    }
+    let out_f32 = a.dtype() == .F32 && x.dtype() == .F32
+    let out64: Vec<f64> = []
+    let out32: Vec<f32> = []
+    for i in 0..a.rows {
+        let acc: f64 = 0.0
+        for j in 0..a.cols { acc += a.get(i, j)? * x.get(j)? }
+        if out_f32 { out32.push(acc.to_f32()) } else { out64.push(acc) }
+    }
+    if out_f32 {
+        Vector { data: Data.F32(move out32), len: a.rows }
+    } else {
+        Vector { data: Data.F64(move out64), len: a.rows }
+    }
+}
+
+pub fn Array.vecmul(x: Vector, a: Array) -> Vector fails { bml.core.Error } {
+    if x.len() != a.rows {
+        fail bml.core.Error.DimensionMismatch { lhs: x.len(), rhs: a.rows }
+    }
+    let out_f32 = a.dtype() == .F32 && x.dtype() == .F32
+    let out64: Vec<f64> = []
+    let out32: Vec<f32> = []
+    for j in 0..a.cols {
+        let acc: f64 = 0.0
+        for i in 0..a.rows { acc += x.get(i)? * a.get(i, j)? }
+        if out_f32 { out32.push(acc.to_f32()) } else { out64.push(acc) }
+    }
+    if out_f32 {
+        Vector { data: Data.F32(move out32), len: a.cols }
+    } else {
+        Vector { data: Data.F64(move out64), len: a.cols }
+    }
+}
+
+pub fn Array.sum(a: Array) -> f64 {
+    let acc: f64 = 0.0
+    for i in 0..a.len() { acc += a.get_linear(i) ?? 0.0 }
+    acc
+}
+
+pub fn Array.mean(a: Array) -> f64 fails { bml.core.Error } {
+    let len = a.len()
+    if len == 0 { fail bml.core.Error.EmptyInput }
+    a.sum() / len.to_f64()
+}
+
+pub fn Array.sum_axis0(a: Array) -> Vector {
+    let out_f32 = a.dtype() == .F32
+    let out64: Vec<f64> = []
+    let out32: Vec<f32> = []
+    for j in 0..a.cols {
+        let acc: f64 = 0.0
+        for i in 0..a.rows { acc += a.get(i, j) ?? 0.0 }
+        if out_f32 { out32.push(acc.to_f32()) } else { out64.push(acc) }
+    }
+    if out_f32 { Vector { data: Data.F32(move out32), len: a.cols } }
+    else { Vector { data: Data.F64(move out64), len: a.cols } }
+}
+
+pub fn Array.sum_axis1(a: Array) -> Vector {
+    let out_f32 = a.dtype() == .F32
+    let out64: Vec<f64> = []
+    let out32: Vec<f32> = []
+    for i in 0..a.rows {
+        let acc: f64 = 0.0
+        for j in 0..a.cols { acc += a.get(i, j) ?? 0.0 }
+        if out_f32 { out32.push(acc.to_f32()) } else { out64.push(acc) }
+    }
+    if out_f32 { Vector { data: Data.F32(move out32), len: a.rows } }
+    else { Vector { data: Data.F64(move out64), len: a.rows } }
+}
+
+pub fn Array.mean_axis0(a: Array) -> Vector fails { bml.core.Error } {
+    if a.rows == 0 { fail bml.core.Error.EmptyInput }
+    let sums = a.sum_axis0()
+    let out_f32 = a.dtype() == .F32
+    let denom = a.rows.to_f64()
+    let out64: Vec<f64> = []
+    let out32: Vec<f32> = []
+    for j in 0..a.cols {
+        let m = sums.get(j)? / denom
+        if out_f32 { out32.push(m.to_f32()) } else { out64.push(m) }
+    }
+    if out_f32 { Vector { data: Data.F32(move out32), len: a.cols } }
+    else { Vector { data: Data.F64(move out64), len: a.cols } }
+}
+
+pub fn Array.mean_axis1(a: Array) -> Vector fails { bml.core.Error } {
+    if a.cols == 0 { fail bml.core.Error.EmptyInput }
+    let sums = a.sum_axis1()
+    let out_f32 = a.dtype() == .F32
+    let denom = a.cols.to_f64()
+    let out64: Vec<f64> = []
+    let out32: Vec<f32> = []
+    for i in 0..a.rows {
+        let m = sums.get(i)? / denom
+        if out_f32 { out32.push(m.to_f32()) } else { out64.push(m) }
+    }
+    if out_f32 { Vector { data: Data.F32(move out32), len: a.rows } }
+    else { Vector { data: Data.F64(move out64), len: a.rows } }
+}
+
+pub fn Array.trace(a: Array) -> f64 fails { bml.core.Error } {
+    if a.rows != a.cols { fail bml.core.Error.DimensionMismatch { lhs: a.rows, rhs: a.cols } }
+    let acc: f64 = 0.0
+    for i in 0..a.rows { acc += a.get(i, i)? }
+    acc
+}
+
+/// Build an array from equally sized row vectors. Dtype is f32 only when every row is f32.
+pub fn Array.from_rows(rows: Vec<Vector>) -> Array fails { bml.core.Error } {
+    if rows.len() == 0 { return Array.zeros(.F64, 0, 0)? }
+    let cols = rows[0].len()
+    let all_f32 = rows[0].dtype() == .F32
+    let out64: Vec<f64> = []
+    let out32: Vec<f32> = []
+    for r in 0..rows.len() {
+        let row = rows[r]
+        if row.len() != cols { fail bml.core.Error.DimensionMismatch { lhs: cols, rhs: row.len() } }
+        if row.dtype() != .F32 { all_f32 = false }
+        for j in 0..cols {
+            if all_f32 { out32.push(row.get(j)?.to_f32()) } else { out64.push(row.get(j)?) }
+        }
+    }
+    if all_f32 {
+        Array { data: Data.F32(move out32), rows: rows.len(), cols }
+    } else {
+        // The first rows may have been written to out32 before a later f64 row flipped all_f32.
+        let out: Vec<f64> = []
+        for r in 0..rows.len() {
+            let row = rows[r]
+            for j in 0..cols { out.push(row.get(j)?) }
+        }
+        Array { data: Data.F64(move out), rows: rows.len(), cols }
+    }
+}
+
+/// Identity matrix in f64.
+pub fn Array.identity(n: u64) -> Array {
+    let out: Vec<f64> = []
+    for i in 0..n {
+        for j in 0..n { out.push(if i == j { 1.0 } else { 0.0 }) }
+    }
+    Array { data: Data.F64(move out), rows: n, cols: n }
+}
+
+/// Index of the first non-finite value in row-major order, if any.
+pub fn Array.first_non_finite(a: Array) -> Option<u64> {
+    for i in 0..a.len() {
+        let x = a.get_linear(i) ?? 0.0
+        if !std.f64.is_finite(x) { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Array.require_finite(a: Array) -> () fails { bml.core.Error } {
+    if a.first_non_finite() is .Some(i) {
+        fail bml.core.Error.NonFinite { index: i }
+    }
+}
+
+test "array construction, access, transpose and reshape" {
+    let a = Array.from_f64(2, 3, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
+    assert a.shape() == (2, 3)
+    assert a.get(1, 2)? == 6.0
+    assert a.sum() == 21.0
+    assert a.mean()? == 3.5
+    let t = a.transpose()
+    assert t.shape() == (3, 2)
+    assert t.get(2, 1)? == 6.0
+    let r = a.reshape(3, 2)?
+    assert r.get(2, 0)? == 5.0
+    assert a.row(0)?.sum() == 6.0
+    assert a.column(1)?.sum() == 7.0
+    assert a.sum_axis0().sum() == 21.0
+    assert a.sum_axis1().to_f64_vec()[0] == 6.0
+    assert a.mean_axis0()?.to_f64_vec()[2] == 4.5
+    let sq = Array.from_f64(2, 2, [1.0, 2.0, 3.0, 4.0])?
+    assert sq.trace()? == 5.0
+}
+
+test "array matmul and broadcasting" {
+    let a = Array.from_f64(2, 3, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
+    let b = Array.from_f64(3, 2, [7.0, 8.0, 9.0, 10.0, 11.0, 12.0])?
+    let c = a.matmul(b)?
+    assert c.shape() == (2, 2)
+    assert c.get(0, 0)? == 58.0
+    assert c.get(1, 1)? == 154.0
+    let x = Vector.from_f64([1.0, 0.0, -1.0])
+    let y = a.matvec(x)?
+    assert y.to_f64_vec()[0] == -2.0 && y.to_f64_vec()[1] == -2.0
+    let bias = Array.from_f64(1, 3, [10.0, 20.0, 30.0])?
+    let shifted = a.add(bias)?
+    assert shifted.get(1, 0)? == 14.0 && shifted.get(0, 2)? == 33.0
+    let col_bias = Array.from_f64(2, 1, [100.0, 200.0])?
+    assert a.add(col_bias)?.get(1, 0)? == 204.0
+    let z = Array.zeros(.F64, 2, 2)?
+    assert z.sum() == 0.0
+    assert a.mul_scalar(2.0).get(1, 2)? == 12.0
+}
+
+test "f32 arrays keep dtype for same-dtype arithmetic" {
+    let a = Array.from_f32(2, 2, [1.0f32, 2.0f32, 3.0f32, 4.0f32])?
+    let b = Array.from_f32(1, 2, [0.5f32, -0.5f32])?
+    let c = a.add(b)?
+    assert c.dtype() == .F32
+    assert c.get(0, 0)? == 1.5 && c.get(1, 1)? == 3.5
+    let d = a.add(Array.from_f64(2, 2, [1.0, 1.0, 1.0, 1.0])?)?
+    assert d.dtype() == .F64
+    let e = a.matmul(a.transpose())?
+    assert e.dtype() == .F32 && e.get(0, 0)? == 5.0
+}
+
+test "from_rows, identity and finiteness helpers" {
+    let rows: Vec<bml.array.Vector> = []
+    rows.push(bml.array.Vector.from_f32([1.0f32, 2.0f32]))
+    rows.push(bml.array.Vector.from_f32([3.0f32, 4.0f32]))
+    let a = bml.array.Array.from_rows(rows)?
+    assert a.dtype() == .F32 && a.shape() == (2, 2) && a.get(1, 0)? == 3.0
+    let mixed: Vec<bml.array.Vector> = []
+    mixed.push(bml.array.Vector.from_f32([1.0f32, 2.0f32]))
+    mixed.push(bml.array.Vector.from_f64([3.0, 4.0]))
+    let b = bml.array.Array.from_rows(mixed)?
+    assert b.dtype() == .F64 && b.get(1, 1)? == 4.0
+    let id = bml.array.Array.identity(3)
+    assert id.get(0, 0)? == 1.0 && id.get(0, 1)? == 0.0 && id.trace()? == 3.0
+    assert a.first_non_finite() is .None
+    let v = bml.array.Vector.from_f64([1.0, std.f64.NAN, 3.0])
+    assert v.first_non_finite() is .Some(1)
+    let bad = try { v.require_finite()?; false } catch { bml.core.Error.NonFinite { index: 1 } => true, _ => false }
+    assert bad
+}
+
+test "errors are typed" {
+    let bad = try { Array.from_f64(2, 2, [1.0, 2.0, 3.0])?; false } catch { bml.core.Error.ShapeMismatch { rows: _, cols: _, len: _ } => true, _ => false }
+    assert bad
+    let a = Array.zeros(.F64, 2, 3)?
+    let b = Array.zeros(.F64, 2, 2)?
+    let incompatible = try { a.add(b)?; false } catch { bml.core.Error.BroadcastMismatch { lhs_rows: _, lhs_cols: _, rhs_rows: _, rhs_cols: _ } => true, _ => false }
+    assert incompatible
+    let prod = try { a.matmul(b)?; false } catch { bml.core.Error.DimensionMismatch { lhs: 3, rhs: 2 } => true, _ => false }
+    assert prod
+}

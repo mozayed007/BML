@@ -1,0 +1,60 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "frame/tsv_and_sealed_codec",
+  "module": "frame",
+  "upstream": {
+    "package": "pandas",
+    "version": "3.1.2",
+    "function": "pandas.read_csv(sep='\\t') / to_csv(sep='\\t')"
+  },
+  "operation": "tsv_and_codec",
+  "inputs": {
+    "tsv": "id\tlabel\tval\n1\talpha\t1.25\n2\tbeta\t\n3\t\"tab\there\"\t-4.5\n"
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "schema": "DataFrame(rows=3, cols=3)[id: I64, label: Str, val: F64]",
+      "tsv": "id\tlabel\tval\n1\talpha\t1.25\n2\tbeta\t\n3\t\"tab\there\"\t-4.5",
+      "val_valid": "1|0|1",
+      "val_filled": {
+        "dtype": "f64",
+        "shape": [
+          3
+        ],
+        "data": [
+          1.25,
+          0.0,
+          -4.5
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "schema": {
+      "kind": "exact"
+    },
+    "tsv": {
+      "kind": "exact"
+    },
+    "val_valid": {
+      "kind": "exact"
+    },
+    "val_filled": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-12,
+    "atol": 1e-12
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_frame.py",
+    "recipe": "TSV parse, sealed DataFrame.to_bytes/from_bytes round-trip, and TSV re-export.",
+    "notes": "pandas oracle for bml.frame; string outputs summarize schemas/keys/masks, numeric arrays compare values.",
+    "generated_on": "2026-12-23"
+  }
+}

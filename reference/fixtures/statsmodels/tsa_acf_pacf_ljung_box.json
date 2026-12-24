@@ -1,0 +1,128 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "statsmodels/tsa_acf_pacf_ljung_box",
+  "module": "statsmodels",
+  "upstream": {
+    "package": "statsmodels",
+    "version": "0.15.0",
+    "function": "statsmodels.tsa.stattools.acf"
+  },
+  "operation": "acf_pacf_ljung_box",
+  "inputs": {
+    "y": {
+      "dtype": "f64",
+      "shape": [
+        14
+      ],
+      "data": [
+        1.2,
+        2.1,
+        1.5,
+        2.4,
+        1.8,
+        2.7,
+        2.0,
+        2.9,
+        2.2,
+        3.1,
+        2.5,
+        3.3,
+        2.7,
+        3.5
+      ]
+    }
+  },
+  "options": {
+    "nlags": 5,
+    "lb_lags": 4
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "acf": {
+        "dtype": "f64",
+        "shape": [
+          6
+        ],
+        "data": [
+          1.0,
+          0.10968795292227643,
+          0.6948678994883619,
+          -0.09411179213159411,
+          0.4161384392407495,
+          -0.259529921246093
+        ]
+      },
+      "pacf": {
+        "dtype": "f64",
+        "shape": [
+          6
+        ],
+        "data": [
+          1.0,
+          0.10968795292227644,
+          0.6911520112759437,
+          -0.37490994081120416,
+          -0.009580141796205567,
+          -0.12058497369162406
+        ]
+      },
+      "lb_stat": {
+        "dtype": "f64",
+        "shape": [
+          4
+        ],
+        "data": [
+          0.2073110870497396,
+          9.220350511517946,
+          9.400711837852615,
+          13.279746731600099
+        ]
+      },
+      "lb_pvalue": {
+        "dtype": "f64",
+        "shape": [
+          4
+        ],
+        "data": [
+          0.6488831594611593,
+          0.009950074347201755,
+          0.024411419642840004,
+          0.009986787217298222
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "acf": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "pacf": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "lb_stat": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "lb_pvalue": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-08,
+    "atol": 1e-10
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_statsmodels.py",
+    "recipe": "acf(y, nlags=5, fft=False), pacf(y, nlags=5, method='ywm'), and acorr_ljungbox(y, lags=4).",
+    "notes": "Wave 2 statsmodels 0.15.0 parity oracle for bml.statsmodels.",
+    "generated_on": "2026-12-23"
+  }
+}

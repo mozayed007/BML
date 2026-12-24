@@ -1,0 +1,95 @@
+namespace bml.torch
+
+/// Fully connected layer: weight is (in_features x out_features), bias is
+/// (1 x out_features), and forward is x @ weight + bias.
+@derive(Copy, Eq)
+pub struct Linear {
+    pub weight: u64
+    pub bias: u64
+    pub in_features: u64
+    pub out_features: u64
+}
+
+/// Two-layer perceptron: hidden layer uses ReLU, output layer returns logits.
+pub struct Mlp {
+    pub layers: Vec<Linear>
+}
+
+/// Create a layer with Glorot-uniform weights in [-sqrt(6/(in+out)), +sqrt(...)]
+/// drawn row-major from SplitMix64(seed), and a zero bias row.
+pub fn Linear.new(mut s: Session, seed: u64, in_features: u64, out_features: u64) -> Linear fails { bml.core.Error } {
+    if in_features == 0 || out_features == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_ZERO_DIM }
+    }
+    let rng = bml.core.SplitMix64.new(seed)
+    let limit = (6.0 / (in_features.to_f64() + out_features.to_f64())).sqrt()
+    let count = in_features * out_features
+    let values: Vec<f64> = []
+    for _ in 0..count {
+        let u = rng.next_f64()
+        values.push((2.0 * u - 1.0) * limit)
+    }
+    let weight = bml.array.Array.from_f64(in_features, out_features, values)?
+    let weight_id = Session.param(mut s, weight)?
+    let bias = bml.array.Array.zeros(.F64, 1, out_features)?
+    let bias_id = Session.param(mut s, bias)?
+    Linear { weight: weight_id, bias: bias_id, in_features, out_features }
+}
+
+/// Compute x @ weight + bias and return the new node ID.
+pub fn Linear.forward(l: Linear, mut s: Session, x_id: u64) -> u64 fails { bml.core.Error } {
+    let x = s.tensor(x_id)?
+    if x.cols() != l.in_features {
+        fail bml.core.Error.DimensionMismatch { lhs: x.cols(), rhs: l.in_features }
+    }
+    let w = s.tensor(l.weight)?
+    let b = s.tensor(l.bias)?
+    if w.rows() != l.in_features || w.cols() != l.out_features {
+        fail bml.core.Error.InvalidConfig { code: ERR_LAYER_SHAPE }
+    }
+    if b.rows() != 1 || b.cols() != l.out_features {
+        fail bml.core.Error.InvalidConfig { code: ERR_LAYER_SHAPE }
+    }
+    let prod = matmul(mut s, x_id, l.weight)?
+    add(mut s, prod, l.bias)?
+}
+
+/// Create a two-layer MLP. Two child seeds are derived in order from
+/// SplitMix64(seed); layer 1 then layer 2 draw their weights from those seeds.
+pub fn Mlp.new(mut s: Session, seed: u64, in_features: u64, hidden: u64, out_features: u64) -> Mlp fails { bml.core.Error } {
+    if in_features == 0 || hidden == 0 || out_features == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_ZERO_DIM }
+    }
+    let rng = bml.core.SplitMix64.new(seed)
+    let seed1 = rng.next_u64()
+    let seed2 = rng.next_u64()
+    let first = Linear.new(mut s, seed1, in_features, hidden)?
+    let second = Linear.new(mut s, seed2, hidden, out_features)?
+    let layers: Vec<Linear> = []
+    layers.push(first)
+    layers.push(second)
+    Mlp { layers }
+}
+
+/// hidden = relu(x @ W1 + b1); logits = hidden @ W2 + b2.
+pub fn Mlp.forward(m: Mlp, mut s: Session, x_id: u64) -> u64 fails { bml.core.Error } {
+    if m.layers.len() != 2 {
+        fail bml.core.Error.InvalidConfig { code: ERR_MLP_SHAPE }
+    }
+    let first = m.layers[0]
+    let second = m.layers[1]
+    let pre = Linear.forward(first, mut s, x_id)?
+    let hidden = relu(mut s, pre)?
+    Linear.forward(second, mut s, hidden)?
+}
+
+/// Parameter IDs in layer order: [W1, b1, W2, b2, ...].
+pub fn Mlp.parameters(m: Mlp) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..m.layers.len() {
+        let layer = m.layers[i]
+        out.push(layer.weight)
+        out.push(layer.bias)
+    }
+    out
+}

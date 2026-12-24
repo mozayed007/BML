@@ -1,0 +1,260 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "ml/gaussian_nb",
+  "module": "ml",
+  "upstream": {
+    "package": "scikit-learn",
+    "version": "1.10.0",
+    "function": "sklearn.naive_bayes.GaussianNB"
+  },
+  "operation": "gaussian_nb",
+  "inputs": {
+    "X": {
+      "dtype": "f64",
+      "shape": [
+        6,
+        2
+      ],
+      "data": [
+        [
+          1.0,
+          2.0
+        ],
+        [
+          1.5,
+          1.8
+        ],
+        [
+          2.0,
+          2.5
+        ],
+        [
+          5.0,
+          6.0
+        ],
+        [
+          5.5,
+          5.5
+        ],
+        [
+          6.0,
+          6.5
+        ]
+      ]
+    },
+    "y": {
+      "dtype": "i64",
+      "shape": [
+        6
+      ],
+      "data": [
+        0,
+        0,
+        0,
+        1,
+        1,
+        1
+      ]
+    },
+    "X_eval": {
+      "dtype": "f64",
+      "shape": [
+        6,
+        2
+      ],
+      "data": [
+        [
+          1.0,
+          2.0
+        ],
+        [
+          1.5,
+          1.8
+        ],
+        [
+          2.0,
+          2.5
+        ],
+        [
+          5.0,
+          6.0
+        ],
+        [
+          5.5,
+          5.5
+        ],
+        [
+          6.0,
+          6.5
+        ]
+      ]
+    },
+    "y_eval": {
+      "dtype": "i64",
+      "shape": [
+        6
+      ],
+      "data": [
+        0,
+        0,
+        0,
+        1,
+        1,
+        1
+      ]
+    }
+  },
+  "options": {
+    "var_smoothing": 1e-09
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "classes": {
+        "dtype": "i64",
+        "shape": [
+          2
+        ],
+        "data": [
+          0,
+          1
+        ]
+      },
+      "theta": {
+        "dtype": "f64",
+        "shape": [
+          2,
+          2
+        ],
+        "data": [
+          [
+            1.5,
+            2.1
+          ],
+          [
+            5.5,
+            6.0
+          ]
+        ]
+      },
+      "var": {
+        "dtype": "f64",
+        "shape": [
+          2,
+          2
+        ],
+        "data": [
+          [
+            0.16666667083333334,
+            0.08666667083333332
+          ],
+          [
+            0.16666667083333334,
+            0.16666667083333334
+          ]
+        ]
+      },
+      "class_prior": {
+        "dtype": "f64",
+        "shape": [
+          2
+        ],
+        "data": [
+          0.5,
+          0.5
+        ]
+      },
+      "predict_proba": {
+        "dtype": "f64",
+        "shape": [
+          6,
+          2
+        ],
+        "data": [
+          [
+            1.0,
+            9.533541327292728e-48
+          ],
+          [
+            1.0,
+            1.7968122754898575e-44
+          ],
+          [
+            1.0,
+            4.6128156982651127e-32
+          ],
+          [
+            2.500681669715191e-54,
+            1.0
+          ],
+          [
+            4.544485714811724e-50,
+            1.0
+          ],
+          [
+            7.992825729233052e-75,
+            1.0
+          ]
+        ]
+      },
+      "predict": {
+        "dtype": "i64",
+        "shape": [
+          6
+        ],
+        "data": [
+          0,
+          0,
+          0,
+          1,
+          1,
+          1
+        ]
+      },
+      "score": 1.0
+    }
+  },
+  "comparators": {
+    "classes": {
+      "kind": "int_exact"
+    },
+    "theta": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-11
+    },
+    "var": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-11
+    },
+    "class_prior": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-11
+    },
+    "predict_proba": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-11
+    },
+    "predict": {
+      "kind": "int_exact"
+    },
+    "score": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-11
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-09,
+    "atol": 1e-11
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_ml_wave2.py",
+    "recipe": "GaussianNB(var_smoothing=1e-9) on 6x2 two-class data; eval on training X.",
+    "notes": "Stage 4 wave-2 sklearn oracle; Blood-native API semantics documented in bml.ml.",
+    "generated_on": "2026-12-23"
+  }
+}

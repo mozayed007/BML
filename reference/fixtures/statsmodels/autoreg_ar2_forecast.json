@@ -1,0 +1,207 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "statsmodels/autoreg_ar2_forecast",
+  "module": "statsmodels",
+  "upstream": {
+    "package": "statsmodels",
+    "version": "0.15.0",
+    "function": "statsmodels.tsa.ar_model.AutoReg"
+  },
+  "operation": "autoreg",
+  "inputs": {
+    "y": {
+      "dtype": "f64",
+      "shape": [
+        12
+      ],
+      "data": [
+        1.2,
+        1.8,
+        2.5,
+        2.1,
+        2.9,
+        3.4,
+        3.1,
+        3.9,
+        4.2,
+        4.0,
+        4.8,
+        5.1
+      ]
+    }
+  },
+  "options": {
+    "lags": 2,
+    "steps": 4
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "params": {
+        "dtype": "f64",
+        "shape": [
+          3
+        ],
+        "data": [
+          0.744906058544808,
+          0.43093219453646847,
+          0.4968885447838297
+        ]
+      },
+      "bse": {
+        "dtype": "f64",
+        "shape": [
+          3
+        ],
+        "data": [
+          0.528118008697072,
+          0.3277371452734606,
+          0.31583813384225656
+        ]
+      },
+      "tvalues": {
+        "dtype": "f64",
+        "shape": [
+          3
+        ],
+        "data": [
+          1.410491682308992,
+          1.3148713862656702,
+          1.573237970789169
+        ]
+      },
+      "pvalues": {
+        "dtype": "f64",
+        "shape": [
+          3
+        ],
+        "data": [
+          0.20125126470527407,
+          0.22998948864934904,
+          0.15966208191436362
+        ]
+      },
+      "fitted": {
+        "dtype": "f64",
+        "shape": [
+          10
+        ],
+        "data": [
+          2.116850262451047,
+          2.7166359254968726,
+          2.892085029030966,
+          3.0380753667466087,
+          3.651052299841907,
+          3.7702169138728814,
+          3.965896106066907,
+          4.4926866002549115,
+          4.555566724782767,
+          4.800934771455175
+        ]
+      },
+      "residuals": {
+        "dtype": "f64",
+        "shape": [
+          10
+        ],
+        "data": [
+          0.383149737548953,
+          -0.6166359254968725,
+          0.00791497096903404,
+          0.3619246332533912,
+          -0.5510522998419067,
+          0.12978308612711853,
+          0.23410389393309305,
+          -0.4926866002549115,
+          0.2444332752172329,
+          0.29906522854482454
+        ]
+      },
+      "nobs": 10,
+      "df_resid": 7,
+      "loglik": -4.448477803853624,
+      "aic": 14.896955607707248,
+      "bic": 15.804710886689385,
+      "forecast": {
+        "dtype": "f64",
+        "shape": [
+          4
+        ],
+        "data": [
+          5.3277252656431795,
+          5.574925977553344,
+          5.794606798683719,
+          6.012105539041574
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "params": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "bse": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "tvalues": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "pvalues": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "fitted": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "residuals": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "nobs": {
+      "kind": "int_exact"
+    },
+    "df_resid": {
+      "kind": "int_exact"
+    },
+    "loglik": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "aic": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "bic": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "forecast": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-08,
+    "atol": 1e-10
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_statsmodels.py",
+    "recipe": "AutoReg(y, lags=2, trend='c') conditional OLS fit and 4-step recursive forecast.",
+    "notes": "Wave 2 statsmodels 0.15.0 parity oracle for bml.statsmodels.",
+    "generated_on": "2026-12-23"
+  }
+}

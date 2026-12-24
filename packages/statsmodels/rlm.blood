@@ -1,0 +1,559 @@
+namespace bml.statsmodels
+
+// Robust linear models (Huber M-estimation via IRLS with MAD scale) and
+// L2-penalized linear regression (RidgeOls).
+
+/// Huber tuning constant `t` must be finite and strictly positive.
+pub const ERR_BAD_HUBER_T: u64 = 30
+/// Ridge penalty `alpha` must be finite and non-negative.
+pub const ERR_BAD_RIDGE_ALPHA: u64 = 31
+
+/// Normal-consistency constant Phi^{-1}(0.75) for MAD scale estimation:
+/// scale = median(|e|) / MAD_NORMAL_C.
+priv const MAD_NORMAL_C: f64 = 0.6744897501960817
+
+/// Huber M-estimator robust linear model fitted by iteratively reweighted
+/// least squares (IRLS) with uncentered MAD residual scale `median(|e|) / 0.6745`.
+///
+/// Tuning constant `huber_t` defaults to `1.345` (95% asymptotic efficiency
+/// at the Gaussian distribution). Standard errors use Huber's H1 covariance
+/// `scale_var * (X^T X)^{-1}` with finite-sample correction
+/// `kappa = 1 + (k / n) * (1 - m) / m`, where `m` is the fraction of inliers
+/// (`|e_i / scale| <= huber_t`).
+@derive(Copy)
+pub struct Rlm {
+    pub add_intercept: bool = true
+    pub huber_t: f64 = 1.345
+    pub max_iter: u64 = 50
+    pub tol: f64 = 1.0e-8
+    pub strict_convergence: bool = true
+}
+
+/// Fitted Huber robust linear model results.
+pub struct RlmResults {
+    priv params: bml.array.Vector
+    priv bse: bml.array.Vector
+    priv zvalues: bml.array.Vector
+    priv pvalues: bml.array.Vector
+    priv fitted: bml.array.Vector
+    priv residuals: bml.array.Vector
+    priv weights: bml.array.Vector
+    priv scale: f64
+    priv converged: bool
+    priv iterations: u64
+    priv nobs: u64
+    priv df_resid: u64
+    priv add_intercept: bool
+}
+
+pub fn RlmResults.params(r: RlmResults) -> bml.array.Vector { r.params.clone() }
+pub fn RlmResults.bse(r: RlmResults) -> bml.array.Vector { r.bse.clone() }
+pub fn RlmResults.zvalues(r: RlmResults) -> bml.array.Vector { r.zvalues.clone() }
+pub fn RlmResults.pvalues(r: RlmResults) -> bml.array.Vector { r.pvalues.clone() }
+pub fn RlmResults.fitted(r: RlmResults) -> bml.array.Vector { r.fitted.clone() }
+pub fn RlmResults.residuals(r: RlmResults) -> bml.array.Vector { r.residuals.clone() }
+pub fn RlmResults.weights(r: RlmResults) -> bml.array.Vector { r.weights.clone() }
+pub fn RlmResults.scale(r: RlmResults) -> f64 { r.scale }
+pub fn RlmResults.converged(r: RlmResults) -> bool { r.converged }
+pub fn RlmResults.iterations(r: RlmResults) -> u64 { r.iterations }
+pub fn RlmResults.nobs(r: RlmResults) -> u64 { r.nobs }
+pub fn RlmResults.df_resid(r: RlmResults) -> u64 { r.df_resid }
+
+/// Predict responses for new regressor matrix `x` (without intercept column).
+pub fn RlmResults.predict(r: RlmResults, x: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
+    if x.rows() == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    x.require_finite()?
+    let k = r.params.len()
+    let expected_cols = if r.add_intercept { k - 1 } else { k }
+    if x.cols() != expected_cols {
+        fail bml.core.Error.DimensionMismatch { lhs: expected_cols, rhs: x.cols() }
+    }
+    let design = build_design(x, r.add_intercept)?
+    let out: Vec<f64> = []
+    for i in 0..design.rows() {
+        let acc: f64 = 0.0
+        for j in 0..k {
+            acc += design.get(i, j)? * r.params.get(j)?
+        }
+        out.push(acc)
+    }
+    bml.array.Vector.from_f64(out)
+}
+
+priv fn rlm_mad_scale(resid: [f64]) -> (f64, f64) {
+    let n = resid.len()
+    let abs_vals: Vec<f64> = []
+    let max_abs: f64 = 0.0
+    let sum_abs: f64 = 0.0
+    for i in 0..n {
+        let a = resid[i].abs()
+        abs_vals.push(a)
+        sum_abs += a
+        if a > max_abs {
+            max_abs = a
+        }
+    }
+    abs_vals.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let med = if n % 2 == 1 {
+        abs_vals[n / 2]
+    } else {
+        0.5 * (abs_vals[n / 2 - 1] + abs_vals[n / 2])
+    }
+    let mad_s = med / MAD_NORMAL_C
+    // Fallback to mean-absolute-deviation normal scale if >50% of points sit
+    // on an exact hyperplane while a minority are non-zero outliers.
+    let s = if mad_s > 0.0 {
+        mad_s
+    } else if max_abs > 1.0e-15 {
+        1.2533141373155001 * (sum_abs / n.to_f64())
+    } else {
+        0.0
+    }
+    (s, max_abs)
+}
+
+priv fn rlm_wls_step(design: bml.array.Array, yv: [f64], weights: [f64]) -> Vec<f64> fails { bml.core.Error } {
+    let n = design.rows()
+    let k = design.cols()
+    let xw: Vec<f64> = []
+    let yw: Vec<f64> = []
+    for i in 0..n {
+        let sw = weights[i].sqrt()
+        for j in 0..k {
+            xw.push(design.get(i, j)? * sw)
+        }
+        yw.push(yv[i] * sw)
+    }
+    let dw = bml.array.Array.from_f64(n, k, xw)?
+    let qr_res = bml.linalg.qr(dw.clone())?
+    check_qr_rank(dw, qr_res.r.clone())?
+    let rhs: Vec<f64> = []
+    for j in 0..k {
+        let acc: f64 = 0.0
+        for i in 0..n {
+            acc += qr_res.q.get(i, j)? * yw[i]
+        }
+        rhs.push(acc)
+    }
+    let beta: Vec<f64> = []
+    for _ in 0..k { beta.push(0.0) }
+    for step in 0..k {
+        let i = k - 1 - step
+        let acc: f64 = rhs[i]
+        for j in i + 1..k {
+            acc -= qr_res.r.get(i, j)? * beta[j]
+        }
+        let val = acc / qr_res.r.get(i, i)?
+        if !std.f64.is_finite(val) {
+            fail bml.core.Error.NonFinite { index: i }
+        }
+        beta[i] = val
+    }
+    beta
+}
+
+/// Fit Huber robust linear regression via IRLS with MAD scale.
+pub fn Rlm.fit(model: Rlm, x: bml.array.Array, y: bml.array.Vector) -> RlmResults fails { bml.core.Error } {
+    validate_design_inputs(x.clone(), y.clone(), model.add_intercept)?
+    if model.max_iter == 0 || !std.f64.is_finite(model.tol) || model.tol <= 0.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_CONFIG }
+    }
+    if !std.f64.is_finite(model.huber_t) || model.huber_t <= 0.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_HUBER_T }
+    }
+    let design = build_design(x, model.add_intercept)?
+    let n = design.rows()
+    let k = design.cols()
+    let yv = y.to_f64_vec()
+    let ones_w: Vec<f64> = []
+    for _ in 0..n { ones_w.push(1.0) }
+    let beta0 = rlm_wls_step(design.clone(), yv.clone(), ones_w.clone())?
+
+    let init_resid: Vec<f64> = []
+    for i in 0..n {
+        let pred: f64 = 0.0
+        for j in 0..k { pred += design.get(i, j)? * beta0[j] }
+        init_resid.push(yv[i] - pred)
+    }
+    let (scale0, max_abs0) = rlm_mad_scale(init_resid)
+    let y_norm: f64 = 0.0
+    for i in 0..n {
+        let ay = yv[i].abs()
+        if ay > y_norm { y_norm = ay }
+    }
+
+    let outcome: (Vec<f64>, Vec<f64>, f64, bool, u64) = if max_abs0 <= 1.0e-15 * (1.0 + y_norm) {
+        (beta0, ones_w, 0.0f64, true, 1u64)
+    } else {
+        loop (iter: u64 = 1, beta: Vec<f64> = beta0, weights: Vec<f64> = ones_w, scale: f64 = scale0) {
+            if iter > model.max_iter {
+                break (beta, weights, scale, false, iter - 1)
+            }
+            let next_w: Vec<f64> = []
+            for i in 0..n {
+                let pred: f64 = 0.0
+                for j in 0..k { pred += design.get(i, j)? * beta[j] }
+                let e = (yv[i] - pred).abs()
+                let u = if scale > 0.0 { e / scale } else { 0.0 }
+                let w = if u <= model.huber_t { 1.0 } else { model.huber_t / u }
+                next_w.push(w)
+            }
+            let next_beta = rlm_wls_step(design.clone(), yv.clone(), next_w.clone())?
+            let next_resid: Vec<f64> = []
+            for i in 0..n {
+                let pred: f64 = 0.0
+                for j in 0..k { pred += design.get(i, j)? * next_beta[j] }
+                next_resid.push(yv[i] - pred)
+            }
+            let (next_scale, next_max_abs) = rlm_mad_scale(next_resid)
+            let max_rel_diff: f64 = 0.0
+            for j in 0..k {
+                let diff = (next_beta[j] - beta[j]).abs() / (1.0 + beta[j].abs())
+                if diff > max_rel_diff {
+                    max_rel_diff = diff
+                }
+            }
+            if max_rel_diff <= model.tol || next_max_abs <= 1.0e-15 * (1.0 + y_norm) {
+                let final_w: Vec<f64> = []
+                for i in 0..n {
+                    let pred: f64 = 0.0
+                    for j in 0..k { pred += design.get(i, j)? * next_beta[j] }
+                    let e = (yv[i] - pred).abs()
+                    let u = if next_scale > 0.0 { e / next_scale } else { 0.0 }
+                    final_w.push(if u <= model.huber_t { 1.0 } else { model.huber_t / u })
+                }
+                let final_s = if next_max_abs <= 1.0e-15 * (1.0 + y_norm) { 0.0 } else { next_scale }
+                break (next_beta, final_w, final_s, true, iter)
+            }
+            continue(iter + 1, next_beta, next_w, next_scale)
+        }
+    }
+
+    let (beta_f, weights_f, scale_f, conv, iters) = outcome
+    if model.strict_convergence && !conv {
+        fail bml.core.Error.NoConvergence { iterations: iters }
+    }
+
+    let fitted_vals: Vec<f64> = []
+    let resid_vals: Vec<f64> = []
+    for i in 0..n {
+        let pred: f64 = 0.0
+        for j in 0..k { pred += design.get(i, j)? * beta_f[j] }
+        fitted_vals.push(pred)
+        resid_vals.push(yv[i] - pred)
+    }
+
+    // Huber H1 asymptotic covariance: scale_var * (X^T X)^{-1}.
+    let df_resid = n - k
+    let nf = n.to_f64()
+    let kf = k.to_f64()
+    let df_f = df_resid.to_f64()
+    let scale_var: f64 = if scale_f <= 0.0 {
+        0.0
+    } else {
+        let inliers: u64 = 0
+        let sum_psi_sq: f64 = 0.0
+        for i in 0..n {
+            let u = resid_vals[i] / scale_f
+            let au = u.abs()
+            if au <= model.huber_t {
+                inliers += 1
+                sum_psi_sq += resid_vals[i] * resid_vals[i]
+            } else {
+                let capped = model.huber_t * scale_f
+                sum_psi_sq += capped * capped
+            }
+        }
+        let m = inliers.to_f64() / nf
+        if m <= 0.0 {
+            (sum_psi_sq / df_f)
+        } else {
+            let kappa = 1.0 + (kf / nf) * (1.0 - m) / m
+            (kappa * kappa * (sum_psi_sq / df_f)) / (m * m)
+        }
+    }
+
+    let xtx_vals: Vec<f64> = []
+    for a in 0..k {
+        for b in 0..k {
+            let acc: f64 = 0.0
+            for i in 0..n { acc += design.get(i, a)? * design.get(i, b)? }
+            xtx_vals.push(acc)
+        }
+    }
+    let inv_xtx = bml.linalg.inv(bml.array.Array.from_f64(k, k, xtx_vals)?)?
+    let bse_vals: Vec<f64> = []
+    let z_vals: Vec<f64> = []
+    let p_vals: Vec<f64> = []
+    for j in 0..k {
+        let v = scale_var * inv_xtx.get(j, j)?
+        let se = if std.f64.is_nan(v) { std.f64.NAN } else if v > 0.0 { v.sqrt() } else { 0.0 }
+        bse_vals.push(se)
+        let z = safe_ratio(beta_f[j], se)
+        z_vals.push(z)
+        p_vals.push(normal_two_sided_pvalue(z))
+    }
+
+    RlmResults {
+        params: bml.array.Vector.from_f64(beta_f)
+        bse: bml.array.Vector.from_f64(bse_vals)
+        zvalues: bml.array.Vector.from_f64(z_vals)
+        pvalues: bml.array.Vector.from_f64(p_vals)
+        fitted: bml.array.Vector.from_f64(fitted_vals)
+        residuals: bml.array.Vector.from_f64(resid_vals)
+        weights: bml.array.Vector.from_f64(weights_f)
+        scale: scale_f
+        converged: conv
+        iterations: iters
+        nobs: n
+        df_resid
+        add_intercept: model.add_intercept
+    }
+}
+
+/// L2-penalized ordinary least squares (`RidgeOls`).
+///
+/// Minimizes `||y - X beta||_2^2 + alpha * sum_{j in penalized} beta_j^2`
+/// via Householder QR on the augmented system `[X; sqrt(P)]`.
+/// By default `add_intercept: true` and `penalize_intercept: false`, so the
+/// intercept column (index 0) is unpenalized and constant shifts in `y` remain
+/// equivariant.
+///
+/// Documented variance convention:
+/// - `rss` is the unpenalized residual sum of squares `sum_i (y_i - x_i^T beta)^2`
+///   on the original outcome scale.
+/// - `sigma2` is the OLS-style residual variance `rss / (n - k)` with `df_resid = n - k`
+///   (requires `n > k`, matching `Ols`).
+/// - `bse` is the square root of the diagonal of the exact ridge sandwich
+///   covariance `sigma2 * (X^T X + P)^{-1} (X^T X) (X^T X + P)^{-1}`, which
+///   reduces identically to OLS `bse` when `alpha == 0`.
+@derive(Copy)
+pub struct RidgeOls {
+    pub alpha: f64 = 1.0
+    pub add_intercept: bool = true
+    pub penalize_intercept: bool = false
+}
+
+/// Fitted RidgeOls results.
+pub struct RidgeOlsResults {
+    priv params: bml.array.Vector
+    priv bse: bml.array.Vector
+    priv fitted: bml.array.Vector
+    priv residuals: bml.array.Vector
+    priv rss: f64
+    priv sigma2: f64
+    priv r2: f64
+    priv effective_df: f64
+    priv alpha: f64
+    priv nobs: u64
+    priv df_resid: u64
+    priv add_intercept: bool
+}
+
+pub fn RidgeOlsResults.params(r: RidgeOlsResults) -> bml.array.Vector { r.params.clone() }
+pub fn RidgeOlsResults.bse(r: RidgeOlsResults) -> bml.array.Vector { r.bse.clone() }
+pub fn RidgeOlsResults.fitted(r: RidgeOlsResults) -> bml.array.Vector { r.fitted.clone() }
+pub fn RidgeOlsResults.residuals(r: RidgeOlsResults) -> bml.array.Vector { r.residuals.clone() }
+pub fn RidgeOlsResults.rss(r: RidgeOlsResults) -> f64 { r.rss }
+pub fn RidgeOlsResults.ssr(r: RidgeOlsResults) -> f64 { r.rss }
+pub fn RidgeOlsResults.sigma2(r: RidgeOlsResults) -> f64 { r.sigma2 }
+pub fn RidgeOlsResults.r2(r: RidgeOlsResults) -> f64 { r.r2 }
+pub fn RidgeOlsResults.effective_df(r: RidgeOlsResults) -> f64 { r.effective_df }
+pub fn RidgeOlsResults.alpha(r: RidgeOlsResults) -> f64 { r.alpha }
+pub fn RidgeOlsResults.nobs(r: RidgeOlsResults) -> u64 { r.nobs }
+pub fn RidgeOlsResults.df_resid(r: RidgeOlsResults) -> u64 { r.df_resid }
+
+/// Predict responses for new regressor matrix `x` (without intercept column).
+pub fn RidgeOlsResults.predict(r: RidgeOlsResults, x: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
+    if x.rows() == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    x.require_finite()?
+    let k = r.params.len()
+    let expected_cols = if r.add_intercept { k - 1 } else { k }
+    if x.cols() != expected_cols {
+        fail bml.core.Error.DimensionMismatch { lhs: expected_cols, rhs: x.cols() }
+    }
+    let design = build_design(x, r.add_intercept)?
+    let out: Vec<f64> = []
+    for i in 0..design.rows() {
+        let acc: f64 = 0.0
+        for j in 0..k {
+            acc += design.get(i, j)? * r.params.get(j)?
+        }
+        out.push(acc)
+    }
+    bml.array.Vector.from_f64(out)
+}
+
+/// Fit L2-penalized linear regression (`RidgeOls`).
+pub fn RidgeOls.fit(model: RidgeOls, x: bml.array.Array, y: bml.array.Vector) -> RidgeOlsResults fails { bml.core.Error } {
+    validate_design_inputs(x.clone(), y.clone(), model.add_intercept)?
+    if !std.f64.is_finite(model.alpha) || model.alpha < 0.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_RIDGE_ALPHA }
+    }
+    let design = build_design(x, model.add_intercept)?
+    let n = design.rows()
+    let k = design.cols()
+    let yv = y.to_f64_vec()
+
+    let pen_start: u64 = if model.add_intercept && !model.penalize_intercept { 1 } else { 0 }
+    let pen_rows: u64 = if model.alpha > 0.0 && k > pen_start { k - pen_start } else { 0 }
+    let aug_rows = n + pen_rows
+    let aug_vals: Vec<f64> = []
+    let y_aug: Vec<f64> = []
+    for i in 0..n {
+        for j in 0..k {
+            aug_vals.push(design.get(i, j)?)
+        }
+        y_aug.push(yv[i])
+    }
+    if pen_rows > 0 {
+        let sa = model.alpha.sqrt()
+        for r in 0..pen_rows {
+            let col_idx = pen_start + r
+            for j in 0..k {
+                aug_vals.push(if j == col_idx { sa } else { 0.0 })
+            }
+            y_aug.push(0.0)
+        }
+    }
+
+    let aug_design = bml.array.Array.from_f64(aug_rows, k, aug_vals)?
+    let qr_res = bml.linalg.qr(aug_design.clone())?
+    check_qr_rank(aug_design, qr_res.r.clone())?
+
+    let rhs: Vec<f64> = []
+    for j in 0..k {
+        let acc: f64 = 0.0
+        for i in 0..aug_rows {
+            acc += qr_res.q.get(i, j)? * y_aug[i]
+        }
+        rhs.push(acc)
+    }
+    let beta: Vec<f64> = []
+    for _ in 0..k { beta.push(0.0) }
+    for step in 0..k {
+        let i = k - 1 - step
+        let acc: f64 = rhs[i]
+        for j in i + 1..k {
+            acc -= qr_res.r.get(i, j)? * beta[j]
+        }
+        let val = acc / qr_res.r.get(i, i)?
+        if !std.f64.is_finite(val) {
+            fail bml.core.Error.NonFinite { index: i }
+        }
+        beta[i] = val
+    }
+
+    // Unpenalized fitted values, residuals, RSS, and OLS-style sigma2 = RSS / (n - k).
+    let fitted_vals: Vec<f64> = []
+    let resid_vals: Vec<f64> = []
+    let rss: f64 = 0.0
+    let uncentered_tss: f64 = 0.0
+    let mean_y: f64 = 0.0
+    for i in 0..n {
+        mean_y += yv[i]
+        uncentered_tss += yv[i] * yv[i]
+        let pred: f64 = 0.0
+        for j in 0..k { pred += design.get(i, j)? * beta[j] }
+        let e = yv[i] - pred
+        fitted_vals.push(pred)
+        resid_vals.push(e)
+        rss += e * e
+    }
+    mean_y /= n.to_f64()
+    let tss: f64 = if model.add_intercept {
+        let acc: f64 = 0.0
+        for i in 0..n {
+            let d = yv[i] - mean_y
+            acc += d * d
+        }
+        acc
+    } else {
+        uncentered_tss
+    }
+    let r2 = if tss == 0.0 {
+        let tol = 1.0e-18 * (1.0 + uncentered_tss)
+        if rss <= tol { 1.0 } else { 0.0 }
+    } else {
+        let raw = 1.0 - rss / tss
+        if raw > 1.0 { 1.0 } else { raw }
+    }
+
+    let df_resid = n - k
+    let sigma2 = if rss > 0.0 { rss / df_resid.to_f64() } else { 0.0 }
+
+    // Note that Q_top = Q_aug[0..n, 0..k] satisfies X = Q_top R_aug and
+    // (X^T X + P)^{-1} = R_aug^{-1} R_aug^{-T}.
+    // Therefore:
+    //   effective_df = trace(X (X^T X + P)^{-1} X^T) = ||Q_top||_F^2,
+    //   (X^T X + P)^{-1} (X^T X) (X^T X + P)^{-1} = R_aug^{-1} (Q_top^T Q_top) R_aug^{-T}.
+    let eff_df: f64 = 0.0
+    for i in 0..n {
+        for j in 0..k {
+            let qij = qr_res.q.get(i, j)?
+            eff_df += qij * qij
+        }
+    }
+
+    let rinv: Vec<f64> = []
+    for _ in 0..(k * k) { rinv.push(0.0) }
+    for j in 0..k {
+        rinv[j * k + j] = 1.0 / qr_res.r.get(j, j)?
+        let step: u64 = 1
+        while step <= j {
+            let i = j - step
+            let acc: f64 = 0.0
+            for l in i + 1..=j {
+                acc += qr_res.r.get(i, l)? * rinv[l * k + j]
+            }
+            rinv[i * k + j] = -acc / qr_res.r.get(i, i)?
+            step += 1
+        }
+    }
+
+    // M = Q_top^T Q_top (k x k).
+    let m_qtq: Vec<f64> = []
+    for a in 0..k {
+        for b in 0..k {
+            let acc: f64 = 0.0
+            for i in 0..n {
+                acc += qr_res.q.get(i, a)? * qr_res.q.get(i, b)?
+            }
+            m_qtq.push(acc)
+        }
+    }
+
+    // Diagonal of sigma2 * R^{-1} M R^{-T}.
+    let bse_vals: Vec<f64> = []
+    for j in 0..k {
+        let diag_j: f64 = 0.0
+        for a in j..k {
+            let rja = rinv[j * k + a]
+            for b in j..k {
+                diag_j += rja * m_qtq[a * k + b] * rinv[j * k + b]
+            }
+        }
+        let v = sigma2 * diag_j
+        let se = if std.f64.is_nan(v) { std.f64.NAN } else if v > 0.0 { v.sqrt() } else { 0.0 }
+        bse_vals.push(se)
+    }
+
+    RidgeOlsResults {
+        params: bml.array.Vector.from_f64(beta)
+        bse: bml.array.Vector.from_f64(bse_vals)
+        fitted: bml.array.Vector.from_f64(fitted_vals)
+        residuals: bml.array.Vector.from_f64(resid_vals)
+        rss
+        sigma2
+        r2
+        effective_df: eff_df
+        alpha: model.alpha
+        nobs: n
+        df_resid
+        add_intercept: model.add_intercept
+    }
+}

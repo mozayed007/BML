@@ -1,0 +1,362 @@
+namespace bml.vision
+
+priv fn approx_eq(a: f64, b: f64, tol: f64) -> bool {
+    (a - b).abs() <= tol
+}
+
+test "ImageTensor construction, HWC u8 round-trip, NCHW leaf, and validation" {
+    let raw: Vec<u8> = [
+        0u8, 128u8, 255u8,
+        64u8, 32u8, 16u8,
+        10u8, 200u8, 50u8,
+        255u8, 0u8, 99u8,
+    ]
+    let img = ImageTensor.from_u8_hwc(2, 2, 3, raw)?
+    assert img.shape() == (3, 2, 2)
+    assert img.numel() == 12
+    assert approx_eq(img.get(0, 0, 0)?, 0.0, 1e-12)
+    assert approx_eq(img.get(2, 0, 0)?, 1.0, 1e-12)
+    assert approx_eq(img.get(1, 1, 0)?, 200.0 / 255.0, 1e-12)
+
+    let back = img.to_u8_hwc()
+    assert back == raw
+
+    let edited = img.clone()
+    edited.set(0, 1, 1, 0.25)?
+    assert approx_eq(edited.get(0, 1, 1)?, 0.25, 1e-12)
+
+    let ch1 = img.channel_array(1)?
+    assert ch1.shape() == (2, 2)
+    assert approx_eq(ch1.get(1, 0)?, 200.0 / 255.0, 1e-12)
+
+    let s = bml.torch.Session.new()
+    let leaf_id = img.to_nchw_leaf(mut s)?
+    assert s.shape_4d(leaf_id)? == (1, 3, 2, 2)
+    let batch_id = images_to_nchw_leaf([img.clone(), img.clone()], mut s)?
+    assert s.shape_4d(batch_id)? == (2, 3, 2, 2)
+
+    let bad_zero = try { ImageTensor.zeros(0, 2, 2)?; false } catch { bml.core.Error.InvalidConfig { .. } => true, _ => false }
+    assert bad_zero
+    let bad_len = try { ImageTensor.new(3, 2, 2, [0.0, 1.0])?; false } catch { bml.core.Error.ShapeMismatch { .. } => true, _ => false }
+    assert bad_len
+    let bad_nan = try { ImageTensor.new(1, 1, 2, [0.5, std.f64.NAN])?; false } catch { bml.core.Error.NonFinite { index: 1 } => true, _ => false }
+    assert bad_nan
+    let bad_oob = try { img.get(3, 0, 0)?; false } catch { bml.core.Error.IndexOutOfBounds { .. } => true, _ => false }
+    assert bad_oob
+}
+
+test "PPM P6/P3 and PGM P5/P2 round-trip including 16-bit big-endian raster" {
+    let rgb_bytes: Vec<u8> = [
+        12u8, 34u8, 56u8,   78u8, 90u8, 255u8,   0u8, 127u8, 64u8,
+        200u8, 100u8, 50u8, 1u8, 2u8, 3u8,       254u8, 253u8, 252u8,
+    ]
+    let rgb = ImageTensor.from_u8_hwc(2, 3, 3, rgb_bytes)?
+    let ppm = encode_ppm(rgb)?
+    let rgb_dec = decode_ppm(ppm)?
+    assert rgb_dec.shape() == (3, 2, 3)
+    assert rgb_dec.to_u8_hwc() == rgb_bytes
+
+    // PGM P5 exact round-trip across all 256 8-bit values.
+    let gray_bytes: Vec<u8> = []
+    for i in 0..256 {
+        gray_bytes.push(i.to_u8())
+    }
+    let gray = ImageTensor.from_u8_hwc(16, 16, 1, gray_bytes)?
+    let pgm = encode_pgm(gray)?
+    let gray_dec = decode_pgm(pgm)?
+    assert gray_dec.shape() == (1, 16, 16)
+    assert gray_dec.to_u8_hwc() == gray_bytes
+
+    // ASCII P3 and P2 with comments.
+    let p3_text = "P3\n# pure-blood comment\n2 1\n255\n255 0 128  0 255 64\n"
+    let p3_img = decode_ppm(std.bytes.of_str(p3_text))?
+    assert p3_img.shape() == (3, 1, 2)
+    assert p3_img.to_u8_hwc() == [255u8, 0u8, 128u8, 0u8, 255u8, 64u8]
+
+    let p2_text = "P2\n# gray comment\n2 2\n10\n0 5 10 2\n"
+    let p2_img = decode_pgm(std.bytes.of_str(p2_text))?
+    assert p2_img.shape() == (1, 2, 2)
+    assert approx_eq(p2_img.get(0, 0, 1)?, 0.5, 1e-12)
+    assert approx_eq(p2_img.get(0, 1, 0)?, 1.0, 1e-12)
+
+    // 16-bit big-endian P5 (maxval = 1000, 2 pixels: 250 and 1000).
+    let p5_16 = std.bytes.of_str("P5\n2 1\n1000\n")
+    p5_16.push(0u8)
+    p5_16.push(250u8)
+    p5_16.push(3u8)
+    p5_16.push(232u8)
+    let img16 = decode_pgm(p5_16)?
+    assert approx_eq(img16.get(0, 0, 0)?, 0.25, 1e-12)
+    assert approx_eq(img16.get(0, 0, 1)?, 1.0, 1e-12)
+}
+
+test "PPM and PGM corruption and bounds rejection" {
+    let rgb = ImageTensor.from_u8_hwc(1, 2, 3, [10u8, 20u8, 30u8, 40u8, 50u8, 60u8])?
+    let ppm = encode_ppm(rgb)?
+    let gray = ImageTensor.from_u8_hwc(1, 2, 1, [10u8, 20u8])?
+    let pgm = encode_pgm(gray.clone())?
+
+    let wrong_magic = try { decode_ppm(pgm)?; false } catch { bml.core.Error.InvalidFormat {} => true, _ => false }
+    assert wrong_magic
+
+    let truncated = ppm[0..(ppm.len() - 1)].to_vec()
+    let bad_trunc = try { decode_ppm(truncated)?; false } catch { bml.core.Error.InvalidFormat {} => true, _ => false }
+    assert bad_trunc
+
+    let extra = ppm.clone()
+    extra.push(0u8)
+    let bad_extra = try { decode_ppm(extra)?; false } catch { bml.core.Error.InvalidFormat {} => true, _ => false }
+    assert bad_extra
+
+    let bad_zero_dim = try { decode_pgm(std.bytes.of_str("P5\n0 4\n255\n"))?; false } catch { bml.core.Error.InvalidFormat {} => true, _ => false }
+    assert bad_zero_dim
+
+    let bad_maxval = try { decode_pgm(std.bytes.of_str("P5\n1 1\n0\n\x00"))?; false } catch { bml.core.Error.InvalidFormat {} => true, _ => false }
+    assert bad_maxval
+
+    let bad_gt65535 = try { decode_pgm(std.bytes.of_str("P5\n1 1\n70000\n\x00\x00"))?; false } catch { bml.core.Error.InvalidFormat {} => true, _ => false }
+    assert bad_gt65535
+
+    let bad_sample_gt_max = try { decode_pgm(std.bytes.of_str("P2\n1 1\n10\n12\n"))?; false } catch { bml.core.Error.InvalidFormat {} => true, _ => false }
+    assert bad_sample_gt_max
+
+    let wrong_channels = try { encode_ppm(gray)?; false } catch { bml.core.Error.InvalidConfig { .. } => true, _ => false }
+    assert wrong_channels
+}
+
+test "deterministic resize_nearest and resize_bilinear match half-pixel center formula" {
+    let img = ImageTensor.new(1, 2, 2, [0.0, 2.0, 4.0, 6.0])?
+
+    let near = resize_nearest(img.clone(), 4, 4)?
+    assert near.shape() == (1, 4, 4)
+    assert approx_eq(near.get(0, 0, 0)?, 0.0, 1e-12)
+    assert approx_eq(near.get(0, 1, 1)?, 0.0, 1e-12)
+    assert approx_eq(near.get(0, 2, 3)?, 6.0, 1e-12)
+
+    // Bilinear upsample 2x2 -> 4x4 with align_corners=false:
+    // dst=0 -> -0.25 (clamped 0), dst=1 -> 0.25, dst=2 -> 0.75, dst=3 -> 1.25 (clamped 1).
+    let bi = resize_bilinear(img.clone(), 4, 4)?
+    assert bi.shape() == (1, 4, 4)
+    assert approx_eq(bi.get(0, 0, 0)?, 0.0, 1e-12)
+    assert approx_eq(bi.get(0, 0, 1)?, 0.5, 1e-12)
+    assert approx_eq(bi.get(0, 0, 2)?, 1.5, 1e-12)
+    assert approx_eq(bi.get(0, 0, 3)?, 2.0, 1e-12)
+    assert approx_eq(bi.get(0, 1, 1)?, 1.5, 1e-12)
+    assert approx_eq(bi.get(0, 2, 2)?, 4.5, 1e-12)
+    assert approx_eq(bi.get(0, 3, 3)?, 6.0, 1e-12)
+
+    // Bilinear downsample 2x2 -> 1x1 averages all 4 pixels: (0 + 2 + 4 + 6) / 4 = 3.0.
+    let down = resize_bilinear(img, 1, 1)?
+    assert approx_eq(down.get(0, 0, 0)?, 3.0, 1e-12)
+}
+
+test "crop, center_crop, pad_constant, flips, normalize, and Rec.601 to_grayscale" {
+    let vals: Vec<f64> = []
+    for i in 0..16 {
+        vals.push(i.to_f64())
+    }
+    let img4 = ImageTensor.new(1, 4, 4, vals)?
+    let cr = crop(img4.clone(), 1, 2, 2, 2)?
+    assert cr.data == [6.0, 7.0, 10.0, 11.0]
+
+    let cc = center_crop(img4, 2, 2)?
+    assert cc.data == [5.0, 6.0, 9.0, 10.0]
+
+    let small = ImageTensor.new(1, 2, 2, [1.0, 2.0, 3.0, 4.0])?
+    let cc_pad = center_crop(small.clone(), 4, 4)?
+    assert cc_pad.shape() == (1, 4, 4)
+    assert approx_eq(cc_pad.get(0, 0, 0)?, 0.0, 1e-12)
+    assert approx_eq(cc_pad.get(0, 1, 1)?, 1.0, 1e-12)
+    assert approx_eq(cc_pad.get(0, 2, 2)?, 4.0, 1e-12)
+
+    let hf = horizontal_flip(small.clone())?
+    assert hf.data == [2.0, 1.0, 4.0, 3.0]
+    let vf = vertical_flip(small.clone())?
+    assert vf.data == [3.0, 4.0, 1.0, 2.0]
+
+    let padded = pad_constant(small, 1, 0, 1, 1, -1.0)?
+    assert padded.shape() == (1, 3, 4)
+    assert approx_eq(padded.get(0, 0, 2)?, -1.0, 1e-12)
+    assert approx_eq(padded.get(0, 1, 1)?, 1.0, 1e-12)
+    assert approx_eq(padded.get(0, 2, 2)?, 4.0, 1e-12)
+
+    let rgb = ImageTensor.new(3, 1, 2, [
+        1.0, 0.2,
+        0.5, 0.4,
+        0.25, 0.8,
+    ])?
+    let gray = to_grayscale(rgb.clone())?
+    assert gray.shape() == (1, 1, 2)
+    let exp0 = 0.2989 * 1.0 + 0.5870 * 0.5 + 0.1140 * 0.25
+    let exp1 = 0.2989 * 0.2 + 0.5870 * 0.4 + 0.1140 * 0.8
+    assert approx_eq(gray.get(0, 0, 0)?, exp0, 1e-12)
+    assert approx_eq(gray.get(0, 0, 1)?, exp1, 1e-12)
+
+    let gray3 = to_grayscale_channels(rgb.clone(), 3)?
+    assert gray3.shape() == (3, 1, 2)
+    assert approx_eq(gray3.get(2, 0, 0)?, exp0, 1e-12)
+
+    let norm = normalize(rgb.clone(), [0.5, 0.5, 0.25], [0.5, 0.25, 0.5])?
+    assert approx_eq(norm.get(0, 0, 0)?, 1.0, 1e-12)
+    assert approx_eq(norm.get(1, 0, 0)?, 0.0, 1e-12)
+    assert approx_eq(norm.get(2, 0, 1)?, (0.8 - 0.25) / 0.5, 1e-12)
+
+    let bad_std = try { normalize(rgb, [0.0, 0.0, 0.0], [1.0, 0.0, 1.0])?; false } catch { bml.core.Error.InvalidConfig { .. } => true, _ => false }
+    assert bad_std
+}
+
+test "seeded and injected-draw random transforms" {
+    let vals: Vec<f64> = []
+    for i in 0..25 {
+        vals.push(i.to_f64() / 25.0)
+    }
+    let img = ImageTensor.new(1, 5, 5, vals)?
+    let rc1 = random_crop(img.clone(), 3, 2, 12345)?
+    let rc2 = random_crop(img.clone(), 3, 2, 12345)?
+    assert rc1.shape() == (1, 3, 2)
+    assert rc1.data == rc2.data
+
+    let rca = random_crop_at(img.clone(), 2, 1, 2, 3)?
+    let direct = crop(img, 2, 1, 2, 3)?
+    assert rca.data == direct.data
+
+    let f_src = ImageTensor.new(1, 1, 3, [0.1, 0.5, 0.9])?
+    let flipped = random_horizontal_flip_draw(f_src.clone(), 0.25, 0.5)?
+    assert flipped.data == [0.9, 0.5, 0.1]
+    let unflipped = random_horizontal_flip_draw(f_src.clone(), 0.5, 0.5)?
+    assert unflipped.data == [0.1, 0.5, 0.9]
+    let seeded_f1 = random_horizontal_flip(f_src.clone(), 0.5, 77)?
+    let seeded_f2 = random_horizontal_flip(f_src, 0.5, 77)?
+    assert seeded_f1.data == seeded_f2.data
+
+    let rgb = ImageTensor.new(3, 1, 2, [0.2, 0.8, 0.4, 0.6, 0.6, 0.1])?
+    let id_jit = color_jitter_factors(rgb.clone(), 1.0, 1.0, 1.0)?
+    for k in 0..6 {
+        assert approx_eq(id_jit.data[k], rgb.data[k], 1e-12)
+    }
+    let desat = color_jitter_factors(rgb.clone(), 1.0, 1.0, 0.0)?
+    let g_ref = to_grayscale(rgb.clone())?
+    for c in 0..3 {
+        assert approx_eq(desat.get(c, 0, 0)?, g_ref.get(0, 0, 0)?, 1e-12)
+        assert approx_eq(desat.get(c, 0, 1)?, g_ref.get(0, 0, 1)?, 1e-12)
+    }
+    let sj1 = color_jitter(rgb.clone(), 0.2, 0.2, 0.2, 999)?
+    let sj2 = color_jitter(rgb, 0.2, 0.2, 0.2, 999)?
+    assert sj1.data == sj2.data
+}
+
+test "box_area, pairwise box_iou, and nms deterministic tie-breaking" {
+    let b0 = Box.new(0.0, 0.0, 10.0, 10.0)?
+    let b1 = Box.new(5.0, 0.0, 15.0, 10.0)?
+    let b2 = Box.new(20.0, 20.0, 30.0, 30.0)?
+    assert approx_eq(box_area(b0)?, 100.0, 1e-12)
+
+    let iou_mat = box_iou([b0, b1], [b0, b1, b2])?
+    assert iou_mat.shape() == (2, 3)
+    assert approx_eq(iou_mat.get(0, 0)?, 1.0, 1e-12)
+    assert approx_eq(iou_mat.get(0, 1)?, 1.0 / 3.0, 1e-12)
+    assert approx_eq(iou_mat.get(0, 2)?, 0.0, 1e-12)
+
+    let boxes: Vec<Box> = [
+        Box.new(0.0, 0.0, 10.0, 10.0)?,
+        Box.new(1.0, 1.0, 10.5, 10.5)?,
+        Box.new(0.5, 0.5, 9.5, 9.5)?,
+        Box.new(50.0, 50.0, 60.0, 60.0)?,
+        Box.new(100.0, 100.0, 110.0, 110.0)?,
+    ]
+    let scores: Vec<f64> = [0.9, 0.9, 0.9, 0.95, 0.9]
+    let kept = nms(boxes, scores, 0.5)?
+    assert kept == [3, 0, 4]
+
+    let disjoint = nms([b0, b2], [0.8, 0.7], 0.0)?
+    assert disjoint == [0, 1]
+
+    let bad_box = try { Box.new(5.0, 0.0, 3.0, 10.0)?; false } catch { bml.core.Error.InvalidConfig { .. } => true, _ => false }
+    assert bad_box
+    let bad_thresh = try { nms([b0], [0.9], 1.5)?; false } catch { bml.core.Error.InvalidConfig { .. } => true, _ => false }
+    assert bad_thresh
+}
+
+test "ImageDataset, SmallConvNet training convergence, and bit-exact BMV1 persistence" {
+    let images: Vec<ImageTensor> = []
+    let labels: Vec<u64> = []
+    for k in 0..8 {
+        let is_cls1 = k % 2 == 1
+        let pixels: Vec<f64> = []
+        for y in 0..6 {
+            for x in 0..6 {
+                let jitter = ((k * 3 + x + y) % 5).to_f64() * 0.02
+                let val = if !is_cls1 {
+                    if y < 2 { 0.85 + jitter } else { 0.05 + jitter }
+                } else {
+                    if y >= 4 { 0.85 + jitter } else { 0.05 + jitter }
+                }
+                pixels.push(val)
+            }
+        }
+        images.push(ImageTensor.new(1, 6, 6, pixels)?)
+        labels.push(if is_cls1 { 1 } else { 0 })
+    }
+
+    let ds = ImageDataset.from_samples(images, labels, 2)?
+    assert ds.len() == 8
+    assert ds.num_batches(4, false)? == 2
+    let full_batch = ds.batch_at(8, 0, false)?
+    assert full_batch.batch_size == 8
+
+    let s = bml.torch.Session.new()
+    let net = SmallConvNet.new(mut s, 2026, 1, 6, 6, 4, 3, 1, 0, 2, 2)?
+    let opt = bml.torch.Adam { lr: 0.05, beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weight_decay: 0.0 }
+    let opt_state = bml.torch.Adam.init(opt, s, SmallConvNet.parameters(net))
+
+    let first_loss = SmallConvNet.train_step(net, mut s, full_batch.clone(), opt, mut opt_state)?
+    let last_loss = first_loss
+    for _ in 0..35 {
+        last_loss = SmallConvNet.train_step(net, mut s, full_batch.clone(), opt, mut opt_state)?
+    }
+    assert last_loss < first_loss * 0.25
+
+    let eval_leaves = full_batch.to_leaves(mut s)?
+    let preds = SmallConvNet.predict_classes(net, mut s, eval_leaves.0)?
+    assert preds == [0, 1, 0, 1, 0, 1, 0, 1]
+    let trained_logits = bml.torch.Session.tensor_vec(s, SmallConvNet.forward(net, mut s, eval_leaves.0)?)?
+
+    // Sealed "BMV1" persistence round-trip with bit-exact f64 verification.
+    let blob = SmallConvNet.encode(net, s)?
+    let s2 = bml.torch.Session.new()
+    let net2 = SmallConvNet.new(mut s2, 99999, 1, 6, 6, 4, 3, 1, 0, 2, 2)?
+    SmallConvNet.load(net2, mut s2, blob)?
+
+    let orig_ids = SmallConvNet.parameters(net)
+    let load_ids = SmallConvNet.parameters(net2)
+    for p_idx in 0..orig_ids.len() {
+        let v_orig = bml.torch.Session.tensor_vec(s, orig_ids[p_idx])?
+        let v_load = bml.torch.Session.tensor_vec(s2, load_ids[p_idx])?
+        assert v_orig.len() == v_load.len()
+        for k in 0..v_orig.len() {
+            assert std.f64.to_bits(v_orig[k]) == std.f64.to_bits(v_load[k])
+        }
+    }
+
+    let eval_leaves2 = full_batch.to_leaves(mut s2)?
+    let reloaded_logits = bml.torch.Session.tensor_vec(s2, SmallConvNet.forward(net2, mut s2, eval_leaves2.0)?)?
+    assert reloaded_logits.len() == trained_logits.len()
+    for i in 0..trained_logits.len() {
+        assert std.f64.to_bits(reloaded_logits[i]) == std.f64.to_bits(trained_logits[i])
+    }
+
+    // Checksum corruption detection + atomic rollback check (net2 weights untouched).
+    let corrupt = blob.clone()
+    corrupt[blob.len() - 1] ^= 1u8
+    let bad_crc = try { SmallConvNet.load(net2, mut s2, corrupt)?; false } catch { bml.core.Error.ChecksumMismatch {} => true, _ => false }
+    assert bad_crc
+    let after_fail_w0 = bml.torch.Session.tensor_vec(s2, load_ids[0])?
+    let ref_w0 = bml.torch.Session.tensor_vec(s, orig_ids[0])?
+    assert std.f64.to_bits(after_fail_w0[0]) == std.f64.to_bits(ref_w0[0])
+
+    // Architecture mismatch detection on BMV1 load.
+    let s3 = bml.torch.Session.new()
+    let wrong_net = SmallConvNet.new(mut s3, 1, 1, 6, 6, 4, 3, 1, 0, 2, 3)?
+    let bad_arch = try { SmallConvNet.load(wrong_net, mut s3, blob)?; false } catch { bml.core.Error.InvalidConfig { .. } => true, _ => false }
+    assert bad_arch
+}

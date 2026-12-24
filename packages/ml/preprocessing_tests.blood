@@ -1,0 +1,172 @@
+namespace bml.ml
+
+test "StandardScaler fit transform inverse for f64" {
+    let x = bml.array.Array.from_f64(4, 2, [0.0, 0.0, 1.0, 0.0, 0.0, 4.0, 1.0, 4.0])?
+    let scaler = StandardScaler {}
+    let fs = scaler.fit(x)?
+    let mean = fs.mean()
+    let scale = fs.scale()
+    assert mean.dtype() == .F64
+    assert scale.dtype() == .F64
+    assert mean.to_f64_vec()[0] == 0.5
+    assert mean.to_f64_vec()[1] == 2.0
+    assert scale.to_f64_vec()[0] == 0.5
+    assert scale.to_f64_vec()[1] == 2.0
+    let z = fs.transform(x)?
+    assert z.dtype() == .F64
+    assert z.shape() == (4, 2)
+    assert z.get(0, 0)? == -1.0
+    assert z.get(0, 1)? == -1.0
+    assert z.get(1, 0)? == 1.0
+    assert z.get(1, 1)? == -1.0
+    assert z.get(2, 0)? == -1.0
+    assert z.get(2, 1)? == 1.0
+    assert z.get(3, 0)? == 1.0
+    assert z.get(3, 1)? == 1.0
+    let back = fs.inverse_transform(z)?
+    assert back.dtype() == .F64
+    for i in 0..4 {
+        for j in 0..2 {
+            assert (back.get(i, j)? - x.get(i, j)?).abs() < 1e-12
+        }
+    }
+}
+
+test "StandardScaler zero variance maps scale to one" {
+    let x = bml.array.Array.from_f64(3, 2, [5.0, 1.0, 5.0, 2.0, 5.0, 3.0])?
+    let fs = (StandardScaler {}).fit(x)?
+    assert fs.scale().to_f64_vec()[0] == 1.0
+    assert fs.scale().to_f64_vec()[1] > 0.0
+    assert fs.mean().to_f64_vec()[0] == 5.0
+    let z = fs.transform(x)?
+    assert z.get(0, 0)? == 0.0
+    assert z.get(1, 0)? == 0.0
+    assert z.get(2, 0)? == 0.0
+    assert z.get(0, 1)? < 0.0
+    assert z.get(2, 1)? > 0.0
+}
+
+test "StandardScaler flags with_mean and with_std" {
+    let x = bml.array.Array.from_f64(2, 2, [1.0, 2.0, 3.0, 6.0])?
+    let centered = (StandardScaler { with_std: false }).fit(x)?
+    assert centered.scale().to_f64_vec()[0] == 1.0
+    assert centered.scale().to_f64_vec()[1] == 1.0
+    let z1 = centered.transform(x)?
+    assert z1.get(0, 0)? == -1.0
+    assert z1.get(0, 1)? == -2.0
+    assert z1.get(1, 0)? == 1.0
+    assert z1.get(1, 1)? == 2.0
+    let back1 = centered.inverse_transform(z1)?
+    assert back1.get(0, 0)? == 1.0
+    assert back1.get(1, 1)? == 6.0
+
+    let scaled = (StandardScaler { with_mean: false }).fit(x)?
+    assert scaled.mean().to_f64_vec()[0] == 0.0
+    assert scaled.mean().to_f64_vec()[1] == 0.0
+    assert scaled.scale().to_f64_vec()[0] == 1.0
+    assert scaled.scale().to_f64_vec()[1] == 2.0
+    let z2 = scaled.transform(x)?
+    assert z2.get(0, 0)? == 1.0
+    assert z2.get(0, 1)? == 1.0
+    assert z2.get(1, 0)? == 3.0
+    assert z2.get(1, 1)? == 3.0
+    let back2 = scaled.inverse_transform(z2)?
+    assert back2.get(0, 0)? == 1.0
+    assert back2.get(1, 1)? == 6.0
+
+    let raw = (StandardScaler { with_mean: false, with_std: false }).fit(x)?
+    let z3 = raw.transform(x)?
+    assert raw.mean().to_f64_vec()[0] == 0.0
+    assert raw.scale().to_f64_vec()[0] == 1.0
+    assert raw.scale().to_f64_vec()[1] == 1.0
+    assert z3.get(0, 0)? == 1.0
+    assert z3.get(1, 1)? == 6.0
+    let back3 = raw.inverse_transform(z3)?
+    assert back3.get(1, 1)? == 6.0
+}
+
+test "StandardScaler preserves f32 dtype" {
+    let x = bml.array.Array.from_f32(4, 2, [0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 4.0f32, 1.0f32, 4.0f32])?
+    let fs = (StandardScaler {}).fit(x)?
+    assert fs.mean().dtype() == .F32
+    assert fs.scale().dtype() == .F32
+    assert fs.mean().to_f64_vec()[0] == 0.5
+    assert fs.scale().to_f64_vec()[1] == 2.0
+    let z = fs.transform(x)?
+    assert z.dtype() == .F32
+    assert z.get(0, 0)? == -1.0
+    assert z.get(3, 1)? == 1.0
+    let back = fs.inverse_transform(z)?
+    assert back.dtype() == .F32
+    for i in 0..4 {
+        for j in 0..2 {
+            assert (back.get(i, j)? - x.get(i, j)?).abs() < 1e-6
+        }
+    }
+}
+
+test "StandardScaler errors are typed" {
+    let bad_x = bml.array.Array.from_f64(2, 2, [1.0, 2.0, 3.0, std.f64.NAN])?
+    let non_finite_fit = try {
+        let fs = (StandardScaler {}).fit(bad_x)?
+        let _ = fs.mean()
+        false
+    } catch {
+        bml.core.Error.NonFinite { index } if index == 3 => true,
+        _ => false,
+    }
+    assert non_finite_fit
+
+    let good = bml.array.Array.from_f64(2, 2, [1.0, 2.0, 3.0, 4.0])?
+    let fs = (StandardScaler {}).fit(good)?
+    let non_finite_transform = try {
+        let z = fs.transform(bad_x)?
+        let _ = z.shape()
+        false
+    } catch {
+        bml.core.Error.NonFinite { index } if index == 3 => true,
+        _ => false,
+    }
+    assert non_finite_transform
+    let inf_x = bml.array.Array.from_f64(1, 2, [std.f64.INFINITY, 1.0])?
+    let non_finite_inf = try {
+        let fs2 = (StandardScaler {}).fit(inf_x)?
+        let _ = fs2.mean()
+        false
+    } catch {
+        bml.core.Error.NonFinite { index } if index == 0 => true,
+        _ => false,
+    }
+    assert non_finite_inf
+
+    let wrong_cols = bml.array.Array.from_f64(2, 3, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
+    let dim = try {
+        let z = fs.transform(wrong_cols)?
+        let _ = z.shape()
+        false
+    } catch {
+        bml.core.Error.DimensionMismatch { lhs: 3, rhs: 2 } => true,
+        _ => false,
+    }
+    assert dim
+    let dim_inv = try {
+        let z = fs.inverse_transform(wrong_cols)?
+        let _ = z.shape()
+        false
+    } catch {
+        bml.core.Error.DimensionMismatch { lhs: 3, rhs: 2 } => true,
+        _ => false,
+    }
+    assert dim_inv
+
+    let empty = bml.array.Array.from_f64(0, 2, [])?
+    let empty_err = try {
+        let fs3 = (StandardScaler {}).fit(empty)?
+        let _ = fs3.mean()
+        false
+    } catch {
+        bml.core.Error.EmptyInput => true,
+        _ => false,
+    }
+    assert empty_err
+}

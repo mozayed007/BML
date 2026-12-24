@@ -1,0 +1,79 @@
+namespace bml.statsmodels
+
+test "general GLM Gaussian identity matches OLS" {
+    let x = bml.array.Array.from_f64(6, 1, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
+    let y = bml.array.Vector.from_f64([2.5, 4.8, 7.2, 9.9, 12.1, 14.8])
+    let ols = Ols.fit(Ols {}, x.clone(), y.clone())?
+    let glm_model = Glm { family: .Gaussian, link: .Identity, add_intercept: true, max_iter: 100, tol: 1.0e-9, alpha_nb: 0.0 }
+    let r = glm_model.fit(x, y)?
+    assert r.converged()
+    for j in 0..2 {
+        assert (r.params().get(j)? - ols.params().get(j)?).abs() < 1.0e-8
+        assert (r.bse().get(j)? - ols.bse().get(j)?).abs() < 1.0e-8
+    }
+    assert (r.llf() - ols.loglik()).abs() < 1.0e-8
+    assert (r.aic() - ols.aic()).abs() < 1.0e-8
+    assert r.pearson_residuals().len() == 6
+    assert r.deviance_residuals().len() == 6
+    assert r.scale() > 0.0
+}
+
+test "general GLM Binomial logit matches Logit and Probit fits" {
+    let x = bml.array.Array.from_f64(8, 1, [-3.0, -2.0, -1.5, -1.0, 1.0, 1.5, 2.0, 3.0])?
+    let y = bml.array.Vector.from_f64([0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 1.0])
+    let direct = Logit.fit(Logit { tol: 1.0e-9, max_iter: 100 }, x.clone(), y.clone())?
+    let gm = Glm { family: .Binomial, link: .Logit, add_intercept: true, max_iter: 100, tol: 1.0e-9, alpha_nb: 0.0 }
+    let r = gm.fit(x.clone(), y.clone())?
+    assert r.converged()
+    for j in 0..2 {
+        assert (r.params().get(j)? - direct.params().get(j)?).abs() < 1.0e-8
+        assert (r.bse().get(j)? - direct.bse().get(j)?).abs() < 1.0e-8
+    }
+    let probit = Probit.fit(Probit { tol: 1.0e-9, max_iter: 100 }, x, y)?
+    assert probit.converged()
+    assert probit.params().get(1)? > 0.0
+    let pf = probit.fitted()
+    for i in 0..8 { assert pf.get(i)? > 0.0 && pf.get(i)? < 1.0 }
+    assert pf.get(0)? < pf.get(7)?
+}
+
+test "general GLM Gamma log and Poisson exposure offset" {
+    let x = bml.array.Array.from_f64(7, 1, [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
+    let y = bml.array.Vector.from_f64([1.0, 1.2, 1.8, 2.7, 3.9, 5.8, 8.1])
+    let gm = Glm { family: .Gamma, link: .Log, add_intercept: true, max_iter: 100, tol: 1.0e-9, alpha_nb: 0.0 }
+    let r = gm.fit(x.clone(), y.clone())?
+    assert r.converged()
+    assert r.params().get(1)? > 0.0
+    let fit = r.fitted()
+    for i in 0..7 { assert fit.get(i)? > 0.0 }
+    let empty = bml.array.Vector.from_f64([])
+    let exposure = bml.array.Vector.from_f64([1.0, 1.0, 2.0, 2.0, 4.0, 4.0, 8.0])
+    let pm = Glm { family: .Poisson, link: .Log, add_intercept: true, max_iter: 100, tol: 1.0e-9, alpha_nb: 0.0 }
+    let counts = bml.array.Vector.from_f64([1.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0])
+    let pr = pm.fit_offset(x, counts, empty, exposure)?
+    assert pr.converged()
+    let pfit = pr.fitted()
+    for i in 0..7 { assert pfit.get(i)? > 0.0 }
+    let bad_combo = try { Glm { family: .Poisson, link: .Logit, add_intercept: true, max_iter: 10, tol: 1.0e-9, alpha_nb: 0.0 }.fit(x.clone(), y.clone())?; false } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_FAMILY_LINK } => true, _ => false }
+    assert bad_combo
+    let bad_exposure = try { pm.fit_offset(x, counts, empty, bml.array.Vector.from_f64([1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0]))?; false } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_OFFSET } => true, _ => false }
+    assert bad_exposure
+}
+
+test "negative binomial fixed alpha and moment alpha" {
+    let x = bml.array.Array.from_f64(8, 1, [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0])?
+    let y = bml.array.Vector.from_f64([0.0, 2.0, 1.0, 7.0, 3.0, 12.0, 6.0, 20.0])
+    let nb = NegativeBinomial { add_intercept: true, max_iter: 200, tol: 1.0e-9, alpha: 0.5 }
+    let r = nb.fit(x.clone(), y.clone())?
+    assert r.converged()
+    assert (r.nb_alpha() - 0.5).abs() < 1.0e-15
+    assert r.params().get(1)? > 0.0
+    let rm = nb.fit_moment_alpha(x, y)?
+    assert rm.converged()
+    assert rm.nb_alpha() >= 0.0 && rm.nb_alpha() < 5.0
+    assert rm.fitted().len() == 8
+    let direct_alpha = nb_moment_alpha(y.clone(), rm.fitted())?
+    assert direct_alpha >= 0.0
+    let bad_alpha = try { NegativeBinomial { add_intercept: true, max_iter: 10, tol: 1.0e-9, alpha: -1.0 }.fit(x, y)?; false } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_ALPHA_NB } => true, _ => false }
+    assert bad_alpha
+}

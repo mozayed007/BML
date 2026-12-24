@@ -1,0 +1,163 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "ml/isotonic_regression_pava",
+  "module": "ml",
+  "upstream": {
+    "package": "scikit-learn",
+    "version": "1.10.0",
+    "function": "sklearn.isotonic.IsotonicRegression"
+  },
+  "operation": "isotonic_regression",
+  "inputs": {
+    "x": {
+      "dtype": "f64",
+      "shape": [
+        7
+      ],
+      "data": [
+        0.0,
+        1.0,
+        1.0,
+        2.0,
+        3.0,
+        4.0,
+        5.0
+      ]
+    },
+    "y": {
+      "dtype": "f64",
+      "shape": [
+        7
+      ],
+      "data": [
+        -1.0,
+        3.0,
+        1.0,
+        1.5,
+        6.0,
+        5.0,
+        12.0
+      ]
+    },
+    "x_eval": {
+      "dtype": "f64",
+      "shape": [
+        6
+      ],
+      "data": [
+        -1.0,
+        0.5,
+        1.0,
+        1.5,
+        3.5,
+        6.0
+      ]
+    }
+  },
+  "options": {
+    "increasing": true,
+    "has_bounds": true,
+    "y_min": 0.0,
+    "y_max": 10.0
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "x_thresholds": {
+        "dtype": "f64",
+        "shape": [
+          6
+        ],
+        "data": [
+          0.0,
+          1.0,
+          2.0,
+          3.0,
+          4.0,
+          5.0
+        ]
+      },
+      "y_thresholds": {
+        "dtype": "f64",
+        "shape": [
+          6
+        ],
+        "data": [
+          0.0,
+          1.8333333333333333,
+          1.8333333333333333,
+          5.5,
+          5.5,
+          10.0
+        ]
+      },
+      "train_pred": {
+        "dtype": "f64",
+        "shape": [
+          7
+        ],
+        "data": [
+          0.0,
+          1.8333333333333333,
+          1.8333333333333333,
+          1.8333333333333333,
+          5.5,
+          5.5,
+          10.0
+        ]
+      },
+      "eval_pred": {
+        "dtype": "f64",
+        "shape": [
+          6
+        ],
+        "data": [
+          0.0,
+          0.9166666666666666,
+          1.8333333333333333,
+          1.8333333333333333,
+          5.5,
+          10.0
+        ]
+      },
+      "score": 0.9304385396413912
+    }
+  },
+  "comparators": {
+    "x_thresholds": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    },
+    "y_thresholds": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    },
+    "train_pred": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    },
+    "eval_pred": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    },
+    "score": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-09,
+    "atol": 1e-10
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_ml_wave3.py",
+    "recipe": "IsotonicRegression(y_min=0.0, y_max=10.0, increasing=True, out_of_bounds='clip') with duplicate x=1.0 and pool violations.",
+    "notes": "Wave 3 deterministic scikit-learn 1.10.0 oracle for bml.ml.",
+    "generated_on": "2026-12-23"
+  }
+}

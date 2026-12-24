@@ -1,0 +1,383 @@
+namespace bml.ml
+
+// Persistence for Stage 4 fitted models.
+// Payload layout: "BMS4" | version u32 = 1 | tag u32 | body.
+// The outer bml.core.seal envelope carries length and CRC-32.
+
+priv const S4C_VERSION: u32 = 1
+priv const S4C_TAG_KMEANS: u32 = 1
+priv const S4C_TAG_PCA: u32 = 2
+priv const S4C_TAG_GAUSSIAN_NB: u32 = 3
+
+priv fn s4c_need(bytes: [u8], at: u64, n: u64) -> () fails { bml.core.Error } {
+    let len = bytes.len()
+    if at > len || n > len - at {
+        fail bml.core.Error.InvalidFormat
+    }
+}
+
+priv fn s4c_read_u64(bytes: [u8], at: u64) -> u64 fails { bml.core.Error } {
+    s4c_need(bytes, at, 8)?
+    bml.core.read_u64_le(bytes, at)
+}
+
+priv fn s4c_read_f64(bytes: [u8], at: u64) -> f64 fails { bml.core.Error } {
+    s4c_need(bytes, at, 8)?
+    std.f64.from_bits(bml.core.read_u64_le(bytes, at))
+}
+
+priv fn s4c_push_f64(mut out: Vec<u8>, value: f64) {
+    bml.core.push_u64_le(mut out, std.f64.to_bits(value))
+}
+
+priv fn s4c_write_header(mut out: Vec<u8>, tag: u32) {
+    out.push(0x42)
+    out.push(0x4D)
+    out.push(0x53)
+    out.push(0x34)
+    bml.core.push_u32_le(mut out, S4C_VERSION)
+    bml.core.push_u32_le(mut out, tag)
+}
+
+priv fn s4c_check_header(payload: [u8], expected_tag: u32) -> u64 fails { bml.core.Error } {
+    if payload.len() < 12 {
+        fail bml.core.Error.InvalidFormat
+    }
+    if payload[0] != 0x42 || payload[1] != 0x4D || payload[2] != 0x53 || payload[3] != 0x34 {
+        fail bml.core.Error.InvalidFormat
+    }
+    if bml.core.read_u32_le(payload, 4) != S4C_VERSION {
+        fail bml.core.Error.InvalidFormat
+    }
+    if bml.core.read_u32_le(payload, 8) != expected_tag {
+        fail bml.core.Error.InvalidFormat
+    }
+    12
+}
+
+priv fn s4c_encode_f64_vec(mut out: Vec<u8>, values: [f64]) {
+    bml.core.push_u64_le(mut out, values.len())
+    for i in 0..values.len() {
+        bml.core.push_u64_le(mut out, std.f64.to_bits(values[i]))
+    }
+}
+
+priv fn s4c_encode_u64_vec(mut out: Vec<u8>, values: [u64]) {
+    bml.core.push_u64_le(mut out, values.len())
+    for i in 0..values.len() {
+        bml.core.push_u64_le(mut out, values[i])
+    }
+}
+
+priv fn s4c_decode_f64_vec(bytes: [u8], start: u64) -> (Vec<f64>, u64) fails { bml.core.Error } {
+    let at = start
+    let n = s4c_read_u64(bytes, at)?
+    at += 8
+    let remaining = bytes.len() - at
+    if n > remaining / 8 {
+        fail bml.core.Error.InvalidFormat
+    }
+    let out: Vec<f64> = []
+    for i in 0..n {
+        let bits = bml.core.read_u64_le(bytes, at + i * 8)
+        out.push(std.f64.from_bits(bits))
+    }
+    (out, at + n * 8)
+}
+
+priv fn s4c_decode_u64_vec(bytes: [u8], start: u64) -> (Vec<u64>, u64) fails { bml.core.Error } {
+    let at = start
+    let n = s4c_read_u64(bytes, at)?
+    at += 8
+    let remaining = bytes.len() - at
+    if n > remaining / 8 {
+        fail bml.core.Error.InvalidFormat
+    }
+    let out: Vec<u64> = []
+    for i in 0..n {
+        out.push(bml.core.read_u64_le(bytes, at + i * 8))
+    }
+    (out, at + n * 8)
+}
+
+priv fn s4c_all_finite(values: [f64]) -> bool {
+    for i in 0..values.len() {
+        if !values[i].is_finite() {
+            return false
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// FittedKMeans
+
+priv fn s4c_encode_kmeans_body(mut out: Vec<u8>, f: FittedKMeans) {
+    bml.core.push_u64_le(mut out, f.k)
+    bml.core.push_u64_le(mut out, f.n_features)
+    s4c_push_f64(mut out, f.inertia)
+    bml.core.push_u64_le(mut out, f.n_iter)
+    bml.core.push_u64_le(mut out, f.seed)
+    bml.core.push_u64_le(mut out, f.n_init)
+    bml.core.push_u64_le(mut out, f.max_iter)
+    s4c_push_f64(mut out, f.tol)
+    s4c_encode_f64_vec(mut out, f.centers)
+    s4c_encode_u64_vec(mut out, f.labels)
+}
+
+priv fn s4c_decode_kmeans_body(bytes: [u8], start: u64) -> (FittedKMeans, u64) fails { bml.core.Error } {
+    let at = start
+    let k = s4c_read_u64(bytes, at)?
+    at += 8
+    let n_features = s4c_read_u64(bytes, at)?
+    at += 8
+    let inertia = s4c_read_f64(bytes, at)?
+    at += 8
+    let n_iter = s4c_read_u64(bytes, at)?
+    at += 8
+    let seed = s4c_read_u64(bytes, at)?
+    at += 8
+    let n_init = s4c_read_u64(bytes, at)?
+    at += 8
+    let max_iter = s4c_read_u64(bytes, at)?
+    at += 8
+    let tol = s4c_read_f64(bytes, at)?
+    at += 8
+    let (centers, next1) = s4c_decode_f64_vec(bytes, at)?
+    at = next1
+    let (labels, next2) = s4c_decode_u64_vec(bytes, at)?
+    at = next2
+    if k == 0 || n_features == 0 {
+        fail bml.core.Error.InvalidFormat
+    }
+    if max_iter == 0 || n_init == 0 || n_iter == 0 {
+        fail bml.core.Error.InvalidFormat
+    }
+    if !tol.is_finite() || tol < 0.0 {
+        fail bml.core.Error.InvalidFormat
+    }
+    if !inertia.is_finite() || inertia < 0.0 {
+        fail bml.core.Error.InvalidFormat
+    }
+    let expected = k.checked_mul(n_features) ?? 0
+    if expected == 0 || centers.len() != expected {
+        fail bml.core.Error.InvalidFormat
+    }
+    if labels.len() == 0 {
+        fail bml.core.Error.InvalidFormat
+    }
+    if !s4c_all_finite(centers) {
+        fail bml.core.Error.InvalidFormat
+    }
+    for i in 0..labels.len() {
+        if labels[i] >= k {
+            fail bml.core.Error.InvalidFormat
+        }
+    }
+    (FittedKMeans {
+        centers
+        labels
+        n_features
+        k
+        inertia
+        n_iter
+        seed
+        n_init
+        max_iter
+        tol
+    }, at)
+}
+
+pub fn FittedKMeans.to_bytes(f: FittedKMeans) -> Vec<u8> {
+    let payload: Vec<u8> = []
+    s4c_write_header(mut payload, S4C_TAG_KMEANS)
+    s4c_encode_kmeans_body(mut payload, f)
+    let out: Vec<u8> = []
+    bml.core.seal(payload, mut out)
+    out
+}
+
+pub fn FittedKMeans.from_bytes(bytes: [u8]) -> FittedKMeans fails { bml.core.Error } {
+    let payload = bml.core.unseal(bytes)?
+    let at = s4c_check_header(payload, S4C_TAG_KMEANS)?
+    let (model, next) = s4c_decode_kmeans_body(payload, at)?
+    if next != payload.len() {
+        fail bml.core.Error.InvalidFormat
+    }
+    model
+}
+
+// ---------------------------------------------------------------------------
+// FittedPCA
+
+priv fn s4c_encode_pca_body(mut out: Vec<u8>, f: FittedPCA) {
+    bml.core.push_u64_le(mut out, f.n_features)
+    bml.core.push_u64_le(mut out, f.n_components)
+    s4c_push_f64(mut out, f.total_variance)
+    s4c_encode_f64_vec(mut out, f.mean)
+    s4c_encode_f64_vec(mut out, f.components)
+    s4c_encode_f64_vec(mut out, f.explained_variance)
+    s4c_encode_f64_vec(mut out, f.explained_variance_ratio)
+}
+
+priv fn s4c_decode_pca_body(bytes: [u8], start: u64) -> (FittedPCA, u64) fails { bml.core.Error } {
+    let at = start
+    let n_features = s4c_read_u64(bytes, at)?
+    at += 8
+    let n_components = s4c_read_u64(bytes, at)?
+    at += 8
+    let total_variance = s4c_read_f64(bytes, at)?
+    at += 8
+    let (mean, next1) = s4c_decode_f64_vec(bytes, at)?
+    at = next1
+    let (components, next2) = s4c_decode_f64_vec(bytes, at)?
+    at = next2
+    let (explained_variance, next3) = s4c_decode_f64_vec(bytes, at)?
+    at = next3
+    let (explained_variance_ratio, next4) = s4c_decode_f64_vec(bytes, at)?
+    at = next4
+    if n_features == 0 || n_components == 0 || n_components > n_features {
+        fail bml.core.Error.InvalidFormat
+    }
+    if !total_variance.is_finite() || total_variance < 0.0 {
+        fail bml.core.Error.InvalidFormat
+    }
+    if mean.len() != n_features {
+        fail bml.core.Error.InvalidFormat
+    }
+    let expected = n_components.checked_mul(n_features) ?? 0
+    if expected == 0 || components.len() != expected {
+        fail bml.core.Error.InvalidFormat
+    }
+    if explained_variance.len() != n_components || explained_variance_ratio.len() != n_components {
+        fail bml.core.Error.InvalidFormat
+    }
+    if !s4c_all_finite(mean) || !s4c_all_finite(components) || !s4c_all_finite(explained_variance) || !s4c_all_finite(explained_variance_ratio) {
+        fail bml.core.Error.InvalidFormat
+    }
+    for j in 0..n_components {
+        if explained_variance[j] < 0.0 || explained_variance_ratio[j] < 0.0 {
+            fail bml.core.Error.InvalidFormat
+        }
+    }
+    (FittedPCA {
+        mean
+        components
+        explained_variance
+        explained_variance_ratio
+        n_features
+        n_components
+        total_variance
+    }, at)
+}
+
+pub fn FittedPCA.to_bytes(f: FittedPCA) -> Vec<u8> {
+    let payload: Vec<u8> = []
+    s4c_write_header(mut payload, S4C_TAG_PCA)
+    s4c_encode_pca_body(mut payload, f)
+    let out: Vec<u8> = []
+    bml.core.seal(payload, mut out)
+    out
+}
+
+pub fn FittedPCA.from_bytes(bytes: [u8]) -> FittedPCA fails { bml.core.Error } {
+    let payload = bml.core.unseal(bytes)?
+    let at = s4c_check_header(payload, S4C_TAG_PCA)?
+    let (model, next) = s4c_decode_pca_body(payload, at)?
+    if next != payload.len() {
+        fail bml.core.Error.InvalidFormat
+    }
+    model
+}
+
+// ---------------------------------------------------------------------------
+// FittedGaussianNB
+
+priv fn s4c_encode_gaussian_nb_body(mut out: Vec<u8>, f: FittedGaussianNB) {
+    bml.core.push_u64_le(mut out, f.n_features)
+    s4c_push_f64(mut out, f.epsilon)
+    s4c_encode_f64_vec(mut out, f.classes)
+    s4c_encode_f64_vec(mut out, f.theta)
+    s4c_encode_f64_vec(mut out, f.var)
+    s4c_encode_f64_vec(mut out, f.class_prior)
+}
+
+priv fn s4c_decode_gaussian_nb_body(bytes: [u8], start: u64) -> (FittedGaussianNB, u64) fails { bml.core.Error } {
+    let at = start
+    let n_features = s4c_read_u64(bytes, at)?
+    at += 8
+    let epsilon = s4c_read_f64(bytes, at)?
+    at += 8
+    let (classes, next1) = s4c_decode_f64_vec(bytes, at)?
+    at = next1
+    let (theta, next2) = s4c_decode_f64_vec(bytes, at)?
+    at = next2
+    let (var, next3) = s4c_decode_f64_vec(bytes, at)?
+    at = next3
+    let (class_prior, next4) = s4c_decode_f64_vec(bytes, at)?
+    at = next4
+    if n_features == 0 || classes.len() == 0 {
+        fail bml.core.Error.InvalidFormat
+    }
+    if !epsilon.is_finite() || epsilon < 0.0 {
+        fail bml.core.Error.InvalidFormat
+    }
+    if !s4c_all_finite(classes) || !s4c_all_finite(theta) || !s4c_all_finite(var) || !s4c_all_finite(class_prior) {
+        fail bml.core.Error.InvalidFormat
+    }
+    let nc = classes.len()
+    for c in 1..nc {
+        if !(classes[c - 1] < classes[c]) {
+            fail bml.core.Error.InvalidFormat
+        }
+    }
+    let expected = nc.checked_mul(n_features) ?? 0
+    if expected == 0 || theta.len() != expected || var.len() != expected {
+        fail bml.core.Error.InvalidFormat
+    }
+    if class_prior.len() != nc {
+        fail bml.core.Error.InvalidFormat
+    }
+    let prior_sum: f64 = 0.0
+    for c in 0..nc {
+        if class_prior[c] <= 0.0 || class_prior[c] > 1.0 {
+            fail bml.core.Error.InvalidFormat
+        }
+        prior_sum += class_prior[c]
+    }
+    if (prior_sum - 1.0).abs() > 1e-6 {
+        fail bml.core.Error.InvalidFormat
+    }
+    for i in 0..var.len() {
+        if var[i] <= 0.0 {
+            fail bml.core.Error.InvalidFormat
+        }
+    }
+    (FittedGaussianNB {
+        classes
+        theta
+        var
+        class_prior
+        epsilon
+        n_features
+    }, at)
+}
+
+pub fn FittedGaussianNB.to_bytes(f: FittedGaussianNB) -> Vec<u8> {
+    let payload: Vec<u8> = []
+    s4c_write_header(mut payload, S4C_TAG_GAUSSIAN_NB)
+    s4c_encode_gaussian_nb_body(mut payload, f)
+    let out: Vec<u8> = []
+    bml.core.seal(payload, mut out)
+    out
+}
+
+pub fn FittedGaussianNB.from_bytes(bytes: [u8]) -> FittedGaussianNB fails { bml.core.Error } {
+    let payload = bml.core.unseal(bytes)?
+    let at = s4c_check_header(payload, S4C_TAG_GAUSSIAN_NB)?
+    let (model, next) = s4c_decode_gaussian_nb_body(payload, at)?
+    if next != payload.len() {
+        fail bml.core.Error.InvalidFormat
+    }
+    model
+}

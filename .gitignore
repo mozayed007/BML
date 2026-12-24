@@ -1,0 +1,69 @@
+# Blood compiler store, caches, and build output
+.blood/
+target/
+build/
+dist/
+out/
+*.exe
+*.dll
+*.so
+*.dylib
+*.a
+*.lib
+*.o
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.wasm
+
+# Keep resolved dependency lockfiles tracked
+!package.lock
+
+# Python reference environment (dev-only)
+reference/.venv/
+reference/.venv-*/
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+.coverage
+.coverage.*
+htmlcov/
+*.egg-info/
+
+# Reference downloads, corpora, and checkpoints
+reference/data/
+reference/downloads/
+reference/corpus/
+reference/checkpoints/
+reference/.cache/
+corpus/
+corpora/
+downloads/
+checkpoints/
+*.ckpt
+*.pt
+*.pth
+*.safetensors
+
+# Local proof artifacts and generated actuals
+artifacts/
+stage1-actual.json
+
+# Local secrets and logs
+.env
+.env.*
+!.env.example
+*.log
+
+# Editor and OS noise
+.DS_Store
+Thumbs.db
+*.swp
+.idea/

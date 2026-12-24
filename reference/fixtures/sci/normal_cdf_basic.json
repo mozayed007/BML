@@ -1,0 +1,62 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "sci/normal_cdf_basic",
+  "module": "sci",
+  "upstream": {
+    "package": "scipy",
+    "version": "1.18.1",
+    "function": "scipy.stats.norm.cdf"
+  },
+  "operation": "normal_cdf",
+  "inputs": {
+    "x": {
+      "dtype": "f64",
+      "shape": [
+        5
+      ],
+      "data": [
+        -1.96,
+        -1.0,
+        0.0,
+        1.0,
+        1.96
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "out": {
+        "dtype": "f64",
+        "shape": [
+          5
+        ],
+        "data": [
+          0.024997895148220435,
+          0.15865525393145707,
+          0.5,
+          0.8413447460685429,
+          0.9750021048517795
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "out": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-10,
+    "atol": 1e-12
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_numeric_core.py",
+    "recipe": "scipy.stats.norm.cdf(x).",
+    "notes": "standard normal CDF",
+    "generated_on": "2026-12-23"
+  }
+}

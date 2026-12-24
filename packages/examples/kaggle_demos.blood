@@ -1,0 +1,663 @@
+namespace bml.examples
+
+// Real-dataset end-to-end pure-Blood examples reading compact bundled datasets
+// from `datasets/` (Fisher's Iris, Diabetes progression, UCI Wine, Box-Jenkins
+// Air Passengers, UCI Digits 8x8 PGM, and 3-class WAV PCM16 audio clips).
+
+/// Result of Iris CSV Frame + RandomForest + binary SVM workflow.
+@derive(Copy)
+pub struct IrisDemoResult {
+    pub rows: u64
+    pub species_groups: u64
+    pub bmdf_identical: bool
+    pub rf_accuracy: f64
+    pub svm_accuracy: f64
+    pub bmw3_identical: bool
+}
+
+/// Result of Diabetes CSV Ridge + Lasso + GridSearchCV + OLS/diagnostics/RLM workflow.
+@derive(Copy)
+pub struct DiabetesDemoResult {
+    pub rows: u64
+    pub ridge_r2: f64
+    pub lasso_r2: f64
+    pub grid_best_alpha: f64
+    pub grid_test_r2: f64
+    pub ols_r2: f64
+    pub durbin_watson_stat: f64
+    pub rlm_converged: bool
+    pub bmsm_identical: bool
+}
+
+/// Result of Wine CSV 3-class bml.torch MLP training with DataLoader + Adam + BMT2 reload.
+@derive(Copy)
+pub struct WineTorchDemoResult {
+    pub rows: u64
+    pub initial_loss: f64
+    pub final_loss: f64
+    pub test_accuracy: f64
+    pub bmt2_identical: bool
+}
+
+/// Result of Air Passengers CSV date parsing, rolling/EWM, seasonal_decompose, and AutoReg.
+pub struct AirPassengersDemoResult {
+    pub rows: u64
+    pub year_start: i64
+    pub year_end: i64
+    pub rolling12_last: f64
+    pub ewm_last: f64
+    pub selected_lag: u64
+    pub forecast_last: f64
+    pub adf_stat: f64
+    pub ljung_box_stat: f64
+}
+
+/// Result of UCI Digits 8x8 PGM SmallConvNet training + BMV1 reload.
+@derive(Copy)
+pub struct DigitsVisionDemoResult {
+    pub images: u64
+    pub resized_h: u64
+    pub resized_w: u64
+    pub initial_loss: f64
+    pub final_loss: f64
+    pub test_accuracy: f64
+    pub bmv1_identical: bool
+}
+
+/// Result of 3-class WAV PCM16 MFCC + AudioClassifier training + BMA1 reload.
+@derive(Copy)
+pub struct AudioClipsDemoResult {
+    pub clips: u64
+    pub initial_loss: f64
+    pub final_loss: f64
+    pub train_accuracy: f64
+    pub peak_freq_hz: f64
+    pub bma1_identical: bool
+}
+
+priv fn kaggle_parse_label_rows(csv_text: str) -> Vec<(str, u64)> fails { bml.core.Error } {
+    let df = bml.frame.DataFrame.from_csv(csv_text, true, ',')?
+    let fcol = df.column("filename")?
+    let lcol = df.column("label")?
+    let out: Vec<(str, u64)> = []
+    for i in 0..df.nrows() {
+        let name = fcol.get_str(i)?
+        let lbl = lcol.get_i64(i)?
+        if lbl < 0 {
+            fail bml.core.Error.InvalidLabels
+        }
+        out.push((name, lbl.to_u64()))
+    }
+    out
+}
+
+priv fn kaggle_u64_bits_equal(a: [f64], b: [f64]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if std.f64.to_bits(a[i]) != std.f64.to_bits(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn kaggle_vec_equal(a: bml.array.Vector, b: bml.array.Vector) -> bool fails { bml.core.Error } {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if std.f64.to_bits(a.get(i)?) != std.f64.to_bits(b.get(i)?) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn kaggle_stratified_split_indices(n: u64, train_mod: u64) -> (Vec<u64>, Vec<u64>) {
+    let tr: Vec<u64> = []
+    let te: Vec<u64> = []
+    for i in 0..n {
+        if i % train_mod == 0 {
+            te.push(i)
+        } else {
+            tr.push(i)
+        }
+    }
+    (tr, te)
+}
+
+priv fn kaggle_gather_rows(x: bml.array.Array, idxs: [u64]) -> bml.array.Array fails { bml.core.Error } {
+    let cols = x.cols()
+    let data: Vec<f64> = []
+    for r in idxs {
+        for c in 0..cols {
+            data.push(x.get(r, c)?)
+        }
+    }
+    bml.array.Array.from_f64(idxs.len(), cols, data)?
+}
+
+priv fn kaggle_gather_vec(y: bml.array.Vector, idxs: [u64]) -> bml.array.Vector fails { bml.core.Error } {
+    let data: Vec<f64> = []
+    for r in idxs {
+        data.push(y.get(r)?)
+    }
+    bml.array.Vector.from_f64(data)
+}
+
+/// Iris workflow: CSV -> groupby_agg -> BMDF reload -> Pipeline/RandomForest/SVM + BMW3 reload.
+pub fn run_iris_ml_and_frame_demo(csv_text: str) -> IrisDemoResult fails { bml.core.Error } {
+    let df = bml.frame.DataFrame.from_csv(csv_text, true, ',')?
+    let grouped = bml.frame.groupby_agg(df, "species", "petal_length", .Mean)?
+    let g_bytes = grouped.to_bytes()
+    let g_reload = bml.frame.DataFrame.from_bytes(g_bytes)?
+    let bmdf_identical = g_reload.nrows() == grouped.nrows() && g_reload.ncols() == grouped.ncols()
+    if bmdf_identical {
+        let m1 = grouped.column("petal_length_mean")?
+        let m2 = g_reload.column("petal_length_mean")?
+        for i in 0..grouped.nrows() {
+            if std.f64.to_bits(m1.get_f64(i)?) != std.f64.to_bits(m2.get_f64(i)?) {
+                bmdf_identical = false
+            }
+        }
+    }
+
+    let x = df.to_array(["sepal_length", "sepal_width", "petal_length", "petal_width"])?
+    let sp = df.column("species")?
+    let y_vals: Vec<f64> = []
+    let y_bin_vals: Vec<f64> = []
+    for i in 0..df.nrows() {
+        let s = sp.get_str(i)?
+        let cls = if s == "setosa" { 0.0 } else if s == "versicolor" { 1.0 } else { 2.0 }
+        y_vals.push(cls)
+        y_bin_vals.push(if s == "setosa" { 1.0 } else { 0.0 })
+    }
+    let y = bml.array.Vector.from_f64(y_vals)
+    let y_bin = bml.array.Vector.from_f64(y_bin_vals)
+
+    // Deterministic interleaved split so every species is represented in train and test.
+    let (tr_idx, te_idx) = kaggle_stratified_split_indices(df.nrows(), 5)
+    let x_tr_raw = kaggle_gather_rows(x, tr_idx)?
+    let x_te_raw = kaggle_gather_rows(x, te_idx)?
+    let y_tr = kaggle_gather_vec(y, tr_idx)?
+    let y_te = kaggle_gather_vec(y, te_idx)?
+    let y_bin_tr = kaggle_gather_vec(y_bin, tr_idx)?
+    let y_bin_te = kaggle_gather_vec(y_bin, te_idx)?
+
+    let scaler = bml.ml.StandardScaler {}.fit(x_tr_raw)?
+    let x_tr = scaler.transform(x_tr_raw)?
+    let x_te = scaler.transform(x_te_raw)?
+
+    let rf = bml.ml.RandomForestClassifier {
+        n_estimators: 25,
+        criterion: 0,
+        max_depth: 6,
+        min_samples_split: 2,
+        min_samples_leaf: 1,
+        max_features: 0,
+        seed: 7,
+    }
+    let rf_fit = rf.fit(x_tr, y_tr)?
+    let rf_pred = rf_fit.predict(x_te)?
+    let rf_accuracy = bml.ml.accuracy_score(y_te, rf_pred)?
+    let rf_bytes = rf_fit.to_bytes()
+    let rf_reloaded = bml.ml.FittedRandomForestClassifier.from_bytes(rf_bytes)?
+    let rf_same = kaggle_vec_equal(rf_pred, rf_reloaded.predict(x_te)?)?
+
+    let svm = bml.ml.SvmClassifier { C: 2.0, kernel: .Rbf { gamma: 0.5 }, max_iter: 500, tol: 1.0e-4 }
+    let svm_fit = svm.fit(x_tr, y_bin_tr)?
+    let svm_pred = svm_fit.predict(x_te)?
+    let svm_accuracy = bml.ml.accuracy_score(y_bin_te, svm_pred)?
+    let svm_bytes = svm_fit.to_bytes()
+    let svm_reloaded = bml.ml.FittedSvmClassifier.from_bytes(svm_bytes)?
+    let svm_same = kaggle_vec_equal(svm_pred, svm_reloaded.predict(x_te)?)?
+
+    IrisDemoResult {
+        rows: df.nrows(),
+        species_groups: grouped.nrows(),
+        bmdf_identical,
+        rf_accuracy,
+        svm_accuracy,
+        bmw3_identical: rf_same && svm_same,
+    }
+}
+
+/// Diabetes workflow: Ridge, Lasso, GridSearchCV, OLS + diagnostics + Huber RLM + BMSM reload.
+pub fn run_diabetes_regression_and_stats_demo(csv_text: str) -> DiabetesDemoResult fails { bml.core.Error } {
+    let df = bml.frame.DataFrame.from_csv(csv_text, true, ',')?
+    let x = df.to_array(["age", "sex", "bmi", "bp", "s1", "s2", "s3", "s4", "s5", "s6"])?
+    let y_col = df.column("target")?
+    let y_vals: Vec<f64> = []
+    for i in 0..df.nrows() {
+        y_vals.push(y_col.get_f64(i)?)
+    }
+    let y = bml.array.Vector.from_f64(y_vals)
+
+    let split = bml.ml.train_test_split(x, y, 0.2, false, 0)?
+    let scaler = bml.ml.StandardScaler {}.fit(split.x_train)?
+    let x_tr = scaler.transform(split.x_train)?
+    let x_te = scaler.transform(split.x_test)?
+
+    let ridge_fit = bml.ml.Ridge { alpha: 1.0, fit_intercept: true }.fit(x_tr, split.y_train)?
+    let ridge_r2 = ridge_fit.score(x_te, split.y_test)?
+
+    let lasso_fit = bml.ml.Lasso { alpha: 0.5, fit_intercept: true, max_iter: 1000, tol: 1.0e-5 }.fit(x_tr, split.y_train)?
+    let lasso_r2 = lasso_fit.score(x_te, split.y_test)?
+
+    let kf = bml.ml.KFold { n_splits: 5, shuffle: false, seed: 0 }
+    let gs = bml.ml.GridSearchCV {
+        space: .RidgeAlpha { alphas: [0.1, 1.0, 10.0, 50.0], fit_intercept: true }
+        cv: kf
+        standardize: true
+    }
+    let gs_fit = gs.fit(split.x_train, split.y_train)?
+    let grid_best_alpha = gs_fit.best_param_value()
+    let grid_test_r2 = gs_fit.score(split.x_test, split.y_test)?
+
+    let ols_res = bml.statsmodels.Ols { add_intercept: true }.fit(x_tr, split.y_train)?
+    let dw = bml.statsmodels.durbin_watson(ols_res.residuals())?
+    let rlm_res = bml.statsmodels.Rlm { add_intercept: true, huber_t: 1.345, max_iter: 50, tol: 1.0e-7, strict_convergence: false }.fit(x_tr, split.y_train)?
+    let ols_bytes = ols_res.to_bytes()
+    let ols_reload = bml.statsmodels.OlsResults.from_bytes(ols_bytes)?
+    let bmsm_identical = kaggle_vec_equal(ols_res.params(), ols_reload.params())?
+
+    DiabetesDemoResult {
+        rows: df.nrows(),
+        ridge_r2,
+        lasso_r2,
+        grid_best_alpha,
+        grid_test_r2,
+        ols_r2: ols_res.r2(),
+        durbin_watson_stat: dw,
+        rlm_converged: rlm_res.converged(),
+        bmsm_identical,
+    }
+}
+
+/// Wine workflow: 3-class bml.torch MLP (13 -> 16 -> 3) with DataLoader, Adam, cross-entropy, and BMT2 reload.
+pub fn run_wine_torch_demo(csv_text: str) -> WineTorchDemoResult fails { bml.core.Error } {
+    let df = bml.frame.DataFrame.from_csv(csv_text, true, ',')?
+    let x_raw = df.to_array([
+        "alcohol", "malic_acid", "ash", "alcalinity_of_ash", "magnesium",
+        "total_phenols", "flavanoids", "nonflavanoid_phenols", "proanthocyanins",
+        "color_intensity", "hue", "od280_per_od315_of_diluted_wines", "proline",
+    ])?
+    let c_col = df.column("class")?
+    let labels: Vec<u64> = []
+    for i in 0..df.nrows() {
+        labels.push(c_col.get_i64(i)?.to_u64())
+    }
+    let (tr_idx, te_idx) = kaggle_stratified_split_indices(df.nrows(), 5)
+    let x_tr_raw = kaggle_gather_rows(x_raw, tr_idx)?
+    let x_te_raw = kaggle_gather_rows(x_raw, te_idx)?
+    let scaler = bml.ml.StandardScaler {}.fit(x_tr_raw)?
+    let x_tr = scaler.transform(x_tr_raw)?
+    let x_te = scaler.transform(x_te_raw)?
+
+    let y_tr_oh_vals: Vec<f64> = []
+    for idx in tr_idx {
+        let cls = labels[idx]
+        for k in 0..3u64 {
+            y_tr_oh_vals.push(if k == cls { 1.0 } else { 0.0 })
+        }
+    }
+    let y_tr_oh = bml.array.Array.from_f64(tr_idx.len(), 3, y_tr_oh_vals)?
+    let y_te_labels: Vec<u64> = []
+    for idx in te_idx {
+        y_te_labels.push(labels[idx])
+    }
+
+    let s = bml.torch.Session.new()
+    let mlp = bml.torch.Mlp.new(mut s, 13, 13, 16, 3)?
+    let params = bml.torch.Mlp.parameters(mlp)
+    let opt = bml.torch.Adam { lr: 0.05, beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weight_decay: 1.0e-4 }
+    let state = bml.torch.Adam.init(opt, s, params)
+
+    let x_tr_all = bml.torch.Session.leaf(mut s, x_tr)?
+    let y_tr_all = bml.torch.Session.leaf(mut s, y_tr_oh)?
+    let l0_id = bml.torch.cross_entropy_logits(mut s, bml.torch.Mlp.forward(mlp, mut s, x_tr_all)?, y_tr_all)?
+    let initial_loss = bml.torch.Session.tensor(s, l0_id)?.get(0, 0)?
+
+    let loader = bml.torch.DataLoader.new(x_tr, y_tr_oh, 32, true, 42, false)?
+    let nb = loader.num_batches()
+    for epoch in 0..25u64 {
+        loader.reset_shuffled(42 + epoch)
+        for b in 0..nb {
+            let batch = loader.batch_at(b)?
+            let leaves = batch.to_leaves(mut s)?
+            let logits = bml.torch.Mlp.forward(mlp, mut s, leaves.0)?
+            let loss = bml.torch.cross_entropy_logits(mut s, logits, leaves.1)?
+            bml.torch.Session.zero_grad(mut s)
+            bml.torch.Session.backward(mut s, loss)?
+            bml.torch.Adam.step(opt, mut s, params, mut state)?
+            bml.torch.compact_tape(mut s)
+        }
+    }
+
+    let x_tr_eval = bml.torch.Session.leaf(mut s, x_tr)?
+    let y_tr_eval = bml.torch.Session.leaf(mut s, y_tr_oh)?
+    let lf_id = bml.torch.cross_entropy_logits(mut s, bml.torch.Mlp.forward(mlp, mut s, x_tr_eval)?, y_tr_eval)?
+    let final_loss = bml.torch.Session.tensor(s, lf_id)?.get(0, 0)?
+
+    let x_te_leaf = bml.torch.Session.leaf(mut s, x_te)?
+    let logits_te_id = bml.torch.Mlp.forward(mlp, mut s, x_te_leaf)?
+    let logits_te = bml.torch.Session.tensor(s, logits_te_id)?
+    let correct: u64 = 0
+    for r in 0..logits_te.rows() {
+        if logits_te.row(r)?.argmax()? == y_te_labels[r] {
+            correct += 1
+        }
+    }
+    let test_accuracy = correct.to_f64() / y_te_labels.len().to_f64()
+
+    let entries: Vec<bml.torch.ParamEntry> = []
+    let pnames: Vec<str> = ["fc1.weight", "fc1.bias", "fc2.weight", "fc2.bias"]
+    for i in 0..params.len() {
+        entries.push(bml.torch.ParamEntry {
+            name: pnames[i].clone(),
+            shape: bml.torch.Session.shape_nd(s, params[i])?,
+            values: bml.torch.Session.tensor_vec(s, params[i])?,
+        })
+    }
+    let bytes = bml.torch.encode_param_map(bml.torch.ParamMap { entries })?
+    let pmap2 = bml.torch.decode_param_map(bytes)?
+    let s2 = bml.torch.Session.new()
+    let mlp2 = bml.torch.Mlp.new(mut s2, 99, 13, 16, 3)?
+    let params2 = bml.torch.Mlp.parameters(mlp2)
+    bml.torch.Session.load_param_map(mut s2, pnames, params2, pmap2)?
+    let x_te_leaf2 = bml.torch.Session.leaf(mut s2, x_te)?
+    let logits_te2 = bml.torch.Session.tensor(s2, bml.torch.Mlp.forward(mlp2, mut s2, x_te_leaf2)?)?
+    let bmt2_identical = kaggle_u64_bits_equal(logits_te.to_f64_vec(), logits_te2.to_f64_vec())
+
+    WineTorchDemoResult {
+        rows: df.nrows(),
+        initial_loss,
+        final_loss,
+        test_accuracy,
+        bmt2_identical,
+    }
+}
+
+/// Air Passengers workflow: parse_iso_date, rolling/EWM, seasonal_decompose, AutoReg, ADF, Ljung-Box.
+pub fn run_air_passengers_tsa_demo(csv_text: str) -> AirPassengersDemoResult fails { bml.core.Error } {
+    let df = bml.frame.DataFrame.from_csv(csv_text, true, ',')?
+    let date_parts = bml.frame.parse_iso_date_column(df.column("date")?)?
+    let ycol = date_parts.column("date_year")?
+    let year_start = ycol.get_i64(0)?
+    let year_end = ycol.get_i64(ycol.len() - 1)?
+
+    let pax_col = df.column("passengers")?
+    let pax_f64: Vec<f64> = []
+    for i in 0..df.nrows() {
+        pax_f64.push(pax_col.get_number(i)?)
+    }
+    let roll12 = bml.frame.rolling_mean(pax_col, 12, 12)?
+    let rolling12_last = roll12.get_f64(roll12.len() - 1)?
+    let ewm = bml.frame.ewm_mean(pax_col, 0.3, true, false, 1)?
+    let ewm_last = ewm.get_f64(ewm.len() - 1)?
+
+    let series = bml.array.Vector.from_f64(pax_f64)
+    let _decomp = bml.statsmodels.seasonal_decompose(series, 12, .Multiplicative)?
+    let sel = bml.statsmodels.ar_select_order(series, 12, .Aic, .ConstantTrend)?
+    let ar_res = bml.statsmodels.AutoReg { lags: sel.selected_lag(), trend: .ConstantTrend }.fit(series)?
+    let fc = ar_res.forecast(6)?
+    let adf = bml.statsmodels.adfuller(series, 12, .ConstantTrend)?
+    let lb = bml.statsmodels.ljung_box(ar_res.residuals(), 12)?
+
+    AirPassengersDemoResult {
+        rows: df.nrows(),
+        year_start,
+        year_end,
+        rolling12_last,
+        ewm_last,
+        selected_lag: sel.selected_lag(),
+        forecast_last: fc.get(fc.len() - 1)?,
+        adf_stat: adf.statistic(),
+        ljung_box_stat: lb.statistic(),
+    }
+}
+
+/// Digits 8x8 PGM workflow: decode_pgm -> resize_bilinear -> SmallConvNet training -> BMV1 reload.
+pub fn run_digits_vision_demo(labels_csv: str, pgm_bytes_list: [Vec<u8>]) -> DigitsVisionDemoResult fails { bml.core.Error } {
+    let entries = kaggle_parse_label_rows(labels_csv)?
+    if entries.len() != pgm_bytes_list.len() {
+        fail bml.core.Error.DimensionMismatch { lhs: entries.len(), rhs: pgm_bytes_list.len() }
+    }
+    let tr_imgs: Vec<bml.vision.ImageTensor> = []
+    let tr_labels: Vec<u64> = []
+    let te_imgs: Vec<bml.vision.ImageTensor> = []
+    let te_labels: Vec<u64> = []
+    for i in 0..entries.len() {
+        let img = bml.vision.decode_pgm(pgm_bytes_list[i])?
+        let resized = bml.vision.resize_bilinear(img, 8, 8)?
+        if i % 5 == 0 {
+            te_imgs.push(resized)
+            te_labels.push(entries[i].1)
+        } else {
+            tr_imgs.push(resized)
+            tr_labels.push(entries[i].1)
+        }
+    }
+    let ds_tr = bml.vision.ImageDataset.from_samples(tr_imgs, tr_labels, 3)?
+    let ds_te = bml.vision.ImageDataset.from_samples(te_imgs, te_labels, 3)?
+    let batch_tr = ds_tr.batch_at(ds_tr.len(), 0, false)?
+    let batch_te = ds_te.batch_at(ds_te.len(), 0, false)?
+
+    let s = bml.torch.Session.new()
+    let net = bml.vision.SmallConvNet.new(mut s, 11, 1, 8, 8, 4, 3, 1, 0, 2, 3)?
+    let opt = bml.torch.Adam { lr: 0.04, beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weight_decay: 0.0 }
+    let state = bml.torch.Adam.init(opt, s, net.parameters())
+
+    let initial_loss = net.train_step(mut s, batch_tr, opt, mut state)?
+    let final_loss = initial_loss
+    for _ in 0..34u64 {
+        final_loss = net.train_step(mut s, batch_tr, opt, mut state)?
+    }
+
+    let x_te_id = bml.vision.images_to_nchw_leaf(te_imgs, mut s)?
+    let preds = net.predict_classes(mut s, x_te_id)?
+    let correct: u64 = 0
+    for i in 0..preds.len() {
+        if preds[i] == te_labels[i] {
+            correct += 1
+        }
+    }
+    let test_accuracy = correct.to_f64() / te_labels.len().to_f64()
+
+    let saved = net.encode(s)?
+    let s2 = bml.torch.Session.new()
+    let net2 = bml.vision.SmallConvNet.new(mut s2, 91, 1, 8, 8, 4, 3, 1, 0, 2, 3)?
+    net2.load(mut s2, saved)?
+    let x_te_id2 = bml.vision.images_to_nchw_leaf(te_imgs, mut s2)?
+    let preds2 = net2.predict_classes(mut s2, x_te_id2)?
+    let bmv1_identical = preds.len() == preds2.len()
+    if bmv1_identical {
+        for i in 0..preds.len() {
+            if preds[i] != preds2[i] {
+                bmv1_identical = false
+            }
+        }
+    }
+    let _ = batch_te
+
+    DigitsVisionDemoResult {
+        images: entries.len(),
+        resized_h: 8,
+        resized_w: 8,
+        initial_loss,
+        final_loss,
+        test_accuracy,
+        bmv1_identical,
+    }
+}
+
+/// Audio clips WAV PCM16 workflow: decode_wav_pcm16 -> periodogram + MFCC -> AudioClassifier + BMA1 reload.
+pub fn run_audio_clips_demo(labels_csv: str, wav_bytes_list: [Vec<u8>]) -> AudioClipsDemoResult fails { bml.core.Error } {
+    let entries = kaggle_parse_label_rows(labels_csv)?
+    if entries.len() != wav_bytes_list.len() {
+        fail bml.core.Error.DimensionMismatch { lhs: entries.len(), rhs: wav_bytes_list.len() }
+    }
+    let waveforms: Vec<bml.audio.Waveform> = []
+    let labels: Vec<u64> = []
+    for i in 0..entries.len() {
+        waveforms.push(bml.audio.decode_wav_pcm16(wav_bytes_list[i])?)
+        labels.push(entries[i].1)
+    }
+    // Peak frequency from bml.sci.periodogram on clip_00 (440 Hz pure tone).
+    let (freqs, psd) = bml.sci.periodogram(waveforms[0].channel_vector(0)?, waveforms[0].sample_rate.to_f64())?
+    let peak_idx = psd.argmax()?
+    let peak_freq_hz = freqs.get(peak_idx)?
+
+    let cfg = bml.audio.AudioFeatureConfig {
+        sample_rate: 8000,
+        n_fft: 256,
+        hop_length: 128,
+        win_length: 256,
+        n_mels: 16,
+        n_mfcc: 8,
+        f_min: 0.0,
+        f_max: 4000.0,
+    }
+    let ds = bml.audio.AudioDataset.from_waveforms(waveforms, labels, 3, cfg)?
+    let batch = ds.batch_at(ds.labels.len(), 0, false)?
+
+    let s = bml.torch.Session.new()
+    let clf = bml.audio.AudioClassifier.new(mut s, 23, ds.feature_dim, 12, 3)?
+    let opt = bml.torch.Adam { lr: 0.05, beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weight_decay: 0.0 }
+    let state = bml.torch.Adam.init(opt, s, clf.parameters())
+
+    let initial_loss = clf.train_step(mut s, batch, opt, mut state)?
+    let final_loss = initial_loss
+    for _ in 0..39u64 {
+        final_loss = clf.train_step(mut s, batch, opt, mut state)?
+    }
+
+    let x_leaf = bml.torch.Session.leaf(mut s, ds.features)?
+    let preds = clf.predict_classes(mut s, x_leaf)?
+    let correct: u64 = 0
+    for i in 0..preds.len() {
+        if preds[i] == labels[i] {
+            correct += 1
+        }
+    }
+    let train_accuracy = correct.to_f64() / labels.len().to_f64()
+
+    let saved = clf.encode(s)?
+    let s2 = bml.torch.Session.new()
+    let clf2 = bml.audio.AudioClassifier.new(mut s2, 99, ds.feature_dim, 12, 3)?
+    clf2.load(mut s2, saved)?
+    let x_leaf2 = bml.torch.Session.leaf(mut s2, ds.features)?
+    let preds2 = clf2.predict_classes(mut s2, x_leaf2)?
+    let bma1_identical = preds.len() == preds2.len()
+    if bma1_identical {
+        for i in 0..preds.len() {
+            if preds[i] != preds2[i] {
+                bma1_identical = false
+            }
+        }
+    }
+
+    AudioClipsDemoResult {
+        clips: entries.len(),
+        initial_loss,
+        final_loss,
+        train_accuracy,
+        peak_freq_hz,
+        bma1_identical,
+    }
+}
+
+priv fn load_digit_bytes(labels_csv: str) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { bml.core.Error, std.sys.IoError } {
+    let entries = kaggle_parse_label_rows(labels_csv)?
+    let out: Vec<Vec<u8>> = []
+    for entry in entries {
+        let path = "datasets/digits/"
+        path.push(entry.0)
+        out.push(std.sys.Fs.read(path)?)
+    }
+    out
+}
+
+priv fn load_audio_bytes(labels_csv: str) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { bml.core.Error, std.sys.IoError } {
+    let entries = kaggle_parse_label_rows(labels_csv)?
+    let out: Vec<Vec<u8>> = []
+    for entry in entries {
+        let path = "datasets/audio/"
+        path.push(entry.0)
+        out.push(std.sys.Fs.read(path)?)
+    }
+    out
+}
+
+test "iris dataset Frame groupby, RandomForest, SVM, and BMW3 reload" {
+    provide { std.sys.Host } {
+        let csv_text = std.sys.Fs.read_text("datasets/iris.csv")?
+        let r = run_iris_ml_and_frame_demo(csv_text)?
+        assert r.rows == 150 && r.species_groups == 3
+        assert r.bmdf_identical && r.bmw3_identical
+        assert r.rf_accuracy >= 0.9
+        assert r.svm_accuracy == 1.0
+    }
+}
+
+test "diabetes dataset Ridge, Lasso, GridSearchCV, OLS, RLM, and BMSM reload" {
+    provide { std.sys.Host } {
+        let csv_text = std.sys.Fs.read_text("datasets/diabetes.csv")?
+        let r = run_diabetes_regression_and_stats_demo(csv_text)?
+        assert r.rows == 442
+        assert r.ridge_r2 > 0.35 && r.lasso_r2 > 0.35 && r.grid_test_r2 > 0.35
+        assert r.ols_r2 > 0.45 && r.durbin_watson_stat > 1.0 && r.durbin_watson_stat < 3.0
+        assert r.rlm_converged && r.bmsm_identical
+    }
+}
+
+test "wine dataset bml.torch 3-class MLP trains with DataLoader and reloads BMT2" {
+    provide { std.sys.Host } {
+        let csv_text = std.sys.Fs.read_text("datasets/wine.csv")?
+        let r = run_wine_torch_demo(csv_text)?
+        assert r.rows == 178
+        assert r.final_loss < r.initial_loss * 0.25
+        assert r.test_accuracy >= 0.9
+        assert r.bmt2_identical
+    }
+}
+
+test "air passengers dataset date parsing, seasonal_decompose, AutoReg, ADF, Ljung-Box" {
+    provide { std.sys.Host } {
+        let csv_text = std.sys.Fs.read_text("datasets/air_passengers.csv")?
+        let r = run_air_passengers_tsa_demo(csv_text)?
+        assert r.rows == 144 && r.year_start == 1949 && r.year_end == 1960
+        assert std.f64.is_finite(r.rolling12_last) && r.rolling12_last > 400.0
+        assert std.f64.is_finite(r.ewm_last) && r.ewm_last > 400.0
+        assert r.selected_lag >= 1 && r.selected_lag <= 12
+        assert std.f64.is_finite(r.forecast_last) && r.forecast_last > 300.0
+        assert std.f64.is_finite(r.adf_stat) && std.f64.is_finite(r.ljung_box_stat)
+    }
+}
+
+test "digits 8x8 PGM dataset trains SmallConvNet and reloads BMV1" {
+    provide { std.sys.Host } {
+        let labels = std.sys.Fs.read_text("datasets/digits/labels.csv")?
+        let pgms = load_digit_bytes(labels)?
+        let r = run_digits_vision_demo(labels, pgms)?
+        assert r.images == 60 && r.resized_h == 8 && r.resized_w == 8
+        assert r.final_loss < r.initial_loss * 0.35
+        assert r.test_accuracy >= 0.8
+        assert r.bmv1_identical
+    }
+}
+
+test "audio WAV PCM16 dataset computes periodogram/MFCC, trains AudioClassifier, and reloads BMA1" {
+    provide { std.sys.Host } {
+        let labels = std.sys.Fs.read_text("datasets/audio/labels.csv")?
+        let wavs = load_audio_bytes(labels)?
+        let r = run_audio_clips_demo(labels, wavs)?
+        assert r.clips == 12
+        assert (r.peak_freq_hz - 440.0).abs() < 20.0
+        assert r.final_loss < r.initial_loss * 0.25
+        assert r.train_accuracy >= 0.9
+        assert r.bma1_identical
+    }
+}

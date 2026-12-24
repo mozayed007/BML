@@ -1,0 +1,94 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "sci/least_squares_overdetermined",
+  "module": "sci",
+  "upstream": {
+    "package": "scipy",
+    "version": "1.18.1",
+    "function": "scipy.linalg.lstsq"
+  },
+  "operation": "least_squares",
+  "inputs": {
+    "a": {
+      "dtype": "f64",
+      "shape": [
+        5,
+        3
+      ],
+      "data": [
+        [
+          1.0,
+          1.0,
+          0.5
+        ],
+        [
+          1.0,
+          2.0,
+          -0.5
+        ],
+        [
+          1.0,
+          3.0,
+          1.0
+        ],
+        [
+          1.0,
+          4.0,
+          0.0
+        ],
+        [
+          1.0,
+          5.0,
+          1.5
+        ]
+      ]
+    },
+    "b": {
+      "dtype": "f64",
+      "shape": [
+        5
+      ],
+      "data": [
+        2.6,
+        3.1,
+        6.2,
+        6.9,
+        10.4
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "x": {
+        "dtype": "f64",
+        "shape": [
+          3
+        ],
+        "data": [
+          0.2999999999999966,
+          1.660000000000001,
+          1.1200000000000008
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "x": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-09,
+    "atol": 1e-10
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_numeric_core.py",
+    "recipe": "scipy.linalg.lstsq(A, b)[0] on 5x3 overdetermined full-rank matrix.",
+    "notes": "SVD least-squares solution",
+    "generated_on": "2026-12-23"
+  }
+}

@@ -1,0 +1,290 @@
+namespace bml.sci
+
+/// Two-sided t-test result (`ttest_1samp` and `ttest_ind`).
+@derive(Copy, Eq, Show)
+pub struct TTestResult {
+    pub statistic: f64
+    pub pvalue: f64
+    pub df: f64
+}
+
+/// Pearson chi-square contingency test result (`chi2_contingency`).
+pub struct Chi2ContingencyResult {
+    pub statistic: f64
+    pub pvalue: f64
+    pub df: f64
+    pub expected: bml.array.Array
+}
+
+/// One-sample Kolmogorov-Smirnov test result (`ks_1samp`).
+@derive(Copy, Eq, Show)
+pub struct KsTestResult {
+    pub statistic: f64
+    pub pvalue: f64
+}
+
+/// Two-sided Mann-Whitney U rank test result (`mannwhitneyu`).
+@derive(Copy, Eq, Show)
+pub struct MannWhitneyResult {
+    pub u_statistic: f64
+    pub pvalue: f64
+}
+
+@derive(Copy, Eq)
+struct PooledRankObs {
+    value: f64
+    group: u64
+}
+
+/// One-sample two-sided Student's t-test for the null hypothesis `E[X] == popmean`.
+pub fn ttest_1samp(x: bml.array.Vector, popmean: f64) -> TTestResult fails { bml.core.Error } {
+    let n = x.len()
+    if n < 2 {
+        fail bml.core.Error.EmptyInput
+    }
+    if !std.f64.is_finite(popmean) {
+        fail bml.core.Error.NonFinite { index: 0 }
+    }
+    x.require_finite()?
+    let mean_x = x.mean()?
+    let var_x = x.variance(1)?
+    let se = (var_x / n.to_f64()).sqrt()
+    if se == 0.0 {
+        fail bml.core.Error.Singular { pivot: 0 }
+    }
+    let df = (n - 1).to_f64()
+    let t = (mean_x - popmean) / se
+    let pval = betainc(0.5 * df, 0.5, df / (df + t * t))?
+    TTestResult { statistic: t, pvalue: pval, df }
+}
+
+/// Two-sample two-sided independent t-test:
+/// - `equal_var == true`: pooled-variance Student's t-test (`df = n_a + n_b - 2`),
+/// - `equal_var == false`: Welch's t-test with Welch-Satterthwaite degrees of freedom.
+pub fn ttest_ind(a: bml.array.Vector, b: bml.array.Vector, equal_var: bool) -> TTestResult fails { bml.core.Error } {
+    let na = a.len()
+    let nb = b.len()
+    if na < 2 || nb < 2 {
+        fail bml.core.Error.EmptyInput
+    }
+    a.require_finite()?
+    b.require_finite()?
+    let ma = a.mean()?
+    let mb = b.mean()?
+    let va = a.variance(1)?
+    let vb = b.variance(1)?
+    let naf = na.to_f64()
+    let nbf = nb.to_f64()
+    let (se, df) = if equal_var {
+        let dof = naf + nbf - 2.0
+        let sp2 = ((naf - 1.0) * va + (nbf - 1.0) * vb) / dof
+        ((sp2 * (1.0 / naf + 1.0 / nbf)).sqrt(), dof)
+    } else {
+        let vna = va / naf
+        let vnb = vb / nbf
+        let se2 = vna + vnb
+        if se2 == 0.0 {
+            fail bml.core.Error.Singular { pivot: 0 }
+        }
+        let denom = (vna * vna) / (naf - 1.0) + (vnb * vnb) / (nbf - 1.0)
+        (se2.sqrt(), (se2 * se2) / denom)
+    }
+    if se == 0.0 {
+        fail bml.core.Error.Singular { pivot: 0 }
+    }
+    let t = (ma - mb) / se
+    let pval = betainc(0.5 * df, 0.5, df / (df + t * t))?
+    TTestResult { statistic: t, pvalue: pval, df }
+}
+
+/// Pearson chi-square test of independence on a 2-D contingency table `observed` (`r >= 2, c >= 2`).
+/// When `correction == true` and `df == 1` (`2 x 2` table), applies Yates' continuity correction.
+pub fn chi2_contingency(observed: bml.array.Array, correction: bool) -> Chi2ContingencyResult fails { bml.core.Error } {
+    let rows = observed.rows()
+    let cols = observed.cols()
+    if rows < 2 || cols < 2 {
+        fail bml.core.Error.InvalidShape { rows, cols }
+    }
+    observed.require_finite()?
+    let row_sums: Vec<f64> = []
+    for _ in 0..rows { row_sums.push(0.0) }
+    let col_sums: Vec<f64> = []
+    for _ in 0..cols { col_sums.push(0.0) }
+    let grand: f64 = 0.0
+    for i in 0..rows {
+        for j in 0..cols {
+            let v = observed.get(i, j)?
+            if v < 0.0 {
+                fail bml.core.Error.InvalidConfig { code: 930 }
+            }
+            row_sums[i] = row_sums[i] + v
+            col_sums[j] = col_sums[j] + v
+            grand += v
+        }
+    }
+    if grand <= 0.0 {
+        fail bml.core.Error.Singular { pivot: 0 }
+    }
+    for i in 0..rows {
+        if row_sums[i] <= 0.0 {
+            fail bml.core.Error.Singular { pivot: i }
+        }
+    }
+    for j in 0..cols {
+        if col_sums[j] <= 0.0 {
+            fail bml.core.Error.Singular { pivot: j }
+        }
+    }
+    let df = ((rows - 1) * (cols - 1)).to_f64()
+    let use_yates = correction && rows == 2 && cols == 2
+    let exp_vals: Vec<f64> = []
+    let stat: f64 = 0.0
+    for i in 0..rows {
+        for j in 0..cols {
+            let eij = row_sums[i] * col_sums[j] / grand
+            exp_vals.push(eij)
+            let raw_diff = (observed.get(i, j)? - eij).abs()
+            let adj_diff = if use_yates {
+                if raw_diff > 0.5 { raw_diff - 0.5 } else { 0.0 }
+            } else {
+                raw_diff
+            };
+            stat += (adj_diff * adj_diff) / eij
+        }
+    }
+    let pval = gammainc_q(0.5 * df, 0.5 * stat)?
+    let expected = bml.array.Array.from_f64(rows, cols, exp_vals)?
+    Chi2ContingencyResult { statistic: stat, pvalue: pval, df, expected }
+}
+
+/// Asymptotic Kolmogorov two-sided survival function `P(K >= z)` (`scipy.stats.kstwobign.sf(z)`).
+priv fn hyp_priv_kolmogorov_sf(z: f64) -> f64 {
+    if z <= 0.0 {
+        return 1.0
+    }
+    if z < 0.04 {
+        return 1.0
+    }
+    if z < 1.0 {
+        // Jacobi theta dual expansion for rapid convergence at small z
+        let coeff = (2.0 * PI).sqrt() / z
+        let denom = 8.0 * z * z
+        let pi2 = PI * PI
+        let sum: f64 = 0.0
+        for k in 1..40 {
+            let odd = (2 * k - 1).to_f64()
+            let term = (-(odd * odd * pi2) / denom).exp()
+            sum += term
+            if term < 1e-17 * sum {
+                break
+            }
+        }
+        let p = 1.0 - coeff * sum
+        if p < 0.0 { 0.0 } else if p > 1.0 { 1.0 } else { p }
+    } else {
+        // Direct alternating series 2 * sum_{k>=1} (-1)^{k-1} exp(-2 * k^2 * z^2)
+        let z2 = -2.0 * z * z
+        let sum: f64 = 0.0
+        for k in 1..100 {
+            let kf = k.to_f64()
+            let term = (kf * kf * z2).exp()
+            if (k % 2) == 1 {
+                sum += term
+            } else {
+                sum -= term
+            }
+            if term < 1e-17 {
+                break
+            }
+        }
+        let p = 2.0 * sum
+        if p < 0.0 { 0.0 } else if p > 1.0 { 1.0 } else { p }
+    }
+}
+
+/// One-sample two-sided Kolmogorov-Smirnov goodness-of-fit test against `dist: Normal`,
+/// using the asymptotic Kolmogorov survival distribution `Q_KS(sqrt(n) * D)`.
+pub fn ks_1samp(x: bml.array.Vector, dist: Normal) -> KsTestResult fails { bml.core.Error } {
+    let n = x.len()
+    if n == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    x.require_finite()?
+    let xs = sorted_f64(x)
+    let nf = n.to_f64()
+    let d_max: f64 = 0.0
+    for i in 0..n {
+        let fx = dist.cdf(xs[i])
+        let d_plus = (i + 1).to_f64() / nf - fx
+        let d_minus = fx - i.to_f64() / nf
+        if d_plus > d_max { d_max = d_plus }
+        if d_minus > d_max { d_max = d_minus }
+    }
+    let pval = hyp_priv_kolmogorov_sf(nf.sqrt() * d_max)
+    KsTestResult { statistic: d_max, pvalue: pval }
+}
+
+/// Two-sided asymptotic Mann-Whitney U test with midrank tie handling, tie-variance correction,
+/// and optional `0.5` continuity correction (matching `scipy.stats.mannwhitneyu`).
+pub fn mannwhitneyu(x: bml.array.Vector, y: bml.array.Vector, continuity: bool) -> MannWhitneyResult fails { bml.core.Error } {
+    let nx = x.len()
+    let ny = y.len()
+    if nx == 0 || ny == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    x.require_finite()?
+    y.require_finite()?
+    let pooled: Vec<PooledRankObs> = []
+    for i in 0..nx {
+        pooled.push(PooledRankObs { value: x.get(i)?, group: 0 })
+    }
+    for j in 0..ny {
+        pooled.push(PooledRankObs { value: y.get(j)?, group: 1 })
+    }
+    pooled.sort_by { a, b =>
+        if a.value < b.value { .Less }
+        else if a.value > b.value { .Greater }
+        else if a.group < b.group { .Less }
+        else if a.group > b.group { .Greater }
+        else { .Equal }
+    }
+    let n_total = nx + ny
+    let rank_sum_x: f64 = 0.0
+    let tie_sum: f64 = 0.0
+    let start: u64 = 0
+    while start < n_total {
+        let end = start + 1
+        while end < n_total && pooled[end].value == pooled[start].value {
+            end += 1
+        }
+        let t_count = end - start
+        let midrank = start.to_f64() + 0.5 * (t_count + 1).to_f64()
+        for idx in start..end {
+            if pooled[idx].group == 0 {
+                rank_sum_x += midrank
+            }
+        }
+        if t_count > 1 {
+            let tf = t_count.to_f64()
+            tie_sum += tf * tf * tf - tf
+        }
+        start = end
+    }
+    let nxf = nx.to_f64()
+    let nyf = ny.to_f64()
+    let nf = n_total.to_f64()
+    let u1 = rank_sum_x - 0.5 * nxf * (nxf + 1.0)
+    let mu_u = 0.5 * nxf * nyf
+    let tie_term = tie_sum / (nf * (nf - 1.0))
+    let var_u = (nxf * nyf / 12.0) * (nf + 1.0 - tie_term)
+    if var_u <= 0.0 {
+        return MannWhitneyResult { u_statistic: u1, pvalue: 1.0 }
+    }
+    let raw_diff = (u1 - mu_u).abs()
+    let corr = if continuity { 0.5 } else { 0.0 }
+    let num = if raw_diff > corr { raw_diff - corr } else { 0.0 }
+    let z = num / var_u.sqrt()
+    let pval = 2.0 * normal_cdf(-z)
+    let clamped_p = if pval > 1.0 { 1.0 } else if pval < 0.0 { 0.0 } else { pval }
+    MannWhitneyResult { u_statistic: u1, pvalue: clamped_p }
+}

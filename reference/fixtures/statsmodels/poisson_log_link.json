@@ -1,0 +1,178 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "statsmodels/poisson_log_link",
+  "module": "statsmodels",
+  "upstream": {
+    "package": "statsmodels",
+    "version": "0.15.0",
+    "function": "statsmodels.api.Poisson"
+  },
+  "operation": "poisson",
+  "inputs": {
+    "X": {
+      "dtype": "f64",
+      "shape": [
+        7,
+        1
+      ],
+      "data": [
+        [
+          0.0
+        ],
+        [
+          1.0
+        ],
+        [
+          2.0
+        ],
+        [
+          3.0
+        ],
+        [
+          4.0
+        ],
+        [
+          5.0
+        ],
+        [
+          6.0
+        ]
+      ]
+    },
+    "y": {
+      "dtype": "f64",
+      "shape": [
+        7
+      ],
+      "data": [
+        1.0,
+        1.0,
+        2.0,
+        3.0,
+        4.0,
+        6.0,
+        8.0
+      ]
+    }
+  },
+  "options": {
+    "add_intercept": true,
+    "tol": 1e-10,
+    "max_iter": 100
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "params": {
+        "dtype": "f64",
+        "shape": [
+          2
+        ],
+        "data": [
+          -0.07567339016827544,
+          0.3651417864689171
+        ]
+      },
+      "bse": {
+        "dtype": "f64",
+        "shape": [
+          2
+        ],
+        "data": [
+          0.5415482931136151,
+          0.11649627331627749
+        ]
+      },
+      "zvalues": {
+        "dtype": "f64",
+        "shape": [
+          2
+        ],
+        "data": [
+          -0.13973525746557824,
+          3.1343645257869164
+        ]
+      },
+      "pvalues": {
+        "dtype": "f64",
+        "shape": [
+          2
+        ],
+        "data": [
+          0.8888691682603919,
+          0.0017222675946999386
+        ]
+      },
+      "fitted": {
+        "dtype": "f64",
+        "shape": [
+          7
+        ],
+        "data": [
+          0.9271189632836162,
+          1.3357172270343256,
+          1.924392209902926,
+          2.772507011650528,
+          3.994401499909986,
+          5.754807210743419,
+          8.2910558774752
+        ]
+      },
+      "llf": -10.303336410455136,
+      "aic": 24.606672820910273,
+      "bic": 24.4984931190209
+    }
+  },
+  "comparators": {
+    "params": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "bse": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "zvalues": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "pvalues": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "fitted": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "llf": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "aic": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "bic": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-08,
+    "atol": 1e-10
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_statsmodels.py",
+    "recipe": "sm.Poisson(y, sm.add_constant(x)).fit(disp=False, tol=1e-10, maxiter=200) on nonnegative count data.",
+    "notes": "GLM/discrete fit: parameters, standard errors, z/t values, p-values, fitted means, log-likelihood, AIC/BIC.",
+    "generated_on": "2026-12-23"
+  }
+}

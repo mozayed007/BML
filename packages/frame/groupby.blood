@@ -1,0 +1,198 @@
+namespace bml.frame
+
+/// Aggregation applied to a value column by groupby_agg.
+@derive(Copy, Eq, Show)
+pub enum Agg {
+    Sum
+    Mean
+    Count
+}
+
+priv fn agg_suffix(agg: Agg) -> str {
+    match agg {
+        .Sum => "sum"
+        .Mean => "mean"
+        .Count => "count"
+    }
+}
+
+/// Build the aggregated output column in sorted group order.
+/// Sum emits 0.0 for a group with no valid values; Mean emits a null cell for
+/// such a group; Count emits 0. Sum and Mean output F64; Count outputs I64.
+priv fn gb_build_agg(order: [u64], gsum: [f64], gcount: [u64], out_name: str, agg: Agg) -> Column fails { bml.core.Error } {
+    match agg {
+        .Count => {
+            let counts: Vec<i64> = []
+            for k in 0..order.len() { counts.push(gcount[order[k]].to_i64()) }
+            Column.from_i64(out_name, counts)
+        }
+        .Sum => {
+            let vals: Vec<f64> = []
+            for k in 0..order.len() { vals.push(gsum[order[k]]) }
+            Column.from_f64(out_name, vals)
+        }
+        .Mean => {
+            let vals: Vec<f64> = []
+            let valid: Vec<bool> = []
+            for k in 0..order.len() {
+                let g = order[k]
+                let n = gcount[g]
+                if n == 0 {
+                    vals.push(0.0)
+                    valid.push(false)
+                } else {
+                    vals.push(gsum[g] / n.to_f64())
+                    valid.push(true)
+                }
+            }
+            Column.from_f64_masked(out_name, vals, valid)?
+        }
+    }
+}
+
+/// Assemble the two output columns (key, value_agg) in sorted group order.
+priv fn gb_finish(kcol: Column, out_name: str, agg: Agg, order: [u64], grep: [u64], gsum: [f64], gcount: [u64]) -> DataFrame fails { bml.core.Error } {
+    let reps: Vec<u64> = []
+    for g in order { reps.push(grep[g]) }
+    let key_out = kcol.take(reps)?
+    let agg_out = gb_build_agg(order, gsum, gcount, out_name, agg)?
+    let cols: Vec<Column> = []
+    cols.push(key_out)
+    cols.push(agg_out)
+    DataFrame.new(cols)?
+}
+
+/// Group rows by the named Str or I64 key and aggregate the named value column.
+///
+/// Output columns: the key column (same name and dtype, all valid) followed by
+/// `<value>_sum`, `<value>_mean`, or `<value>_count`. Groups are sorted by key
+/// ascending (I64 numeric order, Str byte-lexicographic order), independent of
+/// input row order. Rows with a null key are excluded (they form no group).
+/// Null values in the value column are skipped: Count counts valid values,
+/// Sum sums valid values (0.0 when none), and Mean averages valid values (null
+/// when the group has none). Sum and Mean output F64 and require a numeric
+/// value column; valid non-finite values fail NonFinite { index: row }. Count
+/// counts valid cells for any value dtype and outputs I64. Missing key or
+/// value columns fail ERR_COLUMN_NOT_FOUND; a key that is not I64/Str fails
+/// ERR_KEY_TYPE. If the output names collide (key named like the agg output)
+/// the call fails ERR_DUPLICATE_COLUMN.
+pub fn groupby_agg(df: DataFrame, key: str, value: str, agg: Agg) -> DataFrame fails { bml.core.Error } {
+    let k_idx = match df_find_col(df, key) {
+        .Some(i) => i
+        .None => fail bml.core.Error.InvalidConfig { code: ERR_COLUMN_NOT_FOUND },
+    }
+    let v_idx = match df_find_col(df, value) {
+        .Some(i) => i
+        .None => fail bml.core.Error.InvalidConfig { code: ERR_COLUMN_NOT_FOUND },
+    }
+    let kcol = df.cols[k_idx].clone()
+    let vcol = df.cols[v_idx].clone()
+    let kd = kcol.dtype()
+    if kd != .I64 && kd != .Str {
+        fail bml.core.Error.InvalidConfig { code: ERR_KEY_TYPE }
+    }
+    if agg != .Count && !vcol.is_numeric() {
+        fail bml.core.Error.InvalidConfig { code: ERR_NON_NUMERIC }
+    }
+    let out_name = value.clone()
+    out_name.push("_")
+    out_name.push(agg_suffix(agg))
+    if df.nrows == 0 {
+        let agg_dtype: DType = match agg {
+            .Count => .I64
+            .Sum => .F64
+            .Mean => .F64
+        }
+        let cols: Vec<Column> = []
+        cols.push(kcol)
+        cols.push(Column.empty(out_name, agg_dtype))
+        return DataFrame.new(cols)?
+    }
+
+    if kd == .I64 {
+        let gkeys: Vec<i64> = []
+        let gsum: Vec<f64> = []
+        let gcount: Vec<u64> = []
+        let grep: Vec<u64> = []
+        for i in 0..df.nrows {
+            if kcol.is_null(i)? { continue }
+            let kv = kcol.get_i64(i)?
+            let found: Option<u64> = .None
+            for g in 0..gkeys.len() {
+                if gkeys[g] == kv {
+                    found = .Some(g)
+                    break
+                }
+            }
+            let gi = match found {
+                .Some(g) => g
+                .None => {
+                    gkeys.push(kv)
+                    gsum.push(0.0)
+                    gcount.push(0)
+                    grep.push(i)
+                    gkeys.len() - 1
+                }
+            }
+            if !vcol.is_null(i)? {
+                if agg == .Count {
+                    gcount[gi] += 1
+                } else {
+                    let x = vcol.get_number(i)?
+                    if !std.f64.is_finite(x) { fail bml.core.Error.NonFinite { index: i } }
+                    gsum[gi] += x
+                    gcount[gi] += 1
+                }
+            }
+        }
+        let order: Vec<u64> = []
+        for g in 0..gkeys.len() { order.push(g) }
+        order.sort_by { a, b => if gkeys[a] < gkeys[b] { .Less } else if gkeys[a] > gkeys[b] { .Greater } else { .Equal } }
+        gb_finish(kcol, out_name, agg, order, grep, gsum, gcount)?
+    } else {
+        let gkeys: Vec<str> = []
+        let gsum: Vec<f64> = []
+        let gcount: Vec<u64> = []
+        let grep: Vec<u64> = []
+        for i in 0..df.nrows {
+            if kcol.is_null(i)? { continue }
+            let kv = kcol.get_str(i)?
+            let found: Option<u64> = .None
+            for g in 0..gkeys.len() {
+                if gkeys[g] == kv {
+                    found = .Some(g)
+                    break
+                }
+            }
+            let gi = match found {
+                .Some(g) => g
+                .None => {
+                    gkeys.push(kv.clone())
+                    gsum.push(0.0)
+                    gcount.push(0)
+                    grep.push(i)
+                    gkeys.len() - 1
+                }
+            }
+            if !vcol.is_null(i)? {
+                if agg == .Count {
+                    gcount[gi] += 1
+                } else {
+                    let x = vcol.get_number(i)?
+                    if !std.f64.is_finite(x) { fail bml.core.Error.NonFinite { index: i } }
+                    gsum[gi] += x
+                    gcount[gi] += 1
+                }
+            }
+        }
+        let order: Vec<u64> = []
+        for g in 0..gkeys.len() { order.push(g) }
+        order.sort_by { a, b => std.text.cmp(gkeys[a], gkeys[b]) }
+        gb_finish(kcol, out_name, agg, order, grep, gsum, gcount)?
+    }
+}
+
+/// Method alias of `bml.frame.groupby_agg`: `df.groupby_agg(key, value, agg)`.
+pub fn DataFrame.groupby_agg(df: DataFrame, key: str, value: str, agg: Agg) -> DataFrame fails { bml.core.Error } {
+    bml.frame.groupby_agg(df, key, value, agg)?
+}

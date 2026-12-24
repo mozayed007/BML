@@ -1,0 +1,75 @@
+namespace bml.statsmodels
+
+test "t cdf and survival known values" {
+    assert (t_cdf(0.0, 10.0) - 0.5).abs() < 1e-15
+    assert (t_cdf(2.228138851986274, 10.0) - 0.975).abs() < 1e-12
+    assert (t_cdf(-2.228138851986274, 10.0) - 0.025).abs() < 1e-12
+    assert (t_cdf(2.0, 5.0) - 0.9490302605850708).abs() < 1e-12
+    assert (t_cdf(1.0, 1.0) - 0.75).abs() < 1e-12
+    assert (t_cdf(10.0, 30.0) - 0.9999999999771237).abs() < 1e-14
+    assert (t_sf(2.228138851986274, 10.0) - 0.025).abs() < 1e-12
+    assert (t_sf(-2.228138851986274, 10.0) - 0.975).abs() < 1e-12
+    assert t_cdf(std.f64.INFINITY, 3.0) == 1.0
+    assert t_cdf(std.f64.NEG_INFINITY, 3.0) == 0.0
+    assert std.f64.is_nan(t_cdf(1.0, 0.0))
+}
+
+test "t two-sided p values" {
+    assert (t_two_sided_pvalue(2.228138851986274, 10.0) - 0.05).abs() < 1e-12
+    assert (t_two_sided_pvalue(2.0, 5.0) - 0.10193947882985835).abs() < 1e-12
+    assert (t_two_sided_pvalue(1.0, 1.0) - 0.5).abs() < 1e-12
+    assert t_two_sided_pvalue(0.0, 4.0) == 1.0
+    assert t_two_sided_pvalue(std.f64.INFINITY, 4.0) == 0.0
+    assert std.f64.is_nan(t_two_sided_pvalue(std.f64.NAN, 4.0))
+}
+
+test "t ppf matches scipy quantiles" {
+    let a = t_ppf(0.975, 10.0)?
+    assert (a - 2.228138851986274).abs() < 1e-10
+    let b = t_ppf(0.025, 10.0)?
+    assert (b + 2.228138851986274).abs() < 1e-10
+    let c = t_ppf(0.95, 1.0)?
+    assert (c - 6.313751514675037).abs() < 1e-9
+    let d = t_ppf(0.9, 3.0)?
+    assert (d - 1.637744353696209).abs() < 1e-10
+    let e = t_ppf(0.999, 5.0)?
+    assert (e - 5.893429531356009).abs() < 1e-9
+    let f = t_ppf(0.0001, 5.0)?
+    assert (f + 9.677566300882592).abs() < 1e-8
+    let g = t_ppf(0.975, 100.0)?
+    assert (g - 1.9839715185235518).abs() < 1e-10
+    assert t_ppf(0.5, 7.0)? == 0.0
+    assert t_ppf(0.0, 3.0)? == std.f64.NEG_INFINITY
+    assert t_ppf(1.0, 3.0)? == std.f64.INFINITY
+    let bad = try { t_ppf(1.5, 3.0)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => false }
+    assert bad
+}
+
+test "f upper tail known values" {
+    assert (f_sf(4.102821015130399, 2.0, 10.0) - 0.05).abs() < 1e-12
+    assert (f_sf(3.0, 1.0, 5.0) - 0.1438108087116039).abs() < 1e-12
+    assert (f_sf(10.0, 3.0, 20.0) - 0.0003094054635144071).abs() < 1e-15
+    assert (f_sf(0.5, 2.0, 2.0) - 0.6666666666666667).abs() < 1e-14
+    assert f_sf(0.0, 2.0, 5.0) == 1.0
+    assert f_sf(std.f64.INFINITY, 2.0, 5.0) == 0.0
+    assert std.f64.is_nan(f_sf(1.0, 0.0, 5.0))
+}
+
+test "chi-square upper tail known values" {
+    assert (chi2_sf(3.841458820694124, 1.0) - 0.05).abs() < 1e-12
+    assert (chi2_sf(5.991464547107979, 2.0) - 0.05).abs() < 1e-12
+    assert (chi2_sf(10.0, 5.0) - 0.07523524614651217).abs() < 1e-12
+    assert (chi2_sf(0.5, 3.0) - 0.9188914116546758).abs() < 1e-12
+    assert chi2_sf(0.0, 4.0) == 1.0
+    assert chi2_sf(std.f64.INFINITY, 4.0) == 0.0
+    assert std.f64.is_nan(chi2_sf(1.0, 0.0))
+}
+
+test "normal two-sided p values" {
+    assert (normal_two_sided_pvalue(1.959963984540054) - 0.05).abs() < 1e-13
+    assert normal_two_sided_pvalue(0.0) == 1.0
+    assert (normal_two_sided_pvalue(1.0) - 0.31731050786291415).abs() < 1e-13
+    assert (normal_two_sided_pvalue(2.5) - 0.012419330651552265).abs() < 1e-14
+    assert normal_two_sided_pvalue(std.f64.INFINITY) == 0.0
+    assert std.f64.is_nan(normal_two_sided_pvalue(std.f64.NAN))
+}

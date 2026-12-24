@@ -1,0 +1,467 @@
+namespace bml.statsmodels
+
+/// Weighted least squares. Weights must be strictly positive and finite.
+@derive(Copy)
+pub struct Wls {
+    pub add_intercept: bool = true
+}
+
+pub fn Wls.fit(model: Wls, x: bml.array.Array, y: bml.array.Vector, weights: bml.array.Vector) -> OlsResults fails { bml.core.Error } {
+    validate_design_inputs(x, y, model.add_intercept)?
+    let n = x.rows()
+    if weights.len() != n {
+        fail bml.core.Error.DimensionMismatch { lhs: n, rhs: weights.len() }
+    }
+    weights.require_finite()?
+    let design_orig = build_design(x, model.add_intercept)?
+    let k = design_orig.cols()
+    let yv = y.to_f64_vec()
+    let sw: Vec<f64> = []
+    let logw: f64 = 0.0
+    for i in 0..n {
+        let w = weights.get(i)?
+        if w <= 0.0 { fail bml.core.Error.InvalidConfig { code: ERR_BAD_WEIGHT } }
+        sw.push(w.sqrt())
+        logw += w.ln()
+    }
+    let xw: Vec<f64> = []
+    let yw: Vec<f64> = []
+    for i in 0..n {
+        for j in 0..k { xw.push(design_orig.get(i, j)? * sw[i]) }
+        yw.push(yv[i] * sw[i])
+    }
+    let design_w = bml.array.Array.from_f64(n, k, xw)?
+    let y_w = bml.array.Vector.from_f64(yw)
+    // Weighted sums of squares around the weighted mean when an intercept is present.
+    let centered: f64 = if model.add_intercept {
+        let sw_sum: f64 = 0.0
+        let swy_sum: f64 = 0.0
+        for i in 0..n {
+            let w = sw[i] * sw[i]
+            sw_sum += w
+            swy_sum += w * yv[i]
+        }
+        let wmean = swy_sum / sw_sum
+        let acc: f64 = 0.0
+        for i in 0..n {
+            let d = yv[i] - wmean
+            acc += sw[i] * sw[i] * d * d
+        }
+        acc
+    } else {
+        0.0
+    }
+    let uncentered: f64 = 0.0
+    for i in 0..n { uncentered += sw[i] * sw[i] * yv[i] * yv[i] }
+    let y64 = bml.array.Vector.from_f64(yv.clone())
+    fit_linear_core(design_w, y_w, design_orig, y64, model.add_intercept, centered, uncentered, 0.5 * logw, "WLS", DEFAULT_ALPHA)?
+}
+
+/// Generalized least squares for a known SPD outcome covariance `sigma`.
+@derive(Copy)
+pub struct Gls {
+    pub add_intercept: bool = true
+}
+
+pub fn Gls.fit(model: Gls, x: bml.array.Array, y: bml.array.Vector, sigma: bml.array.Array) -> OlsResults fails { bml.core.Error } {
+    validate_design_inputs(x, y, model.add_intercept)?
+    let n = x.rows()
+    let design_orig = build_design(x, model.add_intercept)?
+    let k = design_orig.cols()
+    if sigma.shape() != (n, n) {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_SIGMA }
+    }
+    let l = bml.linalg.cholesky(sigma)?
+    let yv = y.to_f64_vec()
+    let y_col = bml.array.Array.from_f64(n, 1u64, yv.clone())?
+    let y_w_arr = bml.linalg.solve_matrix(l.clone(), y_col)?
+    let yw: Vec<f64> = []
+    for i in 0..n { yw.push(y_w_arr.get(i, 0u64)?) }
+    let design_w = bml.linalg.solve_matrix(l.clone(), design_orig.clone())?
+    let logdet: f64 = 0.0
+    for j in 0..n { logdet += 2.0 * l.get(j, j)?.ln() }
+    let centered: f64 = if model.add_intercept {
+        let mean = y.mean()?
+        let acc: f64 = 0.0
+        for i in 0..n {
+            let d = yv[i] - mean
+            acc += d * d
+        }
+        acc
+    } else {
+        0.0
+    }
+    let uncentered: f64 = 0.0
+    for i in 0..n { uncentered += yv[i] * yv[i] }
+    let y64 = bml.array.Vector.from_f64(yv)
+    fit_linear_core(design_w, bml.array.Vector.from_f64(yw), design_orig, y64, model.add_intercept, centered, uncentered, -0.5 * logdet, "GLS", DEFAULT_ALPHA)?
+}
+
+/// Generalized linear model fit results.
+///
+/// `pearson` holds Pearson residuals `(y - mu) / sqrt(V(mu))` and
+/// `deviance_resid` holds signed-root unit-deviance residuals whose squares
+/// sum to `deviance`. `scale` is the dispersion estimate: 1.0 for
+/// Binomial/Poisson/NegativeBinomial (fixed dispersion) and
+/// `deviance / df_resid` for Gaussian/Gamma/InverseGaussian. `alpha_nb` is
+/// the fixed NB2 overdispersion parameter and 0.0 for every other family.
+/// Covariance is `scale * inv(X^T W X)` with Fisher weights `W`.
+pub struct GlmResults {
+    priv params: bml.array.Vector
+    priv bse: bml.array.Vector
+    priv zvalues: bml.array.Vector
+    priv pvalues: bml.array.Vector
+    priv fitted: bml.array.Vector
+    priv pearson: bml.array.Vector
+    priv deviance_resid: bml.array.Vector
+    priv llf: f64
+    priv deviance: f64
+    priv scale: f64
+    priv alpha_nb: f64
+    priv aic: f64
+    priv bic: f64
+    priv converged: bool
+    priv iterations: u64
+    priv nobs: u64
+    priv df_resid: u64
+    priv name: str
+}
+
+pub fn GlmResults.params(r: GlmResults) -> bml.array.Vector { r.params.clone() }
+pub fn GlmResults.bse(r: GlmResults) -> bml.array.Vector { r.bse.clone() }
+pub fn GlmResults.zvalues(r: GlmResults) -> bml.array.Vector { r.zvalues.clone() }
+pub fn GlmResults.pvalues(r: GlmResults) -> bml.array.Vector { r.pvalues.clone() }
+pub fn GlmResults.fitted(r: GlmResults) -> bml.array.Vector { r.fitted.clone() }
+pub fn GlmResults.pearson_residuals(r: GlmResults) -> bml.array.Vector { r.pearson.clone() }
+pub fn GlmResults.deviance_residuals(r: GlmResults) -> bml.array.Vector { r.deviance_resid.clone() }
+pub fn GlmResults.scale(r: GlmResults) -> f64 { r.scale }
+pub fn GlmResults.nb_alpha(r: GlmResults) -> f64 { r.alpha_nb }
+pub fn GlmResults.llf(r: GlmResults) -> f64 { r.llf }
+pub fn GlmResults.deviance(r: GlmResults) -> f64 { r.deviance }
+pub fn GlmResults.aic(r: GlmResults) -> f64 { r.aic }
+pub fn GlmResults.bic(r: GlmResults) -> f64 { r.bic }
+pub fn GlmResults.converged(r: GlmResults) -> bool { r.converged }
+pub fn GlmResults.iterations(r: GlmResults) -> u64 { r.iterations }
+pub fn GlmResults.nobs(r: GlmResults) -> u64 { r.nobs }
+pub fn GlmResults.df_resid(r: GlmResults) -> u64 { r.df_resid }
+pub fn GlmResults.name(r: GlmResults) -> str { r.name.clone() }
+
+priv fn stable_exp(x: f64) -> f64 {
+    if x > 700.0 { std.f64.INFINITY } else { x.exp() }
+}
+
+priv fn stable_sigmoid(x: f64) -> f64 {
+    if x >= 0.0 {
+        let z = (-x).exp()
+        1.0 / (1.0 + z)
+    } else {
+        let z = x.exp()
+        z / (1.0 + z)
+    }
+}
+
+priv fn glm_validate(x: bml.array.Array, y: bml.array.Vector, add_intercept: bool, max_iter: u64, tol: f64) -> (bml.array.Array, u64, u64) fails { bml.core.Error } {
+    validate_design_inputs(x, y, add_intercept)?
+    if max_iter == 0 || !std.f64.is_finite(tol) || tol <= 0.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_CONFIG }
+    }
+    let design = build_design(x, add_intercept)?
+    (design, design.rows(), design.cols())
+}
+
+/// Binary logistic regression (logit link) fitted by IRLS.
+@derive(Copy)
+pub struct Logit {
+    pub add_intercept: bool = true
+    pub max_iter: u64 = 100
+    pub tol: f64 = 1.0e-9
+}
+
+pub fn Logit.fit(model: Logit, x: bml.array.Array, y: bml.array.Vector) -> GlmResults fails { bml.core.Error } {
+    let (design, n, k) = glm_validate(x, y, model.add_intercept, model.max_iter, model.tol)?
+    let yv = y.to_f64_vec()
+    for i in 0..n {
+        if yv[i] < 0.0 || yv[i] > 1.0 { fail bml.core.Error.InvalidConfig { code: ERR_BAD_RESPONSE } }
+    }
+    let beta: Vec<f64> = []
+    for _ in 0..k { beta.push(0.0) }
+    let outcome = loop (iter: u64 = 1, beta: Vec<f64> = beta, converged: bool = false) {
+        if iter > model.max_iter {
+            break (beta, converged, iter - 1)
+        }
+        let pv: Vec<f64> = []
+        let grad_vals: Vec<f64> = []
+        for _ in 0..k { grad_vals.push(0.0) }
+        let h_vals: Vec<f64> = []
+        for _ in 0..(k * k) { h_vals.push(0.0) }
+        for i in 0..n {
+            let eta: f64 = 0.0
+            for j in 0..k { eta += design.get(i, j)? * beta[j] }
+            let p = stable_sigmoid(eta)
+            pv.push(p)
+            let w = p * (1.0 - p)
+            for j in 0..k {
+                let xij = design.get(i, j)?
+                grad_vals[j] += xij * (yv[i] - p)
+                for l in 0..k { h_vals[j * k + l] += xij * design.get(i, l)? * w }
+            }
+        }
+        let h = bml.array.Array.from_f64(k, k, h_vals.clone())?
+        let g = bml.array.Vector.from_f64(grad_vals)
+        let delta = bml.linalg.solve(h, g)?
+        let max_step: f64 = 0.0
+        let next_beta: Vec<f64> = []
+        for j in 0..k {
+            let d = delta.get(j)?
+            let a = std.f64.abs(d)
+            if a > max_step { max_step = a }
+            next_beta.push(beta[j] + d)
+        }
+        if max_step <= model.tol {
+            break (next_beta, true, iter)
+        }
+        continue(iter + 1, next_beta, false)
+    }
+    let (beta_f, conv, iters) = outcome
+    if !conv { fail bml.core.Error.NoConvergence { iterations: iters } }
+    // Recompute fitted probabilities and Hessian at the final beta.
+    let fitted_vals: Vec<f64> = []
+    let h_vals: Vec<f64> = []
+    for _ in 0..(k * k) { h_vals.push(0.0) }
+    for i in 0..n {
+        let eta: f64 = 0.0
+        for j in 0..k { eta += design.get(i, j)? * beta_f[j] }
+        let p = stable_sigmoid(eta)
+        fitted_vals.push(p)
+        let w = p * (1.0 - p)
+        for j in 0..k {
+            for l in 0..k { h_vals[j * k + l] += design.get(i, j)? * design.get(i, l)? * w }
+        }
+    }
+    let h_final = bml.array.Array.from_f64(k, k, h_vals)?
+    let cov = bml.linalg.inv(h_final)?
+    let bse: Vec<f64> = []
+    let zvals: Vec<f64> = []
+    let pvals: Vec<f64> = []
+    for j in 0..k {
+        let v = cov.get(j, j)?
+        let se = if v > 0.0 { v.sqrt() } else { 0.0 }
+        bse.push(se)
+        let z = if se > 0.0 { beta_f[j] / se } else { std.f64.NAN }
+        zvals.push(z)
+        pvals.push(normal_two_sided_pvalue(z))
+    }
+    let llf: f64 = 0.0
+    let pearson_vals: Vec<f64> = []
+    let devres_vals: Vec<f64> = []
+    let dev: f64 = 0.0
+    for i in 0..n {
+        let p = fitted_vals[i]
+        let pc = if p < 1.0e-12 { 1.0e-12 } else if p > 1.0 - 1.0e-12 { 1.0 - 1.0e-12 } else { p }
+        llf += yv[i] * pc.ln() + (1.0 - yv[i]) * (1.0 - pc).ln()
+        pearson_vals.push((yv[i] - pc) / (pc * (1.0 - pc)).sqrt())
+        let t1 = if yv[i] > 0.0 { yv[i] * (yv[i] / pc).ln() } else { 0.0 }
+        let t2 = if yv[i] < 1.0 { (1.0 - yv[i]) * ((1.0 - yv[i]) / (1.0 - pc)).ln() } else { 0.0 }
+        let unit = 2.0 * (t1 + t2)
+        dev += unit
+        let sgn = if yv[i] >= pc { 1.0 } else { -1.0 }
+        devres_vals.push(sgn * unit.sqrt())
+    }
+    let kf = k.to_f64()
+    let nf = n.to_f64()
+    GlmResults {
+        params: bml.array.Vector.from_f64(beta_f)
+        bse: bml.array.Vector.from_f64(bse)
+        zvalues: bml.array.Vector.from_f64(zvals)
+        pvalues: bml.array.Vector.from_f64(pvals)
+        fitted: bml.array.Vector.from_f64(fitted_vals)
+        pearson: bml.array.Vector.from_f64(pearson_vals)
+        deviance_resid: bml.array.Vector.from_f64(devres_vals)
+        llf
+        deviance: dev
+        scale: 1.0
+        alpha_nb: 0.0
+        aic: -2.0 * llf + 2.0 * kf
+        bic: -2.0 * llf + kf * nf.ln()
+        converged: conv
+        iterations: iters
+        nobs: n
+        df_resid: n - k
+        name: "Logit"
+    }
+}
+
+/// Poisson regression with log link fitted by IRLS/Newton.
+@derive(Copy)
+pub struct Poisson {
+    pub add_intercept: bool = true
+    pub max_iter: u64 = 100
+    pub tol: f64 = 1.0e-9
+}
+
+pub fn Poisson.fit(model: Poisson, x: bml.array.Array, y: bml.array.Vector) -> GlmResults fails { bml.core.Error } {
+    let (design, n, k) = glm_validate(x, y, model.add_intercept, model.max_iter, model.tol)?
+    let yv = y.to_f64_vec()
+    for i in 0..n {
+        if yv[i] < 0.0 { fail bml.core.Error.InvalidConfig { code: ERR_BAD_RESPONSE } }
+    }
+    let beta: Vec<f64> = []
+    for _ in 0..k { beta.push(0.0) }
+    let outcome = loop (iter: u64 = 1, beta: Vec<f64> = beta, converged: bool = false) {
+        if iter > model.max_iter {
+            break (beta, converged, iter - 1)
+        }
+        let grad_vals: Vec<f64> = []
+        for _ in 0..k { grad_vals.push(0.0) }
+        let h_vals: Vec<f64> = []
+        for _ in 0..(k * k) { h_vals.push(0.0) }
+        for i in 0..n {
+            let eta: f64 = 0.0
+            for j in 0..k { eta += design.get(i, j)? * beta[j] }
+            if eta > 30.0 { fail bml.core.Error.NonFinite { index: i } }
+            let mu = eta.exp()
+            for j in 0..k {
+                let xij = design.get(i, j)?
+                grad_vals[j] += xij * (yv[i] - mu)
+                for l in 0..k { h_vals[j * k + l] += xij * design.get(i, l)? * mu }
+            }
+        }
+        let h = bml.array.Array.from_f64(k, k, h_vals)?
+        let g = bml.array.Vector.from_f64(grad_vals)
+        let delta = bml.linalg.solve(h, g)?
+        let max_step: f64 = 0.0
+        let next_beta: Vec<f64> = []
+        for j in 0..k {
+            let d = delta.get(j)?
+            let a = std.f64.abs(d)
+            if a > max_step { max_step = a }
+            next_beta.push(beta[j] + d)
+        }
+        if max_step <= model.tol {
+            break (next_beta, true, iter)
+        }
+        continue(iter + 1, next_beta, false)
+    }
+    let (beta_f, conv, iters) = outcome
+    if !conv { fail bml.core.Error.NoConvergence { iterations: iters } }
+    let fitted_vals: Vec<f64> = []
+    let h_vals: Vec<f64> = []
+    for _ in 0..(k * k) { h_vals.push(0.0) }
+    for i in 0..n {
+        let eta: f64 = 0.0
+        for j in 0..k { eta += design.get(i, j)? * beta_f[j] }
+        if eta > 30.0 { fail bml.core.Error.NonFinite { index: i } }
+        let mu = eta.exp()
+        fitted_vals.push(mu)
+        for j in 0..k {
+            for l in 0..k { h_vals[j * k + l] += design.get(i, j)? * design.get(i, l)? * mu }
+        }
+    }
+    let cov = bml.linalg.inv(bml.array.Array.from_f64(k, k, h_vals)?)?
+    let bse: Vec<f64> = []
+    let zvals: Vec<f64> = []
+    let pvals: Vec<f64> = []
+    for j in 0..k {
+        let v = cov.get(j, j)?
+        let se = if v > 0.0 { v.sqrt() } else { 0.0 }
+        bse.push(se)
+        let z = if se > 0.0 { beta_f[j] / se } else { std.f64.NAN }
+        zvals.push(z)
+        pvals.push(normal_two_sided_pvalue(z))
+    }
+    let llf: f64 = 0.0
+    let dev: f64 = 0.0
+    let pearson_vals: Vec<f64> = []
+    let devres_vals: Vec<f64> = []
+    for i in 0..n {
+        let mu = fitted_vals[i]
+        let yi = yv[i]
+        llf += yi * mu.ln() - mu - bml.sci.lgamma(yi + 1.0)
+        let term = if yi > 0.0 { yi * (yi / mu).ln() } else { 0.0 }
+        let unit = 2.0 * (term - (yi - mu))
+        dev += unit
+        pearson_vals.push((yi - mu) / mu.sqrt())
+        let sgn = if yi >= mu { 1.0 } else { -1.0 }
+        devres_vals.push(sgn * unit.sqrt())
+    }
+    let kf = k.to_f64()
+    let nf = n.to_f64()
+    GlmResults {
+        params: bml.array.Vector.from_f64(beta_f)
+        bse: bml.array.Vector.from_f64(bse)
+        zvalues: bml.array.Vector.from_f64(zvals)
+        pvalues: bml.array.Vector.from_f64(pvals)
+        fitted: bml.array.Vector.from_f64(fitted_vals)
+        pearson: bml.array.Vector.from_f64(pearson_vals)
+        deviance_resid: bml.array.Vector.from_f64(devres_vals)
+        llf
+        deviance: dev
+        scale: 1.0
+        alpha_nb: 0.0
+        aic: -2.0 * llf + 2.0 * kf
+        bic: -2.0 * llf + kf * nf.ln()
+        converged: conv
+        iterations: iters
+        nobs: n
+        df_resid: n - k
+        name: "Poisson"
+    }
+}
+
+test "WLS with unit weights equals OLS" {
+    let x = bml.array.Array.from_f64(6, 1, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
+    let y = bml.array.Vector.from_f64([2.5, 4.8, 7.2, 9.9, 12.1, 14.8])
+    let w = bml.array.Vector.from_f64([1.0, 1.0, 1.0, 1.0, 1.0, 1.0])
+    let a = Ols.fit(Ols {}, x.clone(), y.clone())?
+    let b = Wls.fit(Wls {}, x.clone(), y.clone(), w)?
+    for j in 0..2 {
+        assert (a.params().get(j)? - b.params().get(j)?).abs() < 1e-10
+        assert (a.bse().get(j)? - b.bse().get(j)?).abs() < 1e-10
+    }
+    assert (a.r2() - b.r2()).abs() < 1e-12
+    let bad_w = bml.array.Vector.from_f64([1.0, 0.0, 1.0, 1.0, 1.0, 1.0])
+    let bad = try { Wls.fit(Wls {}, x, y, bad_w)?; false } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_WEIGHT } => true, _ => false }
+    assert bad
+}
+
+test "GLS with identity covariance equals OLS" {
+    let x = bml.array.Array.from_f64(6, 1, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
+    let y = bml.array.Vector.from_f64([2.5, 4.8, 7.2, 9.9, 12.1, 14.8])
+    let sigma = bml.array.Array.identity(6)
+    let a = Ols.fit(Ols {}, x.clone(), y.clone())?
+    let b = Gls.fit(Gls {}, x, y, sigma)?
+    for j in 0..2 {
+        assert (a.params().get(j)? - b.params().get(j)?).abs() < 1e-9
+        assert (a.bse().get(j)? - b.bse().get(j)?).abs() < 1e-9
+    }
+}
+
+test "logit fits a binary separation problem" {
+    let x = bml.array.Array.from_f64(8, 1, [-3.0, -2.0, -1.5, -1.0, 1.0, 1.5, 2.0, 3.0])?
+    let y = bml.array.Vector.from_f64([0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 1.0])
+    let r = Logit.fit(Logit { tol: 1e-9, max_iter: 100 }, x, y)?
+    assert r.converged()
+    assert r.params().get(1)? > 0.5
+    assert r.iterations() >= 1
+    let p = r.fitted()
+    assert p.get(0)? < 0.5
+    assert p.get(7)? > 0.5
+    assert r.llf() < 0.0 && r.aic() > 0.0
+    let bad_y = bml.array.Vector.from_f64([0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0])
+    let bad = try { Logit.fit(Logit {}, x, bad_y)?; false } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_RESPONSE } => true, _ => false }
+    assert bad
+}
+
+test "poisson fits a log-linear count model" {
+    let x = bml.array.Array.from_f64(7, 1, [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
+    let y = bml.array.Vector.from_f64([1.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0])
+    let r = Poisson.fit(Poisson { tol: 1e-9, max_iter: 100 }, x, y)?
+    assert r.converged()
+    assert r.params().get(1)? > 0.0
+    let fit = r.fitted()
+    for i in 0..7 { assert fit.get(i)? > 0.0 }
+    assert r.llf() < 0.0 && r.deviance() > 0.0
+    let bad_y = bml.array.Vector.from_f64([1.0, 1.0, 2.0, -3.0, 4.0, 6.0, 8.0])
+    let bad = try { Poisson.fit(Poisson {}, x, bad_y)?; false } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_RESPONSE } => true, _ => false }
+    assert bad
+}

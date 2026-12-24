@@ -1,0 +1,148 @@
+namespace bml.ml
+
+test "Lasso exact soft-thresholding and sparse feature recovery" {
+    // 1D exact soft-threshold: x = [-1, 1] (centered, zsq = 1), y = [-3, 3]
+    // rho = 3.0, alpha = 0.5 => w = 2.5, b = 0.0
+    let x1 = bml.array.Array.from_f64(2, 1, [-1.0, 1.0])?
+    let y1 = bml.array.Vector.from_f64([-3.0, 3.0])
+    let fit1 = (Lasso { alpha: 0.5, fit_intercept: true, max_iter: 200, tol: 1e-10 }).fit(x1, y1)?
+    assert (fit1.coefficients().get(0)? - 2.5).abs() < 1e-9
+    assert fit1.intercept().abs() < 1e-9
+
+    // Multi-feature sparse design: y = 4 * x0 + 2.0, x1 and x2 are weak/orthogonal noise
+    let x = bml.array.Array.from_f64(6, 3, [
+        -2.0,  0.1, -0.1,
+        -1.0, -0.1,  0.1,
+         0.0,  0.0,  0.0,
+         0.0,  0.0,  0.0,
+         1.0,  0.1,  0.1,
+         2.0, -0.1, -0.1,
+    ])?
+    let y = bml.array.Vector.from_f64([-6.0, -2.0, 2.0, 2.0, 6.0, 10.0])
+    let fit = (Lasso { alpha: 0.5, fit_intercept: true, max_iter: 500, tol: 1e-8 }).fit(x, y)?
+    let w = fit.coefficients()
+    assert w.get(0)? > 3.5
+    assert w.get(1)? == 0.0
+    assert w.get(2)? == 0.0
+    assert (fit.intercept() - 2.0).abs() < 1e-8
+
+    let no_int = (Lasso { alpha: 0.1, fit_intercept: false, max_iter: 500, tol: 1e-8 }).fit(x1, y1)?
+    assert no_int.intercept() == 0.0 && (no_int.coefficients().get(0)? - 2.9).abs() < 1e-8
+}
+
+test "ElasticNet matches Lasso/Ridge limits and groups correlated features" {
+    let x = bml.array.Array.from_f64(6, 2, [
+        -2.0, -2.0,
+        -1.0, -1.0,
+        -0.5, -0.5,
+         0.5,  0.5,
+         1.0,  1.0,
+         2.0,  2.0,
+    ])?
+    let y = bml.array.Vector.from_f64([-4.0, -2.0, -1.0, 1.0, 2.0, 4.0])
+    // Twin identical features: ElasticNet splits weight across both features
+    let en = (ElasticNet { alpha: 0.4, l1_ratio: 0.5, fit_intercept: true, max_iter: 1000, tol: 1e-8 }).fit(x, y)?
+    let ew = en.coefficients()
+    assert ew.get(0)? > 0.5 && ew.get(1)? > 0.5
+    assert (ew.get(0)? - ew.get(1)?).abs() < 1e-4
+
+    // l1_ratio == 1.0 matches Lasso
+    let x2 = bml.array.Array.from_f64(5, 2, [
+        1.0, 0.0,
+        2.0, 1.0,
+        3.0, 0.0,
+        4.0, 1.0,
+        5.0, 2.0,
+    ])?
+    let y2 = bml.array.Vector.from_f64([3.0, 6.0, 8.0, 11.0, 14.0])
+    let l_fit = (Lasso { alpha: 0.3, max_iter: 1000, tol: 1e-9 }).fit(x2, y2)?
+    let e_fit = (ElasticNet { alpha: 0.3, l1_ratio: 1.0, max_iter: 1000, tol: 1e-9 }).fit(x2, y2)?
+    assert (l_fit.coefficients().get(0)? - e_fit.coefficients().get(0)?).abs() < 1e-7
+    assert (l_fit.coefficients().get(1)? - e_fit.coefficients().get(1)?).abs() < 1e-7
+
+    let bad_ratio = try {
+        let _ = (ElasticNet { l1_ratio: 1.5 }).fit(x2, y2)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: _ } => true,
+        _ => false,
+    }
+    assert bad_ratio
+}
+
+test "SGDClassifier log and hinge losses, probabilities and determinism" {
+    let x = bml.array.Array.from_f64(8, 2, [
+        -2.0, -1.5,
+        -1.5, -2.0,
+        -1.0, -1.2,
+        -2.2, -1.0,
+         1.0,  1.2,
+         1.5,  2.0,
+         2.0,  1.5,
+         2.2,  1.0,
+    ])?
+    let y = bml.array.Vector.from_f64([0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0])
+
+    let log_fit1 = (SGDClassifier { loss: .Log, alpha: 1e-4, eta0: 0.3, max_iter: 500, tol: 1e-5, seed: 42 }).fit(x, y)?
+    let log_fit2 = (SGDClassifier { loss: .Log, alpha: 1e-4, eta0: 0.3, max_iter: 500, tol: 1e-5, seed: 42 }).fit(x, y)?
+    assert log_fit1.score(x, y)? == 1.0
+    assert log_fit1.coefficients().get(0)? == log_fit2.coefficients().get(0)?
+    assert log_fit1.intercept() == log_fit2.intercept()
+    assert log_fit1.n_iter() > 0
+
+    let proba = log_fit1.predict_proba(x)?
+    assert proba.shape() == (8, 2)
+    for i in 0..8 {
+        let p0 = proba.get(i, 0)?
+        let p1 = proba.get(i, 1)?
+        assert (p0 + p1 - 1.0).abs() < 1e-12
+        if i < 4 {
+            assert p0 > 0.8
+        } else {
+            assert p1 > 0.8
+        }
+    }
+
+    let hinge_fit = (SGDClassifier { loss: .Hinge, alpha: 1e-4, eta0: 0.2, max_iter: 500, tol: 1e-5, seed: 7 }).fit(x, y)?
+    assert hinge_fit.score(x, y)? == 1.0
+    let no_proba = try {
+        let _ = hinge_fit.predict_proba(x)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: _ } => true,
+        _ => false,
+    }
+    assert no_proba
+}
+
+test "SGDRegressor squared and absolute losses and HuberRegressor outlier robustness" {
+    let x = bml.array.Array.from_f64(7, 1, [-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0])?
+    let y_clean = bml.array.Vector.from_f64([-5.0, -3.0, -1.0, 1.0, 3.0, 5.0, 7.0])
+
+    let sgd_sq = (SGDRegressor { loss: .Squared, alpha: 1e-5, eta0: 0.05, max_iter: 1000, tol: 1e-6, seed: 11 }).fit(x, y_clean)?
+    assert sgd_sq.score(x, y_clean)? > 0.995
+    assert (sgd_sq.coefficients().get(0)? - 2.0).abs() < 0.05
+    assert (sgd_sq.intercept() - 1.0).abs() < 0.05
+
+    let sgd_abs = (SGDRegressor { loss: .Absolute, alpha: 1e-5, eta0: 0.05, max_iter: 2000, tol: 1e-7, seed: 11 }).fit(x, y_clean)?
+    assert sgd_abs.score(x, y_clean)? > 0.98
+
+    // Corrupt one point with a huge outlier: y(0) = 50.0 instead of 1.0
+    let y_outlier = bml.array.Vector.from_f64([-5.0, -3.0, -1.0, 50.0, 3.0, 5.0, 7.0])
+    let ols = (LinearRegression {}).fit(x, y_outlier)?
+    let huber = (HuberRegressor { alpha: 1e-4, delta: 1.35, max_iter: 200, tol: 1e-7 }).fit(x, y_outlier)?
+    // Evaluated against the true underlying clean line, Huber beats OLS substantially
+    let huber_mse = mean_squared_error(y_clean, huber.predict(x)?)?
+    let ols_mse = mean_squared_error(y_clean, ols.predict(x)?)?
+    assert huber_mse < 0.5
+    assert huber_mse * 10.0 < ols_mse
+
+    let bad_delta = try {
+        let _ = (HuberRegressor { delta: 0.0 }).fit(x, y_clean)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: _ } => true,
+        _ => false,
+    }
+    assert bad_delta
+}

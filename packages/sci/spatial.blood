@@ -1,0 +1,234 @@
+namespace bml.sci
+
+/// Distance metric for `pdist`, `cdist`, and `spatial_knn`.
+@derive(Copy, Eq, Show)
+pub enum Metric {
+    Euclidean
+    SqEuclidean
+    Manhattan
+    Cosine
+    Chebyshev
+}
+
+/// Deterministic k-nearest-neighbor query result.
+pub struct KnnResult {
+    /// Per-query neighbor indices (`n_queries` rows of length `k`), sorted by ascending distance
+    /// with ties broken by smaller training index.
+    pub indices: Vec<Vec<u64>>
+    /// `n_queries x k` distance matrix matching `indices`.
+    pub distances: bml.array.Array
+}
+
+priv fn spatial_priv_pair_dist(
+    a: [f64],
+    a_off: u64,
+    b: [f64],
+    b_off: u64,
+    dim: u64,
+    metric: Metric,
+) -> f64 {
+    match metric {
+        .SqEuclidean => {
+            let acc: f64 = 0.0
+            for j in 0..dim {
+                let d = a[a_off + j] - b[b_off + j]
+                acc += d * d
+            }
+            acc
+        }
+        .Euclidean => {
+            let acc: f64 = 0.0
+            for j in 0..dim {
+                let d = a[a_off + j] - b[b_off + j]
+                acc += d * d
+            }
+            acc.sqrt()
+        }
+        .Manhattan => {
+            let acc: f64 = 0.0
+            for j in 0..dim {
+                acc += (a[a_off + j] - b[b_off + j]).abs()
+            }
+            acc
+        }
+        .Chebyshev => {
+            let best: f64 = 0.0
+            for j in 0..dim {
+                let d = (a[a_off + j] - b[b_off + j]).abs()
+                if d > best {
+                    best = d
+                }
+            }
+            best
+        }
+        .Cosine => {
+            let dot: f64 = 0.0
+            let na: f64 = 0.0
+            let nb: f64 = 0.0
+            for j in 0..dim {
+                let x = a[a_off + j]
+                let y = b[b_off + j]
+                dot += x * y
+                na += x * x
+                nb += y * y
+            }
+            let denom = (na * nb).sqrt()
+            if denom == 0.0 {
+                return std.f64.NAN
+            }
+            let raw = 1.0 - dot / denom
+            if raw < 0.0 {
+                0.0
+            } else if raw > 2.0 {
+                2.0
+            } else {
+                raw
+            }
+        }
+    }
+}
+
+/// Pairwise distances between rows of `x` (`m x d`, `m >= 2, d >= 1`) in condensed upper-triangle
+/// order (`i < j`, length `m * (m - 1) / 2`), matching `scipy.spatial.distance.pdist`.
+pub fn pdist(x: bml.array.Array, metric: Metric) -> bml.array.Vector fails { bml.core.Error } {
+    let m = x.rows()
+    let d = x.cols()
+    if m < 2 || d == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    x.require_finite()?
+    let xv = x.to_f64_vec()
+    let out: Vec<f64> = []
+    for i in 0..m {
+        for j in (i + 1)..m {
+            out.push(spatial_priv_pair_dist(xv, i * d, xv, j * d, d, metric))
+        }
+    }
+    bml.array.Vector.from_f64(out)
+}
+
+/// Expand a condensed pairwise distance vector of length `m * (m - 1) / 2` into a symmetric `m x m` matrix.
+pub fn squareform(condensed: bml.array.Vector) -> bml.array.Array fails { bml.core.Error } {
+    let k = condensed.len()
+    if k == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    // Solve m * (m - 1) == 2 * k
+    let two_k = 2 * k
+    let m_est = ((1.0 + (4 * two_k).to_f64()).sqrt() * 0.5 + 0.5).floor().to_u64()
+    if m_est < 2 || m_est * (m_est - 1) != two_k {
+        fail bml.core.Error.InvalidConfig { code: 920 }
+    }
+    let vals: Vec<f64> = []
+    for _ in 0..(m_est * m_est) {
+        vals.push(0.0)
+    }
+    let pos: u64 = 0
+    for i in 0..m_est {
+        for j in (i + 1)..m_est {
+            let v = condensed.get(pos)?
+            vals[i * m_est + j] = v
+            vals[j * m_est + i] = v
+            pos += 1
+        }
+    }
+    bml.array.Array.from_f64(m_est, m_est, vals)?
+}
+
+/// Cross-distance matrix (`m_a x m_b`) between rows of `xa` (`m_a x d`) and rows of `xb` (`m_b x d`).
+pub fn cdist(xa: bml.array.Array, xb: bml.array.Array, metric: Metric) -> bml.array.Array fails { bml.core.Error } {
+    let ma = xa.rows()
+    let da = xa.cols()
+    let mb = xb.rows()
+    let db = xb.cols()
+    if ma == 0 || mb == 0 || da == 0 || db == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    if da != db {
+        fail bml.core.Error.DimensionMismatch { lhs: da, rhs: db }
+    }
+    xa.require_finite()?
+    xb.require_finite()?
+    let av = xa.to_f64_vec()
+    let bv = xb.to_f64_vec()
+    let out: Vec<f64> = []
+    for i in 0..ma {
+        for j in 0..mb {
+            out.push(spatial_priv_pair_dist(av, i * da, bv, j * da, da, metric))
+        }
+    }
+    bml.array.Array.from_f64(ma, mb, out)?
+}
+
+/// Deterministic exact k-nearest-neighbor search over `train` (`n_train x d`) for `queries` (`n_queries x d`).
+/// Ties in distance are broken deterministically by smaller training row index.
+pub fn spatial_knn(
+    train: bml.array.Array,
+    queries: bml.array.Array,
+    k: u64,
+    metric: Metric,
+) -> KnnResult fails { bml.core.Error } {
+    let n_train = train.rows()
+    let d_train = train.cols()
+    let n_queries = queries.rows()
+    let d_queries = queries.cols()
+    if n_train == 0 || n_queries == 0 || d_train == 0 || d_queries == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    if d_train != d_queries {
+        fail bml.core.Error.DimensionMismatch { lhs: d_train, rhs: d_queries }
+    }
+    if k == 0 || k > n_train {
+        fail bml.core.Error.InvalidConfig { code: 921 }
+    }
+    train.require_finite()?
+    queries.require_finite()?
+    let dist_mat = cdist(queries, train, metric)?
+    let all_indices: Vec<Vec<u64>> = []
+    let out_dists: Vec<f64> = []
+
+    for q in 0..n_queries {
+        let idx_order: Vec<u64> = []
+        let row_dists: Vec<f64> = []
+        for j in 0..n_train {
+            let dv = dist_mat.get(q, j)?
+            if std.f64.is_nan(dv) {
+                fail bml.core.Error.NonFinite { index: q * n_train + j }
+            }
+            idx_order.push(j)
+            row_dists.push(dv)
+        }
+        // Partial selection sort for top-k with deterministic index tie-break
+        let q_idx: Vec<u64> = []
+        for pos in 0..k {
+            let best = pos
+            for cand in (pos + 1)..n_train {
+                let d_cand = row_dists[cand]
+                let d_best = row_dists[best]
+                let better = if d_cand < d_best {
+                    true
+                } else if d_cand == d_best {
+                    idx_order[cand] < idx_order[best]
+                } else {
+                    false
+                };
+                if better {
+                    best = cand
+                }
+            }
+            if best != pos {
+                let td = row_dists[pos]
+                row_dists[pos] = row_dists[best]
+                row_dists[best] = td
+                let ti = idx_order[pos]
+                idx_order[pos] = idx_order[best]
+                idx_order[best] = ti
+            }
+            q_idx.push(idx_order[pos])
+            out_dists.push(row_dists[pos])
+        }
+        all_indices.push(move q_idx)
+    }
+    let d_arr = bml.array.Array.from_f64(n_queries, k, out_dists)?
+    KnnResult { indices: move all_indices, distances: d_arr }
+}

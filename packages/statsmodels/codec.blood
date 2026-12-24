@@ -1,0 +1,417 @@
+namespace bml.statsmodels
+
+// Versioned, checksummed binary persistence for OlsResults and GlmResults.
+// Inner payload layout: "BMSM" | version u32 = 1 | model tag u32 | body.
+// Outer envelope (`bml.core.seal` / `bml.core.unseal`) carries "BML1",
+// envelope version, payload byte length, and IEEE CRC-32 checksum.
+
+priv const SM_CODEC_VERSION: u32 = 1
+priv const SM_TAG_OLS_RESULTS: u32 = 1
+priv const SM_TAG_GLM_RESULTS: u32 = 2
+
+priv fn sm_need_bytes(bytes: [u8], at: u64, n: u64) -> () fails { bml.core.Error } {
+    let len = bytes.len()
+    if at > len || n > len - at {
+        fail bml.core.Error.InvalidFormat
+    }
+}
+
+priv fn sm_write_header(mut out: Vec<u8>, tag: u32) {
+    out.push('B')
+    out.push('M')
+    out.push('S')
+    out.push('M')
+    bml.core.push_u32_le(mut out, SM_CODEC_VERSION)
+    bml.core.push_u32_le(mut out, tag)
+}
+
+priv fn sm_check_header(payload: [u8], expected_tag: u32) -> u64 fails { bml.core.Error } {
+    if payload.len() < 12 {
+        fail bml.core.Error.InvalidFormat
+    }
+    if payload[0] != 'B' || payload[1] != 'M' || payload[2] != 'S' || payload[3] != 'M' {
+        fail bml.core.Error.InvalidFormat
+    }
+    if bml.core.read_u32_le(payload, 4) != SM_CODEC_VERSION {
+        fail bml.core.Error.InvalidFormat
+    }
+    if bml.core.read_u32_le(payload, 8) != expected_tag {
+        fail bml.core.Error.InvalidFormat
+    }
+    12
+}
+
+priv fn sm_push_f64(mut out: Vec<u8>, value: f64) {
+    bml.core.push_u64_le(mut out, std.f64.to_bits(value))
+}
+
+priv fn sm_read_f64(bytes: [u8], at: u64) -> f64 fails { bml.core.Error } {
+    sm_need_bytes(bytes, at, 8)?
+    std.f64.from_bits(bml.core.read_u64_le(bytes, at))
+}
+
+priv fn sm_read_u64(bytes: [u8], at: u64) -> u64 fails { bml.core.Error } {
+    sm_need_bytes(bytes, at, 8)?
+    bml.core.read_u64_le(bytes, at)
+}
+
+priv fn sm_read_bool(bytes: [u8], at: u64) -> bool fails { bml.core.Error } {
+    sm_need_bytes(bytes, at, 1)?
+    let b = bytes[at]
+    if b == 0 {
+        false
+    } else if b == 1 {
+        true
+    } else {
+        fail bml.core.Error.InvalidFormat
+    }
+}
+
+priv fn sm_encode_str(mut out: Vec<u8>, s: str) {
+    let raw = std.bytes.of_str(s)
+    bml.core.push_u64_le(mut out, raw.len())
+    out.push_bytes(raw)
+}
+
+priv fn sm_decode_str(bytes: [u8], start: u64) -> (str, u64) fails { bml.core.Error } {
+    let at = start
+    let slen = sm_read_u64(bytes, at)?
+    at += 8
+    sm_need_bytes(bytes, at, slen)?
+    let end = at + slen
+    let text = try { std.text.from_utf8_slice(bytes[at..end])? } catch { std.Malformed { .. } => fail bml.core.Error.InvalidFormat }
+    (text, end)
+}
+
+priv fn sm_encode_vector(mut out: Vec<u8>, v: bml.array.Vector) {
+    match v.dtype() {
+        .F64 => {
+            out.push(0)
+            let xs = v.to_f64_vec()
+            bml.core.push_u64_le(mut out, xs.len())
+            for x in xs {
+                bml.core.push_u64_le(mut out, std.f64.to_bits(x))
+            }
+        }
+        .F32 => {
+            out.push(1)
+            let xs = v.to_f32_vec()
+            bml.core.push_u64_le(mut out, xs.len())
+            for x in xs {
+                bml.core.push_u32_le(mut out, std.f32.to_bits(x))
+            }
+        }
+    }
+}
+
+priv fn sm_decode_vector(bytes: [u8], start: u64) -> (bml.array.Vector, u64) fails { bml.core.Error } {
+    let at = start
+    sm_need_bytes(bytes, at, 1)?
+    let dtype = bytes[at]
+    at += 1
+    let n = sm_read_u64(bytes, at)?
+    at += 8
+    if dtype != 0 && dtype != 1 {
+        fail bml.core.Error.InvalidFormat
+    }
+    let remaining = bytes.len() - at
+    if dtype == 0 {
+        if n > remaining / 8 {
+            fail bml.core.Error.InvalidFormat
+        }
+        let xs: Vec<f64> = []
+        for i in 0..n {
+            let bits = bml.core.read_u64_le(bytes, at + i * 8)
+            xs.push(std.f64.from_bits(bits))
+        }
+        (bml.array.Vector.from_f64(xs), at + n * 8)
+    } else {
+        if n > remaining / 4 {
+            fail bml.core.Error.InvalidFormat
+        }
+        let xs: Vec<f32> = []
+        for i in 0..n {
+            let bits = bml.core.read_u32_le(bytes, at + i * 4)
+            xs.push(std.f32.from_bits(bits))
+        }
+        (bml.array.Vector.from_f32(xs), at + n * 4)
+    }
+}
+
+priv fn sm_require_finite_vector(v: bml.array.Vector) -> () fails { bml.core.Error } {
+    for i in 0..v.len() {
+        if !std.f64.is_finite(v.get(i)?) {
+            fail bml.core.Error.InvalidFormat
+        }
+    }
+}
+
+/// Serialize `OlsResults` (shared by OLS, WLS, and GLS) into a sealed byte envelope.
+pub fn OlsResults.to_bytes(r: OlsResults) -> Vec<u8> {
+    let payload: Vec<u8> = []
+    sm_write_header(mut payload, SM_TAG_OLS_RESULTS)
+    sm_encode_vector(mut payload, r.params)
+    sm_encode_vector(mut payload, r.bse)
+    sm_encode_vector(mut payload, r.tvalues)
+    sm_encode_vector(mut payload, r.pvalues)
+    sm_encode_vector(mut payload, r.conf_lower)
+    sm_encode_vector(mut payload, r.conf_upper)
+    sm_encode_vector(mut payload, r.residuals)
+    sm_encode_vector(mut payload, r.fitted)
+    bml.core.push_u64_le(mut payload, r.nobs)
+    bml.core.push_u64_le(mut payload, r.df_resid)
+    bml.core.push_u64_le(mut payload, r.df_model)
+    sm_push_f64(mut payload, r.r2)
+    sm_push_f64(mut payload, r.adj_r2)
+    sm_push_f64(mut payload, r.fvalue)
+    sm_push_f64(mut payload, r.f_pvalue)
+    sm_push_f64(mut payload, r.ssr)
+    sm_push_f64(mut payload, r.ess)
+    sm_push_f64(mut payload, r.tss)
+    sm_push_f64(mut payload, r.loglik)
+    sm_push_f64(mut payload, r.aic)
+    sm_push_f64(mut payload, r.bic)
+    sm_push_f64(mut payload, r.alpha)
+    sm_encode_str(mut payload, r.name)
+    let out: Vec<u8> = []
+    bml.core.seal(payload, mut out)
+    out
+}
+
+/// Deserialize and validate `OlsResults` from a sealed byte envelope.
+pub fn OlsResults.from_bytes(bytes: [u8]) -> OlsResults fails { bml.core.Error } {
+    let payload = bml.core.unseal(bytes)?
+    let at = sm_check_header(payload, SM_TAG_OLS_RESULTS)?
+    let (params, next1) = sm_decode_vector(payload, at)?
+    at = next1
+    let (bse, next2) = sm_decode_vector(payload, at)?
+    at = next2
+    let (tvalues, next3) = sm_decode_vector(payload, at)?
+    at = next3
+    let (pvalues, next4) = sm_decode_vector(payload, at)?
+    at = next4
+    let (conf_lower, next5) = sm_decode_vector(payload, at)?
+    at = next5
+    let (conf_upper, next6) = sm_decode_vector(payload, at)?
+    at = next6
+    let (residuals, next7) = sm_decode_vector(payload, at)?
+    at = next7
+    let (fitted, next8) = sm_decode_vector(payload, at)?
+    at = next8
+
+    let nobs = sm_read_u64(payload, at)?
+    at += 8
+    let df_resid = sm_read_u64(payload, at)?
+    at += 8
+    let df_model = sm_read_u64(payload, at)?
+    at += 8
+
+    let r2 = sm_read_f64(payload, at)?
+    at += 8
+    let adj_r2 = sm_read_f64(payload, at)?
+    at += 8
+    let fvalue = sm_read_f64(payload, at)?
+    at += 8
+    let f_pvalue = sm_read_f64(payload, at)?
+    at += 8
+    let ssr = sm_read_f64(payload, at)?
+    at += 8
+    let ess = sm_read_f64(payload, at)?
+    at += 8
+    let tss = sm_read_f64(payload, at)?
+    at += 8
+    let loglik = sm_read_f64(payload, at)?
+    at += 8
+    let aic = sm_read_f64(payload, at)?
+    at += 8
+    let bic = sm_read_f64(payload, at)?
+    at += 8
+    let alpha = sm_read_f64(payload, at)?
+    at += 8
+
+    let (name, next9) = sm_decode_str(payload, at)?
+    at = next9
+    if at != payload.len() {
+        fail bml.core.Error.InvalidFormat
+    }
+
+    let k = params.len()
+    if k == 0 || nobs <= k || df_resid != nobs - k {
+        fail bml.core.Error.InvalidFormat
+    }
+    if df_model != k && df_model + 1 != k {
+        fail bml.core.Error.InvalidFormat
+    }
+    if bse.len() != k || tvalues.len() != k || pvalues.len() != k || conf_lower.len() != k || conf_upper.len() != k {
+        fail bml.core.Error.InvalidFormat
+    }
+    if residuals.len() != nobs || fitted.len() != nobs {
+        fail bml.core.Error.InvalidFormat
+    }
+    sm_require_finite_vector(params)?
+    sm_require_finite_vector(residuals)?
+    sm_require_finite_vector(fitted)?
+    if !std.f64.is_finite(ssr) || ssr < 0.0 || !std.f64.is_finite(ess) || ess < 0.0 || !std.f64.is_finite(tss) || tss < 0.0 {
+        fail bml.core.Error.InvalidFormat
+    }
+    if !std.f64.is_finite(r2) || !std.f64.is_finite(adj_r2) {
+        fail bml.core.Error.InvalidFormat
+    }
+    if !std.f64.is_finite(alpha) || alpha <= 0.0 || alpha >= 1.0 {
+        fail bml.core.Error.InvalidFormat
+    }
+    if std.bytes.of_str(name).len() == 0 {
+        fail bml.core.Error.InvalidFormat
+    }
+
+    OlsResults {
+        params
+        bse
+        tvalues
+        pvalues
+        conf_lower
+        conf_upper
+        residuals
+        fitted
+        nobs
+        df_resid
+        df_model
+        r2
+        adj_r2
+        fvalue
+        f_pvalue
+        ssr
+        ess
+        tss
+        loglik
+        aic
+        bic
+        alpha
+        name
+    }
+}
+
+/// Serialize `GlmResults` into a sealed byte envelope.
+pub fn GlmResults.to_bytes(r: GlmResults) -> Vec<u8> {
+    let payload: Vec<u8> = []
+    sm_write_header(mut payload, SM_TAG_GLM_RESULTS)
+    sm_encode_vector(mut payload, r.params)
+    sm_encode_vector(mut payload, r.bse)
+    sm_encode_vector(mut payload, r.zvalues)
+    sm_encode_vector(mut payload, r.pvalues)
+    sm_encode_vector(mut payload, r.fitted)
+    sm_encode_vector(mut payload, r.pearson)
+    sm_encode_vector(mut payload, r.deviance_resid)
+    sm_push_f64(mut payload, r.llf)
+    sm_push_f64(mut payload, r.deviance)
+    sm_push_f64(mut payload, r.scale)
+    sm_push_f64(mut payload, r.alpha_nb)
+    sm_push_f64(mut payload, r.aic)
+    sm_push_f64(mut payload, r.bic)
+    payload.push(if r.converged { 1 } else { 0 })
+    bml.core.push_u64_le(mut payload, r.iterations)
+    bml.core.push_u64_le(mut payload, r.nobs)
+    bml.core.push_u64_le(mut payload, r.df_resid)
+    sm_encode_str(mut payload, r.name)
+    let out: Vec<u8> = []
+    bml.core.seal(payload, mut out)
+    out
+}
+
+/// Deserialize and validate `GlmResults` from a sealed byte envelope.
+pub fn GlmResults.from_bytes(bytes: [u8]) -> GlmResults fails { bml.core.Error } {
+    let payload = bml.core.unseal(bytes)?
+    let at = sm_check_header(payload, SM_TAG_GLM_RESULTS)?
+    let (params, next1) = sm_decode_vector(payload, at)?
+    at = next1
+    let (bse, next2) = sm_decode_vector(payload, at)?
+    at = next2
+    let (zvalues, next3) = sm_decode_vector(payload, at)?
+    at = next3
+    let (pvalues, next4) = sm_decode_vector(payload, at)?
+    at = next4
+    let (fitted, next5) = sm_decode_vector(payload, at)?
+    at = next5
+    let (pearson, next6) = sm_decode_vector(payload, at)?
+    at = next6
+    let (deviance_resid, next7) = sm_decode_vector(payload, at)?
+    at = next7
+
+    let llf = sm_read_f64(payload, at)?
+    at += 8
+    let deviance = sm_read_f64(payload, at)?
+    at += 8
+    let scale = sm_read_f64(payload, at)?
+    at += 8
+    let alpha_nb = sm_read_f64(payload, at)?
+    at += 8
+    let aic = sm_read_f64(payload, at)?
+    at += 8
+    let bic = sm_read_f64(payload, at)?
+    at += 8
+    let converged = sm_read_bool(payload, at)?
+    at += 1
+    let iterations = sm_read_u64(payload, at)?
+    at += 8
+    let nobs = sm_read_u64(payload, at)?
+    at += 8
+    let df_resid = sm_read_u64(payload, at)?
+    at += 8
+    let (name, next8) = sm_decode_str(payload, at)?
+    at = next8
+    if at != payload.len() {
+        fail bml.core.Error.InvalidFormat
+    }
+
+    let k = params.len()
+    if k == 0 || nobs <= k || df_resid != nobs - k {
+        fail bml.core.Error.InvalidFormat
+    }
+    if bse.len() != k || zvalues.len() != k || pvalues.len() != k {
+        fail bml.core.Error.InvalidFormat
+    }
+    if fitted.len() != nobs || pearson.len() != nobs || deviance_resid.len() != nobs {
+        fail bml.core.Error.InvalidFormat
+    }
+    sm_require_finite_vector(params)?
+    sm_require_finite_vector(fitted)?
+    if !std.f64.is_finite(deviance) || deviance < 0.0 || !std.f64.is_finite(scale) || scale < 0.0 || !std.f64.is_finite(alpha_nb) || alpha_nb < 0.0 {
+        fail bml.core.Error.InvalidFormat
+    }
+    if std.bytes.of_str(name).len() == 0 {
+        fail bml.core.Error.InvalidFormat
+    }
+
+    GlmResults {
+        params
+        bse
+        zvalues
+        pvalues
+        fitted
+        pearson
+        deviance_resid
+        llf
+        deviance
+        scale
+        alpha_nb
+        aic
+        bic
+        converged
+        iterations
+        nobs
+        df_resid
+        name
+    }
+}
+
+/// Free-function alias for `OlsResults.to_bytes`.
+pub fn encode_ols_results(r: OlsResults) -> Vec<u8> { r.to_bytes() }
+
+/// Free-function alias for `OlsResults.from_bytes`.
+pub fn decode_ols_results(bytes: [u8]) -> OlsResults fails { bml.core.Error } { OlsResults.from_bytes(bytes)? }
+
+/// Free-function alias for `GlmResults.to_bytes`.
+pub fn encode_glm_results(r: GlmResults) -> Vec<u8> { r.to_bytes() }
+
+/// Free-function alias for `GlmResults.from_bytes`.
+pub fn decode_glm_results(bytes: [u8]) -> GlmResults fails { bml.core.Error } { GlmResults.from_bytes(bytes)? }

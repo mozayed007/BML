@@ -1,0 +1,164 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "ml/min_max_scaler",
+  "module": "ml",
+  "upstream": {
+    "package": "scikit-learn",
+    "version": "1.10.0",
+    "function": "sklearn.preprocessing.MinMaxScaler"
+  },
+  "operation": "min_max_scaler",
+  "inputs": {
+    "X": {
+      "dtype": "f64",
+      "shape": [
+        3,
+        3
+      ],
+      "data": [
+        [
+          1.0,
+          10.0,
+          -2.0
+        ],
+        [
+          3.0,
+          12.0,
+          0.0
+        ],
+        [
+          5.0,
+          18.0,
+          6.0
+        ]
+      ]
+    }
+  },
+  "options": {
+    "feature_min": -1.0,
+    "feature_max": 1.0
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "data_min": {
+        "dtype": "f64",
+        "shape": [
+          3
+        ],
+        "data": [
+          1.0,
+          10.0,
+          -2.0
+        ]
+      },
+      "data_max": {
+        "dtype": "f64",
+        "shape": [
+          3
+        ],
+        "data": [
+          5.0,
+          18.0,
+          6.0
+        ]
+      },
+      "scale": {
+        "dtype": "f64",
+        "shape": [
+          3
+        ],
+        "data": [
+          0.5,
+          0.25,
+          0.25
+        ]
+      },
+      "transform": {
+        "dtype": "f64",
+        "shape": [
+          3,
+          3
+        ],
+        "data": [
+          [
+            -1.0,
+            -1.0,
+            -1.0
+          ],
+          [
+            0.0,
+            -0.5,
+            -0.5
+          ],
+          [
+            1.0,
+            1.0,
+            1.0
+          ]
+        ]
+      },
+      "inverse_transform": {
+        "dtype": "f64",
+        "shape": [
+          3,
+          3
+        ],
+        "data": [
+          [
+            1.0,
+            10.0,
+            -2.0
+          ],
+          [
+            3.0,
+            12.0,
+            0.0
+          ],
+          [
+            5.0,
+            18.0,
+            6.0
+          ]
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "data_min": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    },
+    "data_max": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    },
+    "scale": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    },
+    "transform": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    },
+    "inverse_transform": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-09,
+    "atol": 1e-10
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_ml_wave3.py",
+    "recipe": "MinMaxScaler(feature_range=(-1.0, 1.0)) across three distinct-span features.",
+    "notes": "Wave 3 deterministic scikit-learn 1.10.0 oracle for bml.ml.",
+    "generated_on": "2026-12-23"
+  }
+}

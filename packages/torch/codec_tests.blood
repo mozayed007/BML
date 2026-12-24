@@ -1,0 +1,154 @@
+namespace bml.torch
+
+test "encode_params and decode_params round trip bit-identically" {
+    let s = Session.new()
+    let w = s.param(bml.array.Array.from_f64(2, 2, [0.1, -0.25, 1.0 / 3.0, 1.0e-300])?)?
+    let b = s.param(bml.array.Array.from_f64(1, 2, [0.5, -1.5])?)?
+    let _input = s.leaf(bml.array.Array.from_f64(1, 2, [3.0, 4.0])?)?
+    let ids = s.parameters()
+    assert ids.len() == 2 && ids[0] == w && ids[1] == b
+    let bytes = s.encode_params(ids)?
+    assert bytes.len() > 20
+    assert bytes[0] == 'B' && bytes[1] == 'M' && bytes[2] == 'L' && bytes[3] == '1'
+    let decoded = Session.decode_params(bytes)?
+    assert decoded.len() == 2
+    assert decoded[0].shape() == (2, 2)
+    assert decoded[1].shape() == (1, 2)
+    let orig_w = s.tensor(w)?
+    let orig_b = s.tensor(b)?
+    for i in 0..2 {
+        for j in 0..2 {
+            let got = decoded[0].get(i, j)?
+            let want = orig_w.get(i, j)?
+            assert std.f64.to_bits(got) == std.f64.to_bits(want)
+        }
+    }
+    for j in 0..2 {
+        let got = decoded[1].get(0, j)?
+        let want = orig_b.get(0, j)?
+        assert std.f64.to_bits(got) == std.f64.to_bits(want)
+    }
+    // Load into a fresh session with matching parameter shapes.
+    let t = Session.new()
+    let tw = t.param(bml.array.Array.zeros(.F64, 2, 2)?)?
+    let tb = t.param(bml.array.Array.zeros(.F64, 1, 2)?)?
+    let tids = t.parameters()
+    assert tids[0] == tw && tids[1] == tb
+    t.load_params(tids, decoded)?
+    let loaded_w = t.tensor(tw)?
+    let loaded_b = t.tensor(tb)?
+    for i in 0..2 {
+        for j in 0..2 {
+            assert std.f64.to_bits(loaded_w.get(i, j)?) == std.f64.to_bits(orig_w.get(i, j)?)
+        }
+    }
+    assert std.f64.to_bits(loaded_b.get(0, 1)?) == std.f64.to_bits(orig_b.get(0, 1)?)
+}
+
+test "encode_params rejects non-parameters and invalid ids" {
+    let s = Session.new()
+    let x = s.leaf(bml.array.Array.from_f64(1, 2, [1.0, 2.0])?)?
+    let p = s.param(bml.array.Array.from_f64(1, 2, [3.0, 4.0])?)?
+    let not_param = try { s.encode_params([x])?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => false }
+    assert not_param
+    let bad_id = try { s.encode_params([p, 77])?; false } catch { bml.core.Error.IndexOutOfBounds { index: 77, len: 2 } => true, _ => false }
+    assert bad_id
+    let raw: [u64; 1] = [p]
+    let bytes = s.encode_params(raw)?
+    let decoded = Session.decode_params(bytes)?
+    assert decoded.len() == 1
+    // Empty parameter list round-trips to an empty value list.
+    let none: [u64; 0] = []
+    let empty_bytes = s.encode_params(none)?
+    let empty_decoded = Session.decode_params(empty_bytes)?
+    assert empty_decoded.len() == 0
+}
+
+test "decoded parameter corruption and malformed envelopes fail typed" {
+    let s = Session.new()
+    let p = s.param(bml.array.Array.from_f64(2, 1, [1.0, -2.0])?)?
+    let ids = s.parameters()
+    let bytes = s.encode_params(ids)?
+    // Flip a payload byte: the CRC must reject it.
+    let flipped = bytes.clone()
+    flipped[bytes.len() - 1] ^= 1
+    let bad_crc = try { Session.decode_params(flipped)?; false } catch { bml.core.Error.ChecksumMismatch => true, _ => false }
+    assert bad_crc
+    // Truncated envelope fails format validation.
+    let short = bytes[0..(bytes.len() - 3)]
+    let bad_len = try { Session.decode_params(short)?; false } catch { bml.core.Error.InvalidFormat => true, _ => false }
+    assert bad_len
+    // Unsupported envelope magic fails.
+    let bad_magic = bytes.clone()
+    bad_magic[0] = 'X'
+    let magic_err = try { Session.decode_params(bad_magic)?; false } catch { bml.core.Error.InvalidFormat => true, _ => false }
+    assert magic_err
+    // Empty input fails format validation.
+    let empty: [u8; 0] = []
+    let empty_err = try { Session.decode_params(empty)?; false } catch { bml.core.Error.InvalidFormat => true, _ => false }
+    assert empty_err
+    // Craft a correctly sealed payload with an unsupported inner version.
+    let payload: Vec<u8> = []
+    payload.push('B')
+    payload.push('M')
+    payload.push('T')
+    payload.push('1')
+    bml.core.push_u32_le(mut payload, 2)
+    bml.core.push_u64_le(mut payload, 0)
+    let sealed: Vec<u8> = []
+    bml.core.seal(payload, mut sealed)
+    let bad_version = try { Session.decode_params(sealed)?; false } catch { bml.core.Error.InvalidFormat => true, _ => false }
+    assert bad_version
+    // Craft a sealed payload that claims one parameter but has no shape bytes.
+    let payload2: Vec<u8> = []
+    payload2.push('B')
+    payload2.push('M')
+    payload2.push('T')
+    payload2.push('1')
+    bml.core.push_u32_le(mut payload2, 1)
+    bml.core.push_u64_le(mut payload2, 1)
+    let sealed2: Vec<u8> = []
+    bml.core.seal(payload2, mut sealed2)
+    let truncated_body = try { Session.decode_params(sealed2)?; false } catch { bml.core.Error.InvalidFormat => true, _ => false }
+    assert truncated_body
+    // Craft a sealed payload with a valid f64 bit pattern for NaN.
+    let payload3: Vec<u8> = []
+    payload3.push('B')
+    payload3.push('M')
+    payload3.push('T')
+    payload3.push('1')
+    bml.core.push_u32_le(mut payload3, 1)
+    bml.core.push_u64_le(mut payload3, 1)
+    bml.core.push_u64_le(mut payload3, 1)
+    bml.core.push_u64_le(mut payload3, 1)
+    bml.core.push_u64_le(mut payload3, std.f64.to_bits(std.f64.NAN))
+    let sealed3: Vec<u8> = []
+    bml.core.seal(payload3, mut sealed3)
+    let nan_err = try { Session.decode_params(sealed3)?; false } catch { bml.core.Error.InvalidFormat => true, _ => false }
+    assert nan_err
+    assert p >= 0
+}
+
+test "load_params validates counts shapes and duplicates before writing" {
+    let s = Session.new()
+    let w = s.param(bml.array.Array.from_f64(2, 2, [1.0, 2.0, 3.0, 4.0])?)?
+    let b = s.param(bml.array.Array.from_f64(1, 2, [0.5, -0.5])?)?
+    let ids = s.parameters()
+    let vals = Session.decode_params(s.encode_params(ids)?)?
+    let bad_count = try { s.load_params(ids, [vals[0].clone()])?; false } catch { bml.core.Error.DimensionMismatch { lhs: 2, rhs: 1 } => true, _ => false }
+    assert bad_count
+    let bad_shape = try { s.load_params(ids, [bml.array.Array.zeros(.F64, 1, 4)?, vals[1].clone()])?; false } catch { bml.core.Error.ShapeMismatch { rows: 2, cols: 2, len: 4 } => true, _ => false }
+    assert bad_shape
+    let dup = try { s.load_params([w, w], [vals[0].clone(), vals[0].clone()])?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => false }
+    assert dup
+    // Nothing changed after failed loads.
+    assert s.tensor(w)?.get(0, 0)? == 1.0
+    assert s.tensor(b)?.get(0, 0)? == 0.5
+    // Valid load replaces values.
+    let new_vals: Vec<bml.array.Array> = []
+    new_vals.push(bml.array.Array.from_f64(2, 2, [9.0, 8.0, 7.0, 6.0])?)
+    new_vals.push(bml.array.Array.from_f64(1, 2, [1.5, 2.5])?)
+    s.load_params(ids, new_vals)?
+    assert s.tensor(w)?.get(1, 1)? == 6.0
+    assert s.tensor(b)?.get(0, 1)? == 2.5
+}

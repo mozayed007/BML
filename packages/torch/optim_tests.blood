@@ -1,0 +1,249 @@
+namespace bml.torch
+
+test "SGD step matches closed form with momentum and weight decay" {
+    let s = Session.new()
+    let p = s.param(bml.array.Array.from_f64(1, 1, [2.0])?)?
+    let target = s.leaf(bml.array.Array.from_f64(1, 1, [0.0])?)?
+    let loss = mse(mut s, p, target)?
+    s.backward(loss)?
+    let gp = s.grad(p)?
+    assert (gp.get(0, 0)? - 4.0).abs() <= 1.0e-12
+    let params = s.parameters()
+    let opt = Sgd { lr: 0.1, momentum: 0.5, weight_decay: 0.1 }
+    let state = Sgd.init(opt, s, params)
+    Sgd.step(opt, mut s, params, mut state)?
+    // v1 = 0.5*0 + 4 + 0.1*2 = 4.2; p1 = 2 - 0.1*4.2 = 1.58
+    let p1 = s.tensor(p)?.get(0, 0)?
+    assert (p1 - 1.58).abs() <= 1.0e-12
+    // step leaves gradients untouched for the caller to zero explicitly.
+    assert (s.grad(p)?.get(0, 0)? - 4.0).abs() <= 1.0e-12
+    // v2 = 0.5*4.2 + 4 + 0.1*1.58 = 6.258; p2 = 1.58 - 0.1*6.258 = 0.9542
+    Sgd.step(opt, mut s, params, mut state)?
+    let p2 = s.tensor(p)?.get(0, 0)?
+    assert (p2 - 0.9542).abs() <= 1.0e-12
+    // Empty state initializes lazily on the first step with identical results.
+    let s2 = Session.new()
+    let q = s2.param(bml.array.Array.from_f64(1, 1, [2.0])?)?
+    let t2 = s2.leaf(bml.array.Array.from_f64(1, 1, [0.0])?)?
+    let l2 = mse(mut s2, q, t2)?
+    s2.backward(l2)?
+    let params2 = s2.parameters()
+    let state2 = SgdState.new()
+    Sgd.step(opt, mut s2, params2, mut state2)?
+    assert (s2.tensor(q)?.get(0, 0)? - 1.58).abs() <= 1.0e-12
+    // Zero learning rate leaves parameters unchanged.
+    let opt0 = Sgd { lr: 0.0, momentum: 0.0, weight_decay: 0.0 }
+    let state0 = Sgd.init(opt0, s, params)
+    let before = s.tensor(p)?.get(0, 0)?
+    Sgd.step(opt0, mut s, params, mut state0)?
+    assert std.f64.to_bits(s.tensor(p)?.get(0, 0)?) == std.f64.to_bits(before)
+    // Empty parameter list is a no-op.
+    let empty: Vec<u64> = []
+    let empty_state = Sgd.init(opt, s, empty)
+    Sgd.step(opt, mut s, empty, mut empty_state)?
+}
+
+test "SGD validates configuration and state" {
+    let s = Session.new()
+    let p = s.param(bml.array.Array.from_f64(1, 1, [1.0])?)?
+    let x = s.leaf(bml.array.Array.from_f64(1, 1, [2.0])?)?
+    let target = s.leaf(bml.array.Array.from_f64(1, 1, [0.0])?)?
+    let loss = mse(mut s, p, target)?
+    s.backward(loss)?
+    let params = s.parameters()
+    let opt = Sgd { lr: 0.1, momentum: 0.0, weight_decay: 0.0 }
+    let state = Sgd.init(opt, s, params)
+    let neg_lr = try { Sgd.step(Sgd { lr: -0.1 }, mut s, params, mut state)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => false }
+    assert neg_lr
+    let nan_lr = try { Sgd.step(Sgd { lr: std.f64.NAN }, mut s, params, mut state)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => false }
+    assert nan_lr
+    let neg_momentum = try { Sgd.step(Sgd { lr: 0.1, momentum: -0.5 }, mut s, params, mut state)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => false }
+    assert neg_momentum
+    let neg_wd = try { Sgd.step(Sgd { lr: 0.1, weight_decay: -0.01 }, mut s, params, mut state)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => false }
+    assert neg_wd
+    let dup_params: Vec<u64> = []
+    dup_params.push(p)
+    dup_params.push(p)
+    let dup = try { Sgd.step(opt, mut s, dup_params, mut state)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => false }
+    assert dup
+    let only_x: Vec<u64> = []
+    only_x.push(x)
+    let state_x = Sgd.init(opt, s, only_x)
+    let not_param = try { Sgd.step(opt, mut s, only_x, mut state_x)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => false }
+    assert not_param
+    let bad_params: Vec<u64> = []
+    bad_params.push(99)
+    let state_bad = Sgd.init(opt, s, bad_params)
+    let bad_init_id = try { Sgd.step(opt, mut s, bad_params, mut state_bad)?; false } catch { bml.core.Error.IndexOutOfBounds { index: 99, len: 4 } => true, _ => false }
+    assert bad_init_id
+    // State built for a different parameter fails typed.
+    let other = s.param(bml.array.Array.from_f64(1, 1, [5.0])?)?
+    let only_other: Vec<u64> = []
+    only_other.push(other)
+    let state_mismatch = try { Sgd.step(opt, mut s, only_other, mut state)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => false }
+    assert state_mismatch
+    // Parameter value was not changed by any failed step.
+    assert s.tensor(p)?.get(0, 0)? == 1.0
+}
+
+test "Adam step matches closed form with bias correction and weight decay" {
+    let s = Session.new()
+    let p = s.param(bml.array.Array.from_f64(1, 1, [2.0])?)?
+    let target = s.leaf(bml.array.Array.from_f64(1, 1, [0.0])?)?
+    let loss = mse(mut s, p, target)?
+    s.backward(loss)?
+    let params = s.parameters()
+    let opt = Adam { lr: 0.1, beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weight_decay: 0.5 }
+    let state = Adam.init(opt, s, params)
+    let g1 = 4.0 + 0.5 * 2.0
+    let m1 = 0.1 * g1
+    let v1 = 0.001 * g1 * g1
+    let mhat1 = m1 / (1.0 - 0.9)
+    let vhat1 = v1 / (1.0 - 0.999)
+    let p1_expected = 2.0 - 0.1 * mhat1 / (vhat1.sqrt() + 1.0e-8)
+    Adam.step(opt, mut s, params, mut state)?
+    let p1 = s.tensor(p)?.get(0, 0)?
+    assert (p1 - p1_expected).abs() <= 1.0e-12
+    // Second step reuses the gradient 4.0 (gradients are only cleared by zero_grad).
+    let g2 = 4.0 + 0.5 * p1
+    let m2 = 0.9 * m1 + 0.1 * g2
+    let v2 = 0.999 * v1 + 0.001 * g2 * g2
+    let mhat2 = m2 / (1.0 - 0.9 * 0.9)
+    let vhat2 = v2 / (1.0 - 0.999 * 0.999)
+    let p2_expected = p1 - 0.1 * mhat2 / (vhat2.sqrt() + 1.0e-8)
+    Adam.step(opt, mut s, params, mut state)?
+    let p2 = s.tensor(p)?.get(0, 0)?
+    assert (p2 - p2_expected).abs() <= 1.0e-12
+    // Lazy state initialization produces the same first step.
+    let s2 = Session.new()
+    let q = s2.param(bml.array.Array.from_f64(1, 1, [2.0])?)?
+    let t2 = s2.leaf(bml.array.Array.from_f64(1, 1, [0.0])?)?
+    let l2 = mse(mut s2, q, t2)?
+    s2.backward(l2)?
+    let params2 = s2.parameters()
+    let state2 = AdamState.new()
+    Adam.step(opt, mut s2, params2, mut state2)?
+    assert (s2.tensor(q)?.get(0, 0)? - p1_expected).abs() <= 1.0e-12
+    // Invalid hyperparameters, duplicate params, and non-parameter leaves fail typed.
+    let bad_lr = try { Adam.step(Adam { lr: -0.1 }, mut s, params, mut state)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => false }
+    assert bad_lr
+    let bad_beta1 = try { Adam.step(Adam { beta1: 1.0 }, mut s, params, mut state)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => false }
+    assert bad_beta1
+    let bad_beta2 = try { Adam.step(Adam { beta2: -0.1 }, mut s, params, mut state)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => false }
+    assert bad_beta2
+    let bad_eps = try { Adam.step(Adam { eps: 0.0 }, mut s, params, mut state)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => false }
+    assert bad_eps
+    let bad_wd = try { Adam.step(Adam { weight_decay: -1.0 }, mut s, params, mut state)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => false }
+    assert bad_wd
+    let dup: Vec<u64> = []
+    dup.push(p)
+    dup.push(p)
+    let bad_dup = try { Adam.step(opt, mut s, dup, mut state)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => false }
+    assert bad_dup
+    let only_t: Vec<u64> = []
+    only_t.push(target)
+    let state_t = Adam.init(opt, s, only_t)
+    let bad_leaf = try { Adam.step(opt, mut s, only_t, mut state_t)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => false }
+    assert bad_leaf
+}
+
+test "linear regression with SGD reaches low MSE" {
+    let s = Session.new()
+    let x = s.leaf(bml.array.Array.from_f64(8, 2, [
+        1.0, 0.0,
+        0.0, 1.0,
+        1.0, 1.0,
+        2.0, 1.0,
+        1.0, 2.0,
+        -1.0, 1.0,
+        2.0, -1.0,
+        -1.0, -1.0,
+    ])?)?
+    let y = s.leaf(bml.array.Array.from_f64(8, 1, [
+        3.0, -2.0, 0.0, 2.0, -3.0, -4.0, 8.0, 2.0,
+    ])?)?
+    let layer = Linear.new(mut s, 11, 2, 1)?
+    let params = s.parameters()
+    let opt = Sgd { lr: 0.05, momentum: 0.9, weight_decay: 0.0 }
+    let state = Sgd.init(opt, s, params)
+    let pred0 = layer.forward(mut s, x)?
+    let loss0 = mse(mut s, pred0, y)?
+    let initial = s.tensor(loss0)?.get(0, 0)?
+    for _ in 0..600 {
+        let pred = layer.forward(mut s, x)?
+        let loss = mse(mut s, pred, y)?
+        s.zero_grad()
+        s.backward(loss)?
+        Sgd.step(opt, mut s, params, mut state)?
+    }
+    let pred_f = layer.forward(mut s, x)?
+    let loss_f = mse(mut s, pred_f, y)?
+    let final_loss = s.tensor(loss_f)?.get(0, 0)?
+    assert initial > 1.0
+    assert final_loss < 1.0e-4
+    assert final_loss < initial * 1.0e-4
+    let w = s.tensor(layer.weight)?
+    let b = s.tensor(layer.bias)?
+    assert (w.get(0, 0)? - 2.0).abs() < 0.02
+    assert (w.get(1, 0)? + 3.0).abs() < 0.02
+    assert (b.get(0, 0)? - 1.0).abs() < 0.02
+}
+
+test "softmax_rows classifier with SGD reaches full accuracy" {
+    let s = Session.new()
+    let x = s.leaf(bml.array.Array.from_f64(6, 2, [
+        -2.0, -1.0,
+        -1.5, -0.5,
+        2.0, -1.0,
+        1.5, -0.5,
+        0.0, 2.0,
+        -0.2, 1.5,
+    ])?)?
+    let targets = s.leaf(bml.array.Array.from_f64(6, 3, [
+        1.0, 0.0, 0.0,
+        1.0, 0.0, 0.0,
+        0.0, 1.0, 0.0,
+        0.0, 1.0, 0.0,
+        0.0, 0.0, 1.0,
+        0.0, 0.0, 1.0,
+    ])?)?
+    let layer = Linear.new(mut s, 3, 2, 3)?
+    let params = s.parameters()
+    let opt = Sgd { lr: 0.1, momentum: 0.9, weight_decay: 0.0 }
+    let state = Sgd.init(opt, s, params)
+    let logits0 = layer.forward(mut s, x)?
+    let probs0 = softmax_rows(mut s, logits0)?
+    let loss0 = mse(mut s, probs0, targets)?
+    let initial = s.tensor(loss0)?.get(0, 0)?
+    for _ in 0..400 {
+        let logits = layer.forward(mut s, x)?
+        let probs = softmax_rows(mut s, logits)?
+        let loss = mse(mut s, probs, targets)?
+        s.zero_grad()
+        s.backward(loss)?
+        Sgd.step(opt, mut s, params, mut state)?
+    }
+    let logits_f = layer.forward(mut s, x)?
+    let probs_f = softmax_rows(mut s, logits_f)?
+    let loss_f = mse(mut s, probs_f, targets)?
+    let final_loss = s.tensor(loss_f)?.get(0, 0)?
+    assert final_loss < initial * 0.2
+    let pv = s.tensor(probs_f)?
+    let labels: [u64; 6] = [0, 0, 1, 1, 2, 2]
+    let correct: u64 = 0
+    for i in 0..6 {
+        let best: u64 = 0
+        let best_p = pv.get(i, 0)?
+        for j in 1..3 {
+            let p = pv.get(i, j)?
+            if p > best_p {
+                best_p = p
+                best = j
+            }
+        }
+        if best == labels[i] {
+            correct += 1
+        }
+    }
+    assert correct == 6
+}

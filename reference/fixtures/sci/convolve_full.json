@@ -1,0 +1,75 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "sci/convolve_full",
+  "module": "sci",
+  "upstream": {
+    "package": "scipy",
+    "version": "1.18.1",
+    "function": "scipy.signal.convolve"
+  },
+  "operation": "convolve",
+  "inputs": {
+    "a": {
+      "dtype": "f64",
+      "shape": [
+        5
+      ],
+      "data": [
+        1.0,
+        -0.5,
+        2.0,
+        1.5,
+        -1.0
+      ]
+    },
+    "b": {
+      "dtype": "f64",
+      "shape": [
+        3
+      ],
+      "data": [
+        0.5,
+        1.25,
+        -0.75
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "out": {
+        "dtype": "f64",
+        "shape": [
+          7
+        ],
+        "data": [
+          0.5,
+          1.0,
+          -0.375,
+          3.625,
+          -0.125,
+          -2.375,
+          0.75
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "out": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-12,
+    "atol": 1e-12
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_numeric_core.py",
+    "recipe": "scipy.signal.convolve(a, b, mode='full').",
+    "notes": "full discrete linear convolution",
+    "generated_on": "2026-12-23"
+  }
+}

@@ -1,0 +1,96 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "sci/csr_solve_cg",
+  "module": "sci",
+  "upstream": {
+    "package": "scipy",
+    "version": "1.18.1",
+    "function": "scipy.sparse.linalg.cg"
+  },
+  "operation": "csr_solve_cg",
+  "inputs": {
+    "a": {
+      "dtype": "f64",
+      "shape": [
+        4,
+        4
+      ],
+      "data": [
+        [
+          4.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          1.0,
+          3.5,
+          0.5,
+          0.0
+        ],
+        [
+          0.0,
+          0.5,
+          3.0,
+          1.0
+        ],
+        [
+          0.0,
+          0.0,
+          1.0,
+          2.5
+        ]
+      ]
+    },
+    "b": {
+      "dtype": "f64",
+      "shape": [
+        4
+      ],
+      "data": [
+        6.0,
+        8.5,
+        7.5,
+        6.0
+      ]
+    }
+  },
+  "options": {
+    "tol": 1e-11,
+    "max_iter": 100
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "x": {
+        "dtype": "f64",
+        "shape": [
+          4
+        ],
+        "data": [
+          1.0228658536585364,
+          1.9085365853658536,
+          1.5945121951219514,
+          1.7621951219512193
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "x": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-09,
+    "atol": 1e-10
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_numeric_core.py",
+    "recipe": "scipy.sparse.linalg.cg(csr_matrix(A), b, rtol=1e-12, atol=0.0) on 4x4 SPD tridiagonal matrix.",
+    "notes": "conjugate gradient sparse SPD solve",
+    "generated_on": "2026-12-23"
+  }
+}

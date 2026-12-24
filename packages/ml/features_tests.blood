@@ -1,0 +1,240 @@
+namespace bml.ml
+
+test "VarianceThreshold drops constant and low-variance columns" {
+    // col 0: constant (var = 0), col 1: small var (0.01), col 2: high var (4.0)
+    let x = bml.array.Array.from_f64(4, 3, [
+        5.0,  0.1, -2.0,
+        5.0, -0.1, -2.0,
+        5.0,  0.1,  2.0,
+        5.0, -0.1,  2.0,
+    ])?
+    let vt0 = (VarianceThreshold { threshold: 0.0 }).fit(x)?
+    assert vt0.n_features_out() == 2
+    let z0 = vt0.transform(x)?
+    assert z0.shape() == (4, 2)
+    assert z0.get(0, 0)? == 0.1 && z0.get(0, 1)? == -2.0
+
+    let vt1 = (VarianceThreshold { threshold: 0.5 }).fit(x)?
+    assert vt1.n_features_out() == 1
+    assert vt1.support_indices().get(0)? == 2.0
+    assert (vt1.variances().get(2)? - 4.0).abs() < 1e-12
+
+    let none_left = try {
+        let _ = (VarianceThreshold { threshold: 10.0 }).fit(x)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: _ } => true,
+        _ => false,
+    }
+    assert none_left
+}
+
+test "SelectKBest Chi2 and FClassif pick informative columns in original order" {
+    // col 0: weak noise, col 1: strong class separator, col 2: medium class separator
+    let x = bml.array.Array.from_f64(6, 3, [
+        1.0,  0.0, 1.0,
+        1.0,  0.2, 2.0,
+        1.1,  0.1, 1.5,
+        1.0, 10.0, 5.0,
+        1.1,  9.8, 6.0,
+        1.0, 10.2, 5.5,
+    ])?
+    let y = bml.array.Vector.from_f64([0.0, 0.0, 0.0, 1.0, 1.0, 1.0])
+
+    let chi = (SelectKBest { score_func: .Chi2, k: 2 }).fit(x, y)?
+    let chi_sup = chi.support_indices()
+    assert chi_sup.len() == 2 && chi_sup.get(0)? == 1.0 && chi_sup.get(1)? == 2.0
+    assert chi.scores().get(1)? > chi.scores().get(2)?
+    assert chi.scores().get(2)? > chi.scores().get(0)?
+    assert chi.pvalues().get(1)? < 0.01 && chi.pvalues().get(0)? > 0.5
+    let z_chi = chi.transform(x)?
+    assert z_chi.shape() == (6, 2) && z_chi.get(3, 0)? == 10.0 && z_chi.get(3, 1)? == 5.0
+
+    let fc = (SelectKBest { score_func: .FClassif, k: 1 }).fit(x, y)?
+    assert fc.support_indices().get(0)? == 1.0
+    assert fc.scores().get(1)? > 100.0
+    assert fc.pvalues().get(1)? < 1e-4
+
+    // Negative feature fails Chi2
+    let x_neg = bml.array.Array.from_f64(4, 2, [-1.0, 1.0, -2.0, 1.0, 1.0, 2.0, 2.0, 2.0])?
+    let y4 = bml.array.Vector.from_f64([0.0, 0.0, 1.0, 1.0])
+    let neg_err = try {
+        let _ = (SelectKBest { score_func: .Chi2, k: 1 }).fit(x_neg, y4)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: _ } => true,
+        _ => false,
+    }
+    assert neg_err
+}
+
+test "RFE over Linear and Logistic eliminates irrelevant features and computes rankings" {
+    // y = 5 * x1 - 3 * x3 + 1; x0 and x2 are orthogonal weak noise
+    let x = bml.array.Array.from_f64(8, 4, [
+         1.0,  2.0,  0.5, -1.0,
+        -1.0, -2.0,  0.5,  1.0,
+         1.0,  1.0, -0.5,  2.0,
+        -1.0, -1.0, -0.5, -2.0,
+         0.5,  3.0,  1.0,  0.0,
+        -0.5, -3.0, -1.0,  0.0,
+         0.2,  0.0, -0.2,  3.0,
+        -0.2,  0.0,  0.2, -3.0,
+    ])?
+    let y_reg: Vec<f64> = []
+    let y_cls: Vec<f64> = []
+    for i in 0..8 {
+        let sig = 5.0 * x.get(i, 1)? - 3.0 * x.get(i, 3)? + 1.0
+        y_reg.push(sig)
+        y_cls.push(if sig > 1.0 { 1.0 } else { 0.0 })
+    }
+    let yr = bml.array.Vector.from_f64(y_reg)
+    let yc = bml.array.Vector.from_f64(y_cls)
+
+    let rfe_lin = (RFE {
+        estimator: .Ridge(Ridge { alpha: 1e-3 })
+        n_features_to_select: 2
+        step: 1
+    }).fit(x, yr)?
+    let sup = rfe_lin.support_indices()
+    assert sup.len() == 2 && sup.get(0)? == 1.0 && sup.get(1)? == 3.0
+    let rank = rfe_lin.ranking()
+    assert rank.get(1)? == 1.0 && rank.get(3)? == 1.0
+    assert rank.get(0)? >= 2.0 && rank.get(2)? >= 2.0
+    assert rfe_lin.score(x, yr)? > 0.999
+
+    let rfe_log = (RFE {
+        estimator: .Logistic(LogisticRegression { C: 2.0 })
+        n_features_to_select: 2
+        step: 1
+    }).fit(x, yc)?
+    assert rfe_log.score(x, yc)? == 1.0
+    let log_sup = rfe_log.support_indices()
+    assert log_sup.get(0)? == 1.0 && log_sup.get(1)? == 3.0
+}
+
+test "PolynomialFeatures degree 2 and 3 with and without interaction_only" {
+    let x = bml.array.Array.from_f64(2, 3, [
+        2.0, 3.0, 4.0,
+        1.0, 0.0, 5.0,
+    ])?
+
+    // Degree 2 full with bias on p=3: 1 + 3 + 6 = 10 columns
+    // [1, x0, x1, x2, x0^2, x0*x1, x0*x2, x1^2, x1*x2, x2^2]
+    let pf2 = (PolynomialFeatures { degree: 2, interaction_only: false, include_bias: true }).fit(x)?
+    assert pf2.n_features_out() == 10
+    let z2 = pf2.transform(x)?
+    assert z2.shape() == (2, 10)
+    assert z2.get(0, 0)? == 1.0
+    assert z2.get(0, 1)? == 2.0 && z2.get(0, 2)? == 3.0 && z2.get(0, 3)? == 4.0
+    assert z2.get(0, 4)? == 4.0 && z2.get(0, 5)? == 6.0 && z2.get(0, 6)? == 8.0
+    assert z2.get(0, 7)? == 9.0 && z2.get(0, 8)? == 12.0 && z2.get(0, 9)? == 16.0
+
+    // Degree 3 interaction_only without bias on p=3: 3 + 3 + 1 = 7 columns
+    // [x0, x1, x2, x0*x1, x0*x2, x1*x2, x0*x1*x2]
+    let pf3_int = (PolynomialFeatures { degree: 3, interaction_only: true, include_bias: false }).fit(x)?
+    assert pf3_int.n_features_out() == 7
+    let z3_int = pf3_int.transform(x)?
+    assert z3_int.get(0, 6)? == 24.0
+    assert z3_int.get(1, 6)? == 0.0
+
+    // Degree 3 full with bias on p=2: 1 + 2 + 3 + 4 = 10 columns
+    let x2 = bml.array.Array.from_f64(1, 2, [2.0, 3.0])?
+    let z3_full = (PolynomialFeatures { degree: 3, interaction_only: false, include_bias: true }).fit_transform(x2)?
+    assert z3_full.shape() == (1, 10)
+    assert z3_full.get(0, 6)? == 8.0 && z3_full.get(0, 7)? == 12.0 && z3_full.get(0, 8)? == 18.0 && z3_full.get(0, 9)? == 27.0
+}
+
+test "OneHotEncoder, MinMaxScaler, RobustScaler and SimpleImputer" {
+    // OneHotEncoder: col 0 has {10, 20}, col 1 has {0, 1, 2} => 5 output columns
+    let x_cat = bml.array.Array.from_f64(3, 2, [
+        20.0, 0.0,
+        10.0, 2.0,
+        20.0, 1.0,
+    ])?
+    let ohe = (OneHotEncoder {}).fit(x_cat)?
+    assert ohe.n_features_out() == 5
+    let z_cat = ohe.transform(x_cat)?
+    // Row 0: (20 -> [0, 1]), (0 -> [1, 0, 0])
+    assert z_cat.get(0, 0)? == 0.0 && z_cat.get(0, 1)? == 1.0
+    assert z_cat.get(0, 2)? == 1.0 && z_cat.get(0, 3)? == 0.0 && z_cat.get(0, 4)? == 0.0
+
+    let unseen = bml.array.Array.from_f64(1, 2, [99.0, 1.0])?
+    let unk_err = try {
+        let _ = ohe.transform(unseen)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: _ } => true,
+        _ => false,
+    }
+    assert unk_err
+    let ohe_ign = (OneHotEncoder { handle_unknown_ignore: true }).fit(x_cat)?
+    let z_ign = ohe_ign.transform(unseen)?
+    assert z_ign.get(0, 0)? == 0.0 && z_ign.get(0, 1)? == 0.0 && z_ign.get(0, 3)? == 1.0
+
+    // MinMaxScaler including constant column and inverse_transform
+    let x_mm = bml.array.Array.from_f64(3, 2, [
+        -10.0, 7.0,
+          0.0, 7.0,
+         10.0, 7.0,
+    ])?
+    let mms = (MinMaxScaler { feature_min: -1.0, feature_max: 1.0 }).fit(x_mm)?
+    let z_mm = mms.transform(x_mm)?
+    assert (z_mm.get(0, 0)? + 1.0).abs() < 1e-12
+    assert z_mm.get(1, 0)?.abs() < 1e-12
+    assert (z_mm.get(2, 0)? - 1.0).abs() < 1e-12
+    assert (z_mm.get(0, 1)? + 1.0).abs() < 1e-12
+    let back_mm = mms.inverse_transform(z_mm)?
+    for i in 0..3 {
+        for j in 0..2 {
+            assert (back_mm.get(i, j)? - x_mm.get(i, j)?).abs() < 1e-12
+        }
+    }
+
+    // RobustScaler resists extreme tail value and round-trips inverse_transform
+    let x_rob = bml.array.Array.from_f64(5, 1, [1.0, 2.0, 3.0, 4.0, 1000.0])?
+    let rob = (RobustScaler {}).fit(x_rob)?
+    assert (rob.center().get(0)? - 3.0).abs() < 1e-12
+    assert (rob.scale().get(0)? - 2.0).abs() < 1e-12
+    let z_rob = rob.transform(x_rob)?
+    assert (z_rob.get(0, 0)? + 1.0).abs() < 1e-12 && z_rob.get(2, 0)?.abs() < 1e-12
+    let back_rob = rob.inverse_transform(z_rob)?
+    for i in 0..5 {
+        assert (back_rob.get(i, 0)? - x_rob.get(i, 0)?).abs() < 1e-11
+    }
+
+    // SimpleImputer: Mean, Median, MostFrequent (with tie -> smallest), Constant
+    let nan = std.f64.NAN
+    let x_imp = bml.array.Array.from_f64(5, 2, [
+        1.0,   10.0,
+        2.0,   20.0,
+        9.0,   10.0,
+        nan,   20.0,
+        nan,    nan,
+    ])?
+    let imp_mean = (SimpleImputer { strategy: .Mean }).fit(x_imp)?
+    let z_mean = imp_mean.transform(x_imp)?
+    assert (z_mean.get(3, 0)? - 4.0).abs() < 1e-12
+    assert (z_mean.get(4, 1)? - 15.0).abs() < 1e-12
+
+    let imp_med = (SimpleImputer { strategy: .Median }).fit(x_imp)?
+    assert (imp_med.statistics().get(0)? - 2.0).abs() < 1e-12
+
+    // col 1 has two 10.0s and two 20.0s -> tie picks smallest (10.0)
+    let imp_mf = (SimpleImputer { strategy: .MostFrequent }).fit(x_imp)?
+    assert imp_mf.statistics().get(1)? == 10.0
+
+    let imp_const = (SimpleImputer { strategy: .Constant { value: -99.0 } }).fit(x_imp)?
+    let z_const = imp_const.transform(x_imp)?
+    assert z_const.get(3, 0)? == -99.0 && z_const.get(4, 1)? == -99.0
+
+    // Infinity still fails NonFinite
+    let x_inf = bml.array.Array.from_f64(2, 1, [1.0, std.f64.INFINITY])?
+    let inf_err = try {
+        let _ = (SimpleImputer {}).fit(x_inf)?
+        false
+    } catch {
+        bml.core.Error.NonFinite { index: 1 } => true,
+        _ => false,
+    }
+    assert inf_err
+}

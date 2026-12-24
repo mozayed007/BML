@@ -1,0 +1,48 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "frame/select_drop",
+  "module": "frame",
+  "upstream": {
+    "package": "pandas",
+    "version": "3.1.2",
+    "function": "pandas.DataFrame.select"
+  },
+  "operation": "select_drop",
+  "inputs": {
+    "frame": "{\"columns\":[{\"name\":\"id\",\"dtype\":\"i64\",\"data\":[1,2,3],\"valid\":[true,true,true]},{\"name\":\"x\",\"dtype\":\"f64\",\"data\":[10.0,20.0,30.0],\"valid\":[true,true,true]},{\"name\":\"y\",\"dtype\":\"f64\",\"data\":[100.0,200.0,300.0],\"valid\":[true,true,true]}]}"
+  },
+  "options": {
+    "select": [
+      "y",
+      "id"
+    ],
+    "drop": [
+      "y"
+    ]
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "selected_csv": "y,id\n100.0,1\n200.0,2\n300.0,3",
+      "dropped_cols": "id|x"
+    }
+  },
+  "comparators": {
+    "selected_csv": {
+      "kind": "exact"
+    },
+    "dropped_cols": {
+      "kind": "exact"
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-12,
+    "atol": 1e-12
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_frame.py",
+    "recipe": "df[['y','id']] and df.drop(columns=['y']).",
+    "notes": "pandas oracle for bml.frame; string outputs summarize schemas/keys/masks, numeric arrays compare values.",
+    "generated_on": "2026-12-23"
+  }
+}

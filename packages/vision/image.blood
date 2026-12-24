@@ -1,0 +1,455 @@
+namespace bml.vision
+
+// Error codes used with bml.core.Error.InvalidConfig across bml.vision.
+priv const ERR_IMAGE_CONFIG: u64 = 700
+priv const ERR_DETECTION_CONFIG: u64 = 701
+priv const ERR_VISION_MODEL_CONFIG: u64 = 702
+
+/// Contiguous CHW `[C, H, W]` floating-point image tensor in row-major order.
+/// Pixel `(c, y, x)` is stored at index `(c * height + y) * width + x`.
+/// Standard byte conversions (`from_u8_hwc`, `to_u8_hwc`, PPM/PGM codecs)
+/// map integer `[0, maxval]` to unit-interval `[0.0, 1.0]` matching torchvision.
+pub struct ImageTensor {
+    pub channels: u64
+    pub height: u64
+    pub width: u64
+    pub data: Vec<f64>
+}
+
+priv fn checked_chw_len(channels: u64, height: u64, width: u64) -> u64 fails { bml.core.Error } {
+    if channels == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_IMAGE_CONFIG }
+    }
+    if height == 0 || width == 0 {
+        fail bml.core.Error.InvalidShape { rows: height, cols: width }
+    }
+    let hw = height.checked_mul(width) ?? 0
+    if hw / height != width {
+        fail bml.core.Error.InvalidShape { rows: height, cols: width }
+    }
+    let chw = channels.checked_mul(hw) ?? 0
+    if chw / channels != hw {
+        fail bml.core.Error.InvalidShape { rows: channels, cols: hw }
+    }
+    chw
+}
+
+/// Construct a validated `[C, H, W]` image tensor from flat CHW `data`.
+pub fn ImageTensor.new(channels: u64, height: u64, width: u64, data: [f64]) -> ImageTensor fails { bml.core.Error } {
+    let expected = checked_chw_len(channels, height, width)?
+    if data.len() != expected {
+        fail bml.core.Error.ShapeMismatch { rows: channels, cols: height * width, len: data.len() }
+    }
+    let out: Vec<f64> = []
+    for i in 0..expected {
+        let v = data[i]
+        if !v.is_finite() {
+            fail bml.core.Error.NonFinite { index: i }
+        }
+        out.push(v)
+    }
+    ImageTensor { channels, height, width, data: out }
+}
+
+/// Construct a `[C, H, W]` image tensor filled with `value`.
+pub fn ImageTensor.filled(channels: u64, height: u64, width: u64, value: f64) -> ImageTensor fails { bml.core.Error } {
+    let total = checked_chw_len(channels, height, width)?
+    if !value.is_finite() {
+        fail bml.core.Error.NonFinite { index: 0 }
+    }
+    let out: Vec<f64> = []
+    for _ in 0..total {
+        out.push(value)
+    }
+    ImageTensor { channels, height, width, data: out }
+}
+
+/// Construct a zero-filled `[C, H, W]` image tensor.
+pub fn ImageTensor.zeros(channels: u64, height: u64, width: u64) -> ImageTensor fails { bml.core.Error } {
+    ImageTensor.filled(channels, height, width, 0.0)?
+}
+
+/// Return `(channels, height, width)`.
+pub fn ImageTensor.shape(img: ImageTensor) -> (u64, u64, u64) {
+    (img.channels, img.height, img.width)
+}
+
+/// Total scalar element count `C * H * W`.
+pub fn ImageTensor.numel(img: ImageTensor) -> u64 {
+    img.data.len()
+}
+
+/// Read pixel value at `(c, y, x)`.
+pub fn ImageTensor.get(img: ImageTensor, c: u64, y: u64, x: u64) -> f64 fails { bml.core.Error } {
+    if c >= img.channels {
+        fail bml.core.Error.IndexOutOfBounds { index: c, len: img.channels }
+    }
+    if y >= img.height {
+        fail bml.core.Error.IndexOutOfBounds { index: y, len: img.height }
+    }
+    if x >= img.width {
+        fail bml.core.Error.IndexOutOfBounds { index: x, len: img.width }
+    }
+    img.data[(c * img.height + y) * img.width + x]
+}
+
+/// Update pixel value at `(c, y, x)` after validating bounds and finiteness.
+pub fn ImageTensor.set(mut img: ImageTensor, c: u64, y: u64, x: u64, value: f64) -> () fails { bml.core.Error } {
+    if c >= img.channels {
+        fail bml.core.Error.IndexOutOfBounds { index: c, len: img.channels }
+    }
+    if y >= img.height {
+        fail bml.core.Error.IndexOutOfBounds { index: y, len: img.height }
+    }
+    if x >= img.width {
+        fail bml.core.Error.IndexOutOfBounds { index: x, len: img.width }
+    }
+    let idx = (c * img.height + y) * img.width + x
+    if !value.is_finite() {
+        fail bml.core.Error.NonFinite { index: idx }
+    }
+    img.data[idx] = value
+}
+
+/// Extract channel `c` as a 2D `(height x width)` `bml.array.Array`.
+pub fn ImageTensor.channel_array(img: ImageTensor, c: u64) -> bml.array.Array fails { bml.core.Error } {
+    if c >= img.channels {
+        fail bml.core.Error.IndexOutOfBounds { index: c, len: img.channels }
+    }
+    let hw = img.height * img.width
+    let start = c * hw
+    bml.array.Array.from_f64(img.height, img.width, img.data[start..(start + hw)])?
+}
+
+/// Convert interleaved HWC `[H, W, C]` `u8` bytes in `[0, 255]` into a CHW
+/// `[C, H, W]` `ImageTensor` scaled to `[0.0, 1.0]` (`byte / 255.0`), matching
+/// `torchvision.transforms.functional.to_tensor`.
+pub fn ImageTensor.from_u8_hwc(height: u64, width: u64, channels: u64, bytes: [u8]) -> ImageTensor fails { bml.core.Error } {
+    let expected = checked_chw_len(channels, height, width)?
+    if bytes.len() != expected {
+        fail bml.core.Error.ShapeMismatch { rows: height * width, cols: channels, len: bytes.len() }
+    }
+    let out: Vec<f64> = []
+    for _ in 0..expected {
+        out.push(0.0)
+    }
+    let inv255 = 1.0 / 255.0
+    for y in 0..height {
+        for x in 0..width {
+            let hwc_base = (y * width + x) * channels
+            for c in 0..channels {
+                let chw_idx = (c * height + y) * width + x
+                out[chw_idx] = bytes[hwc_base + c].to_u64().to_f64() * inv255
+            }
+        }
+    }
+    ImageTensor { channels, height, width, data: out }
+}
+
+/// Convert a CHW `[C, H, W]` `ImageTensor` in `[0.0, 1.0]` back to interleaved
+/// HWC `[H, W, C]` `u8` bytes in `[0, 255]` via clamping and round-half-up.
+pub fn ImageTensor.to_u8_hwc(img: ImageTensor) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for y in 0..img.height {
+        for x in 0..img.width {
+            for c in 0..img.channels {
+                let v = img.data[(c * img.height + y) * img.width + x]
+                let clamped = if v <= 0.0 {
+                    0.0
+                } else if v >= 1.0 {
+                    1.0
+                } else {
+                    v
+                }
+                let q = (clamped * 255.0 + 0.5).floor().to_u64()
+                let byte_val = if q > 255 { 255u8 } else { q.to_u8() }
+                out.push(byte_val)
+            }
+        }
+    }
+    out
+}
+
+/// Append a single `[C, H, W]` image as a 4D `(1, C, H, W)` NCHW non-parameter
+/// leaf on a `bml.torch.Session`.
+pub fn ImageTensor.to_nchw_leaf(img: ImageTensor, mut s: bml.torch.Session) -> u64 fails { bml.core.Error } {
+    let _ = checked_chw_len(img.channels, img.height, img.width)?
+    if img.data.len() != img.channels * img.height * img.width {
+        fail bml.core.Error.ShapeMismatch {
+            rows: img.channels,
+            cols: img.height * img.width,
+            len: img.data.len(),
+        }
+    }
+    bml.torch.Session.leaf_4d(mut s, 1, img.channels, img.height, img.width, img.data)?
+}
+
+/// Batch a slice of identically shaped `[C, H, W]` images into a 4D `(N, C, H, W)`
+/// NCHW non-parameter leaf on `s`.
+pub fn images_to_nchw_leaf(images: [ImageTensor], mut s: bml.torch.Session) -> u64 fails { bml.core.Error } {
+    if images.is_empty() {
+        fail bml.core.Error.EmptyInput
+    }
+    let c = images[0].channels
+    let h = images[0].height
+    let w = images[0].width
+    let chw = checked_chw_len(c, h, w)?
+    let n = images.len()
+    let flat: Vec<f64> = []
+    for i in 0..n {
+        if images[i].channels != c || images[i].height != h || images[i].width != w || images[i].data.len() != chw {
+            fail bml.core.Error.DimensionMismatch { lhs: chw, rhs: images[i].data.len() }
+        }
+        for k in 0..chw {
+            flat.push(images[i].data[k])
+        }
+    }
+    bml.torch.Session.leaf_4d(mut s, n, c, h, w, flat)?
+}
+
+// Netpbm (PGM P5/P2 and PPM P6/P3) pure-Blood codecs.
+
+priv fn is_pnm_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn skip_pnm_ws_and_comments(bytes: [u8], start: u64) -> u64 fails { bml.core.Error } {
+    let pos = start
+    let n = bytes.len()
+    while pos < n {
+        let b = bytes[pos]
+        if is_pnm_ws(b) {
+            pos += 1
+        } else if b == '#' {
+            pos += 1
+            while pos < n && bytes[pos] != '\n' {
+                pos += 1
+            }
+            if pos >= n {
+                fail bml.core.Error.InvalidFormat
+            }
+            pos += 1
+        } else {
+            break
+        }
+    }
+    pos
+}
+
+priv fn read_pnm_u64_token(bytes: [u8], start: u64) -> (u64, u64) fails { bml.core.Error } {
+    let pos = skip_pnm_ws_and_comments(bytes, start)?
+    let n = bytes.len()
+    if pos >= n {
+        fail bml.core.Error.InvalidFormat
+    }
+    let acc: u64 = 0
+    let digits: u64 = 0
+    while pos < n {
+        let b = bytes[pos]
+        if b >= '0' && b <= '9' {
+            let d = (b - '0').to_u64()
+            let mul10 = acc.checked_mul(10) ?? 0
+            if acc != 0 && mul10 / 10 != acc {
+                fail bml.core.Error.InvalidFormat
+            }
+            let next = mul10.checked_add(d) ?? 0
+            if next < mul10 {
+                fail bml.core.Error.InvalidFormat
+            }
+            acc = next
+            digits += 1
+            pos += 1
+        } else if is_pnm_ws(b) || b == '#' {
+            break
+        } else {
+            fail bml.core.Error.InvalidFormat
+        }
+    }
+    if digits == 0 {
+        fail bml.core.Error.InvalidFormat
+    }
+    (acc, pos)
+}
+
+priv fn push_ascii_u64(mut out: Vec<u8>, value: u64) {
+    let text = ""
+    std.text.push_u64(mut text, value)
+    out.push_bytes(std.bytes.of_str(text))
+}
+
+priv fn decode_pnm_common(bytes: [u8], expected_channels: u64, binary_magic: u8, ascii_magic: u8) -> ImageTensor fails { bml.core.Error } {
+    if bytes.len() < 7 {
+        fail bml.core.Error.InvalidFormat
+    }
+    if bytes[0] != 'P' {
+        fail bml.core.Error.InvalidFormat
+    }
+    let mode = bytes[1]
+    if mode != binary_magic && mode != ascii_magic {
+        fail bml.core.Error.InvalidFormat
+    }
+    if !is_pnm_ws(bytes[2]) && bytes[2] != '#' {
+        fail bml.core.Error.InvalidFormat
+    }
+
+    let w_tok = read_pnm_u64_token(bytes, 2)?
+    let width = w_tok.0
+    let h_tok = read_pnm_u64_token(bytes, w_tok.1)?
+    let height = h_tok.0
+    let m_tok = read_pnm_u64_token(bytes, h_tok.1)?
+    let maxval = m_tok.0
+    let after_max = m_tok.1
+
+    if width == 0 || height == 0 || maxval == 0 || maxval > 65535 {
+        fail bml.core.Error.InvalidFormat
+    }
+    // Reject overly huge header claims before allocating.
+    let hw = height.checked_mul(width) ?? 0
+    if hw == 0 || hw / height != width {
+        fail bml.core.Error.InvalidFormat
+    }
+    let total_samples = expected_channels.checked_mul(hw) ?? 0
+    if total_samples / expected_channels != hw {
+        fail bml.core.Error.InvalidFormat
+    }
+
+    let inv_max = 1.0 / maxval.to_f64()
+
+    if mode == binary_magic {
+        // Per Netpbm specification, maxval is followed by a single whitespace
+        // character (after any optional comment right after maxval? Netpbm spec:
+        // exactly one whitespace byte separates maxval from raw raster data).
+        if after_max >= bytes.len() || !is_pnm_ws(bytes[after_max]) {
+            fail bml.core.Error.InvalidFormat
+        }
+        let raster_start = after_max + 1
+        let bytes_per_sample: u64 = if maxval <= 255 { 1 } else { 2 }
+        let raster_bytes = total_samples.checked_mul(bytes_per_sample) ?? 0
+        if raster_bytes / bytes_per_sample != total_samples {
+            fail bml.core.Error.InvalidFormat
+        }
+        if bytes.len() - raster_start != raster_bytes {
+            fail bml.core.Error.InvalidFormat
+        }
+
+        let chw: Vec<f64> = []
+        for _ in 0..total_samples {
+            chw.push(0.0)
+        }
+        let pos = raster_start
+        for y in 0..height {
+            for x in 0..width {
+                for c in 0..expected_channels {
+                    let raw: u64 = if bytes_per_sample == 1 {
+                        let v = bytes[pos].to_u64()
+                        pos += 1
+                        v
+                    } else {
+                        let hi = bytes[pos].to_u64()
+                        let lo = bytes[pos + 1].to_u64()
+                        pos += 2
+                        (hi << 8) | lo
+                    }
+                    if raw > maxval {
+                        fail bml.core.Error.InvalidFormat
+                    }
+                    chw[(c * height + y) * width + x] = raw.to_f64() * inv_max
+                }
+            }
+        }
+        ImageTensor { channels: expected_channels, height, width, data: chw }
+    } else {
+        // ASCII P2 / P3 format.
+        let chw: Vec<f64> = []
+        for _ in 0..total_samples {
+            chw.push(0.0)
+        }
+        let pos = after_max
+        for y in 0..height {
+            for x in 0..width {
+                for c in 0..expected_channels {
+                    let tok = read_pnm_u64_token(bytes, pos)?
+                    let raw = tok.0
+                    pos = tok.1
+                    if raw > maxval {
+                        fail bml.core.Error.InvalidFormat
+                    }
+                    chw[(c * height + y) * width + x] = raw.to_f64() * inv_max
+                }
+            }
+        }
+        let end_pos = skip_pnm_ws_and_comments(bytes, pos)?
+        if end_pos != bytes.len() {
+            fail bml.core.Error.InvalidFormat
+        }
+        ImageTensor { channels: expected_channels, height, width, data: chw }
+    }
+}
+
+/// Encode a 3-channel RGB `[3, H, W]` `ImageTensor` as binary PPM (`P6`, 8-bit).
+pub fn encode_ppm(img: ImageTensor) -> Vec<u8> fails { bml.core.Error } {
+    if img.channels != 3 {
+        fail bml.core.Error.InvalidConfig { code: ERR_IMAGE_CONFIG }
+    }
+    let expected = checked_chw_len(3, img.height, img.width)?
+    if img.data.len() != expected {
+        fail bml.core.Error.ShapeMismatch { rows: 3, cols: img.height * img.width, len: img.data.len() }
+    }
+    for i in 0..expected {
+        if !img.data[i].is_finite() {
+            fail bml.core.Error.NonFinite { index: i }
+        }
+    }
+    let out: Vec<u8> = []
+    out.push('P')
+    out.push('6')
+    out.push('\n')
+    push_ascii_u64(mut out, img.width)
+    out.push(' ')
+    push_ascii_u64(mut out, img.height)
+    out.push('\n')
+    push_ascii_u64(mut out, 255)
+    out.push('\n')
+    let raster = ImageTensor.to_u8_hwc(img)
+    out.push_bytes(raster)
+    out
+}
+
+/// Decode a binary `P6` (or ASCII `P3`) PPM byte buffer into a `[3, H, W]` `ImageTensor`.
+pub fn decode_ppm(bytes: [u8]) -> ImageTensor fails { bml.core.Error } {
+    decode_pnm_common(bytes, 3, '6', '3')?
+}
+
+/// Encode a 1-channel grayscale `[1, H, W]` `ImageTensor` as binary PGM (`P5`, 8-bit).
+pub fn encode_pgm(img: ImageTensor) -> Vec<u8> fails { bml.core.Error } {
+    if img.channels != 1 {
+        fail bml.core.Error.InvalidConfig { code: ERR_IMAGE_CONFIG }
+    }
+    let expected = checked_chw_len(1, img.height, img.width)?
+    if img.data.len() != expected {
+        fail bml.core.Error.ShapeMismatch { rows: 1, cols: img.height * img.width, len: img.data.len() }
+    }
+    for i in 0..expected {
+        if !img.data[i].is_finite() {
+            fail bml.core.Error.NonFinite { index: i }
+        }
+    }
+    let out: Vec<u8> = []
+    out.push('P')
+    out.push('5')
+    out.push('\n')
+    push_ascii_u64(mut out, img.width)
+    out.push(' ')
+    push_ascii_u64(mut out, img.height)
+    out.push('\n')
+    push_ascii_u64(mut out, 255)
+    out.push('\n')
+    let raster = ImageTensor.to_u8_hwc(img)
+    out.push_bytes(raster)
+    out
+}
+
+/// Decode a binary `P5` (or ASCII `P2`) PGM byte buffer into a `[1, H, W]` `ImageTensor`.
+pub fn decode_pgm(bytes: [u8]) -> ImageTensor fails { bml.core.Error } {
+    decode_pnm_common(bytes, 1, '5', '2')?
+}

@@ -1,0 +1,353 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "sci/spatial_pdist_cdist_metrics",
+  "module": "sci",
+  "upstream": {
+    "package": "scipy",
+    "version": "1.18.1",
+    "function": "scipy.spatial.distance.cdist"
+  },
+  "operation": "spatial_distances",
+  "inputs": {
+    "xa": {
+      "dtype": "f64",
+      "shape": [
+        4,
+        3
+      ],
+      "data": [
+        [
+          1.0,
+          2.0,
+          -1.0
+        ],
+        [
+          2.5,
+          -0.5,
+          1.5
+        ],
+        [
+          -1.0,
+          1.0,
+          2.0
+        ],
+        [
+          0.5,
+          3.0,
+          0.5
+        ]
+      ]
+    },
+    "xb": {
+      "dtype": "f64",
+      "shape": [
+        3,
+        3
+      ],
+      "data": [
+        [
+          0.5,
+          1.0,
+          -0.5
+        ],
+        [
+          -2.0,
+          1.5,
+          1.0
+        ],
+        [
+          1.5,
+          -1.0,
+          2.5
+        ]
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "pdist_euclidean": {
+        "dtype": "f64",
+        "shape": [
+          6
+        ],
+        "data": [
+          3.840572873934304,
+          3.7416573867739413,
+          1.8708286933869707,
+          3.840572873934304,
+          4.153311931459037,
+          2.9154759474226504
+        ]
+      },
+      "squareform_euclidean": {
+        "dtype": "f64",
+        "shape": [
+          4,
+          4
+        ],
+        "data": [
+          [
+            0.0,
+            3.840572873934304,
+            3.7416573867739413,
+            1.8708286933869707
+          ],
+          [
+            3.840572873934304,
+            0.0,
+            3.840572873934304,
+            4.153311931459037
+          ],
+          [
+            3.7416573867739413,
+            3.840572873934304,
+            0.0,
+            2.9154759474226504
+          ],
+          [
+            1.8708286933869707,
+            4.153311931459037,
+            2.9154759474226504,
+            0.0
+          ]
+        ]
+      },
+      "pdist_sqeuclidean": {
+        "dtype": "f64",
+        "shape": [
+          6
+        ],
+        "data": [
+          14.75,
+          14.0,
+          3.5,
+          14.75,
+          17.25,
+          8.5
+        ]
+      },
+      "pdist_manhattan": {
+        "dtype": "f64",
+        "shape": [
+          6
+        ],
+        "data": [
+          6.5,
+          6.0,
+          3.0,
+          5.5,
+          6.5,
+          5.0
+        ]
+      },
+      "pdist_cosine": {
+        "dtype": "f64",
+        "shape": [
+          6
+        ],
+        "data": [
+          1.0,
+          1.1666666666666667,
+          0.20528058576097363,
+          1.0,
+          0.9451591502892918,
+          0.5364136750272346
+        ]
+      },
+      "pdist_chebyshev": {
+        "dtype": "f64",
+        "shape": [
+          6
+        ],
+        "data": [
+          2.5,
+          3.0,
+          1.5,
+          3.5,
+          3.5,
+          2.0
+        ]
+      },
+      "cdist_euclidean": {
+        "dtype": "f64",
+        "shape": [
+          4,
+          3
+        ],
+        "data": [
+          [
+            1.224744871391589,
+            3.640054944640259,
+            4.636809247747852
+          ],
+          [
+            3.2015621187164243,
+            4.949747468305833,
+            1.5
+          ],
+          [
+            2.9154759474226504,
+            1.5,
+            3.24037034920393
+          ],
+          [
+            2.23606797749979,
+            2.958039891549808,
+            4.58257569495584
+          ]
+        ]
+      },
+      "cdist_manhattan": {
+        "dtype": "f64",
+        "shape": [
+          4,
+          3
+        ],
+        "data": [
+          [
+            2.0,
+            5.5,
+            7.0
+          ],
+          [
+            5.5,
+            7.0,
+            2.5
+          ],
+          [
+            4.0,
+            2.5,
+            5.0
+          ],
+          [
+            3.0,
+            4.5,
+            7.0
+          ]
+        ]
+      },
+      "cdist_cosine": {
+        "dtype": "f64",
+        "shape": [
+          4,
+          3
+        ],
+        "data": [
+          [
+            0.0,
+            1.0,
+            1.3973597071195132
+          ],
+          [
+            1.0,
+            1.533600097488193,
+            0.12254640462866906
+          ],
+          [
+            1.1666666666666667,
+            0.16609215206320616,
+            0.668866910733739
+          ],
+          [
+            0.20528058576097363,
+            0.5180198134969776,
+            1.105263157894737
+          ]
+        ]
+      },
+      "cdist_chebyshev": {
+        "dtype": "f64",
+        "shape": [
+          4,
+          3
+        ],
+        "data": [
+          [
+            1.0,
+            3.0,
+            3.5
+          ],
+          [
+            2.0,
+            4.5,
+            1.0
+          ],
+          [
+            2.5,
+            1.0,
+            2.5
+          ],
+          [
+            2.0,
+            2.5,
+            4.0
+          ]
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "pdist_euclidean": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "squareform_euclidean": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "pdist_sqeuclidean": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "pdist_manhattan": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "pdist_cosine": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "pdist_chebyshev": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "cdist_euclidean": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "cdist_manhattan": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "cdist_cosine": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "cdist_chebyshev": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-10,
+    "atol": 1e-12
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_numeric_core.py",
+    "recipe": "scipy.spatial.distance.{pdist, squareform, cdist} across Euclidean, SqEuclidean, Manhattan, Cosine, Chebyshev.",
+    "notes": "condensed and cross pairwise distance matrices",
+    "generated_on": "2026-12-23"
+  }
+}

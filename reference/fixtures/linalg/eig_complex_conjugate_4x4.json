@@ -1,0 +1,98 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "linalg/eig_complex_conjugate_4x4",
+  "module": "linalg",
+  "upstream": {
+    "package": "numpy",
+    "version": "2.5.5",
+    "function": "numpy.linalg.eigvals"
+  },
+  "operation": "eig_values",
+  "inputs": {
+    "a": {
+      "dtype": "f64",
+      "shape": [
+        4,
+        4
+      ],
+      "data": [
+        [
+          -288.0,
+          209.5,
+          -72.5,
+          52.0
+        ],
+        [
+          -341.5,
+          248.0,
+          -85.0,
+          61.5
+        ],
+        [
+          148.0,
+          -108.0,
+          39.0,
+          -25.5
+        ],
+        [
+          -4.0,
+          4.0,
+          -2.5,
+          3.0
+        ]
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "eig_re": {
+        "dtype": "f64",
+        "shape": [
+          4
+        ],
+        "data": [
+          -0.9999999999981224,
+          -0.9999999999981224,
+          1.999999999998093,
+          1.999999999998093
+        ]
+      },
+      "eig_im": {
+        "dtype": "f64",
+        "shape": [
+          4
+        ],
+        "data": [
+          2.499999999998055,
+          -2.499999999998055,
+          1.5000000000031375,
+          -1.5000000000031375
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "eig_re": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    },
+    "eig_im": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-09,
+    "atol": 1e-10
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_numeric_core.py",
+    "recipe": "numpy.linalg.eigvals(A) on dense non-normal 4x4 real matrix with complex conjugate pairs -1+-2.5i and 2+-1.5i.",
+    "notes": "complex-conjugate pairs ordered (re, +|im|) then (re, -|im|)",
+    "generated_on": "2026-12-23"
+  }
+}

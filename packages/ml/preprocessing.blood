@@ -1,0 +1,122 @@
+namespace bml.ml
+
+/// Feature standardization: (x - mean) / scale with population std (ddof=0).
+@derive(Copy)
+pub struct StandardScaler {
+    pub with_mean: bool = true
+    pub with_std: bool = true
+}
+
+/// Fitted standardization parameters.
+pub struct FittedScaler {
+    priv mean: bml.array.Vector
+    priv scale: bml.array.Vector
+    priv with_mean: bool
+    priv with_std: bool
+}
+
+pub fn StandardScaler.fit(scaler: StandardScaler, x: bml.array.Array) -> FittedScaler fails { bml.core.Error } {
+    validate_design_matrix(x)?
+    let rows = x.rows()
+    let cols = x.cols()
+    let denom = rows.to_f64()
+    let means: Vec<f64> = []
+    let scales: Vec<f64> = []
+    for j in 0..cols {
+        let sum: f64 = 0.0
+        for i in 0..rows {
+            sum += x.get(i, j)?
+        }
+        let mean = sum / denom
+        let sq: f64 = 0.0
+        for i in 0..rows {
+            let d = x.get(i, j)? - mean
+            sq += d * d
+        }
+        let variance = sq / denom
+        let std = variance.sqrt()
+        let stored_mean = if scaler.with_mean { mean } else { 0.0 }
+        let stored_scale = if scaler.with_std {
+            if std == 0.0 || !std.is_finite() { 1.0 } else { std }
+        } else {
+            1.0
+        }
+        means.push(stored_mean)
+        scales.push(stored_scale)
+    }
+    let dtype = x.dtype()
+    FittedScaler {
+        mean: vector_from_f64_like(means, dtype)
+        scale: vector_from_f64_like(scales, dtype)
+        with_mean: scaler.with_mean
+        with_std: scaler.with_std
+    }
+}
+
+pub fn FittedScaler.transform(fs: FittedScaler, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    let cols = x.cols()
+    if cols != fs.mean.len() {
+        fail bml.core.Error.DimensionMismatch { lhs: cols, rhs: fs.mean.len() }
+    }
+    check_array_finite(x)?
+    let rows = x.rows()
+    let as_f32 = x.dtype() == .F32
+    let out64: Vec<f64> = []
+    let out32: Vec<f32> = []
+    for i in 0..rows {
+        for j in 0..cols {
+            let v = x.get(i, j)?
+            let m = if fs.with_mean { fs.mean.get(j)? } else { 0.0 }
+            let s = if fs.with_std { fs.scale.get(j)? } else { 1.0 }
+            let r = (v - m) / s
+            if as_f32 {
+                out32.push(r.to_f32())
+            } else {
+                out64.push(r)
+            }
+        }
+    }
+    if as_f32 {
+        bml.array.Array.from_f32(rows, cols, out32)?
+    } else {
+        bml.array.Array.from_f64(rows, cols, out64)?
+    }
+}
+
+pub fn FittedScaler.inverse_transform(fs: FittedScaler, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    let cols = x.cols()
+    if cols != fs.mean.len() {
+        fail bml.core.Error.DimensionMismatch { lhs: cols, rhs: fs.mean.len() }
+    }
+    check_array_finite(x)?
+    let rows = x.rows()
+    let as_f32 = x.dtype() == .F32
+    let out64: Vec<f64> = []
+    let out32: Vec<f32> = []
+    for i in 0..rows {
+        for j in 0..cols {
+            let v = x.get(i, j)?
+            let m = if fs.with_mean { fs.mean.get(j)? } else { 0.0 }
+            let s = if fs.with_std { fs.scale.get(j)? } else { 1.0 }
+            let r = v * s + m
+            if as_f32 {
+                out32.push(r.to_f32())
+            } else {
+                out64.push(r)
+            }
+        }
+    }
+    if as_f32 {
+        bml.array.Array.from_f32(rows, cols, out32)?
+    } else {
+        bml.array.Array.from_f64(rows, cols, out64)?
+    }
+}
+
+pub fn FittedScaler.mean(fs: FittedScaler) -> bml.array.Vector {
+    fs.mean.clone()
+}
+
+pub fn FittedScaler.scale(fs: FittedScaler) -> bml.array.Vector {
+    fs.scale.clone()
+}

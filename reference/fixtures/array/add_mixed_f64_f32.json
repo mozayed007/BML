@@ -1,0 +1,95 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "array/add_mixed_f64_f32",
+  "module": "array",
+  "upstream": {
+    "package": "numpy",
+    "version": "2.5.5",
+    "function": "numpy.add"
+  },
+  "operation": "add",
+  "inputs": {
+    "a": {
+      "dtype": "f64",
+      "shape": [
+        2,
+        3
+      ],
+      "data": [
+        [
+          1.0,
+          2.5,
+          -3.0
+        ],
+        [
+          4.5,
+          -1.5,
+          0.5
+        ]
+      ]
+    },
+    "b": {
+      "dtype": "f32",
+      "shape": [
+        2,
+        3
+      ],
+      "data": [
+        [
+          0.5,
+          1.5,
+          -2.5
+        ],
+        [
+          3.0,
+          -0.5,
+          1.0
+        ]
+      ]
+    }
+  },
+  "options": {
+    "promotion": "numpy_result_type"
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "out": {
+        "dtype": "f64",
+        "shape": [
+          2,
+          3
+        ],
+        "data": [
+          [
+            1.5,
+            4.0,
+            -5.5
+          ],
+          [
+            7.5,
+            -2.0,
+            1.5
+          ]
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "out": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-12,
+    "atol": 1e-12
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_array.py",
+    "recipe": "Hard-coded a f64 [[1.0, 2.5, -3.0], [4.5, -1.5, 0.5]] and b f32 [[0.5, 1.5, -2.5], [3.0, -0.5, 1.0]]; numpy.add(a_f64, b_f32) promotes to f64 (NumPy 2 promotion rules).",
+    "notes": "mixed f64+f32 elementwise; result dtype f64",
+    "generated_on": "2026-12-23"
+  }
+}

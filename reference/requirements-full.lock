@@ -1,0 +1,16 @@
+# Blood full reference oracle environment: PLANNED PINS, NOT YET INSTALLED.
+# Stage 1 uses ONLY reference/requirements-stage1.lock (numpy, scipy, scikit-learn).
+# Do not install torch for Stage 1. These versions are targets for later stages and
+# have not been resolved or verified in reference/.venv on 2026-12-23.
+#
+# Direct planned pins:
+numpy==2.5.5
+scipy==1.18.1
+pandas==3.1.2
+statsmodels==0.15.0
+scikit-learn==1.10.0
+torch==2.16.0
+#
+# Transitive dependencies are intentionally not pinned here because this set has
+# not been installed or resolved. Regenerate as a full `pip freeze` lock when the
+# full oracle environment is actually created in a later stage.

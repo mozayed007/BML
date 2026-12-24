@@ -1,0 +1,69 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "sci/covariance_correlation",
+  "module": "sci",
+  "upstream": {
+    "package": "scipy",
+    "version": "1.18.1",
+    "function": "numpy.cov / numpy.corrcoef"
+  },
+  "operation": "cov_corr",
+  "inputs": {
+    "x": {
+      "dtype": "f64",
+      "shape": [
+        5
+      ],
+      "data": [
+        1.0,
+        2.0,
+        3.0,
+        4.0,
+        5.0
+      ]
+    },
+    "y": {
+      "dtype": "f64",
+      "shape": [
+        5
+      ],
+      "data": [
+        2.0,
+        4.0,
+        5.0,
+        4.0,
+        5.0
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "covariance": 1.5,
+      "correlation": 0.7745966692414834
+    }
+  },
+  "comparators": {
+    "covariance": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    },
+    "correlation": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-12,
+    "atol": 1e-12
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_numeric_core.py",
+    "recipe": "np.cov(x, y, ddof=1)[0,1] and np.corrcoef(x, y)[0,1].",
+    "notes": "sample covariance and Pearson correlation",
+    "generated_on": "2026-12-23"
+  }
+}

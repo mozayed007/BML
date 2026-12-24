@@ -1,0 +1,154 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "ml/gaussian_process_rbf",
+  "module": "ml",
+  "upstream": {
+    "package": "scikit-learn",
+    "version": "1.10.0",
+    "function": "sklearn.gaussian_process.GaussianProcessRegressor"
+  },
+  "operation": "gaussian_process",
+  "inputs": {
+    "X": {
+      "dtype": "f64",
+      "shape": [
+        6,
+        1
+      ],
+      "data": [
+        [
+          0.0
+        ],
+        [
+          0.8
+        ],
+        [
+          1.6
+        ],
+        [
+          2.4
+        ],
+        [
+          3.2
+        ],
+        [
+          4.0
+        ]
+      ]
+    },
+    "y": {
+      "dtype": "f64",
+      "shape": [
+        6
+      ],
+      "data": [
+        0.25,
+        0.7100562103242006,
+        0.7499999090928169,
+        0.6973379264110126,
+        0.18992208626196805,
+        -0.7931775037600816
+      ]
+    },
+    "X_eval": {
+      "dtype": "f64",
+      "shape": [
+        4,
+        1
+      ],
+      "data": [
+        [
+          0.4
+        ],
+        [
+          1.2
+        ],
+        [
+          2.0
+        ],
+        [
+          3.6
+        ]
+      ]
+    },
+    "y_eval": {
+      "dtype": "f64",
+      "shape": [
+        4
+      ],
+      "data": [
+        0.5635950196454419,
+        0.747690657081915,
+        0.7458865216097788,
+        -0.2904326146617888
+      ]
+    }
+  },
+  "options": {
+    "length_scale": 1.2,
+    "alpha": 0.05
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "mean": {
+        "dtype": "f64",
+        "shape": [
+          4
+        ],
+        "data": [
+          0.4731802169886258,
+          0.7388628545039528,
+          0.7819341690996915,
+          -0.3118928673582231
+        ]
+      },
+      "std": {
+        "dtype": "f64",
+        "shape": [
+          4
+        ],
+        "data": [
+          0.1777792577976504,
+          0.17693434167710873,
+          0.17566968468610936,
+          0.1777792577976504
+        ]
+      },
+      "log_marginal_likelihood": -4.24946668977242,
+      "score": 0.9864148587920751
+    }
+  },
+  "comparators": {
+    "mean": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-09
+    },
+    "std": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-09
+    },
+    "log_marginal_likelihood": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-09
+    },
+    "score": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-09
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-08,
+    "atol": 1e-09
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_ml_wave3.py",
+    "recipe": "GaussianProcessRegressor(kernel=RBF(length_scale=1.2), alpha=0.05, optimizer=None) posterior mean, std, and LML.",
+    "notes": "Wave 3 deterministic scikit-learn 1.10.0 oracle for bml.ml.",
+    "generated_on": "2026-12-23"
+  }
+}

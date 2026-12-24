@@ -1,0 +1,68 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "frame/sort_null_last",
+  "module": "frame",
+  "upstream": {
+    "package": "pandas",
+    "version": "3.1.2",
+    "function": "pandas.DataFrame.sort_values"
+  },
+  "operation": "sort_null_last",
+  "inputs": {
+    "frame": "{\"columns\":[{\"name\":\"id\",\"dtype\":\"i64\",\"data\":[1,2,3,4],\"valid\":[true,true,true,true]},{\"name\":\"score\",\"dtype\":\"f64\",\"data\":[2.0,0.0,5.0,0.0],\"valid\":[true,false,true,false]}]}"
+  },
+  "options": {
+    "column": "score"
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "asc_ids": {
+        "dtype": "i64",
+        "shape": [
+          4
+        ],
+        "data": [
+          1,
+          3,
+          2,
+          4
+        ]
+      },
+      "desc_ids": {
+        "dtype": "i64",
+        "shape": [
+          4
+        ],
+        "data": [
+          3,
+          1,
+          2,
+          4
+        ]
+      },
+      "asc_valid": "1|1|0|0"
+    }
+  },
+  "comparators": {
+    "asc_ids": {
+      "kind": "int_exact"
+    },
+    "desc_ids": {
+      "kind": "int_exact"
+    },
+    "asc_valid": {
+      "kind": "exact"
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-12,
+    "atol": 1e-12
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_frame.py",
+    "recipe": "sort_values('score', ascending True/False, na_position='last', kind='stable').",
+    "notes": "pandas oracle for bml.frame; string outputs summarize schemas/keys/masks, numeric arrays compare values.",
+    "generated_on": "2026-12-23"
+  }
+}

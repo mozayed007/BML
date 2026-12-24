@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# One-command proof: regenerate fixtures, run pure-Blood tests, replay every cassette,
+# judge against pinned Python oracles, and run the standalone Blood example.
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$root"
+
+blood="${BLOOD_BIN:-$HOME/.local/bin/blood}"
+py="${PYTHON_BIN:-reference/.venv/bin/python}"
+py_torch="${TORCH_PYTHON_BIN:-reference/.venv-torch/bin/python}"
+py_frame="${FRAME_PYTHON_BIN:-reference/.venv-frame/bin/python}"
+py_sm="${STATSMODELS_PYTHON_BIN:-reference/.venv-statsmodels/bin/python}"
+py_va="${VISION_AUDIO_PYTHON_BIN:-reference/.venv-vision-audio/bin/python}"
+
+if [ ! -x "$blood" ]; then
+  echo "blood not found at $blood; run tools/bootstrap-blood.sh first" >&2
+  exit 1
+fi
+if [ ! -x "$py" ]; then
+  echo "reference venv not found at $py; follow reference/README.md setup" >&2
+  exit 1
+fi
+
+mkdir -p artifacts
+
+echo "[1/7] Regenerate oracle fixtures where the dev environments are installed"
+"$py" reference/oracles/gen_all.py >/dev/null
+if [ -x "$py_torch" ]; then "$py_torch" reference/oracles/gen_torch.py; else echo "  skip torch fixtures: $py_torch not installed"; fi
+if [ -x "$py_frame" ]; then "$py_frame" reference/oracles/gen_frame.py; else echo "  skip frame fixtures: $py_frame not installed"; fi
+"$py" reference/oracles/gen_ml_wave2.py >/dev/null
+"$py" reference/oracles/gen_ml_wave3.py >/dev/null
+if [ -x "$py_sm" ]; then "$py_sm" reference/oracles/gen_statsmodels.py; else echo "  skip statsmodels fixtures: $py_sm not installed"; fi
+if [ -x "$py_va" ]; then "$py_va" reference/oracles/gen_vision.py; else echo "  skip vision fixtures: $py_va not installed"; fi
+if [ -x "$py_va" ]; then "$py_va" reference/oracles/gen_audio.py; else echo "  skip audio fixtures: $py_va not installed"; fi
+"$py" reference/check_fixtures.py | tail -n 3
+
+echo "[2/7] Emit pure-Blood conformance cases from the fixtures"
+"$py" reference/oracles/emit_blood_conformance.py
+
+echo "[3/7] Check and test all pure-Blood packages in a fresh isolated store"
+rm -rf /tmp/bml-proof-db
+BLOOD_NO_VERDICT_CACHE=1 "$blood" --db /tmp/bml-proof-db check
+BLOOD_NO_VERDICT_CACHE=1 "$blood" --db /tmp/bml-proof-db test
+
+echo "[4/7] Build and run the pure-Blood conformance binary"
+BLOOD_NO_VERDICT_CACHE=1 "$blood" --db /tmp/bml-proof-db build bml.conformance.main -o artifacts/bml-conformance
+artifacts/bml-conformance stage1-actual.json
+
+echo "[5/7] Judge Blood actuals against the pinned Python oracle fixtures"
+"$py" reference/judge.py --fixtures reference/fixtures --actual stage1-actual.json --json-report artifacts/stage1-judge-report.json --quiet
+
+echo "[6/7] Build and run the standalone Blood example"
+BLOOD_NO_VERDICT_CACHE=1 "$blood" --db /tmp/bml-proof-db build bml.examples.main -o artifacts/bml-examples
+artifacts/bml-examples
+
+echo "[7/7] Proof complete"
+echo "Report: artifacts/stage1-judge-report.json"

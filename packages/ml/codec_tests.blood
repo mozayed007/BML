@@ -1,0 +1,402 @@
+namespace bml.ml
+
+priv fn codec_f64_bits_eq(a: f64, b: f64) -> bool {
+    std.f64.to_bits(a) == std.f64.to_bits(b)
+}
+
+priv fn codec_f32_bits_eq(a: f32, b: f32) -> bool {
+    std.f32.to_bits(a) == std.f32.to_bits(b)
+}
+
+priv fn codec_header(tag: u32) -> Vec<u8> {
+    let p: Vec<u8> = []
+    p.push(0x42)
+    p.push(0x4D)
+    p.push(0x4D)
+    p.push(0x4C)
+    bml.core.push_u32_le(mut p, 1)
+    bml.core.push_u32_le(mut p, tag)
+    p
+}
+
+priv fn codec_seal_payload(payload: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    bml.core.seal(payload, mut out)
+    out
+}
+
+priv fn codec_linear_x() -> bml.array.Array fails { bml.core.Error } {
+    bml.array.Array.from_f64(5, 2, [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 1.0])?
+}
+
+priv fn codec_logistic_x() -> bml.array.Array fails { bml.core.Error } {
+    bml.array.Array.from_f64(4, 1, [-2.0, -1.0, 1.0, 2.0])?
+}
+
+test "FittedScaler bytes round trip is bit identical for f64 and f32" {
+    let x = bml.array.Array.from_f64(4, 2, [0.0, 0.0, 1.0, 0.0, 0.0, 4.0, 1.0, 4.0])?
+    let fs = (StandardScaler {}).fit(x)?
+    let bytes = fs.to_bytes()
+    assert bytes.len() > 20
+    let fs2 = FittedScaler.from_bytes(bytes)?
+    let m1 = fs.mean().to_f64_vec()
+    let m2 = fs2.mean().to_f64_vec()
+    let s1 = fs.scale().to_f64_vec()
+    let s2 = fs2.scale().to_f64_vec()
+    assert m1.len() == m2.len() && s1.len() == s2.len()
+    for j in 0..2 {
+        assert codec_f64_bits_eq(m1[j], m2[j])
+        assert codec_f64_bits_eq(s1[j], s2[j])
+    }
+    let z1 = fs.transform(x)?
+    let z2 = fs2.transform(x)?
+    assert z1.dtype() == z2.dtype()
+    for i in 0..4 {
+        for j in 0..2 {
+            assert codec_f64_bits_eq(z1.get(i, j)?, z2.get(i, j)?)
+        }
+    }
+    let b1 = fs.inverse_transform(z1)?
+    let b2 = fs2.inverse_transform(z2)?
+    for i in 0..4 {
+        for j in 0..2 {
+            assert codec_f64_bits_eq(b1.get(i, j)?, b2.get(i, j)?)
+        }
+    }
+
+    let xf = bml.array.Array.from_f32(4, 2, [0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 4.0f32, 1.0f32, 4.0f32])?
+    let fs_f32 = (StandardScaler {}).fit(xf)?
+    let bytes_f32 = fs_f32.to_bytes()
+    let fs_f32b = FittedScaler.from_bytes(bytes_f32)?
+    assert fs_f32b.mean().dtype() == .F32
+    assert fs_f32b.scale().dtype() == .F32
+    let zf1 = fs_f32.transform(xf)?
+    let zf2 = fs_f32b.transform(xf)?
+    assert zf1.dtype() == .F32 && zf2.dtype() == .F32
+    for i in 0..4 {
+        for j in 0..2 {
+            let a = zf1.get(i, j)?.to_f32()
+            let b = zf2.get(i, j)?.to_f32()
+            assert codec_f32_bits_eq(a, b)
+        }
+    }
+}
+
+test "FittedLinear bytes round trip is bit identical" {
+    let x = codec_linear_x()?
+    let y = bml.array.Vector.from_f64([4.0, 6.0, 1.0, 3.0, 5.0])
+    let fit = (Ridge { alpha: 0.75 }).fit(x, y)?
+    let fit2 = FittedLinear.from_bytes(fit.to_bytes())?
+    let c1 = fit.coefficients().to_f64_vec()
+    let c2 = fit2.coefficients().to_f64_vec()
+    assert c1.len() == c2.len()
+    for j in 0..c1.len() {
+        assert codec_f64_bits_eq(c1[j], c2[j])
+    }
+    assert codec_f64_bits_eq(fit.intercept(), fit2.intercept())
+    let p1 = fit.predict(x)?
+    let p2 = fit2.predict(x)?
+    for i in 0..5 {
+        assert codec_f64_bits_eq(p1.get(i)?, p2.get(i)?)
+    }
+    assert codec_f64_bits_eq(fit.score(x, y)?, fit2.score(x, y)?)
+
+    let xo = bml.array.Array.from_f64(4, 2, [1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 1.0])?
+    let yo = bml.array.Vector.from_f64([2.0, 3.0, 5.0, 7.0])
+    let fit_o = (LinearRegression { fit_intercept: false }).fit(xo, yo)?
+    let fit_o2 = FittedLinear.from_bytes(fit_o.to_bytes())?
+    assert fit_o2.intercept() == 0.0
+    let po1 = fit_o.predict(xo)?
+    let po2 = fit_o2.predict(xo)?
+    for i in 0..4 {
+        assert codec_f64_bits_eq(po1.get(i)?, po2.get(i)?)
+    }
+}
+
+test "FittedLogistic bytes round trip is bit identical" {
+    let x = codec_logistic_x()?
+    let y = bml.array.Vector.from_f64([0.0, 0.0, 1.0, 1.0])
+    let fit = (LogisticRegression { C: 2.5, tol: 1e-10 }).fit(x, y)?
+    let bytes = fit.to_bytes()
+    let fit2 = FittedLogistic.from_bytes(bytes)?
+    let c1 = fit.coefficients().to_f64_vec()
+    let c2 = fit2.coefficients().to_f64_vec()
+    for j in 0..c1.len() {
+        assert codec_f64_bits_eq(c1[j], c2[j])
+    }
+    assert codec_f64_bits_eq(fit.intercept(), fit2.intercept())
+    let k1 = fit.classes().to_f64_vec()
+    let k2 = fit2.classes().to_f64_vec()
+    assert k1.len() == 2 && k2.len() == 2
+    assert codec_f64_bits_eq(k1[0], k2[0])
+    assert codec_f64_bits_eq(k1[1], k2[1])
+    let d1 = fit.decision_function(x)?
+    let d2 = fit2.decision_function(x)?
+    let p1 = fit.predict_proba(x)?
+    let p2 = fit2.predict_proba(x)?
+    let y1 = fit.predict(x)?
+    let y2 = fit2.predict(x)?
+    for i in 0..4 {
+        assert codec_f64_bits_eq(d1.get(i)?, d2.get(i)?)
+        assert codec_f64_bits_eq(p1.get(i, 0)?, p2.get(i, 0)?)
+        assert codec_f64_bits_eq(p1.get(i, 1)?, p2.get(i, 1)?)
+        assert codec_f64_bits_eq(y1.get(i)?, y2.get(i)?)
+    }
+    assert codec_f64_bits_eq(fit.score(x, y)?, fit2.score(x, y)?)
+}
+
+test "FittedPipeline bytes round trip is bit identical" {
+    let xl = codec_linear_x()?
+    let yl = bml.array.Vector.from_f64([4.0, 6.0, 1.0, 3.0, 5.0])
+    let linear_stages: Vec<Stage> = []
+    linear_stages.push(Stage.Scaler(StandardScaler {}))
+    linear_stages.push(Stage.Ridge(Ridge { alpha: 0.25 }))
+    let fp_linear = Pipeline.new(linear_stages).fit(xl, yl)?
+    let fp_linear2 = FittedPipeline.from_bytes(fp_linear.to_bytes())?
+    let pl1 = fp_linear.predict(xl)?
+    let pl2 = fp_linear2.predict(xl)?
+    for i in 0..5 {
+        assert codec_f64_bits_eq(pl1.get(i)?, pl2.get(i)?)
+    }
+    assert codec_f64_bits_eq(fp_linear.score(xl, yl)?, fp_linear2.score(xl, yl)?)
+
+    let xg = codec_logistic_x()?
+    let yg = bml.array.Vector.from_f64([0.0, 0.0, 1.0, 1.0])
+    let logistic_stages: Vec<Stage> = []
+    logistic_stages.push(Stage.Scaler(StandardScaler {}))
+    logistic_stages.push(Stage.Scaler(StandardScaler { with_std: false }))
+    logistic_stages.push(Stage.Logistic(LogisticRegression { C: 1.5, tol: 1e-10 }))
+    let fp_log = Pipeline.new(logistic_stages).fit(xg, yg)?
+    let fp_log2 = FittedPipeline.from_bytes(fp_log.to_bytes())?
+    let d1 = fp_log.decision_function(xg)?
+    let d2 = fp_log2.decision_function(xg)?
+    let p1 = fp_log.predict_proba(xg)?
+    let p2 = fp_log2.predict_proba(xg)?
+    let y1 = fp_log.predict(xg)?
+    let y2 = fp_log2.predict(xg)?
+    for i in 0..4 {
+        assert codec_f64_bits_eq(d1.get(i)?, d2.get(i)?)
+        assert codec_f64_bits_eq(p1.get(i, 0)?, p2.get(i, 0)?)
+        assert codec_f64_bits_eq(p1.get(i, 1)?, p2.get(i, 1)?)
+        assert codec_f64_bits_eq(y1.get(i)?, y2.get(i)?)
+    }
+    assert codec_f64_bits_eq(fp_log.score(xg, yg)?, fp_log2.score(xg, yg)?)
+}
+
+test "Persistence rejects corrupted and unknown bytes" {
+    let x = codec_linear_x()?
+    let y = bml.array.Vector.from_f64([4.0, 6.0, 1.0, 3.0, 5.0])
+    let fl = (LinearRegression {}).fit(x, y)?
+    let bytes = fl.to_bytes()
+
+    let empty_err = try {
+        let m = FittedLinear.from_bytes([])?
+        let _ = m.intercept()
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true,
+        _ => false,
+    }
+    assert empty_err
+
+    let garbage = std.bytes.of_str("not a blood ml model")
+    let garbage_err = try {
+        let m = FittedLinear.from_bytes(garbage)?
+        let _ = m.intercept()
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true,
+        _ => false,
+    }
+    assert garbage_err
+
+    let bad_magic = bytes.clone()
+    bad_magic[0] = 0x58
+    let magic_err = try {
+        let m = FittedLinear.from_bytes(bad_magic)?
+        let _ = m.intercept()
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true,
+        _ => false,
+    }
+    assert magic_err
+
+    let flipped = bytes.clone()
+    flipped[bytes.len() - 1] ^= 1
+    let checksum_err = try {
+        let m = FittedLinear.from_bytes(flipped)?
+        let _ = m.intercept()
+        false
+    } catch {
+        bml.core.Error.ChecksumMismatch => true,
+        _ => false,
+    }
+    assert checksum_err
+
+    let truncated = bytes.clone()
+    truncated.pop()?
+    let trunc_err = try {
+        let m = FittedLinear.from_bytes(truncated)?
+        let _ = m.intercept()
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true,
+        _ => false,
+    }
+    assert trunc_err
+
+    let extended = bytes.clone()
+    extended.push(7)
+    let ext_err = try {
+        let m = FittedLinear.from_bytes(extended)?
+        let _ = m.intercept()
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true,
+        _ => false,
+    }
+    assert ext_err
+
+    let wrong_tag = try {
+        let s = FittedScaler.from_bytes(bytes)?
+        let _ = s.mean()
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true,
+        _ => false,
+    }
+    assert wrong_tag
+
+    let payload = bml.core.unseal(bytes)?
+    let short_payload: Vec<u8> = []
+    for i in 0..10 {
+        short_payload.push(payload[i])
+    }
+    let short_err = try {
+        let m = FittedLinear.from_bytes(codec_seal_payload(short_payload))?
+        let _ = m.intercept()
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true,
+        _ => false,
+    }
+    assert short_err
+
+    let trailing: Vec<u8> = []
+    for b in payload {
+        trailing.push(b)
+    }
+    trailing.push(9)
+    let trailing_err = try {
+        let m = FittedLinear.from_bytes(codec_seal_payload(trailing))?
+        let _ = m.intercept()
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true,
+        _ => false,
+    }
+    assert trailing_err
+
+    let bad_version: Vec<u8> = []
+    bad_version.push(0x42)
+    bad_version.push(0x4D)
+    bad_version.push(0x4D)
+    bad_version.push(0x4C)
+    bml.core.push_u32_le(mut bad_version, 2)
+    bml.core.push_u32_le(mut bad_version, 1)
+    let version_err = try {
+        let s = FittedScaler.from_bytes(codec_seal_payload(bad_version))?
+        let _ = s.mean()
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true,
+        _ => false,
+    }
+    assert version_err
+
+    let unknown_tag = codec_header(99)
+    let unknown_err = try {
+        let m = FittedLinear.from_bytes(codec_seal_payload(unknown_tag))?
+        let _ = m.intercept()
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true,
+        _ => false,
+    }
+    assert unknown_err
+
+    let bad_flag = codec_header(1)
+    bad_flag.push(2)
+    let flag_err = try {
+        let s = FittedScaler.from_bytes(codec_seal_payload(bad_flag))?
+        let _ = s.mean()
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true,
+        _ => false,
+    }
+    assert flag_err
+
+    let bad_vec = codec_header(2)
+    bad_vec.push(0)
+    bml.core.push_u64_le(mut bad_vec, 1000000)
+    let vec_err = try {
+        let m = FittedLinear.from_bytes(codec_seal_payload(bad_vec))?
+        let _ = m.intercept()
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true,
+        _ => false,
+    }
+    assert vec_err
+
+    let nan_coeff = codec_header(2)
+    nan_coeff.push(0)
+    bml.core.push_u64_le(mut nan_coeff, 1)
+    bml.core.push_u64_le(mut nan_coeff, std.f64.to_bits(std.f64.NAN))
+    bml.core.push_u64_le(mut nan_coeff, 0)
+    nan_coeff.push(1)
+    let nan_err = try {
+        let m = FittedLinear.from_bytes(codec_seal_payload(nan_coeff))?
+        let _ = m.intercept()
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true,
+        _ => false,
+    }
+    assert nan_err
+}
+
+test "Persistence rejects invalid pipeline structure and checksum corruption" {
+    let x = codec_linear_x()?
+    let y = bml.array.Vector.from_f64([4.0, 6.0, 1.0, 3.0, 5.0])
+    let stages: Vec<Stage> = []
+    stages.push(Stage.Scaler(StandardScaler {}))
+    stages.push(Stage.Linear(LinearRegression {}))
+    let fp = Pipeline.new(stages).fit(x, y)?
+    let bytes = fp.to_bytes()
+    let payload = bml.core.unseal(bytes)?
+    payload[12] = 1
+    let mismatch_err = try {
+        let bad = FittedPipeline.from_bytes(codec_seal_payload(payload))?
+        let _ = bad.score(x, y)?
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true,
+        _ => false,
+    }
+    assert mismatch_err
+
+    let corrupt = bytes.clone()
+    corrupt[bytes.len() - 1] ^= 2
+    let corrupt_err = try {
+        let bad = FittedPipeline.from_bytes(corrupt)?
+        let _ = bad.score(x, y)?
+        false
+    } catch {
+        bml.core.Error.ChecksumMismatch => true,
+        _ => false,
+    }
+    assert corrupt_err
+}

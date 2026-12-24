@@ -1,0 +1,94 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "frame/groupby_agg",
+  "module": "frame",
+  "upstream": {
+    "package": "pandas",
+    "version": "3.1.2",
+    "function": "pandas.DataFrame.groupby"
+  },
+  "operation": "groupby_agg",
+  "inputs": {
+    "frame": "{\"columns\":[{\"name\":\"k\",\"dtype\":\"str\",\"data\":[\"b\",\"a\",\"b\",\"a\",\"a\"],\"valid\":[true,true,true,true,true]},{\"name\":\"v\",\"dtype\":\"f64\",\"data\":[1.0,2.0,0.0,4.0,6.0],\"valid\":[true,true,false,true,true]}]}"
+  },
+  "options": {
+    "key": "k",
+    "value": "v"
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "sum_keys": "a|b",
+      "sum_values": {
+        "dtype": "f64",
+        "shape": [
+          2
+        ],
+        "data": [
+          12.0,
+          1.0
+        ]
+      },
+      "mean_values": {
+        "dtype": "f64",
+        "shape": [
+          2
+        ],
+        "data": [
+          4.0,
+          1.0
+        ]
+      },
+      "count_values": {
+        "dtype": "i64",
+        "shape": [
+          2
+        ],
+        "data": [
+          3,
+          1
+        ]
+      },
+      "mean_columns": "k|v_mean",
+      "count_columns": "k|v_count",
+      "mean_valid": "1|1"
+    }
+  },
+  "comparators": {
+    "sum_keys": {
+      "kind": "exact"
+    },
+    "sum_values": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    },
+    "mean_values": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    },
+    "count_values": {
+      "kind": "int_exact"
+    },
+    "mean_columns": {
+      "kind": "exact"
+    },
+    "count_columns": {
+      "kind": "exact"
+    },
+    "mean_valid": {
+      "kind": "exact"
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-12,
+    "atol": 1e-12
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_frame.py",
+    "recipe": "groupby('k', sort=True, dropna=True)['v'] sum/mean/count with null value skipped.",
+    "notes": "pandas oracle for bml.frame; string outputs summarize schemas/keys/masks, numeric arrays compare values.",
+    "generated_on": "2026-12-23"
+  }
+}

@@ -1,0 +1,686 @@
+namespace bml.gpu
+
+/// `InvalidConfig` error codes emitted when `Backend.Cuda` is requested without fallback.
+pub const ERR_CUDA_UNAVAILABLE: u64 = 6001
+pub const ERR_CUDA_DRIVER: u64 = 6002
+
+/// Execution backend. Pure-Blood CPU is always the default (`Backend.default()`).
+@derive(Copy, Eq, Show)
+pub enum Backend {
+    Cpu
+    Cuda
+}
+
+pub fn Backend.default() -> Backend {
+    Backend.Cpu
+}
+
+pub fn Backend.is_cuda(b: Backend) -> bool {
+    b == Backend.Cuda
+}
+
+/// Discovered CUDA device properties from the vendor driver (`libcuda.so.1`).
+@derive(Eq, Show)
+pub struct GpuDeviceInfo {
+    pub available: bool
+    pub device_name: str
+    pub total_mem_bytes: u64
+    pub driver_version: i32
+}
+
+pub fn GpuDeviceInfo.unavailable() -> GpuDeviceInfo {
+    GpuDeviceInfo {
+        available: false,
+        device_name: "",
+        total_mem_bytes: 0,
+        driver_version: 0,
+    }
+}
+
+/// Raw runtime-`dlopen` C shim bindings (zero static `-lcuda` link dependency).
+pub shareable extern service CudaSys {
+    fn probe(
+        lib_path: std.ffi.CStr,
+        mut name_out: [u8],
+        mut mem_out: u64,
+        mut ver_out: i32,
+    ) -> i32 = "bml_cuda_probe";
+
+    fn unary_f64(
+        lib_path: std.ffi.CStr,
+        ptx: [u8],
+        kernel_name: std.ffi.CStr,
+        x: [f64],
+        mut out: [f64],
+    ) -> i32 = "bml_cuda_unary_f64";
+
+    fn unary_f32(
+        lib_path: std.ffi.CStr,
+        ptx: [u8],
+        kernel_name: std.ffi.CStr,
+        x: [f32],
+        mut out: [f32],
+    ) -> i32 = "bml_cuda_unary_f32";
+
+    fn binary_f64(
+        lib_path: std.ffi.CStr,
+        ptx: [u8],
+        kernel_name: std.ffi.CStr,
+        a: [f64],
+        b: [f64],
+        mut out: [f64],
+    ) -> i32 = "bml_cuda_binary_f64";
+
+    fn binary_f32(
+        lib_path: std.ffi.CStr,
+        ptx: [u8],
+        kernel_name: std.ffi.CStr,
+        a: [f32],
+        b: [f32],
+        mut out: [f32],
+    ) -> i32 = "bml_cuda_binary_f32";
+
+    fn matmul_f64(
+        lib_path: std.ffi.CStr,
+        ptx: [u8],
+        kernel_name: std.ffi.CStr,
+        a: [f64],
+        b: [f64],
+        mut out: [f64],
+        m: u64,
+        k: u64,
+        n: u64,
+    ) -> i32 = "bml_cuda_matmul_f64";
+
+    fn matmul_f32(
+        lib_path: std.ffi.CStr,
+        ptx: [u8],
+        kernel_name: std.ffi.CStr,
+        a: [f32],
+        b: [f32],
+        mut out: [f32],
+        m: u64,
+        k: u64,
+        n: u64,
+    ) -> i32 = "bml_cuda_matmul_f32";
+}
+
+@derive(Copy, Eq)
+pub enum BinaryKind {
+    Add
+    Mul
+}
+
+/// Safe capability wrapping optional CUDA Driver API execution.
+pub service CudaDriver {
+    fn probe_device() -> GpuDeviceInfo;
+    fn run_relu_f64(x: [f64], mut out: [f64]) -> () fails { bml.core.Error };
+    fn run_relu_f32(x: [f32], mut out: [f32]) -> () fails { bml.core.Error };
+    fn run_binary_f64(kind: BinaryKind, a: [f64], b: [f64], mut out: [f64]) -> () fails { bml.core.Error };
+    fn run_binary_f32(kind: BinaryKind, a: [f32], b: [f32], mut out: [f32]) -> () fails { bml.core.Error };
+    fn run_matmul_f64(a: [f64], b: [f64], mut out: [f64], m: u64, k: u64, n: u64) -> () fails { bml.core.Error };
+    fn run_matmul_f32(a: [f32], b: [f32], mut out: [f32], m: u64, k: u64, n: u64) -> () fails { bml.core.Error };
+}
+
+priv fn check_cuda_rc(rc: i32) -> () fails { bml.core.Error } {
+    if rc == 0 {
+        return
+    }
+    if rc == -1 {
+        fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE }
+    }
+    fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER }
+}
+
+priv fn probe_with_lib(lib_path: std.ffi.CStr) -> GpuDeviceInfo needs { CudaSys } {
+    let name_buf: Vec<u8> = []
+    for _ in 0..256 {
+        name_buf.push(0u8)
+    }
+    let total_mem: u64 = 0u64
+    let driver_ver: i32 = 0i32
+    let rc = CudaSys.probe(lib_path, mut name_buf, mut total_mem, mut driver_ver)
+    if rc < 0 {
+        return GpuDeviceInfo.unavailable()
+    }
+    let n = rc.to_u64()
+    let cap = if n <= name_buf.len() { n } else { name_buf.len() }
+    let bytes = std.bytes.Bytes.with_capacity(cap)
+    for i in 0..cap {
+        if name_buf[i] == 0u8 {
+            break
+        }
+        bytes.push_byte(name_buf[i])
+    }
+    let name = bytes.to_str() ?? ""
+    GpuDeviceInfo {
+        available: true,
+        device_name: move name,
+        total_mem_bytes: total_mem,
+        driver_version: driver_ver,
+    }
+}
+
+priv fn binary_kernel_f64(kind: BinaryKind) -> std.ffi.CStr {
+    match kind {
+        .Add => c"vec_add_f64",
+        .Mul => c"vec_mul_f64",
+    }
+}
+
+priv fn binary_kernel_f32(kind: BinaryKind) -> std.ffi.CStr {
+    match kind {
+        .Add => c"vec_add_f32",
+        .Mul => c"vec_mul_f32",
+    }
+}
+
+/// Live runtime `dlopen("libcuda.so.1")` layer (with WSL `/usr/lib/wsl/lib/libcuda.so.1` fallback).
+pub layer CudaDriver.Live: CudaDriver needs { CudaSys } {
+    fn probe_device() -> GpuDeviceInfo {
+        probe_with_lib(c"")
+    }
+
+    fn run_relu_f64(x: [f64], mut out: [f64]) -> () fails { bml.core.Error } {
+        let rc = CudaSys.unary_f64(c"", std.bytes.of_str(PTX_MODULE), c"vec_relu_f64", x, mut out)
+        check_cuda_rc(rc)?
+    }
+
+    fn run_relu_f32(x: [f32], mut out: [f32]) -> () fails { bml.core.Error } {
+        let rc = CudaSys.unary_f32(c"", std.bytes.of_str(PTX_MODULE), c"vec_relu_f32", x, mut out)
+        check_cuda_rc(rc)?
+    }
+
+    fn run_binary_f64(kind: BinaryKind, a: [f64], b: [f64], mut out: [f64]) -> () fails { bml.core.Error } {
+        let rc = CudaSys.binary_f64(c"", std.bytes.of_str(PTX_MODULE), binary_kernel_f64(kind), a, b, mut out)
+        check_cuda_rc(rc)?
+    }
+
+    fn run_binary_f32(kind: BinaryKind, a: [f32], b: [f32], mut out: [f32]) -> () fails { bml.core.Error } {
+        let rc = CudaSys.binary_f32(c"", std.bytes.of_str(PTX_MODULE), binary_kernel_f32(kind), a, b, mut out)
+        check_cuda_rc(rc)?
+    }
+
+    fn run_matmul_f64(a: [f64], b: [f64], mut out: [f64], m: u64, k: u64, n: u64) -> () fails { bml.core.Error } {
+        let rc = CudaSys.matmul_f64(c"", std.bytes.of_str(PTX_MODULE), c"matmul_f64", a, b, mut out, m, k, n)
+        check_cuda_rc(rc)?
+    }
+
+    fn run_matmul_f32(a: [f32], b: [f32], mut out: [f32], m: u64, k: u64, n: u64) -> () fails { bml.core.Error } {
+        let rc = CudaSys.matmul_f32(c"", std.bytes.of_str(PTX_MODULE), c"matmul_f32", a, b, mut out, m, k, n)
+        check_cuda_rc(rc)?
+    }
+}
+
+/// Layer exercising the real runtime `dlopen` failure path against a non-existent `.so` name.
+pub layer CudaDriver.MissingLibrary: CudaDriver needs { CudaSys } {
+    fn probe_device() -> GpuDeviceInfo {
+        probe_with_lib(c"libcuda_nonexistent_bml_test.so.1")
+    }
+
+    fn run_relu_f64(x: [f64], mut out: [f64]) -> () fails { bml.core.Error } {
+        let rc = CudaSys.unary_f64(c"libcuda_nonexistent_bml_test.so.1", std.bytes.of_str(PTX_MODULE), c"vec_relu_f64", x, mut out)
+        check_cuda_rc(rc)?
+    }
+
+    fn run_relu_f32(x: [f32], mut out: [f32]) -> () fails { bml.core.Error } {
+        let rc = CudaSys.unary_f32(c"libcuda_nonexistent_bml_test.so.1", std.bytes.of_str(PTX_MODULE), c"vec_relu_f32", x, mut out)
+        check_cuda_rc(rc)?
+    }
+
+    fn run_binary_f64(kind: BinaryKind, a: [f64], b: [f64], mut out: [f64]) -> () fails { bml.core.Error } {
+        let rc = CudaSys.binary_f64(c"libcuda_nonexistent_bml_test.so.1", std.bytes.of_str(PTX_MODULE), binary_kernel_f64(kind), a, b, mut out)
+        check_cuda_rc(rc)?
+    }
+
+    fn run_binary_f32(kind: BinaryKind, a: [f32], b: [f32], mut out: [f32]) -> () fails { bml.core.Error } {
+        let rc = CudaSys.binary_f32(c"libcuda_nonexistent_bml_test.so.1", std.bytes.of_str(PTX_MODULE), binary_kernel_f32(kind), a, b, mut out)
+        check_cuda_rc(rc)?
+    }
+
+    fn run_matmul_f64(a: [f64], b: [f64], mut out: [f64], m: u64, k: u64, n: u64) -> () fails { bml.core.Error } {
+        let rc = CudaSys.matmul_f64(c"libcuda_nonexistent_bml_test.so.1", std.bytes.of_str(PTX_MODULE), c"matmul_f64", a, b, mut out, m, k, n)
+        check_cuda_rc(rc)?
+    }
+
+    fn run_matmul_f32(a: [f32], b: [f32], mut out: [f32], m: u64, k: u64, n: u64) -> () fails { bml.core.Error } {
+        let rc = CudaSys.matmul_f32(c"libcuda_nonexistent_bml_test.so.1", std.bytes.of_str(PTX_MODULE), c"matmul_f32", a, b, mut out, m, k, n)
+        check_cuda_rc(rc)?
+    }
+}
+
+/// Pure-Blood zero-FFI layer where CUDA is disabled / absent.
+pub layer CudaDriver.Disabled: CudaDriver {
+    fn probe_device() -> GpuDeviceInfo {
+        GpuDeviceInfo.unavailable()
+    }
+
+    fn run_relu_f64(_x: [f64], mut _out: [f64]) -> () fails { bml.core.Error } {
+        fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE }
+    }
+
+    fn run_relu_f32(_x: [f32], mut _out: [f32]) -> () fails { bml.core.Error } {
+        fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE }
+    }
+
+    fn run_binary_f64(_kind: BinaryKind, _a: [f64], _b: [f64], mut _out: [f64]) -> () fails { bml.core.Error } {
+        fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE }
+    }
+
+    fn run_binary_f32(_kind: BinaryKind, _a: [f32], _b: [f32], mut _out: [f32]) -> () fails { bml.core.Error } {
+        fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE }
+    }
+
+    fn run_matmul_f64(_a: [f64], _b: [f64], mut _out: [f64], _m: u64, _k: u64, _n: u64) -> () fails { bml.core.Error } {
+        fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE }
+    }
+
+    fn run_matmul_f32(_a: [f32], _b: [f32], mut _out: [f32], _m: u64, _k: u64, _n: u64) -> () fails { bml.core.Error } {
+        fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE }
+    }
+}
+
+/// Convenience bundles for root `provide` blocks.
+pub bundle LiveCuda = { CudaSys, CudaDriver.Live }
+pub bundle MissingCuda = { CudaSys, CudaDriver.MissingLibrary }
+
+/// Probe runtime availability and device properties of the CUDA vendor driver.
+pub fn probe_cuda() -> GpuDeviceInfo needs { CudaDriver } {
+    CudaDriver.probe_device()
+}
+
+// ---------------------------------------------------------------------------
+// Shape & finiteness validation helpers (identical to bml.array contracts)
+// ---------------------------------------------------------------------------
+
+priv fn broadcast_dim(lhs: u64, rhs: u64) -> Option<u64> {
+    if lhs == rhs { .Some(lhs) }
+    else if lhs == 1 { .Some(rhs) }
+    else if rhs == 1 { .Some(lhs) }
+    else { .None }
+}
+
+priv fn validate_broadcast(a: bml.array.Array, b: bml.array.Array) -> (u64, u64) fails { bml.core.Error } {
+    let rows = match broadcast_dim(a.rows(), b.rows()) {
+        .Some(v) => v,
+        .None => fail bml.core.Error.BroadcastMismatch {
+            lhs_rows: a.rows(),
+            lhs_cols: a.cols(),
+            rhs_rows: b.rows(),
+            rhs_cols: b.cols(),
+        },
+    }
+    let cols = match broadcast_dim(a.cols(), b.cols()) {
+        .Some(v) => v,
+        .None => fail bml.core.Error.BroadcastMismatch {
+            lhs_rows: a.rows(),
+            lhs_cols: a.cols(),
+            rhs_rows: b.rows(),
+            rhs_cols: b.cols(),
+        },
+    }
+    a.require_finite()?
+    b.require_finite()?
+    (rows, cols)
+}
+
+priv fn validate_matmul(a: bml.array.Array, b: bml.array.Array) -> () fails { bml.core.Error } {
+    if a.cols() != b.rows() {
+        fail bml.core.Error.DimensionMismatch { lhs: a.cols(), rhs: b.rows() }
+    }
+    a.require_finite()?
+    b.require_finite()?
+}
+
+priv fn expand_to_f64(a: bml.array.Array, rows: u64, cols: u64) -> Vec<f64> fails { bml.core.Error } {
+    if a.rows() == rows && a.cols() == cols {
+        return a.to_f64_vec()
+    }
+    let out: Vec<f64> = []
+    for i in 0..rows {
+        let ai = if a.rows() == 1 { 0 } else { i }
+        for j in 0..cols {
+            let aj = if a.cols() == 1 { 0 } else { j }
+            out.push(a.get(ai, aj)?)
+        }
+    }
+    out
+}
+
+priv fn expand_to_f32(a: bml.array.Array, rows: u64, cols: u64) -> Vec<f32> fails { bml.core.Error } {
+    if a.rows() == rows && a.cols() == cols {
+        return a.to_f32_vec()
+    }
+    let out: Vec<f32> = []
+    for i in 0..rows {
+        let ai = if a.rows() == 1 { 0 } else { i }
+        for j in 0..cols {
+            let aj = if a.cols() == 1 { 0 } else { j }
+            out.push(a.get(ai, aj)?.to_f32())
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Pure needs-free CPU implementations (bit-identical to bml.array)
+// ---------------------------------------------------------------------------
+
+pub fn cpu_add(a: bml.array.Array, b: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    let _ = validate_broadcast(a, b)?
+    a.add(b)?
+}
+
+pub fn cpu_mul(a: bml.array.Array, b: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    let _ = validate_broadcast(a, b)?
+    a.mul(b)?
+}
+
+pub fn cpu_relu(a: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    a.require_finite()?
+    match a.dtype() {
+        .F64 => {
+            let xs = a.to_f64_vec()
+            let ys: Vec<f64> = []
+            for v in xs {
+                ys.push(if v > 0.0 { v } else { 0.0 })
+            }
+            bml.array.Array.from_f64(a.rows(), a.cols(), ys)?
+        }
+        .F32 => {
+            let xs = a.to_f32_vec()
+            let ys: Vec<f32> = []
+            for v in xs {
+                ys.push(if v > 0.0f32 { v } else { 0.0f32 })
+            }
+            bml.array.Array.from_f32(a.rows(), a.cols(), ys)?
+        }
+    }
+}
+
+pub fn cpu_matmul(a: bml.array.Array, b: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    validate_matmul(a, b)?
+    a.matmul(b)?
+}
+
+// ---------------------------------------------------------------------------
+// Backend-parameterized Array operations (Backend.Cpu | Backend.Cuda)
+// ---------------------------------------------------------------------------
+
+priv fn binary_op(
+    kind: BinaryKind,
+    a: bml.array.Array,
+    b: bml.array.Array,
+    backend: Backend,
+) -> bml.array.Array needs { CudaDriver } fails { bml.core.Error } {
+    let (rows, cols) = validate_broadcast(a, b)?
+    match backend {
+        .Cpu => match kind {
+            .Add => a.add(b)?,
+            .Mul => a.mul(b)?,
+        },
+        .Cuda => {
+            let len = rows * cols
+            let out_f32 = a.dtype() == .F32 && b.dtype() == .F32
+            if out_f32 {
+                let lhs = expand_to_f32(a, rows, cols)?
+                let rhs = expand_to_f32(b, rows, cols)?
+                let out: Vec<f32> = []
+                for _ in 0..len { out.push(0.0f32) }
+                CudaDriver.run_binary_f32(kind, lhs, rhs, mut out)?
+                bml.array.Array.from_f32(rows, cols, out)?
+            } else {
+                let lhs = expand_to_f64(a, rows, cols)?
+                let rhs = expand_to_f64(b, rows, cols)?
+                let out: Vec<f64> = []
+                for _ in 0..len { out.push(0.0) }
+                CudaDriver.run_binary_f64(kind, lhs, rhs, mut out)?
+                bml.array.Array.from_f64(rows, cols, out)?
+            }
+        }
+    }
+}
+
+pub fn add(
+    a: bml.array.Array,
+    b: bml.array.Array,
+    backend: Backend,
+) -> bml.array.Array needs { CudaDriver } fails { bml.core.Error } {
+    binary_op(BinaryKind.Add, a, b, backend)?
+}
+
+pub fn mul(
+    a: bml.array.Array,
+    b: bml.array.Array,
+    backend: Backend,
+) -> bml.array.Array needs { CudaDriver } fails { bml.core.Error } {
+    binary_op(BinaryKind.Mul, a, b, backend)?
+}
+
+pub fn relu(
+    a: bml.array.Array,
+    backend: Backend,
+) -> bml.array.Array needs { CudaDriver } fails { bml.core.Error } {
+    a.require_finite()?
+    match backend {
+        .Cpu => cpu_relu(a)?,
+        .Cuda => {
+            let rows = a.rows()
+            let cols = a.cols()
+            let len = rows * cols
+            match a.dtype() {
+                .F64 => {
+                    let xs = a.to_f64_vec()
+                    let out: Vec<f64> = []
+                    for _ in 0..len { out.push(0.0) }
+                    CudaDriver.run_relu_f64(xs, mut out)?
+                    bml.array.Array.from_f64(rows, cols, out)?
+                }
+                .F32 => {
+                    let xs = a.to_f32_vec()
+                    let out: Vec<f32> = []
+                    for _ in 0..len { out.push(0.0f32) }
+                    CudaDriver.run_relu_f32(xs, mut out)?
+                    bml.array.Array.from_f32(rows, cols, out)?
+                }
+            }
+        }
+    }
+}
+
+pub fn matmul(
+    a: bml.array.Array,
+    b: bml.array.Array,
+    backend: Backend,
+) -> bml.array.Array needs { CudaDriver } fails { bml.core.Error } {
+    validate_matmul(a, b)?
+    match backend {
+        .Cpu => a.matmul(b)?,
+        .Cuda => {
+            let m = a.rows()
+            let k = a.cols()
+            let n = b.cols()
+            let len = m * n
+            let out_f32 = a.dtype() == .F32 && b.dtype() == .F32
+            if out_f32 {
+                let lhs = a.to_f32_vec()
+                let rhs = b.to_f32_vec()
+                let out: Vec<f32> = []
+                for _ in 0..len { out.push(0.0f32) }
+                CudaDriver.run_matmul_f32(lhs, rhs, mut out, m, k, n)?
+                bml.array.Array.from_f32(m, n, out)?
+            } else {
+                let lhs = a.to_f64_vec()
+                let rhs = b.to_f64_vec()
+                let out: Vec<f64> = []
+                for _ in 0..len { out.push(0.0) }
+                CudaDriver.run_matmul_f64(lhs, rhs, mut out, m, k, n)?
+                bml.array.Array.from_f64(m, n, out)?
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fallback operations (automatic CPU fallback when CUDA is unavailable)
+// ---------------------------------------------------------------------------
+
+pub fn add_with_fallback(
+    a: bml.array.Array,
+    b: bml.array.Array,
+    backend: Backend,
+) -> bml.array.Array needs { CudaDriver } fails { bml.core.Error } {
+    let _ = validate_broadcast(a, b)?
+    match backend {
+        .Cpu => a.add(b)?,
+        .Cuda => try {
+            add(a, b, Backend.Cuda)?
+        } catch {
+            bml.core.Error.InvalidConfig { code } => {
+                if code == ERR_CUDA_UNAVAILABLE || code == ERR_CUDA_DRIVER {
+                    a.add(b)?
+                } else {
+                    fail bml.core.Error.InvalidConfig { code }
+                }
+            }
+            _ => ?,
+        },
+    }
+}
+
+pub fn mul_with_fallback(
+    a: bml.array.Array,
+    b: bml.array.Array,
+    backend: Backend,
+) -> bml.array.Array needs { CudaDriver } fails { bml.core.Error } {
+    let _ = validate_broadcast(a, b)?
+    match backend {
+        .Cpu => a.mul(b)?,
+        .Cuda => try {
+            mul(a, b, Backend.Cuda)?
+        } catch {
+            bml.core.Error.InvalidConfig { code } => {
+                if code == ERR_CUDA_UNAVAILABLE || code == ERR_CUDA_DRIVER {
+                    a.mul(b)?
+                } else {
+                    fail bml.core.Error.InvalidConfig { code }
+                }
+            }
+            _ => ?,
+        },
+    }
+}
+
+pub fn relu_with_fallback(
+    a: bml.array.Array,
+    backend: Backend,
+) -> bml.array.Array needs { CudaDriver } fails { bml.core.Error } {
+    a.require_finite()?
+    match backend {
+        .Cpu => cpu_relu(a)?,
+        .Cuda => try {
+            relu(a, Backend.Cuda)?
+        } catch {
+            bml.core.Error.InvalidConfig { code } => {
+                if code == ERR_CUDA_UNAVAILABLE || code == ERR_CUDA_DRIVER {
+                    cpu_relu(a)?
+                } else {
+                    fail bml.core.Error.InvalidConfig { code }
+                }
+            }
+            _ => ?,
+        },
+    }
+}
+
+pub fn matmul_with_fallback(
+    a: bml.array.Array,
+    b: bml.array.Array,
+    backend: Backend,
+) -> bml.array.Array needs { CudaDriver } fails { bml.core.Error } {
+    validate_matmul(a, b)?
+    match backend {
+        .Cpu => a.matmul(b)?,
+        .Cuda => try {
+            matmul(a, b, Backend.Cuda)?
+        } catch {
+            bml.core.Error.InvalidConfig { code } => {
+                if code == ERR_CUDA_UNAVAILABLE || code == ERR_CUDA_DRIVER {
+                    a.matmul(b)?
+                } else {
+                    fail bml.core.Error.InvalidConfig { code }
+                }
+            }
+            _ => ?,
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1D Vector operations (wrapping vec_add_f64, vec_mul_f64, vec_relu_f64)
+// ---------------------------------------------------------------------------
+
+priv fn vector_to_row_array(v: bml.array.Vector) -> bml.array.Array fails { bml.core.Error } {
+    match v.dtype() {
+        .F64 => bml.array.Array.from_f64(1, v.len(), v.to_f64_vec())?,
+        .F32 => bml.array.Array.from_f32(1, v.len(), v.to_f32_vec())?,
+    }
+}
+
+priv fn row_array_to_vector(a: bml.array.Array) -> bml.array.Vector {
+    match a.dtype() {
+        .F64 => bml.array.Vector.from_f64(a.to_f64_vec()),
+        .F32 => bml.array.Vector.from_f32(a.to_f32_vec()),
+    }
+}
+
+pub fn vec_add(
+    a: bml.array.Vector,
+    b: bml.array.Vector,
+    backend: Backend,
+) -> bml.array.Vector needs { CudaDriver } fails { bml.core.Error } {
+    if a.len() != b.len() {
+        fail bml.core.Error.DimensionMismatch { lhs: a.len(), rhs: b.len() }
+    }
+    a.require_finite()?
+    b.require_finite()?
+    let out = add(vector_to_row_array(a)?, vector_to_row_array(b)?, backend)?
+    row_array_to_vector(out)
+}
+
+pub fn vec_mul(
+    a: bml.array.Vector,
+    b: bml.array.Vector,
+    backend: Backend,
+) -> bml.array.Vector needs { CudaDriver } fails { bml.core.Error } {
+    if a.len() != b.len() {
+        fail bml.core.Error.DimensionMismatch { lhs: a.len(), rhs: b.len() }
+    }
+    a.require_finite()?
+    b.require_finite()?
+    let out = mul(vector_to_row_array(a)?, vector_to_row_array(b)?, backend)?
+    row_array_to_vector(out)
+}
+
+pub fn vec_relu(
+    a: bml.array.Vector,
+    backend: Backend,
+) -> bml.array.Vector needs { CudaDriver } fails { bml.core.Error } {
+    a.require_finite()?
+    let out = relu(vector_to_row_array(a)?, backend)?
+    row_array_to_vector(out)
+}
+
+pub fn vec_add_with_fallback(
+    a: bml.array.Vector,
+    b: bml.array.Vector,
+    backend: Backend,
+) -> bml.array.Vector needs { CudaDriver } fails { bml.core.Error } {
+    if a.len() != b.len() {
+        fail bml.core.Error.DimensionMismatch { lhs: a.len(), rhs: b.len() }
+    }
+    a.require_finite()?
+    b.require_finite()?
+    let out = add_with_fallback(vector_to_row_array(a)?, vector_to_row_array(b)?, backend)?
+    row_array_to_vector(out)
+}

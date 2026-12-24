@@ -1,0 +1,76 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "array/transpose_f32",
+  "module": "array",
+  "upstream": {
+    "package": "numpy",
+    "version": "2.5.5",
+    "function": "numpy.transpose"
+  },
+  "operation": "transpose",
+  "inputs": {
+    "a": {
+      "dtype": "f32",
+      "shape": [
+        2,
+        3
+      ],
+      "data": [
+        [
+          1.0,
+          2.5,
+          -3.0
+        ],
+        [
+          4.5,
+          -1.5,
+          0.5
+        ]
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "out": {
+        "dtype": "f32",
+        "shape": [
+          3,
+          2
+        ],
+        "data": [
+          [
+            1.0,
+            4.5
+          ],
+          [
+            2.5,
+            -1.5
+          ],
+          [
+            -3.0,
+            0.5
+          ]
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "out": {
+      "kind": "close",
+      "rtol": 0.0,
+      "atol": 0.0
+    }
+  },
+  "tolerance": {
+    "rtol": 0.0,
+    "atol": 0.0
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_array.py",
+    "recipe": "Hard-coded a [[1.0, 2.5, -3.0], [4.5, -1.5, 0.5]] (2,3) as f32; numpy.transpose(a) -> (3,2).",
+    "notes": "pure data movement; zero tolerance",
+    "generated_on": "2026-12-23"
+  }
+}

@@ -1,0 +1,161 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "sci/hypothesis_chi2_contingency",
+  "module": "sci",
+  "upstream": {
+    "package": "scipy",
+    "version": "1.18.1",
+    "function": "scipy.stats.chi2_contingency"
+  },
+  "operation": "hypothesis_chi2",
+  "inputs": {
+    "obs_2x2": {
+      "dtype": "f64",
+      "shape": [
+        2,
+        2
+      ],
+      "data": [
+        [
+          18.0,
+          7.0
+        ],
+        [
+          6.0,
+          19.0
+        ]
+      ]
+    },
+    "obs_2x3": {
+      "dtype": "f64",
+      "shape": [
+        2,
+        3
+      ],
+      "data": [
+        [
+          12.0,
+          18.0,
+          10.0
+        ],
+        [
+          20.0,
+          10.0,
+          15.0
+        ]
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "yates_stat": 9.695512820512821,
+      "yates_pval": 0.0018471852434783214,
+      "yates_df": 1.0,
+      "yates_expected": {
+        "dtype": "f64",
+        "shape": [
+          2,
+          2
+        ],
+        "data": [
+          [
+            12.0,
+            13.0
+          ],
+          [
+            12.0,
+            13.0
+          ]
+        ]
+      },
+      "noyates_stat": 11.53846153846154,
+      "noyates_pval": 0.0006817102933708388,
+      "rect_stat": 5.008928571428573,
+      "rect_pval": 0.08171936449205311,
+      "rect_df": 2.0,
+      "rect_expected": {
+        "dtype": "f64",
+        "shape": [
+          2,
+          3
+        ],
+        "data": [
+          [
+            15.058823529411764,
+            13.176470588235293,
+            11.764705882352942
+          ],
+          [
+            16.941176470588236,
+            14.823529411764707,
+            13.235294117647058
+          ]
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "yates_stat": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "yates_pval": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "yates_df": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "yates_expected": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "noyates_stat": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "noyates_pval": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "rect_stat": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "rect_pval": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "rect_df": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "rect_expected": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-10,
+    "atol": 1e-12
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_numeric_core.py",
+    "recipe": "scipy.stats.chi2_contingency on 2x2 (with and without Yates correction) and 2x3 contingency tables.",
+    "notes": "Pearson chi-square independence test",
+    "generated_on": "2026-12-23"
+  }
+}

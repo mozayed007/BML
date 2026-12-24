@@ -1,0 +1,62 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "sci/gammaln_basic",
+  "module": "sci",
+  "upstream": {
+    "package": "scipy",
+    "version": "1.18.1",
+    "function": "scipy.special.gammaln"
+  },
+  "operation": "gammaln",
+  "inputs": {
+    "x": {
+      "dtype": "f64",
+      "shape": [
+        5
+      ],
+      "data": [
+        0.5,
+        1.0,
+        2.0,
+        5.0,
+        10.0
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "out": {
+        "dtype": "f64",
+        "shape": [
+          5
+        ],
+        "data": [
+          0.5723649429247,
+          0.0,
+          0.0,
+          3.1780538303479458,
+          12.801827480081469
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "out": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-10,
+    "atol": 1e-12
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_numeric_core.py",
+    "recipe": "scipy.special.gammaln(x).",
+    "notes": "log-gamma positive arguments",
+    "generated_on": "2026-12-23"
+  }
+}

@@ -1,0 +1,214 @@
+namespace bml.ml
+
+/// Gaussian process regressor with isotropic RBF kernel
+/// `k(x, x') = exp(-||x - x'||^2 / (2 * length_scale^2))`
+/// and diagonal observation noise variance `alpha`.
+/// Fitted via Cholesky factorization `K + alpha * I = L * L^T` (Rasmussen &
+/// Williams 2006, Algorithm 2.1). `predict` returns `(mean, std)`.
+@derive(Copy)
+pub struct GaussianProcessRegressor {
+    pub length_scale: f64 = 1.0
+    pub alpha: f64 = 1e-10
+    pub normalize_y: bool = false
+}
+
+/// Fitted Gaussian process regressor.
+pub struct FittedGaussianProcessRegressor {
+    priv x_train: Vec<f64>
+    priv chol_l: Vec<f64>
+    priv dual_alpha: Vec<f64>
+    priv y_mean: f64
+    priv length_scale: f64
+    priv alpha: f64
+    priv log_marginal_likelihood_v: f64
+    priv n_samples: u64
+    priv n_features: u64
+}
+
+priv fn gp_rbf_train(x: bml.array.Array, i: u64, j: u64, p: u64, inv_2l2: f64) -> f64 fails { bml.core.Error } {
+    let dist2: f64 = 0.0
+    for col in 0..p {
+        let d = x.get(i, col)? - x.get(j, col)?
+        dist2 += d * d
+    }
+    (-dist2 * inv_2l2).exp()
+}
+
+priv fn gp_rbf_query(query: bml.array.Array, qi: u64, x_train: [f64], ti: u64, p: u64, inv_2l2: f64) -> f64 fails { bml.core.Error } {
+    let dist2: f64 = 0.0
+    let base = ti * p
+    for col in 0..p {
+        let d = query.get(qi, col)? - x_train[base + col]
+        dist2 += d * d
+    }
+    (-dist2 * inv_2l2).exp()
+}
+
+priv fn gp_cholesky_factor(kmat: [f64], n: u64) -> Vec<f64> fails { bml.core.Error } {
+    let l: Vec<f64> = []
+    for _ in 0..(n * n) {
+        l.push(0.0)
+    }
+    for i in 0..n {
+        for j in 0..(i + 1) {
+            let sum = kmat[i * n + j]
+            for k in 0..j {
+                sum -= l[i * n + k] * l[j * n + k]
+            }
+            if i == j {
+                if !sum.is_finite() || sum <= 0.0 {
+                    fail bml.core.Error.Singular { pivot: i }
+                }
+                l[i * n + i] = sum.sqrt()
+            } else {
+                l[i * n + j] = sum / l[j * n + j]
+            }
+        }
+    }
+    l
+}
+
+priv fn gp_forward_solve(l: [f64], rhs: [f64], n: u64) -> Vec<f64> {
+    let z: Vec<f64> = []
+    for i in 0..n {
+        let sum = rhs[i]
+        for k in 0..i {
+            sum -= l[i * n + k] * z[k]
+        }
+        z.push(sum / l[i * n + i])
+    }
+    z
+}
+
+priv fn gp_backward_solve(l: [f64], z: [f64], n: u64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for _ in 0..n {
+        out.push(0.0)
+    }
+    for rev in 0..n {
+        let i = n - 1 - rev
+        let sum = z[i]
+        for k in (i + 1)..n {
+            sum -= l[k * n + i] * out[k]
+        }
+        out[i] = sum / l[i * n + i]
+    }
+    out
+}
+
+pub fn GaussianProcessRegressor.fit(model: GaussianProcessRegressor, x: bml.array.Array, y: bml.array.Vector) -> FittedGaussianProcessRegressor fails { bml.core.Error } {
+    if !model.length_scale.is_finite() || model.length_scale <= 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 51 }
+    }
+    if !model.alpha.is_finite() || model.alpha < 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 52 }
+    }
+    validate_targets(x, y)?
+    let n = x.rows()
+    let p = x.cols()
+    let y_mean = if model.normalize_y { y.mean()? } else { 0.0 }
+    let yc: Vec<f64> = []
+    for i in 0..n {
+        yc.push(y.get(i)? - y_mean)
+    }
+    let x_flat: Vec<f64> = []
+    for i in 0..n {
+        for j in 0..p {
+            x_flat.push(x.get(i, j)?)
+        }
+    }
+    let inv_2l2 = 0.5 / (model.length_scale * model.length_scale)
+    let kmat: Vec<f64> = []
+    for i in 0..n {
+        for j in 0..n {
+            let kv = if i == j {
+                1.0 + model.alpha
+            } else {
+                gp_rbf_train(x, i, j, p, inv_2l2)?
+            }
+            kmat.push(kv)
+        }
+    }
+    let chol_l = gp_cholesky_factor(kmat, n)?
+    let z = gp_forward_solve(chol_l, yc, n)
+    let dual_alpha = gp_backward_solve(chol_l, z, n)
+
+    let quad: f64 = 0.0
+    let log_det_half: f64 = 0.0
+    for i in 0..n {
+        quad += yc[i] * dual_alpha[i]
+        log_det_half += chol_l[i * n + i].ln()
+    }
+    let log2pi = 1.8378770664093453
+    let lml = -0.5 * quad - log_det_half - 0.5 * n.to_f64() * log2pi
+
+    FittedGaussianProcessRegressor {
+        x_train: x_flat
+        chol_l
+        dual_alpha
+        y_mean
+        length_scale: model.length_scale
+        alpha: model.alpha
+        log_marginal_likelihood_v: lml
+        n_samples: n
+        n_features: p
+    }
+}
+
+/// Predict posterior `(mean, std)` vectors at query points `x`.
+pub fn FittedGaussianProcessRegressor.predict(f: FittedGaussianProcessRegressor, x: bml.array.Array) -> (bml.array.Vector, bml.array.Vector) fails { bml.core.Error } {
+    s4_check_predict_x(x, f.n_features)?
+    let m = x.rows()
+    let n = f.n_samples
+    let p = f.n_features
+    let inv_2l2 = 0.5 / (f.length_scale * f.length_scale)
+    let means: Vec<f64> = []
+    let stds: Vec<f64> = []
+    for q in 0..m {
+        let k_star: Vec<f64> = []
+        let mu = f.y_mean
+        for i in 0..n {
+            let kv = gp_rbf_query(x, q, f.x_train, i, p, inv_2l2)?
+            k_star.push(kv)
+            mu += kv * f.dual_alpha[i]
+        }
+        let v = gp_forward_solve(f.chol_l, k_star, n)
+        let v_norm2: f64 = 0.0
+        for i in 0..n {
+            v_norm2 += v[i] * v[i]
+        }
+        let var_raw = 1.0 - v_norm2
+        let var_clamped = if var_raw > 0.0 { var_raw } else { 0.0 }
+        means.push(mu)
+        stds.push(var_clamped.sqrt())
+    }
+    (bml.array.Vector.from_f64(means), bml.array.Vector.from_f64(stds))
+}
+
+/// Convenience accessor returning only the posterior predictive mean vector.
+pub fn FittedGaussianProcessRegressor.predict_mean(f: FittedGaussianProcessRegressor, x: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
+    let (mean, _) = f.predict(x)?
+    mean
+}
+
+/// R^2 score of the posterior predictive mean against `y`.
+pub fn FittedGaussianProcessRegressor.score(f: FittedGaussianProcessRegressor, x: bml.array.Array, y: bml.array.Vector) -> f64 fails { bml.core.Error } {
+    let (mean, _) = f.predict(x)?
+    r2_score(y, mean)?
+}
+
+pub fn FittedGaussianProcessRegressor.log_marginal_likelihood(f: FittedGaussianProcessRegressor) -> f64 {
+    f.log_marginal_likelihood_v
+}
+
+pub fn FittedGaussianProcessRegressor.alpha_weights(f: FittedGaussianProcessRegressor) -> bml.array.Vector {
+    bml.array.Vector.from_f64(f.dual_alpha.clone())
+}
+
+pub fn FittedGaussianProcessRegressor.length_scale(f: FittedGaussianProcessRegressor) -> f64 {
+    f.length_scale
+}
+
+pub fn FittedGaussianProcessRegressor.alpha(f: FittedGaussianProcessRegressor) -> f64 {
+    f.alpha
+}

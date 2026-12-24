@@ -1,0 +1,316 @@
+namespace bml.ml
+
+priv fn pca_test_parabola_x() -> bml.array.Array fails { bml.core.Error } {
+    bml.array.Array.from_f64(5, 2, [
+        -2.0, 4.0,
+        -1.0, 1.0,
+        0.0, 0.0,
+        1.0, 1.0,
+        2.0, 4.0,
+    ])?
+}
+
+priv fn pca_test_general_x() -> bml.array.Array fails { bml.core.Error } {
+    bml.array.Array.from_f64(6, 3, [
+        1.0, 2.0, 3.0,
+        2.0, 1.0, 0.0,
+        3.0, 5.0, 2.0,
+        4.0, 3.0, 7.0,
+        0.0, 4.0, 1.0,
+        2.0, 2.0, 5.0,
+    ])?
+}
+
+test "decomposition: PCA exact parabola principal axes" {
+    let x = pca_test_parabola_x()?
+    let fit = (PCA {}).fit(x)?
+    let mean = fit.mean()
+    assert mean.len() == 2
+    assert mean.get(0)?.abs() < 1e-12
+    assert (mean.get(1)? - 2.0).abs() < 1e-12
+    assert fit.n_components() == 2
+    let components = fit.components()?
+    assert components.shape() == (2, 2)
+    assert components.get(0, 0)?.abs() < 1e-12
+    assert (components.get(0, 1)? - 1.0).abs() < 1e-12
+    assert (components.get(1, 0)? - 1.0).abs() < 1e-12
+    assert components.get(1, 1)?.abs() < 1e-12
+    let ev = fit.explained_variance()
+    assert (ev.get(0)? - 3.5).abs() < 1e-12
+    assert (ev.get(1)? - 2.5).abs() < 1e-12
+    let ratio = fit.explained_variance_ratio()
+    assert (ratio.get(0)? - 3.5 / 6.0).abs() < 1e-12
+    assert (ratio.get(1)? - 2.5 / 6.0).abs() < 1e-12
+    assert ((ratio.get(0)? + ratio.get(1)?) - 1.0).abs() < 1e-12
+
+    let z = fit.transform(x)?
+    assert z.shape() == (5, 2)
+    let expected_z = bml.array.Array.from_f64(5, 2, [2.0, -2.0, -1.0, -1.0, -2.0, 0.0, -1.0, 1.0, 2.0, 2.0])?
+    for i in 0..5 {
+        assert (z.get(i, 0)? - expected_z.get(i, 0)?).abs() < 1e-10
+        assert (z.get(i, 1)? - expected_z.get(i, 1)?).abs() < 1e-10
+    }
+    let ft = (PCA {}).fit_transform(x)?
+    assert ft.shape() == (5, 2)
+    for i in 0..5 {
+        assert (ft.get(i, 0)? - z.get(i, 0)?).abs() < 1e-12
+        assert (ft.get(i, 1)? - z.get(i, 1)?).abs() < 1e-12
+    }
+    let recon = fit.inverse_transform(z)?
+    assert recon.shape() == (5, 2)
+    for i in 0..5 {
+        for j in 0..2 {
+            assert (recon.get(i, j)? - x.get(i, j)?).abs() < 1e-10
+        }
+    }
+    assert (fit.score(x)? - 1.0).abs() < 1e-10
+}
+
+test "decomposition: PCA one component reconstruction score" {
+    let x = pca_test_parabola_x()?
+    let fit = (PCA { n_components: 1 }).fit(x)?
+    assert fit.n_components() == 1
+    assert fit.components()?.shape() == (1, 2)
+    assert (fit.explained_variance().get(0)? - 3.5).abs() < 1e-12
+    assert (fit.explained_variance_ratio().get(0)? - 3.5 / 6.0).abs() < 1e-12
+    let z = fit.transform(x)?
+    assert z.shape() == (5, 1)
+    let expected: [f64; 5] = [2.0, -1.0, -2.0, -1.0, 2.0]
+    for i in 0..5 {
+        assert (z.get(i, 0)? - expected[i]).abs() < 1e-10
+    }
+    let recon = fit.inverse_transform(z)?
+    assert recon.shape() == (5, 2)
+    for i in 0..5 {
+        assert recon.get(i, 0)?.abs() < 1e-10
+        assert (recon.get(i, 1)? - (2.0 + expected[i])).abs() < 1e-10
+    }
+    // SSE from discarding the x-axis component is 10; SST is 24.
+    assert (fit.score(x)? - (14.0 / 24.0)).abs() < 1e-10
+}
+
+test "decomposition: PCA isotropic square has half variance per component" {
+    let x = bml.array.Array.from_f64(4, 2, [1.0, 1.0, 1.0, 2.0, 2.0, 1.0, 2.0, 2.0])?
+    let fit = (PCA { n_components: 1 }).fit(x)?
+    assert (fit.mean().get(0)? - 1.5).abs() < 1e-12
+    assert (fit.mean().get(1)? - 1.5).abs() < 1e-12
+    let ev = fit.explained_variance().get(0)?
+    assert (ev - (1.0 / 3.0)).abs() < 1e-12
+    let ratio = fit.explained_variance_ratio().get(0)?
+    assert (ratio - 0.5).abs() < 1e-12
+    assert (fit.score(x)? - 0.5).abs() < 1e-9
+    let full = (PCA {}).fit(x)?
+    assert full.n_components() == 2
+    assert (full.score(x)? - 1.0).abs() < 1e-9
+    let ratio_sum = full.explained_variance_ratio().get(0)? + full.explained_variance_ratio().get(1)?
+    assert (ratio_sum - 1.0).abs() < 1e-12
+}
+
+test "decomposition: PCA general data orthonormal basis and sign convention" {
+    let x = pca_test_general_x()?
+    let fit = (PCA {}).fit(x)?
+    assert fit.n_components() == 3
+    let mean = fit.mean()
+    assert (mean.get(0)? - 2.0).abs() < 1e-12
+    assert (mean.get(1)? - (17.0 / 6.0)).abs() < 1e-12
+    assert (mean.get(2)? - 3.0).abs() < 1e-12
+    let comp = fit.components()?
+    assert comp.shape() == (3, 3)
+    for a in 0..3 {
+        for b in 0..3 {
+            let dot: f64 = 0.0
+            for j in 0..3 {
+                dot += comp.get(a, j)? * comp.get(b, j)?
+            }
+            let target = if a == b { 1.0 } else { 0.0 }
+            assert (dot - target).abs() < 1e-10
+        }
+        // Largest-absolute loading is positive (lowest index on ties).
+        let best: u64 = 0
+        let best_abs = comp.get(a, 0)?.abs()
+        for j in 1..3 {
+            let v = comp.get(a, j)?.abs()
+            if v > best_abs {
+                best = j
+                best_abs = v
+            }
+        }
+        assert comp.get(a, best)? > 0.0
+    }
+    let ev = fit.explained_variance()
+    assert ev.get(0)? >= ev.get(1)? - 1e-12
+    assert ev.get(1)? >= ev.get(2)? - 1e-12
+    assert ev.get(2)? >= -1e-15
+    let ratio = fit.explained_variance_ratio()
+    let ratio_sum = ratio.get(0)? + ratio.get(1)? + ratio.get(2)?
+    assert (ratio_sum - 1.0).abs() < 1e-10
+    let z = fit.transform(x)?
+    assert z.shape() == (6, 3)
+    let recon = fit.inverse_transform(z)?
+    assert recon.shape() == (6, 3)
+    for i in 0..6 {
+        for j in 0..3 {
+            assert (recon.get(i, j)? - x.get(i, j)?).abs() < 1e-8
+        }
+    }
+    assert (fit.score(x)? - 1.0).abs() < 1e-10
+
+    let one = (PCA { n_components: 1 }).fit(x)?
+    let r1 = one.explained_variance_ratio()
+    assert r1.len() == 1
+    assert r1.get(0)? > 0.0 && r1.get(0)? < 1.0
+    assert one.score(x)? < 1.0 && one.score(x)? > 0.0
+}
+
+test "decomposition: PCA default k on wide data and constant data" {
+    let wide = bml.array.Array.from_f64(2, 4, [1.0, 2.0, 3.0, 4.0, 3.0, 4.0, 5.0, 6.0])?
+    let fit = (PCA {}).fit(wide)?
+    assert fit.n_components() == 2
+    assert fit.components()?.shape() == (2, 4)
+    assert fit.explained_variance().len() == 2
+    let ev0 = fit.explained_variance().get(0)?
+    assert (ev0 - 8.0).abs() < 1e-10
+    assert fit.explained_variance().get(1)?.abs() < 1e-10
+    let ratio = fit.explained_variance_ratio()
+    assert (ratio.get(0)? - 1.0).abs() < 1e-10
+    assert ratio.get(1)?.abs() < 1e-10
+    assert (fit.score(wide)? - 1.0).abs() < 1e-9
+
+    let constant = bml.array.Array.from_f64(3, 2, [5.0, 5.0, 5.0, 5.0, 5.0, 5.0])?
+    let cfit = (PCA {}).fit(constant)?
+    assert cfit.n_components() == 2
+    let cev = cfit.explained_variance()
+    assert cev.get(0)?.abs() < 1e-15 && cev.get(1)?.abs() < 1e-15
+    let cratio = cfit.explained_variance_ratio()
+    assert cratio.get(0)? == 0.0 && cratio.get(1)? == 0.0
+    let cz = cfit.transform(constant)?
+    for i in 0..3 {
+        for j in 0..2 {
+            assert cz.get(i, j)?.abs() < 1e-12
+        }
+    }
+    assert (cfit.score(constant)? - 1.0).abs() < 1e-12
+}
+
+test "decomposition: PCA f32 input and validation errors" {
+    let xf = bml.array.Array.from_f32(4, 2, [1.0f32, 1.0f32, 1.0f32, 2.0f32, 2.0f32, 1.0f32, 2.0f32, 2.0f32])?
+    let ffit = (PCA {}).fit(xf)?
+    assert ffit.mean().dtype() == .F64
+    assert ffit.components()?.dtype() == .F64
+    assert (ffit.score(xf)? - 1.0).abs() < 1e-6
+
+    let x = pca_test_general_x()?
+    let too_many = try {
+        let f = (PCA { n_components: 4 }).fit(x)?
+        let _ = f.mean()
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 2 } => true,
+        _ => false,
+    }
+    assert too_many
+    let too_many_wide = try {
+        let f = (PCA { n_components: 3 }).fit(bml.array.Array.from_f64(2, 4, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])?)?
+        let _ = f.mean()
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 2 } => true,
+        _ => false,
+    }
+    assert too_many_wide
+    let one_sample = try {
+        let f = (PCA {}).fit(bml.array.Array.from_f64(1, 2, [1.0, 2.0])?)?
+        let _ = f.mean()
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 1 } => true,
+        _ => false,
+    }
+    assert one_sample
+    let empty = try {
+        let f = (PCA {}).fit(bml.array.Array.from_f64(0, 2, [])?)?
+        let _ = f.mean()
+        false
+    } catch {
+        bml.core.Error.EmptyInput => true,
+        _ => false,
+    }
+    assert empty
+    let bad_x = bml.array.Array.from_f64(2, 2, [1.0, 2.0, 3.0, std.f64.NAN])?
+    let non_finite = try {
+        let f = (PCA {}).fit(bad_x)?
+        let _ = f.mean()
+        false
+    } catch {
+        bml.core.Error.NonFinite { index: 3 } => true,
+        _ => false,
+    }
+    assert non_finite
+
+    let fit = (PCA { n_components: 2 }).fit(x)?
+    let wrong_cols = try {
+        let z = fit.transform(bml.array.Array.from_f64(1, 2, [1.0, 2.0])?)?
+        let _ = z.rows()
+        false
+    } catch {
+        bml.core.Error.DimensionMismatch { lhs: 2, rhs: 3 } => true,
+        _ => false,
+    }
+    assert wrong_cols
+    let transform_empty = try {
+        let z = fit.transform(bml.array.Array.from_f64(0, 3, [])?)?
+        let _ = z.rows()
+        false
+    } catch {
+        bml.core.Error.EmptyInput => true,
+        _ => false,
+    }
+    assert transform_empty
+    let transform_bad = try {
+        let z = fit.transform(bml.array.Array.from_f64(1, 3, [1.0, std.f64.INFINITY, 2.0])?)?
+        let _ = z.rows()
+        false
+    } catch {
+        bml.core.Error.NonFinite { index: 1 } => true,
+        _ => false,
+    }
+    assert transform_bad
+
+    let one = (PCA { n_components: 1 }).fit(x)?
+    let inverse_wrong = try {
+        let r = one.inverse_transform(bml.array.Array.from_f64(1, 2, [1.0, 2.0])?)?
+        let _ = r.rows()
+        false
+    } catch {
+        bml.core.Error.DimensionMismatch { lhs: 2, rhs: 1 } => true,
+        _ => false,
+    }
+    assert inverse_wrong
+    let inverse_empty = try {
+        let r = one.inverse_transform(bml.array.Array.from_f64(0, 1, [])?)?
+        let _ = r.rows()
+        false
+    } catch {
+        bml.core.Error.EmptyInput => true,
+        _ => false,
+    }
+    assert inverse_empty
+    let inverse_bad = try {
+        let r = one.inverse_transform(bml.array.Array.from_f64(1, 1, [std.f64.NAN])?)?
+        let _ = r.rows()
+        false
+    } catch {
+        bml.core.Error.NonFinite { index: 0 } => true,
+        _ => false,
+    }
+    assert inverse_bad
+    let score_bad = try {
+        let s = one.score(bml.array.Array.from_f64(1, 2, [1.0, 2.0])?)?
+        let _ = s
+        false
+    } catch {
+        bml.core.Error.DimensionMismatch { lhs: 2, rhs: 3 } => true,
+        _ => false,
+    }
+    assert score_bad
+}

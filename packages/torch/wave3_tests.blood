@@ -1,0 +1,951 @@
+namespace bml.torch
+
+priv const W3_FD_H: f64 = 1.0e-6
+priv const W3_FD_TOL: f64 = 1.0e-5
+
+priv fn w3_perturb_linear(a: bml.array.Array, idx: u64, delta: f64) -> bml.array.Array fails { bml.core.Error } {
+    let rows = a.rows()
+    let cols = a.cols()
+    let xs = a.to_f64_vec()
+    xs[idx] += delta
+    bml.array.Array.from_f64(rows, cols, xs)?
+}
+
+priv fn w3_nonuniform_vec(n: u64, offset: f64, scale: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for k in 0..n {
+        let v = (((k * 7 + 3) % 13).to_f64() - 6.0) * scale + offset + 0.013 * k.to_f64()
+        out.push(v)
+    }
+    out
+}
+
+priv fn w3_target_for(mut s: Session, out_id: u64) -> u64 fails { bml.core.Error } {
+    let ov = s.tensor(out_id)?
+    let tv = w3_nonuniform_vec(ov.len(), -0.15, 0.12)
+    let t_arr = bml.array.Array.from_f64(ov.rows(), ov.cols(), tv)?
+    Session.leaf(mut s, t_arr)?
+}
+
+priv fn w3_mse_scalar(mut s: Session, pred_id: u64, target_id: u64) -> f64 fails { bml.core.Error } {
+    let loss_id = mse(mut s, pred_id, target_id)?
+    s.tensor(loss_id)?.get(0, 0)?
+}
+
+priv fn w3_pair_mse_loss(mut s: Session, out1: u64, t1: u64, out2: u64, t2: u64) -> u64 fails { bml.core.Error } {
+    let l1 = mse(mut s, out1, t1)?
+    let l2 = mse(mut s, out2, t2)?
+    add(mut s, l1, l2)?
+}
+
+priv fn w3_conv_net_forward(
+    conv: Conv2d,
+    pool: MaxPool2d,
+    flat: Flatten,
+    head: Linear,
+    mut s: Session,
+    x_id: u64,
+) -> u64 fails { bml.core.Error } {
+    let c_out = Conv2d.forward(conv, mut s, x_id)?
+    let a_out = relu(mut s, c_out)?
+    let p_out = MaxPool2d.forward(pool, mut s, a_out)?
+    let f_out = Flatten.forward(flat, mut s, p_out)?
+    Linear.forward(head, mut s, f_out)?
+}
+
+priv fn w3_aap_flat_head_forward(
+    aap: AdaptiveAvgPool2d,
+    fl: Flatten,
+    head: Linear,
+    mut s: Session,
+    x_id: u64,
+) -> u64 fails { bml.core.Error } {
+    let p_id = AdaptiveAvgPool2d.forward(aap, mut s, x_id)?
+    let f_id = Flatten.forward(fl, mut s, p_id)?
+    Linear.forward(head, mut s, f_id)?
+}
+
+priv fn w3_concat_combo_forward(mut s: Session, a: u64, b: u64) -> u64 fails { bml.core.Error } {
+    let cr = concat_rows(mut s, a, b)?
+    let cc = concat_cols(mut s, a, b)?
+    let cr_flat = reshape(mut s, cr, 2, 4)?
+    add(mut s, cc, cr_flat)?
+}
+
+test "TensorShape N-D metadata and reshape_nd concat_rows concat_cols gradients" {
+    let sh4 = TensorShape.d4(2, 3, 4, 5)?
+    assert sh4.ndim() == 4 && sh4.numel() == 120
+    assert sh4.dim(0)? == 2 && sh4.dim(3)? == 5
+    assert sh4.as_nchw()? == (2, 3, 4, 5)
+    assert sh4.as_2d_storage() == (2, 60)
+
+    let sh3 = TensorShape.d3(2, 4, 3)?
+    assert sh3.ndim() == 3 && sh3.numel() == 24
+    assert sh3.as_btd()? == (2, 4, 3)
+
+    let s = Session.new()
+    let x0_vals = w3_nonuniform_vec(24, 0.2, 0.1)
+    let x = Session.param_4d(mut s, 2, 3, 2, 2, x0_vals)?
+    assert s.ndim(x)? == 4
+    assert s.shape_4d(x)? == (2, 3, 2, 2)
+
+    // Shape preservation across unary and binary elementwise ops.
+    let act = tanh(mut s, x)?
+    assert s.shape_4d(act)? == (2, 3, 2, 2)
+    let sum4 = add(mut s, x, act)?
+    assert s.shape_4d(sum4)? == (2, 3, 2, 2)
+    let r3 = reshape_3d(mut s, sum4, 2, 4, 3)?
+    assert s.shape_3d(r3)? == (2, 4, 3)
+
+    let t = w3_target_for(mut s, r3)?
+    let loss = mse(mut s, r3, t)?
+    s.backward(loss)?
+    let gx = s.grad_vec(x)?
+    let x_orig = s.tensor(x)?
+    for k in 0..x_orig.len() {
+        s.set_param(x, w3_perturb_linear(x_orig.clone(), k, W3_FD_H)?)?
+        let tp1 = tanh(mut s, x)?
+        let sp1 = add(mut s, x, tp1)?
+        let p_id = reshape_3d(mut s, sp1, 2, 4, 3)?
+        let lp = w3_mse_scalar(mut s, p_id, t)?
+
+        s.set_param(x, w3_perturb_linear(x_orig.clone(), k, -W3_FD_H)?)?
+        let tm1 = tanh(mut s, x)?
+        let sm1 = add(mut s, x, tm1)?
+        let m_id = reshape_3d(mut s, sm1, 2, 4, 3)?
+        let lm = w3_mse_scalar(mut s, m_id, t)?
+        assert (gx[k] - (lp - lm) / (2.0 * W3_FD_H)).abs() <= W3_FD_TOL
+    }
+    s.set_param(x, x_orig)?
+
+    // Check concat_rows and concat_cols finite-difference gradients.
+    let s2 = Session.new()
+    let a0 = bml.array.Array.from_f64(2, 2, [0.3, -0.5, 0.7, 0.2])?
+    let b0 = bml.array.Array.from_f64(2, 2, [-0.4, 0.8, 0.1, -0.9])?
+    let a = s2.param(a0.clone())?
+    let b = s2.param(b0.clone())?
+    let cr_chk = concat_rows(mut s2, a, b)?
+    assert s2.tensor(cr_chk)?.shape() == (4, 2)
+    let cc_chk = concat_cols(mut s2, a, b)?
+    assert s2.tensor(cc_chk)?.shape() == (2, 4)
+    let combined = w3_concat_combo_forward(mut s2, a, b)?
+    let t2 = w3_target_for(mut s2, combined)?
+    let l2 = mse(mut s2, combined, t2)?
+    s2.backward(l2)?
+    let ga = s2.grad_vec(a)?
+    let gb = s2.grad_vec(b)?
+    for k in 0..4 {
+        s2.set_param(a, w3_perturb_linear(a0.clone(), k, W3_FD_H)?)?
+        let yp = w3_concat_combo_forward(mut s2, a, b)?
+        let lp = w3_mse_scalar(mut s2, yp, t2)?
+        s2.set_param(a, w3_perturb_linear(a0.clone(), k, -W3_FD_H)?)?
+        let ym = w3_concat_combo_forward(mut s2, a, b)?
+        let lm = w3_mse_scalar(mut s2, ym, t2)?
+        assert (ga[k] - (lp - lm) / (2.0 * W3_FD_H)).abs() <= W3_FD_TOL
+    }
+    s2.set_param(a, a0)?
+    for k in 0..4 {
+        s2.set_param(b, w3_perturb_linear(b0.clone(), k, W3_FD_H)?)?
+        let yp = w3_concat_combo_forward(mut s2, a, b)?
+        let lp = w3_mse_scalar(mut s2, yp, t2)?
+        s2.set_param(b, w3_perturb_linear(b0.clone(), k, -W3_FD_H)?)?
+        let ym = w3_concat_combo_forward(mut s2, a, b)?
+        let lm = w3_mse_scalar(mut s2, ym, t2)?
+        assert (gb[k] - (lp - lm) / (2.0 * W3_FD_H)).abs() <= W3_FD_TOL
+    }
+    s2.set_param(b, b0)?
+}
+
+test "Conv2d forward and finite difference gradients with and without bias" {
+    // Padded strided Conv2d with bias: input (2, 2, 3, 3), weight (2, 2, 2, 2), stride=1, pad=1.
+    let s = Session.new()
+    let x_vals = w3_nonuniform_vec(36, 0.1, 0.15)
+    let x = Session.param_4d(mut s, 2, 2, 3, 3, x_vals)?
+    let conv = Conv2d.new(mut s, 17, 2, 2, 2, 1, 1, true)?
+    assert Conv2d.parameters(conv).len() == 2
+    let b_id = match conv.bias {
+        .Some(id) => id,
+        .None => 0,
+    }
+    s.set_param(b_id, bml.array.Array.from_f64(1, 2, [0.25, -0.35])?)?
+
+    let y = Conv2d.forward(conv, mut s, x)?
+    assert s.shape_4d(y)? == (2, 2, 4, 4)
+    let t = w3_target_for(mut s, y)?
+    let loss = mse(mut s, y, t)?
+    s.backward(loss)?
+
+    let check_ids: Vec<u64> = [x, conv.weight, b_id]
+    for pid in check_ids {
+        let orig = s.tensor(pid)?
+        let grad = s.grad_vec(pid)?
+        for k in 0..orig.len() {
+            s.set_param(pid, w3_perturb_linear(orig.clone(), k, W3_FD_H)?)?
+            let yp = Conv2d.forward(conv, mut s, x)?
+            let lp = w3_mse_scalar(mut s, yp, t)?
+            s.set_param(pid, w3_perturb_linear(orig.clone(), k, -W3_FD_H)?)?
+            let ym = Conv2d.forward(conv, mut s, x)?
+            let lm = w3_mse_scalar(mut s, ym, t)?
+            assert (grad[k] - (lp - lm) / (2.0 * W3_FD_H)).abs() <= W3_FD_TOL
+        }
+        s.set_param(pid, orig)?
+    }
+
+    // Stride-2 no-bias Conv2d: input (1, 2, 4, 4), kernel (3, 2, 2, 2), stride=2, pad=0 -> (1, 3, 2, 2).
+    let s2 = Session.new()
+    let x2 = Session.param_4d(mut s2, 1, 2, 4, 4, w3_nonuniform_vec(32, -0.1, 0.14))?
+    let conv2 = Conv2d.new(mut s2, 29, 2, 3, 2, 2, 0, false)?
+    assert Conv2d.parameters(conv2).len() == 1
+    let y2 = Conv2d.forward(conv2, mut s2, x2)?
+    assert s2.shape_4d(y2)? == (1, 3, 2, 2)
+    let t2 = w3_target_for(mut s2, y2)?
+    let l2 = mse(mut s2, y2, t2)?
+    s2.backward(l2)?
+    for pid in [x2, conv2.weight] {
+        let orig = s2.tensor(pid)?
+        let grad = s2.grad_vec(pid)?
+        for k in 0..orig.len() {
+            s2.set_param(pid, w3_perturb_linear(orig.clone(), k, W3_FD_H)?)?
+            let yp = Conv2d.forward(conv2, mut s2, x2)?
+            let lp = w3_mse_scalar(mut s2, yp, t2)?
+            s2.set_param(pid, w3_perturb_linear(orig.clone(), k, -W3_FD_H)?)?
+            let ym = Conv2d.forward(conv2, mut s2, x2)?
+            let lm = w3_mse_scalar(mut s2, ym, t2)?
+            assert (grad[k] - (lp - lm) / (2.0 * W3_FD_H)).abs() <= W3_FD_TOL
+        }
+        s2.set_param(pid, orig)?
+    }
+}
+
+test "MaxPool2d AvgPool2d AdaptiveAvgPool2d and Flatten finite difference gradients" {
+    let distinct: Vec<f64> = []
+    for k in 0..32 {
+        let v = ((k * 19 + 5) % 37).to_f64() * 0.11 - 1.8 + 0.003 * k.to_f64()
+        distinct.push(v)
+    }
+
+    // 1. MaxPool2d with kernel=2, stride=2, pad=1 on (1, 2, 4, 4) -> (1, 2, 3, 3)
+    let s1 = Session.new()
+    let x1 = Session.param_4d(mut s1, 1, 2, 4, 4, distinct.clone())?
+    let mp = MaxPool2d.new(2, 2, 1)?
+    let y1 = MaxPool2d.forward(mp, mut s1, x1)?
+    assert s1.shape_4d(y1)? == (1, 2, 3, 3)
+    let t1 = w3_target_for(mut s1, y1)?
+    let l1 = mse(mut s1, y1, t1)?
+    s1.backward(l1)?
+    let orig1 = s1.tensor(x1)?
+    let g1 = s1.grad_vec(x1)?
+    for k in 0..orig1.len() {
+        s1.set_param(x1, w3_perturb_linear(orig1.clone(), k, W3_FD_H)?)?
+        let yp = MaxPool2d.forward(mp, mut s1, x1)?
+        let lp = w3_mse_scalar(mut s1, yp, t1)?
+        s1.set_param(x1, w3_perturb_linear(orig1.clone(), k, -W3_FD_H)?)?
+        let ym = MaxPool2d.forward(mp, mut s1, x1)?
+        let lm = w3_mse_scalar(mut s1, ym, t1)?
+        assert (g1[k] - (lp - lm) / (2.0 * W3_FD_H)).abs() <= W3_FD_TOL
+    }
+    s1.set_param(x1, orig1)?
+
+    // 2. AvgPool2d (count_include_pad = true and false) with kernel=2, stride=1, pad=1
+    for inc in [true, false] {
+        let s2 = Session.new()
+        let x2 = Session.param_4d(mut s2, 1, 2, 3, 3, w3_nonuniform_vec(18, 0.05, 0.2))?
+        let ap = AvgPool2d.new_2d(2, 2, 1, 1, 1, 1, inc)?
+        let y2 = AvgPool2d.forward(ap, mut s2, x2)?
+        assert s2.shape_4d(y2)? == (1, 2, 4, 4)
+        let t2 = w3_target_for(mut s2, y2)?
+        let l2 = mse(mut s2, y2, t2)?
+        s2.backward(l2)?
+        let orig2 = s2.tensor(x2)?
+        let g2 = s2.grad_vec(x2)?
+        for k in 0..orig2.len() {
+            s2.set_param(x2, w3_perturb_linear(orig2.clone(), k, W3_FD_H)?)?
+            let yp = AvgPool2d.forward(ap, mut s2, x2)?
+            let lp = w3_mse_scalar(mut s2, yp, t2)?
+            s2.set_param(x2, w3_perturb_linear(orig2.clone(), k, -W3_FD_H)?)?
+            let ym = AvgPool2d.forward(ap, mut s2, x2)?
+            let lm = w3_mse_scalar(mut s2, ym, t2)?
+            assert (g2[k] - (lp - lm) / (2.0 * W3_FD_H)).abs() <= W3_FD_TOL
+        }
+        s2.set_param(x2, orig2)?
+    }
+
+    // 3. AdaptiveAvgPool2d (5x4 -> 2x3) + Flatten + Linear composition
+    let s3 = Session.new()
+    let x3 = Session.param_4d(mut s3, 2, 2, 5, 4, w3_nonuniform_vec(80, -0.2, 0.09))?
+    let aap = AdaptiveAvgPool2d.new(2, 3)?
+    let fl = Flatten.new()
+    let head = Linear.new(mut s3, 51, 12, 3)?
+    let pooled = AdaptiveAvgPool2d.forward(aap, mut s3, x3)?
+    assert s3.shape_4d(pooled)? == (2, 2, 2, 3)
+    let flat = Flatten.forward(fl, mut s3, pooled)?
+    assert s3.shape_nd(flat)?.dims == [2u64, 12]
+    let out3 = Linear.forward(head, mut s3, flat)?
+    let t3 = w3_target_for(mut s3, out3)?
+    let l3 = mse(mut s3, out3, t3)?
+    s3.backward(l3)?
+
+    for pid in [x3, head.weight, head.bias] {
+        let orig = s3.tensor(pid)?
+        let grad = s3.grad_vec(pid)?
+        for k in 0..orig.len() {
+            s3.set_param(pid, w3_perturb_linear(orig.clone(), k, W3_FD_H)?)?
+            let yp = w3_aap_flat_head_forward(aap, fl, head, mut s3, x3)?
+            let lp = w3_mse_scalar(mut s3, yp, t3)?
+            s3.set_param(pid, w3_perturb_linear(orig.clone(), k, -W3_FD_H)?)?
+            let ym = w3_aap_flat_head_forward(aap, fl, head, mut s3, x3)?
+            let lm = w3_mse_scalar(mut s3, ym, t3)?
+            assert (grad[k] - (lp - lm) / (2.0 * W3_FD_H)).abs() <= W3_FD_TOL
+        }
+        s3.set_param(pid, orig)?
+    }
+}
+
+test "Embedding lookup scatter-add finite difference gradients and bounds" {
+    let s1 = Session.new()
+    let e1 = Embedding.new(mut s1, 101, 5, 3)?
+    let s2 = Session.new()
+    let e2 = Embedding.new(mut s2, 101, 5, 3)?
+    assert s1.tensor_vec(e1.weight)? == s2.tensor_vec(e2.weight)?
+
+    // Repeated indices exercise scatter-add into rows 0 and 2.
+    let s = Session.new()
+    let w0 = bml.array.Array.from_f64(4, 3, w3_nonuniform_vec(12, 0.1, 0.2))?
+    let emb = Embedding.from_weights(mut s, w0)?
+    let tokens: [u64; 6] = [2, 0, 2, 3, 0, 2]
+    let out_3d = Embedding.forward_batch(emb, mut s, 2, 3, tokens)?
+    assert s.shape_3d(out_3d)? == (2, 3, 3)
+    let t = w3_target_for(mut s, out_3d)?
+    let loss = mse(mut s, out_3d, t)?
+    s.backward(loss)?
+    let orig = s.tensor(emb.weight)?
+    let gw = s.grad_vec(emb.weight)?
+    // Row 1 was never indexed so its gradient must be identically zero.
+    assert gw[3] == 0.0 && gw[4] == 0.0 && gw[5] == 0.0
+    for k in 0..orig.len() {
+        s.set_param(emb.weight, w3_perturb_linear(orig.clone(), k, W3_FD_H)?)?
+        let yp = Embedding.forward_batch(emb, mut s, 2, 3, tokens)?
+        let lp = w3_mse_scalar(mut s, yp, t)?
+        s.set_param(emb.weight, w3_perturb_linear(orig.clone(), k, -W3_FD_H)?)?
+        let ym = Embedding.forward_batch(emb, mut s, 2, 3, tokens)?
+        let lm = w3_mse_scalar(mut s, ym, t)?
+        assert (gw[k] - (lp - lm) / (2.0 * W3_FD_H)).abs() <= W3_FD_TOL
+    }
+    s.set_param(emb.weight, orig)?
+
+    let oob = try { Embedding.forward(emb, mut s, [0u64, 4])?; false } catch { bml.core.Error.IndexOutOfBounds { index: 4, len: 4 } => true, _ => false }
+    assert oob
+}
+
+test "RnnCell and Rnn tanh and relu finite difference gradients through time" {
+    for mode in [RnnNonlinearity.Tanh, RnnNonlinearity.Relu] {
+        let s = Session.new()
+        let rnn = Rnn.new(mut s, 73, 2, 3, mode)?
+        s.set_param(rnn.cell.bias, bml.array.Array.from_f64(1, 3, [0.45, -0.55, 0.35])?)?
+        let x = Session.param_3d(mut s, 2, 3, 2, w3_nonuniform_vec(12, 0.15, 0.12))?
+        let h0 = Session.param(mut s, bml.array.Array.from_f64(2, 3, w3_nonuniform_vec(6, -0.1, 0.1))?)?
+
+        let res = Rnn.forward(rnn, mut s, x, .Some(h0))?
+        assert s.shape_3d(res.0)? == (2, 3, 3)
+        assert s.tensor(res.1)?.shape() == (2, 3)
+        let t_seq = w3_target_for(mut s, res.0)?
+        let t_last = w3_target_for(mut s, res.1)?
+        let loss = w3_pair_mse_loss(mut s, res.0, t_seq, res.1, t_last)?
+        s.backward(loss)?
+
+        let check_ids: Vec<u64> = [x, h0, rnn.cell.weight_input, rnn.cell.weight_hidden, rnn.cell.bias]
+        for pid in check_ids {
+            let orig = s.tensor(pid)?
+            let grad = s.grad_vec(pid)?
+            for k in 0..orig.len() {
+                s.set_param(pid, w3_perturb_linear(orig.clone(), k, W3_FD_H)?)?
+                let rp = Rnn.forward(rnn, mut s, x, .Some(h0))?
+                let lp_id = w3_pair_mse_loss(mut s, rp.0, t_seq, rp.1, t_last)?
+                let lp = s.tensor(lp_id)?.get(0, 0)?
+                s.set_param(pid, w3_perturb_linear(orig.clone(), k, -W3_FD_H)?)?
+                let rm = Rnn.forward(rnn, mut s, x, .Some(h0))?
+                let lm_id = w3_pair_mse_loss(mut s, rm.0, t_seq, rm.1, t_last)?
+                let lm = s.tensor(lm_id)?.get(0, 0)?
+                assert (grad[k] - (lp - lm) / (2.0 * W3_FD_H)).abs() <= W3_FD_TOL
+            }
+            s.set_param(pid, orig)?
+        }
+    }
+}
+
+test "GruCell Gru LstmCell and Lstm finite difference gradients through time" {
+    // 1. Multi-step GRU
+    let sg = Session.new()
+    let gru = Gru.new(mut sg, 81, 2, 2)?
+    sg.set_param(gru.cell.bias_ih, bml.array.Array.from_f64(1, 6, w3_nonuniform_vec(6, 0.05, 0.08))?)?
+    sg.set_param(gru.cell.bias_hh, bml.array.Array.from_f64(1, 6, w3_nonuniform_vec(6, -0.04, 0.07))?)?
+    let xg = Session.param_3d(mut sg, 2, 3, 2, w3_nonuniform_vec(12, 0.1, 0.15))?
+    let h0g = Session.param(mut sg, bml.array.Array.from_f64(2, 2, [0.2, -0.15, 0.1, 0.25])?)?
+    let out_g = Gru.forward(gru, mut sg, xg, .Some(h0g))?
+    assert sg.shape_3d(out_g.0)? == (2, 3, 2)
+    let tg_seq = w3_target_for(mut sg, out_g.0)?
+    let tg_last = w3_target_for(mut sg, out_g.1)?
+    let loss_g = w3_pair_mse_loss(mut sg, out_g.0, tg_seq, out_g.1, tg_last)?
+    sg.backward(loss_g)?
+
+    let gru_ids: Vec<u64> = [xg, h0g, gru.cell.weight_ih, gru.cell.weight_hh, gru.cell.bias_ih, gru.cell.bias_hh]
+    for pid in gru_ids {
+        let orig = sg.tensor(pid)?
+        let grad = sg.grad_vec(pid)?
+        for k in 0..orig.len() {
+            sg.set_param(pid, w3_perturb_linear(orig.clone(), k, W3_FD_H)?)?
+            let rp = Gru.forward(gru, mut sg, xg, .Some(h0g))?
+            let lp_id = w3_pair_mse_loss(mut sg, rp.0, tg_seq, rp.1, tg_last)?
+            let lp = sg.tensor(lp_id)?.get(0, 0)?
+            sg.set_param(pid, w3_perturb_linear(orig.clone(), k, -W3_FD_H)?)?
+            let rm = Gru.forward(gru, mut sg, xg, .Some(h0g))?
+            let lm_id = w3_pair_mse_loss(mut sg, rm.0, tg_seq, rm.1, tg_last)?
+            let lm = sg.tensor(lm_id)?.get(0, 0)?
+            assert (grad[k] - (lp - lm) / (2.0 * W3_FD_H)).abs() <= W3_FD_TOL
+        }
+        sg.set_param(pid, orig)?
+    }
+
+    // 2. Multi-step LSTM
+    let sl = Session.new()
+    let lstm = Lstm.new(mut sl, 93, 2, 2)?
+    sl.set_param(lstm.cell.bias_ih, bml.array.Array.from_f64(1, 8, w3_nonuniform_vec(8, 0.03, 0.07))?)?
+    sl.set_param(lstm.cell.bias_hh, bml.array.Array.from_f64(1, 8, w3_nonuniform_vec(8, -0.05, 0.06))?)?
+    let xl = Session.param_3d(mut sl, 2, 3, 2, w3_nonuniform_vec(12, -0.05, 0.14))?
+    let h0l = Session.param(mut sl, bml.array.Array.from_f64(2, 2, [0.15, -0.2, 0.05, 0.3])?)?
+    let c0l = Session.param(mut sl, bml.array.Array.from_f64(2, 2, [-0.1, 0.25, 0.2, -0.15])?)?
+    let out_l = Lstm.forward(lstm, mut sl, xl, .Some((h0l, c0l)))?
+    assert sl.shape_3d(out_l.0)? == (2, 3, 2)
+    let tl_seq = w3_target_for(mut sl, out_l.0)?
+    let tl_c = w3_target_for(mut sl, out_l.2)?
+    let loss_l = w3_pair_mse_loss(mut sl, out_l.0, tl_seq, out_l.2, tl_c)?
+    sl.backward(loss_l)?
+
+    let lstm_ids: Vec<u64> = [xl, h0l, c0l, lstm.cell.weight_ih, lstm.cell.weight_hh, lstm.cell.bias_ih, lstm.cell.bias_hh]
+    for pid in lstm_ids {
+        let orig = sl.tensor(pid)?
+        let grad = sl.grad_vec(pid)?
+        for k in 0..orig.len() {
+            sl.set_param(pid, w3_perturb_linear(orig.clone(), k, W3_FD_H)?)?
+            let rp = Lstm.forward(lstm, mut sl, xl, .Some((h0l, c0l)))?
+            let lp_id = w3_pair_mse_loss(mut sl, rp.0, tl_seq, rp.2, tl_c)?
+            let lp = sl.tensor(lp_id)?.get(0, 0)?
+            sl.set_param(pid, w3_perturb_linear(orig.clone(), k, -W3_FD_H)?)?
+            let rm = Lstm.forward(lstm, mut sl, xl, .Some((h0l, c0l)))?
+            let lm_id = w3_pair_mse_loss(mut sl, rm.0, tl_seq, rm.2, tl_c)?
+            let lm = sl.tensor(lm_id)?.get(0, 0)?
+            assert (grad[k] - (lp - lm) / (2.0 * W3_FD_H)).abs() <= W3_FD_TOL
+        }
+        sl.set_param(pid, orig)?
+    }
+}
+
+test "scaled_dot_product_attention finite difference gradients for none causal and additive masks" {
+    for causal in [false, true] {
+        let s = Session.new()
+        let q = Session.param_3d(mut s, 2, 3, 2, w3_nonuniform_vec(12, 0.1, 0.18))?
+        let k = Session.param_3d(mut s, 2, 3, 2, w3_nonuniform_vec(12, -0.1, 0.16))?
+        let v = Session.param_3d(mut s, 2, 3, 3, w3_nonuniform_vec(18, 0.05, 0.15))?
+        let mask = if causal { AttentionMask.Causal } else { AttentionMask.None }
+        let out = scaled_dot_product_attention(mut s, q, k, v, mask)?
+        assert s.shape_3d(out)? == (2, 3, 3)
+
+        if causal {
+            let ov = s.tensor_vec(out)?
+            let vv = s.tensor_vec(v)?
+            for d in 0..3 {
+                assert (ov[d] - vv[d]).abs() <= 1.0e-12
+            }
+        }
+
+        let t = w3_target_for(mut s, out)?
+        let loss = mse(mut s, out, t)?
+        s.backward(loss)?
+        for pid in [q, k, v] {
+            let orig = s.tensor(pid)?
+            let grad = s.grad_vec(pid)?
+            for idx in 0..orig.len() {
+                s.set_param(pid, w3_perturb_linear(orig.clone(), idx, W3_FD_H)?)?
+                let yp = scaled_dot_product_attention(mut s, q, k, v, mask)?
+                let lp = w3_mse_scalar(mut s, yp, t)?
+                s.set_param(pid, w3_perturb_linear(orig.clone(), idx, -W3_FD_H)?)?
+                let ym = scaled_dot_product_attention(mut s, q, k, v, mask)?
+                let lm = w3_mse_scalar(mut s, ym, t)?
+                assert (grad[idx] - (lp - lm) / (2.0 * W3_FD_H)).abs() <= W3_FD_TOL
+            }
+            s.set_param(pid, orig)?
+        }
+    }
+
+    // Additive mask on 4D (B=2, H=2, S_q=3, D_k=2) with shared 2D (3, 3) differentiable bias mask.
+    let sm = Session.new()
+    let q4 = Session.param_4d(mut sm, 2, 2, 3, 2, w3_nonuniform_vec(24, 0.05, 0.14))?
+    let k4 = Session.param_4d(mut sm, 2, 2, 3, 2, w3_nonuniform_vec(24, -0.08, 0.13))?
+    let v4 = Session.param_4d(mut sm, 2, 2, 3, 2, w3_nonuniform_vec(24, 0.12, 0.11))?
+    let m2 = Session.param(mut sm, bml.array.Array.from_f64(3, 3, [0.0, -0.5, -1.2, 0.2, 0.0, -0.8, -0.3, 0.4, 0.0])?)?
+    let out4 = scaled_dot_product_attention(mut sm, q4, k4, v4, .Additive(m2))?
+    assert sm.shape_4d(out4)? == (2, 2, 3, 2)
+    let tm = w3_target_for(mut sm, out4)?
+    let loss_m = mse(mut sm, out4, tm)?
+    sm.backward(loss_m)?
+    for pid in [q4, k4, v4, m2] {
+        let orig = sm.tensor(pid)?
+        let grad = sm.grad_vec(pid)?
+        for idx in 0..orig.len() {
+            sm.set_param(pid, w3_perturb_linear(orig.clone(), idx, W3_FD_H)?)?
+            let yp = scaled_dot_product_attention(mut sm, q4, k4, v4, .Additive(m2))?
+            let lp = w3_mse_scalar(mut sm, yp, tm)?
+            sm.set_param(pid, w3_perturb_linear(orig.clone(), idx, -W3_FD_H)?)?
+            let ym = scaled_dot_product_attention(mut sm, q4, k4, v4, .Additive(m2))?
+            let lm = w3_mse_scalar(mut sm, ym, tm)?
+            assert (grad[idx] - (lp - lm) / (2.0 * W3_FD_H)).abs() <= W3_FD_TOL
+        }
+        sm.set_param(pid, orig)?
+    }
+}
+
+test "MultiHeadAttention and TransformerEncoderLayer finite difference gradients" {
+    // 1. MultiHeadAttention (B=2, S=3, embed_dim=4, num_heads=2)
+    let s1 = Session.new()
+    let mha = MultiHeadAttention.new(mut s1, 41, 4, 2)?
+    let x1 = Session.param_3d(mut s1, 2, 3, 4, w3_nonuniform_vec(24, 0.1, 0.15))?
+    let y1 = MultiHeadAttention.forward_self(mha, mut s1, x1, .Causal)?
+    assert s1.shape_3d(y1)? == (2, 3, 4)
+    let t1 = w3_target_for(mut s1, y1)?
+    let l1 = mse(mut s1, y1, t1)?
+    s1.backward(l1)?
+
+    let mha_check: Vec<u64> = [x1]
+    for p in MultiHeadAttention.parameters(mha) {
+        mha_check.push(p)
+    }
+    for pid in mha_check {
+        let orig = s1.tensor(pid)?
+        let grad = s1.grad_vec(pid)?
+        for idx in 0..orig.len() {
+            s1.set_param(pid, w3_perturb_linear(orig.clone(), idx, W3_FD_H)?)?
+            let yp = MultiHeadAttention.forward_self(mha, mut s1, x1, .Causal)?
+            let lp = w3_mse_scalar(mut s1, yp, t1)?
+            s1.set_param(pid, w3_perturb_linear(orig.clone(), idx, -W3_FD_H)?)?
+            let ym = MultiHeadAttention.forward_self(mha, mut s1, x1, .Causal)?
+            let lm = w3_mse_scalar(mut s1, ym, t1)?
+            assert (grad[idx] - (lp - lm) / (2.0 * W3_FD_H)).abs() <= W3_FD_TOL
+        }
+        s1.set_param(pid, orig)?
+    }
+
+    // 2. TransformerEncoderLayer (B=2, S=3, d_model=4, num_heads=2, dim_feedforward=4)
+    let s2 = Session.new()
+    let enc = TransformerEncoderLayer.new(mut s2, 67, 4, 2, 4)?
+    s2.set_param(enc.ffn1.bias, bml.array.Array.from_f64(1, 4, [1.25, -1.35, 1.15, -1.45])?)?
+    let x2 = Session.param_3d(mut s2, 2, 3, 4, w3_nonuniform_vec(24, -0.05, 0.12))?
+    let t2_vals = w3_nonuniform_vec(24, -0.15, 0.12)
+    let t2_arr = bml.array.Array.from_f64(2, 12, t2_vals)?
+
+    let y2 = TransformerEncoderLayer.forward(enc, mut s2, x2, .None)?
+    assert s2.shape_3d(y2)? == (2, 3, 4)
+    let t2_init = Session.leaf(mut s2, t2_arr.clone())?
+    let l2 = mse(mut s2, y2, t2_init)?
+    s2.backward(l2)?
+
+    let enc_check: Vec<u64> = [x2]
+    let enc_grads: Vec<Vec<f64>> = [s2.grad_vec(x2)?]
+    for p in TransformerEncoderLayer.parameters(enc) {
+        enc_check.push(p)
+        enc_grads.push(s2.grad_vec(p)?)
+    }
+    for ci in 0..enc_check.len() {
+        let pid = enc_check[ci]
+        let orig = s2.tensor(pid)?
+        let grad = enc_grads[ci].clone()
+        for idx in 0..orig.len() {
+            s2.compact_tape()
+            s2.set_param(pid, w3_perturb_linear(orig.clone(), idx, W3_FD_H)?)?
+            let tp = Session.leaf(mut s2, t2_arr.clone())?
+            let yp = TransformerEncoderLayer.forward(enc, mut s2, x2, .None)?
+            let lp = w3_mse_scalar(mut s2, yp, tp)?
+            s2.compact_tape()
+            s2.set_param(pid, w3_perturb_linear(orig.clone(), idx, -W3_FD_H)?)?
+            let tm = Session.leaf(mut s2, t2_arr.clone())?
+            let ym = TransformerEncoderLayer.forward(enc, mut s2, x2, .None)?
+            let lm = w3_mse_scalar(mut s2, ym, tm)?
+            assert (grad[idx] - (lp - lm) / (2.0 * W3_FD_H)).abs() <= W3_FD_TOL
+        }
+        s2.set_param(pid, orig)?
+    }
+}
+
+test "BatchSampler DataLoader no_grad detach compact_tape and clip_grad_norm" {
+    let bs1 = BatchSampler.shuffled(7, 3, false, 999)?
+    let bs2 = BatchSampler.shuffled(7, 3, false, 999)?
+    assert BatchSampler.permutation(bs1) == BatchSampler.permutation(bs2)
+    assert BatchSampler.num_batches(bs1) == 3
+    let bs_drop = BatchSampler.shuffled(7, 3, true, 999)?
+    assert BatchSampler.num_batches(bs_drop) == 2
+
+    let custom_perm: [u64; 5] = [4, 1, 3, 0, 2]
+    let bs_inj = BatchSampler.from_permutation(5, 2, false, custom_perm)?
+    assert BatchSampler.batch_indices(bs_inj, 0)? == [4u64, 1]
+    assert BatchSampler.batch_indices(bs_inj, 1)? == [3u64, 0]
+    assert BatchSampler.batch_indices(bs_inj, 2)? == [2u64]
+
+    let bad_dup = try { BatchSampler.from_permutation(4, 2, false, [0u64, 1, 1, 2])?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => false }
+    assert bad_dup
+    let bad_oob = try { BatchSampler.from_permutation(4, 2, false, [0u64, 1, 2, 4])?; false } catch { bml.core.Error.IndexOutOfBounds { index: 4, len: 4 } => true, _ => false }
+    assert bad_oob
+
+    let feats = bml.array.Array.from_f64(4, 4, [
+        1.0, 1.0, 1.0, 1.0,
+        2.0, 2.0, 2.0, 2.0,
+        3.0, 3.0, 3.0, 3.0,
+        4.0, 4.0, 4.0, 4.0,
+    ])?
+    let targs = bml.array.Array.from_f64(4, 1, [10.0, 20.0, 30.0, 40.0])?
+    let dl = DataLoader.from_permutation_shaped(feats, TensorShape.d4(4, 1, 2, 2)?, targs, 2, [3u64, 1, 2, 0], false)?
+    assert DataLoader.num_batches(dl) == 2
+    let b0 = match DataLoader.next_batch(mut dl)? {
+        .Some(b) => b,
+        .None => fail bml.core.Error.EmptyInput,
+    }
+    assert b0.feature_shape.as_nchw()? == (2, 1, 2, 2)
+    assert b0.targets.get(0, 0)? == 40.0 && b0.targets.get(1, 0)? == 20.0
+
+    let s = Session.new()
+    let p = s.param(bml.array.Array.from_f64(1, 2, [3.0, 4.0])?)?
+    let guard = no_grad_enter(mut s)
+    assert !s.is_grad_enabled()
+    let frozen = mul(mut s, p, p)?
+    no_grad_exit(mut s, guard)
+    assert s.is_grad_enabled()
+    assert s.tensor(frozen)?.get(0, 0)? == 9.0 && s.tensor(frozen)?.get(0, 1)? == 16.0
+
+    let live = mul(mut s, p, p)?
+    let det = detach(mut s, live)?
+    let sum1 = add(mut s, live, det)?
+    let combined = add(mut s, sum1, frozen)?
+    let loss = sum_all(mut s, combined)?
+    s.backward(loss)?
+    let gp = s.grad(p)?
+    assert (gp.get(0, 0)? - 6.0).abs() <= 1.0e-12 && (gp.get(0, 1)? - 8.0).abs() <= 1.0e-12
+
+    let orig_norm = clip_grad_norm(mut s, [p], 5.0)?
+    assert (orig_norm - 10.0).abs() <= 1.0e-12
+    let clipped = s.grad(p)?
+    let expected_scale = 5.0 / (10.0 + 1.0e-6)
+    assert (clipped.get(0, 0)? - 6.0 * expected_scale).abs() <= 1.0e-12
+    assert (clipped.get(0, 1)? - 8.0 * expected_scale).abs() <= 1.0e-12
+
+    assert s.node_count() > 1
+    compact_tape(mut s)
+    assert s.node_count() == 1
+    assert s.parameters() == [p]
+}
+
+priv fn w3_train_conv_classifier(seed: u64) -> (f64, f64, u64, Vec<f64>) fails { bml.core.Error } {
+    let imgs = bml.array.Array.from_f64(8, 16, [
+        1.0, 1.0, 1.0, 1.0,  0.0, 0.0, 0.0, 0.0,  1.0, 1.0, 1.0, 1.0,  0.0, 0.0, 0.0, 0.0,
+        0.9, 1.1, 1.0, 0.9,  0.1, 0.0, 0.1, 0.0,  0.0, 0.0, 0.1, 0.0,  1.0, 0.9, 1.1, 1.0,
+        0.0, 0.1, 0.0, 0.0,  1.0, 1.0, 0.9, 1.1,  0.0, 0.0, 0.0, 0.1,  0.9, 1.0, 1.0, 0.9,
+        1.1, 0.9, 1.0, 1.0,  1.0, 0.9, 1.1, 0.9,  0.0, 0.1, 0.0, 0.0,  0.1, 0.0, 0.0, 0.1,
+        1.0, 0.0, 1.0, 0.0,  1.0, 0.0, 1.0, 0.0,  1.0, 0.0, 1.0, 0.0,  1.0, 0.0, 1.0, 0.0,
+        0.9, 0.1, 0.0, 1.0,  1.1, 0.0, 0.1, 0.9,  1.0, 0.0, 0.0, 1.1,  0.9, 0.1, 0.0, 1.0,
+        0.0, 1.0, 0.0, 1.0,  0.1, 0.9, 0.0, 1.1,  0.0, 1.1, 0.1, 0.9,  0.0, 1.0, 0.0, 1.0,
+        1.0, 1.0, 0.0, 0.1,  0.9, 1.1, 0.1, 0.0,  1.1, 0.9, 0.0, 0.0,  1.0, 1.0, 0.1, 0.0,
+    ])?
+    let labels = bml.array.Array.from_f64(8, 2, [
+        1.0, 0.0,
+        1.0, 0.0,
+        1.0, 0.0,
+        1.0, 0.0,
+        0.0, 1.0,
+        0.0, 1.0,
+        0.0, 1.0,
+        0.0, 1.0,
+    ])?
+
+    let s = Session.new()
+    let conv = Conv2d.new(mut s, seed, 1, 4, 2, 1, 0, true)?
+    let pool = MaxPool2d.new(2, 2, 0)?
+    let flat = Flatten.new()
+    let head = Linear.new(mut s, seed + 100, 4, 2)?
+    let params = s.parameters()
+    let opt = Adam { lr: 0.04, beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weight_decay: 0.0 }
+    let state = Adam.init(opt, s, params.clone())
+
+    let x_all0 = Session.leaf_4d(mut s, 8, 1, 4, 4, imgs.to_f64_vec())?
+    let y_all0 = Session.leaf(mut s, labels.clone())?
+    let z0 = w3_conv_net_forward(conv, pool, flat, head, mut s, x_all0)?
+    let loss0_id = cross_entropy_logits(mut s, z0, y_all0)?
+    let init_loss = s.tensor(loss0_id)?.get(0, 0)?
+    s.compact_tape()
+
+    let loader = DataLoader.new_shaped(imgs.clone(), TensorShape.d4(8, 1, 4, 4)?, labels.clone(), 4, true, seed, false)?
+    for epoch in 0..70 {
+        DataLoader.reset_shuffled(mut loader, seed + epoch)
+        while DataLoader.next_batch(mut loader)? is .Some(batch) {
+            let leaves = DataBatch.to_leaves(batch, mut s)?
+            let logits = w3_conv_net_forward(conv, pool, flat, head, mut s, leaves.0)?
+            let loss = cross_entropy_logits(mut s, logits, leaves.1)?
+            s.zero_grad()
+            s.backward(loss)?
+            let _ = clip_grad_norm(mut s, params, 5.0)?
+            Adam.step(opt, mut s, params.clone(), mut state)?
+            s.compact_tape()
+        }
+    }
+
+    let g = no_grad_enter(mut s)
+    let x_all = Session.leaf_4d(mut s, 8, 1, 4, 4, imgs.to_f64_vec())?
+    let y_all = Session.leaf(mut s, labels)?
+    let zf = w3_conv_net_forward(conv, pool, flat, head, mut s, x_all)?
+    let lossf_id = cross_entropy_logits(mut s, zf, y_all)?
+    let final_loss = s.tensor(lossf_id)?.get(0, 0)?
+    let zv = s.tensor(zf)?
+    no_grad_exit(mut s, g)
+
+    let correct: u64 = 0
+    for i in 0..8 {
+        let pred: u64 = if zv.get(i, 1)? > zv.get(i, 0)? { 1 } else { 0 }
+        let want: u64 = if i < 4 { 0 } else { 1 }
+        if pred == want {
+            correct += 1
+        }
+    }
+    (init_loss, final_loss, correct, s.tensor_vec(conv.weight)?)
+}
+
+test "deterministic tiny Conv2d classifier converges to full accuracy" {
+    let run1 = w3_train_conv_classifier(31)?
+    let run2 = w3_train_conv_classifier(31)?
+    assert run1.0 > 0.4
+    assert run1.1 < 0.05
+    assert run1.2 == 8
+    assert std.f64.to_bits(run1.1) == std.f64.to_bits(run2.1)
+    assert run1.3.len() == run2.3.len()
+    for i in 0..run1.3.len() {
+        assert std.f64.to_bits(run1.3[i]) == std.f64.to_bits(run2.3[i])
+    }
+}
+
+priv fn w3_train_sequence_attention(seed: u64) -> (f64, f64, u64) fails { bml.core.Error } {
+    let tokens: [u64; 18] = [
+        0, 1, 2,
+        1, 2, 0,
+        2, 0, 1,
+        3, 4, 5,
+        4, 5, 3,
+        5, 3, 4,
+    ]
+    let targets = bml.array.Array.from_f64(6, 2, [
+        1.0, 0.0,
+        1.0, 0.0,
+        1.0, 0.0,
+        0.0, 1.0,
+        0.0, 1.0,
+        0.0, 1.0,
+    ])?
+
+    let s = Session.new()
+    let emb = Embedding.new(mut s, seed, 6, 4)?
+    let enc = TransformerEncoderLayer.new(mut s, seed + 17, 4, 2, 8)?
+    let flat = Flatten.new()
+    let head = Linear.new(mut s, seed + 33, 12, 2)?
+    let params = s.parameters()
+    let opt = Adam { lr: 0.03, beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weight_decay: 0.0 }
+    let state = Adam.init(opt, s, params.clone())
+
+    let t0 = Session.leaf(mut s, targets.clone())?
+    let e0 = Embedding.forward_batch(emb, mut s, 6, 3, tokens)?
+    let h0 = TransformerEncoderLayer.forward(enc, mut s, e0, .Causal)?
+    let f0 = Flatten.forward(flat, mut s, h0)?
+    let z0 = Linear.forward(head, mut s, f0)?
+    let loss0_id = cross_entropy_logits(mut s, z0, t0)?
+    let init_loss = s.tensor(loss0_id)?.get(0, 0)?
+    s.compact_tape()
+
+    for _ in 0..80 {
+        let t_leaf = Session.leaf(mut s, targets.clone())?
+        let x_emb = Embedding.forward_batch(emb, mut s, 6, 3, tokens)?
+        let h_enc = TransformerEncoderLayer.forward(enc, mut s, x_emb, .Causal)?
+        let f_enc = Flatten.forward(flat, mut s, h_enc)?
+        let logits = Linear.forward(head, mut s, f_enc)?
+        let loss = cross_entropy_logits(mut s, logits, t_leaf)?
+        s.zero_grad()
+        s.backward(loss)?
+        let _ = clip_grad_norm(mut s, params, 2.0)?
+        Adam.step(opt, mut s, params.clone(), mut state)?
+        s.compact_tape()
+    }
+
+    let t_f = Session.leaf(mut s, targets)?
+    let x_f = Embedding.forward_batch(emb, mut s, 6, 3, tokens)?
+    let h_f = TransformerEncoderLayer.forward(enc, mut s, x_f, .Causal)?
+    let f_f = Flatten.forward(flat, mut s, h_f)?
+    let z_f = Linear.forward(head, mut s, f_f)?
+    let lossf_id = cross_entropy_logits(mut s, z_f, t_f)?
+    let final_loss = s.tensor(lossf_id)?.get(0, 0)?
+    let zv = s.tensor(z_f)?
+    let correct: u64 = 0
+    for i in 0..6 {
+        let pred: u64 = if zv.get(i, 1)? > zv.get(i, 0)? { 1 } else { 0 }
+        let want: u64 = if i < 3 { 0 } else { 1 }
+        if pred == want {
+            correct += 1
+        }
+    }
+    (init_loss, final_loss, correct)
+}
+
+test "deterministic tiny Embedding and TransformerEncoderLayer sequence classifier converges" {
+    let r1 = w3_train_sequence_attention(19)?
+    let r2 = w3_train_sequence_attention(19)?
+    assert r1.0 > 0.4
+    assert r1.1 < 0.03
+    assert r1.2 == 6
+    assert std.f64.to_bits(r1.1) == std.f64.to_bits(r2.1)
+}
+
+test "sealed codec round-trip and corruption rejection for all Wave 3 layers" {
+    let s1 = Session.new()
+    let conv_b = Conv2d.new(mut s1, 11, 2, 3, 2, 1, 0, true)?
+    let conv_nb = Conv2d.new(mut s1, 12, 2, 3, 2, 1, 0, false)?
+    let emb = Embedding.new(mut s1, 13, 6, 4)?
+    let rnn = Rnn.new(mut s1, 14, 4, 3, .Relu)?
+    let gru = Gru.new(mut s1, 15, 4, 3)?
+    let lstm = Lstm.new(mut s1, 16, 4, 3)?
+    let mha = MultiHeadAttention.new(mut s1, 17, 4, 2)?
+    let enc = TransformerEncoderLayer.new(mut s1, 18, 4, 2, 6)?
+
+    let b_conv_b = Conv2d.encode(conv_b, s1)?
+    let b_conv_nb = Conv2d.encode(conv_nb, s1)?
+    let b_emb = Embedding.encode(emb, s1)?
+    let b_rnn = Rnn.encode(rnn, s1)?
+    let b_gru = Gru.encode(gru, s1)?
+    let b_lstm = Lstm.encode(lstm, s1)?
+    let b_mha = MultiHeadAttention.encode(mha, s1)?
+    let b_enc = TransformerEncoderLayer.encode(enc, s1)?
+
+    let s2 = Session.new()
+    let conv_b2 = Conv2d.new(mut s2, 911, 2, 3, 2, 1, 0, true)?
+    let conv_nb2 = Conv2d.new(mut s2, 912, 2, 3, 2, 1, 0, false)?
+    let emb2 = Embedding.new(mut s2, 913, 6, 4)?
+    let rnn2 = Rnn.new(mut s2, 914, 4, 3, .Relu)?
+    let gru2 = Gru.new(mut s2, 915, 4, 3)?
+    let lstm2 = Lstm.new(mut s2, 916, 4, 3)?
+    let mha2 = MultiHeadAttention.new(mut s2, 917, 4, 2)?
+    let enc2 = TransformerEncoderLayer.new(mut s2, 918, 4, 2, 6)?
+
+    Conv2d.load(conv_b2, mut s2, b_conv_b.clone())?
+    Conv2d.load(conv_nb2, mut s2, b_conv_nb)?
+    Embedding.load(emb2, mut s2, b_emb)?
+    Rnn.load(rnn2, mut s2, b_rnn)?
+    Gru.load(gru2, mut s2, b_gru)?
+    Lstm.load(lstm2, mut s2, b_lstm)?
+    MultiHeadAttention.load(mha2, mut s2, b_mha)?
+    TransformerEncoderLayer.load(enc2, mut s2, b_enc.clone())?
+
+    let p1 = s1.parameters()
+    let p2 = s2.parameters()
+    assert p1.len() == p2.len()
+    for i in 0..p1.len() {
+        assert s1.shape_nd(p1[i])? == s2.shape_nd(p2[i])?
+        let v1 = s1.tensor_vec(p1[i])?
+        let v2 = s2.tensor_vec(p2[i])?
+        assert v1.len() == v2.len()
+        for k in 0..v1.len() {
+            assert std.f64.to_bits(v1[k]) == std.f64.to_bits(v2[k])
+        }
+    }
+
+    let img1 = Session.leaf_4d(mut s1, 1, 2, 3, 3, w3_nonuniform_vec(18, 0.1, 0.2))?
+    let img2 = Session.leaf_4d(mut s2, 1, 2, 3, 3, w3_nonuniform_vec(18, 0.1, 0.2))?
+    let co1_id = Conv2d.forward(conv_b, mut s1, img1)?
+    let co2_id = Conv2d.forward(conv_b2, mut s2, img2)?
+    let co1 = s1.tensor_vec(co1_id)?
+    let co2 = s2.tensor_vec(co2_id)?
+    for k in 0..co1.len() {
+        assert std.f64.to_bits(co1[k]) == std.f64.to_bits(co2[k])
+    }
+
+    let seq1 = Embedding.forward_batch(emb, mut s1, 2, 3, [0u64, 2, 4, 1, 3, 5])?
+    let seq2 = Embedding.forward_batch(emb2, mut s2, 2, 3, [0u64, 2, 4, 1, 3, 5])?
+    let eo1_id = TransformerEncoderLayer.forward(enc, mut s1, seq1, .Causal)?
+    let eo2_id = TransformerEncoderLayer.forward(enc2, mut s2, seq2, .Causal)?
+    let eo1 = s1.tensor_vec(eo1_id)?
+    let eo2 = s2.tensor_vec(eo2_id)?
+    for k in 0..eo1.len() {
+        assert std.f64.to_bits(eo1[k]) == std.f64.to_bits(eo2[k])
+    }
+
+    let flipped = b_enc.clone()
+    flipped[b_enc.len() - 1] ^= 1
+    let crc_err = try { decode_param_map(flipped)?; false } catch { bml.core.Error.ChecksumMismatch => true, _ => false }
+    assert crc_err
+
+    let truncated = b_enc[0..(b_enc.len() - 5)]
+    let trunc_err = try { decode_param_map(truncated)?; false } catch { bml.core.Error.InvalidFormat => true, _ => false }
+    assert trunc_err
+
+    let before_nb = s2.tensor_vec(conv_nb2.weight)?
+    let count_err = try { Conv2d.load(conv_nb2, mut s2, b_conv_b)?; false } catch { bml.core.Error.DimensionMismatch { lhs: 1, rhs: 2 } => true, _ => false }
+    assert count_err
+    assert s2.tensor_vec(conv_nb2.weight)? == before_nb
+
+    let bad_payload: Vec<u8> = []
+    bad_payload.push('B')
+    bad_payload.push('M')
+    bad_payload.push('T')
+    bad_payload.push('2')
+    bml.core.push_u32_le(mut bad_payload, 1)
+    bml.core.push_u64_le(mut bad_payload, 1)
+    bml.core.push_u64_le(mut bad_payload, 1)
+    bad_payload.push('w')
+    bml.core.push_u64_le(mut bad_payload, 1)
+    bml.core.push_u64_le(mut bad_payload, 1)
+    bml.core.push_u64_le(mut bad_payload, std.f64.to_bits(std.f64.NAN))
+    let bad_sealed: Vec<u8> = []
+    bml.core.seal(bad_payload, mut bad_sealed)
+    let nan_err = try { decode_param_map(bad_sealed)?; false } catch { bml.core.Error.InvalidFormat => true, _ => false }
+    assert nan_err
+
+    // Bad inner magic, bad version, trailing bytes, and duplicate parameter names fail InvalidFormat.
+    let bad_magic_p: Vec<u8> = ['B', 'M', 'T', '9']
+    bml.core.push_u32_le(mut bad_magic_p, 1)
+    bml.core.push_u64_le(mut bad_magic_p, 0)
+    let bad_magic_s: Vec<u8> = []
+    bml.core.seal(bad_magic_p, mut bad_magic_s)
+    let magic_err = try { decode_param_map(bad_magic_s)?; false } catch { bml.core.Error.InvalidFormat => true, _ => false }
+    assert magic_err
+
+    let bad_ver_p: Vec<u8> = ['B', 'M', 'T', '2']
+    bml.core.push_u32_le(mut bad_ver_p, 99)
+    bml.core.push_u64_le(mut bad_ver_p, 0)
+    let bad_ver_s: Vec<u8> = []
+    bml.core.seal(bad_ver_p, mut bad_ver_s)
+    let ver_err = try { decode_param_map(bad_ver_s)?; false } catch { bml.core.Error.InvalidFormat => true, _ => false }
+    assert ver_err
+
+    let trail_p: Vec<u8> = ['B', 'M', 'T', '2']
+    bml.core.push_u32_le(mut trail_p, 1)
+    bml.core.push_u64_le(mut trail_p, 0)
+    trail_p.push(0xAB)
+    let trail_s: Vec<u8> = []
+    bml.core.seal(trail_p, mut trail_s)
+    let trail_err = try { decode_param_map(trail_s)?; false } catch { bml.core.Error.InvalidFormat => true, _ => false }
+    assert trail_err
+
+    let dup_p: Vec<u8> = ['B', 'M', 'T', '2']
+    bml.core.push_u32_le(mut dup_p, 1)
+    bml.core.push_u64_le(mut dup_p, 2)
+    for _ in 0..2 {
+        bml.core.push_u64_le(mut dup_p, 1)
+        dup_p.push('w')
+        bml.core.push_u64_le(mut dup_p, 1)
+        bml.core.push_u64_le(mut dup_p, 1)
+        bml.core.push_u64_le(mut dup_p, std.f64.to_bits(1.0))
+    }
+    let dup_s: Vec<u8> = []
+    bml.core.seal(dup_p, mut dup_s)
+    let dup_err = try { decode_param_map(dup_s)?; false } catch { bml.core.Error.InvalidFormat => true, _ => false }
+    assert dup_err
+}

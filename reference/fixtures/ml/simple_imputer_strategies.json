@@ -1,0 +1,305 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "ml/simple_imputer_strategies",
+  "module": "ml",
+  "upstream": {
+    "package": "scikit-learn",
+    "version": "1.10.0",
+    "function": "sklearn.impute.SimpleImputer"
+  },
+  "operation": "simple_imputer",
+  "inputs": {
+    "X_values": {
+      "dtype": "f64",
+      "shape": [
+        5,
+        3
+      ],
+      "data": [
+        [
+          1.0,
+          10.0,
+          5.0
+        ],
+        [
+          2.0,
+          0.0,
+          5.0
+        ],
+        [
+          0.0,
+          20.0,
+          2.0
+        ],
+        [
+          2.0,
+          40.0,
+          0.0
+        ],
+        [
+          7.0,
+          10.0,
+          2.0
+        ]
+      ]
+    },
+    "X_missing_mask": {
+      "dtype": "i64",
+      "shape": [
+        5,
+        3
+      ],
+      "data": [
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          0,
+          1,
+          0
+        ],
+        [
+          1,
+          0,
+          0
+        ],
+        [
+          0,
+          0,
+          1
+        ],
+        [
+          0,
+          0,
+          0
+        ]
+      ]
+    }
+  },
+  "options": {
+    "fill_value": -99.0
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "mean_stats": {
+        "dtype": "f64",
+        "shape": [
+          3
+        ],
+        "data": [
+          3.0,
+          20.0,
+          3.5
+        ]
+      },
+      "mean_transform": {
+        "dtype": "f64",
+        "shape": [
+          5,
+          3
+        ],
+        "data": [
+          [
+            1.0,
+            10.0,
+            5.0
+          ],
+          [
+            2.0,
+            20.0,
+            5.0
+          ],
+          [
+            3.0,
+            20.0,
+            2.0
+          ],
+          [
+            2.0,
+            40.0,
+            3.5
+          ],
+          [
+            7.0,
+            10.0,
+            2.0
+          ]
+        ]
+      },
+      "median_stats": {
+        "dtype": "f64",
+        "shape": [
+          3
+        ],
+        "data": [
+          2.0,
+          15.0,
+          3.5
+        ]
+      },
+      "median_transform": {
+        "dtype": "f64",
+        "shape": [
+          5,
+          3
+        ],
+        "data": [
+          [
+            1.0,
+            10.0,
+            5.0
+          ],
+          [
+            2.0,
+            15.0,
+            5.0
+          ],
+          [
+            2.0,
+            20.0,
+            2.0
+          ],
+          [
+            2.0,
+            40.0,
+            3.5
+          ],
+          [
+            7.0,
+            10.0,
+            2.0
+          ]
+        ]
+      },
+      "freq_stats": {
+        "dtype": "f64",
+        "shape": [
+          3
+        ],
+        "data": [
+          2.0,
+          10.0,
+          2.0
+        ]
+      },
+      "freq_transform": {
+        "dtype": "f64",
+        "shape": [
+          5,
+          3
+        ],
+        "data": [
+          [
+            1.0,
+            10.0,
+            5.0
+          ],
+          [
+            2.0,
+            10.0,
+            5.0
+          ],
+          [
+            2.0,
+            20.0,
+            2.0
+          ],
+          [
+            2.0,
+            40.0,
+            2.0
+          ],
+          [
+            7.0,
+            10.0,
+            2.0
+          ]
+        ]
+      },
+      "const_transform": {
+        "dtype": "f64",
+        "shape": [
+          5,
+          3
+        ],
+        "data": [
+          [
+            1.0,
+            10.0,
+            5.0
+          ],
+          [
+            2.0,
+            -99.0,
+            5.0
+          ],
+          [
+            -99.0,
+            20.0,
+            2.0
+          ],
+          [
+            2.0,
+            40.0,
+            -99.0
+          ],
+          [
+            7.0,
+            10.0,
+            2.0
+          ]
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "mean_stats": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    },
+    "mean_transform": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    },
+    "median_stats": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    },
+    "median_transform": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    },
+    "freq_stats": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    },
+    "freq_transform": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    },
+    "const_transform": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-09,
+    "atol": 1e-10
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_ml_wave3.py",
+    "recipe": "SimpleImputer(strategy in {'mean','median','most_frequent','constant'(-99.0)}) with missing mask.",
+    "notes": "Wave 3 deterministic scikit-learn 1.10.0 oracle for bml.ml.",
+    "generated_on": "2026-12-23"
+  }
+}

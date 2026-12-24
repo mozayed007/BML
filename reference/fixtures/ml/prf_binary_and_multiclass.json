@@ -1,0 +1,169 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "ml/prf_binary_and_multiclass",
+  "module": "ml",
+  "upstream": {
+    "package": "scikit-learn",
+    "version": "1.10.0",
+    "function": "sklearn.metrics.precision_recall_fscore_support"
+  },
+  "operation": "prf_scores",
+  "inputs": {
+    "yb_true": {
+      "dtype": "i64",
+      "shape": [
+        8
+      ],
+      "data": [
+        0,
+        1,
+        1,
+        0,
+        1,
+        0,
+        1,
+        1
+      ]
+    },
+    "yb_pred": {
+      "dtype": "i64",
+      "shape": [
+        8
+      ],
+      "data": [
+        0,
+        1,
+        0,
+        0,
+        1,
+        1,
+        1,
+        0
+      ]
+    },
+    "ym_true": {
+      "dtype": "i64",
+      "shape": [
+        9
+      ],
+      "data": [
+        0,
+        1,
+        2,
+        0,
+        1,
+        2,
+        1,
+        2,
+        0
+      ]
+    },
+    "ym_pred": {
+      "dtype": "i64",
+      "shape": [
+        9
+      ],
+      "data": [
+        0,
+        2,
+        2,
+        0,
+        1,
+        0,
+        1,
+        2,
+        1
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "bin_precision": 0.75,
+      "bin_recall": 0.6,
+      "bin_f1": 0.6666666666666666,
+      "macro_precision": 0.6666666666666666,
+      "macro_recall": 0.6666666666666666,
+      "macro_f1": 0.6666666666666666,
+      "micro_precision": 0.6666666666666666,
+      "micro_recall": 0.6666666666666666,
+      "micro_f1": 0.6666666666666666,
+      "weighted_precision": 0.6666666666666666,
+      "weighted_recall": 0.6666666666666666,
+      "weighted_f1": 0.6666666666666666
+    }
+  },
+  "comparators": {
+    "bin_precision": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    },
+    "bin_recall": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    },
+    "bin_f1": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    },
+    "macro_precision": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    },
+    "macro_recall": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    },
+    "macro_f1": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    },
+    "micro_precision": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    },
+    "micro_recall": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    },
+    "micro_f1": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    },
+    "weighted_precision": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    },
+    "weighted_recall": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    },
+    "weighted_f1": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-09,
+    "atol": 1e-10
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_ml_wave3.py",
+    "recipe": "precision_score, recall_score, and f1_score with average in {'binary','macro','micro','weighted'}, zero_division=0.",
+    "notes": "Wave 3 deterministic scikit-learn 1.10.0 oracle for bml.ml.",
+    "generated_on": "2026-12-23"
+  }
+}

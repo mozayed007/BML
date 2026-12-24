@@ -1,0 +1,126 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "ml/variance_threshold",
+  "module": "ml",
+  "upstream": {
+    "package": "scikit-learn",
+    "version": "1.10.0",
+    "function": "sklearn.feature_selection.VarianceThreshold"
+  },
+  "operation": "variance_threshold",
+  "inputs": {
+    "X": {
+      "dtype": "f64",
+      "shape": [
+        4,
+        4
+      ],
+      "data": [
+        [
+          1.0,
+          5.0,
+          0.1,
+          -2.0
+        ],
+        [
+          2.0,
+          5.0,
+          0.12,
+          0.0
+        ],
+        [
+          3.0,
+          5.0,
+          0.11,
+          2.0
+        ],
+        [
+          4.0,
+          5.0,
+          0.09,
+          4.0
+        ]
+      ]
+    }
+  },
+  "options": {
+    "threshold": 0.05
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "variances": {
+        "dtype": "f64",
+        "shape": [
+          4
+        ],
+        "data": [
+          1.25,
+          0.0,
+          0.00012499999999999998,
+          5.0
+        ]
+      },
+      "support_indices": {
+        "dtype": "i64",
+        "shape": [
+          2
+        ],
+        "data": [
+          0,
+          3
+        ]
+      },
+      "transform": {
+        "dtype": "f64",
+        "shape": [
+          4,
+          2
+        ],
+        "data": [
+          [
+            1.0,
+            -2.0
+          ],
+          [
+            2.0,
+            0.0
+          ],
+          [
+            3.0,
+            2.0
+          ],
+          [
+            4.0,
+            4.0
+          ]
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "variances": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    },
+    "support_indices": {
+      "kind": "int_exact"
+    },
+    "transform": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-09,
+    "atol": 1e-10
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_ml_wave3.py",
+    "recipe": "VarianceThreshold(threshold=0.05) dropping constant and low-variance columns.",
+    "notes": "Wave 3 deterministic scikit-learn 1.10.0 oracle for bml.ml.",
+    "generated_on": "2026-12-23"
+  }
+}

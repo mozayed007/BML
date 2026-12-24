@@ -1,0 +1,59 @@
+namespace bml.ml
+
+// Shared internal helpers for the Stage 1 estimators.
+
+priv fn check_array_finite(a: bml.array.Array) -> () fails { bml.core.Error } {
+    let rows = a.rows()
+    let cols = a.cols()
+    for i in 0..rows {
+        for j in 0..cols {
+            let v = a.get(i, j)?
+            if !v.is_finite() {
+                fail bml.core.Error.NonFinite { index: i * cols + j }
+            }
+        }
+    }
+}
+
+priv fn check_vector_finite(v: bml.array.Vector) -> () fails { bml.core.Error } {
+    for i in 0..v.len() {
+        if !(v.get(i)?).is_finite() {
+            fail bml.core.Error.NonFinite { index: i }
+        }
+    }
+}
+
+priv fn validate_design_matrix(x: bml.array.Array) -> () fails { bml.core.Error } {
+    if x.rows() == 0 || x.cols() == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    check_array_finite(x)?
+}
+
+priv fn validate_targets(x: bml.array.Array, y: bml.array.Vector) -> () fails { bml.core.Error } {
+    if x.rows() != y.len() {
+        fail bml.core.Error.ShapeMismatch { rows: x.rows(), cols: x.cols(), len: y.len() }
+    }
+    validate_design_matrix(x)?
+    check_vector_finite(y)?
+}
+
+priv fn check_xy_cols(x: bml.array.Array, p: u64) -> () fails { bml.core.Error } {
+    if x.cols() != p {
+        fail bml.core.Error.DimensionMismatch { lhs: x.cols(), rhs: p }
+    }
+    check_array_finite(x)?
+}
+
+priv fn vector_from_f64_like(values: Vec<f64>, dtype: bml.array.DType) -> bml.array.Vector {
+    match dtype {
+        .F64 => bml.array.Vector.from_f64(values),
+        .F32 => {
+            let cast: Vec<f32> = []
+            for v in values {
+                cast.push(v.to_f32())
+            }
+            bml.array.Vector.from_f32(cast)
+        }
+    }
+}

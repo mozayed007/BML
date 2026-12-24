@@ -1,0 +1,146 @@
+namespace bml.torch
+
+// Elementwise tape ops with scalar-constant variants. Domain restrictions
+// (log/sqrt/power inputs, clamp bounds, division by zero) fail typed with
+// ERR_BAD_DOMAIN instead of silently producing non-finite values.
+
+priv fn elementwise_unary(x: bml.array.Array, kind: u64) -> bml.array.Array fails { bml.core.Error } {
+    let xs = x.to_f64_vec()
+    let ys: Vec<f64> = []
+    for v in xs {
+        let y = if kind == 0 {
+            -v
+        } else if kind == 1 {
+            v.abs()
+        } else if kind == 2 {
+            v.exp()
+        } else if kind == 3 {
+            if v <= 0.0 {
+                fail bml.core.Error.InvalidConfig { code: ERR_BAD_DOMAIN }
+            }
+            v.ln()
+        } else {
+            if v <= 0.0 {
+                fail bml.core.Error.InvalidConfig { code: ERR_BAD_DOMAIN }
+            }
+            v.sqrt()
+        }
+        ys.push(y)
+    }
+    let out = bml.array.Array.from_f64(x.rows(), x.cols(), ys)?
+    out.require_finite()?
+    out
+}
+
+/// Elementwise negation.
+pub fn neg(mut s: Session, a_id: u64) -> u64 fails { bml.core.Error } {
+    let x = s.tensor(a_id)?
+    let out = elementwise_unary(x, 0)?
+    let sh = unary_result_shape(s, a_id, out.clone())
+    push_node_shaped(mut s, move out, move sh, Op.Neg(a_id))
+}
+
+/// Elementwise absolute value. Subgradient at 0 is defined as 0.
+pub fn abs(mut s: Session, a_id: u64) -> u64 fails { bml.core.Error } {
+    let x = s.tensor(a_id)?
+    let out = elementwise_unary(x, 1)?
+    let sh = unary_result_shape(s, a_id, out.clone())
+    push_node_shaped(mut s, move out, move sh, Op.Abs(a_id))
+}
+
+/// Elementwise exp(x). Fails if any result is non-finite (overflow).
+pub fn exp(mut s: Session, a_id: u64) -> u64 fails { bml.core.Error } {
+    let x = s.tensor(a_id)?
+    let out = elementwise_unary(x, 2)?
+    let sh = unary_result_shape(s, a_id, out.clone())
+    push_node_shaped(mut s, move out, move sh, Op.Exp(a_id))
+}
+
+/// Elementwise natural log. Every input must be > 0.
+pub fn log(mut s: Session, a_id: u64) -> u64 fails { bml.core.Error } {
+    let x = s.tensor(a_id)?
+    let out = elementwise_unary(x, 3)?
+    let sh = unary_result_shape(s, a_id, out.clone())
+    push_node_shaped(mut s, move out, move sh, Op.Log(a_id))
+}
+
+/// Elementwise square root. Every input must be > 0 (derivative is finite).
+pub fn sqrt(mut s: Session, a_id: u64) -> u64 fails { bml.core.Error } {
+    let x = s.tensor(a_id)?
+    let out = elementwise_unary(x, 4)?
+    let sh = unary_result_shape(s, a_id, out.clone())
+    push_node_shaped(mut s, move out, move sh, Op.Sqrt(a_id))
+}
+
+priv fn is_integer_value(v: f64) -> bool {
+    v == v.floor() && v.abs() < 9007199254740992.0
+}
+
+/// Elementwise x^exponent for a scalar f64 exponent.
+/// Non-integer exponents require x > 0; integer exponents allow any x
+/// except 0 when the exponent is <= 0.
+pub fn power(mut s: Session, a_id: u64, exponent: f64) -> u64 fails { bml.core.Error } {
+    if !exponent.is_finite() {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_DOMAIN }
+    }
+    let x = s.tensor(a_id)?
+    let integer = is_integer_value(exponent)
+    let xs = x.to_f64_vec()
+    let ys: Vec<f64> = []
+    for v in xs {
+        if !integer && v <= 0.0 {
+            fail bml.core.Error.InvalidConfig { code: ERR_BAD_DOMAIN }
+        }
+        if integer && v == 0.0 && exponent <= 0.0 {
+            fail bml.core.Error.InvalidConfig { code: ERR_BAD_DOMAIN }
+        }
+        ys.push(v.pow(exponent))
+    }
+    let out = bml.array.Array.from_f64(x.rows(), x.cols(), ys)?
+    out.require_finite()?
+    let sh = unary_result_shape(s, a_id, out.clone())
+    push_node_shaped(mut s, move out, move sh, Op.Power(a_id, std.f64.to_bits(exponent)))
+}
+
+/// Elementwise clamp to [lo, hi]. Requires finite bounds with lo <= hi.
+/// Gradient passes only where lo < x < hi (0 at the bounds).
+pub fn clamp(mut s: Session, a_id: u64, lo: f64, hi: f64) -> u64 fails { bml.core.Error } {
+    if !lo.is_finite() || !hi.is_finite() || lo > hi {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_DOMAIN }
+    }
+    let x = s.tensor(a_id)?
+    let xs = x.to_f64_vec()
+    let ys: Vec<f64> = []
+    for v in xs {
+        let y = if v < lo {
+            lo
+        } else if v > hi {
+            hi
+        } else {
+            v
+        }
+        ys.push(y)
+    }
+    let out = bml.array.Array.from_f64(x.rows(), x.cols(), ys)?
+    let sh = unary_result_shape(s, a_id, out.clone())
+    push_node_shaped(mut s, move out, move sh, Op.Clamp(a_id, std.f64.to_bits(lo), std.f64.to_bits(hi)))
+}
+
+/// Elementwise division with the same broadcasting as `mul`.
+/// Fails if any broadcast divisor element is 0.
+pub fn div(mut s: Session, a_id: u64, b_id: u64) -> u64 fails { bml.core.Error } {
+    let av = s.tensor(a_id)?
+    let bv = s.tensor(b_id)?
+    // Check the broadcast divisor before dividing so a zero divisor fails
+    // with ERR_BAD_DOMAIN instead of a generic non-finite result.
+    let bn = bv.to_f64_vec()
+    for v in bn {
+        if v == 0.0 {
+            fail bml.core.Error.InvalidConfig { code: ERR_BAD_DOMAIN }
+        }
+    }
+    let out = av.div(bv)?
+    out.require_finite()?
+    let sh = binary_result_shape(s, a_id, b_id, out.clone())
+    push_node_shaped(mut s, move out, move sh, Op.Div(a_id, b_id))
+}

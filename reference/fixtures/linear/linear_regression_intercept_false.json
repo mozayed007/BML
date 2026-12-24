@@ -1,0 +1,158 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "linear/linear_regression_intercept_false",
+  "module": "linear",
+  "upstream": {
+    "package": "scikit-learn",
+    "version": "1.10.0",
+    "function": "sklearn.linear_model.LinearRegression"
+  },
+  "operation": "linear_regression",
+  "inputs": {
+    "X": {
+      "dtype": "f64",
+      "shape": [
+        8,
+        3
+      ],
+      "data": [
+        [
+          -1.3971,
+          -1.7026,
+          1.4325
+        ],
+        [
+          0.9518,
+          0.7708,
+          -0.7719
+        ],
+        [
+          0.7159,
+          1.3185,
+          1.985
+        ],
+        [
+          0.479,
+          -0.0818,
+          2.1898
+        ],
+        [
+          0.5935,
+          -0.2851,
+          0.1723
+        ],
+        [
+          -1.5877,
+          -0.9156,
+          1.249
+        ],
+        [
+          -0.2621,
+          0.1523,
+          0.1261
+        ],
+        [
+          0.4042,
+          -0.2318,
+          -0.137
+        ]
+      ]
+    },
+    "y": {
+      "dtype": "f64",
+      "shape": [
+        8
+      ],
+      "data": [
+        2.836752,
+        -0.030287,
+        0.689356,
+        2.934847,
+        2.188608,
+        0.692382,
+        -0.252834,
+        1.727628
+      ]
+    }
+  },
+  "options": {
+    "fit_intercept": false
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "coef": {
+        "dtype": "f64",
+        "shape": [
+          3
+        ],
+        "data": [
+          1.880706942356311,
+          -2.219369081101442,
+          1.0150101127587092
+        ]
+      },
+      "intercept": 0.0,
+      "predict": {
+        "dtype": "f64",
+        "shape": [
+          8
+        ],
+        "data": [
+          2.6051641148441638,
+          -0.7041191260167025,
+          0.4349550404266698,
+          3.3050721611417924,
+          1.9238279377388172,
+          0.31380354911299324,
+          -0.7029504254244655,
+          1.135575113651792
+        ]
+      },
+      "score": 0.8647232836957847
+    }
+  },
+  "comparators": {
+    "coef": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-09
+    },
+    "intercept": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-09
+    },
+    "predict": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-09
+    },
+    "score": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-09
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-08,
+    "atol": 1e-09
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_linear.py",
+    "recipe": "LinearRegression(fit_intercept=False).fit(X, y) on deterministic full-rank data (seed 4101).",
+    "notes": "Ordinary least squares: minimize ||y - X w - b||^2; intercept output is 0.0 when fit_intercept=False.",
+    "generated_on": "2026-12-23"
+  },
+  "metadata": {
+    "dataset_seed": 4101,
+    "dataset_recipe": "RandomState(4101); X=round(normal(8,3),4); y=round(X@[1.5,-2.0,0.75]+0.6+round(0.15*normal(8),6),6)",
+    "design_rank": 3,
+    "design_condition_number": 3.437172942511498,
+    "n_samples": 8,
+    "n_features": 3,
+    "score_definition": "R^2 = 1 - SS_res / SS_tot evaluated on the training data",
+    "fit_intercept": false,
+    "alpha": null
+  }
+}

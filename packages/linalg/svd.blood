@@ -1,0 +1,274 @@
+namespace bml.linalg
+
+/// Reduced singular value decomposition A = U diag(s) V^T.
+/// `s` has length k = min(m, n) and is sorted descending; `u` is m x k with
+/// orthonormal columns; `vt` is k x n with orthonormal rows.
+pub struct Svd {
+    pub u: bml.array.Array
+    pub s: bml.array.Vector
+    pub vt: bml.array.Array
+}
+
+/// SVD of an all-zero rows x cols matrix: s is all zeros, u is the first
+/// k = min(rows, cols) columns of I_rows, vt is the first k rows of I_cols.
+priv fn svd_zero(rows: u64, cols: u64) -> Svd fails { bml.core.Error } {
+    let k = if rows < cols {
+        rows
+    } else {
+        cols
+    }
+    let uvals: Vec<f64> = []
+    for i in 0..rows {
+        for j in 0..k {
+            if i == j {
+                uvals.push(1.0)
+            } else {
+                uvals.push(0.0)
+            }
+        }
+    }
+    let vtvals: Vec<f64> = []
+    for i in 0..k {
+        for j in 0..cols {
+            if i == j {
+                vtvals.push(1.0)
+            } else {
+                vtvals.push(0.0)
+            }
+        }
+    }
+    let svals: Vec<f64> = []
+    for _ in 0..k {
+        svals.push(0.0)
+    }
+    let u = bml.array.Array.from_f64(rows, k, uvals)?
+    let s = bml.array.Vector.from_f64(svals)
+    let vt = bml.array.Array.from_f64(k, cols, vtvals)?
+    Svd { u, s, vt }
+}
+
+/// Fill column j of u (m x n row-major) with a unit vector orthogonal to
+/// columns 0..j-1, chosen by Gram-Schmidt (two passes) from the standard basis.
+/// Used when a singular value is zero and U needs a complete orthonormal basis.
+priv fn complete_basis_column(mut u: Vec<f64>, m: u64, n: u64, j: u64) fails { bml.core.Error } {
+    let best_norm: f64 = -1.0
+    let best: Vec<f64> = []
+    for t in 0..m {
+        let w: Vec<f64> = []
+        for i in 0..m {
+            if i == t {
+                w.push(1.0)
+            } else {
+                w.push(0.0)
+            }
+        }
+        for _pass in 0..2 {
+            for col in 0..j {
+                let dot: f64 = 0.0
+                for i in 0..m {
+                    dot += u[i * n + col] * w[i]
+                }
+                for i in 0..m {
+                    w[i] = w[i] - dot * u[i * n + col]
+                }
+            }
+        }
+        let nrm: f64 = 0.0
+        for i in 0..m {
+            nrm += w[i] * w[i]
+        }
+        let norm = nrm.sqrt()
+        if norm > best_norm {
+            best_norm = norm
+            best = w
+        }
+    }
+    if best_norm <= 0.0 {
+        fail bml.core.Error.NoConvergence { iterations: 0 }
+    }
+    for i in 0..m {
+        u[i * n + j] = best[i] / best_norm
+    }
+}
+
+/// One-sided Jacobi SVD for a tall matrix with m >= n >= 1 (row-major values
+/// `av`, finite, max abs > 0). Returns u m x n, s length n descending, vt n x n.
+/// Columns of the working matrix are orthogonalized by Jacobi rotations; a
+/// column correlation is ignored once it is <= 1e-14 relative. Singular values
+/// at or below 1e-12 * s_max are reported as 0.0 and their U columns are
+/// completed to an orthonormal basis.
+priv fn svd_tall(av: [f64], m: u64, n: u64) -> Svd fails { bml.core.Error } {
+    let amax = max_abs(av)
+    let inv_scale = 1.0 / amax
+    let b: Vec<f64> = []
+    for i in 0..(m * n) {
+        b.push(av[i] * inv_scale)
+    }
+    let v: Vec<f64> = []
+    for i in 0..n {
+        for j in 0..n {
+            if i == j {
+                v.push(1.0)
+            } else {
+                v.push(0.0)
+            }
+        }
+    }
+    let max_sweeps: u64 = 60
+    let converged = false
+    let sweeps = 0
+    while sweeps < max_sweeps && !converged {
+        let rotated = false
+        for p in 0..(n - 1) {
+            for q in p + 1..n {
+                let alpha: f64 = 0.0
+                let beta: f64 = 0.0
+                let gamma: f64 = 0.0
+                for i in 0..m {
+                    let bp = b[i * n + p]
+                    let bq = b[i * n + q]
+                    alpha += bp * bp
+                    beta += bq * bq
+                    gamma += bp * bq
+                }
+                let denom = (alpha * beta).sqrt()
+                if gamma == 0.0 || denom == 0.0 || gamma.abs() <= 1e-14 * denom {
+                    // Columns are already orthogonal enough.
+                } else {
+                    rotated = true
+                    let zeta = (beta - alpha) / (2.0 * gamma)
+                    let t: f64 = if zeta == 0.0 {
+                        1.0
+                    } else if zeta.abs() > 1e150 {
+                        0.5 / zeta
+                    } else if zeta > 0.0 {
+                        1.0 / (zeta + (1.0 + zeta * zeta).sqrt())
+                    } else {
+                        -1.0 / (-zeta + (1.0 + zeta * zeta).sqrt())
+                    }
+                    let c = 1.0 / (1.0 + t * t).sqrt()
+                    let sn = t * c
+                    for i in 0..m {
+                        let bp = b[i * n + p]
+                        let bq = b[i * n + q]
+                        b[i * n + p] = c * bp - sn * bq
+                        b[i * n + q] = sn * bp + c * bq
+                    }
+                    for i in 0..n {
+                        let vp = v[i * n + p]
+                        let vq = v[i * n + q]
+                        v[i * n + p] = c * vp - sn * vq
+                        v[i * n + q] = sn * vp + c * vq
+                    }
+                }
+            }
+        }
+        if !rotated {
+            converged = true
+        }
+        sweeps += 1
+    }
+    if !converged {
+        fail bml.core.Error.NoConvergence { iterations: max_sweeps }
+    }
+    let sv: Vec<f64> = []
+    for j in 0..n {
+        let acc: f64 = 0.0
+        for i in 0..m {
+            let x = b[i * n + j]
+            acc += x * x
+        }
+        sv.push(acc.sqrt() * amax)
+    }
+    // Selection sort descending, permuting columns of b and v with the values.
+    for i in 0..n {
+        let max_idx = i
+        let max_val = sv[i]
+        for j in i + 1..n {
+            if sv[j] > max_val {
+                max_idx = j
+                max_val = sv[j]
+            }
+        }
+        if max_idx != i {
+            let old_i = sv[i]
+            sv[i] = sv[max_idx]
+            sv[max_idx] = old_i
+            for r in 0..m {
+                let tmp = b[r * n + i]
+                b[r * n + i] = b[r * n + max_idx]
+                b[r * n + max_idx] = tmp
+            }
+            for r in 0..n {
+                let tmp = v[r * n + i]
+                v[r * n + i] = v[r * n + max_idx]
+                v[r * n + max_idx] = tmp
+            }
+        }
+    }
+    let smax = sv[0]
+    let rank_tol = 1e-12 * smax
+    let u: Vec<f64> = []
+    for _ in 0..(m * n) {
+        u.push(0.0)
+    }
+    for j in 0..n {
+        if sv[j] > rank_tol {
+            let scale_u = amax / sv[j]
+            for i in 0..m {
+                u[i * n + j] = b[i * n + j] * scale_u
+            }
+        } else {
+            sv[j] = 0.0
+            complete_basis_column(mut u, m, n, j)?
+        }
+    }
+    let vt: Vec<f64> = []
+    for j in 0..n {
+        for i in 0..n {
+            vt.push(v[i * n + j])
+        }
+    }
+    let ua = bml.array.Array.from_f64(m, n, u)?
+    let ss = bml.array.Vector.from_f64(sv)
+    let vta = bml.array.Array.from_f64(n, n, vt)?
+    Svd { u: ua, s: ss, vt: vta }
+}
+
+/// Reduced SVD A = U diag(s) V^T for any m x n nonzero-shape matrix, using
+/// one-sided Jacobi rotations in f64. k = min(m, n); u is m x k with orthonormal
+/// columns, s has length k sorted descending and nonnegative, vt is k x n with
+/// orthonormal rows. When m < n the decomposition is computed from A^T.
+/// Singular values <= 1e-12 * s_max are clamped to 0.0 and their U columns are
+/// completed to an orthonormal basis. Fails EmptyInput for a zero-sized matrix
+/// and NonFinite for non-finite entries; NoConvergence { iterations: 60 } if
+/// Jacobi sweeps do not converge. f32 inputs are promoted to f64 outputs.
+pub fn svd(a: bml.array.Array) -> Svd fails { bml.core.Error } {
+    let m = a.rows()
+    let n = a.cols()
+    if m == 0 || n == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let av = a.to_f64_vec()
+    check_finite(av)?
+    let amax = max_abs(av)
+    if amax == 0.0 {
+        return svd_zero(m, n)?
+    }
+    if m >= n {
+        return svd_tall(av, m, n)?
+    }
+    let at: Vec<f64> = []
+    for i in 0..n {
+        for j in 0..m {
+            at.push(av[j * n + i])
+        }
+    }
+    let t = svd_tall(at, n, m)?
+    let t_u = t.u
+    let t_s = t.s
+    let t_vt = t.vt
+    let u_out = t_vt.transpose()
+    let vt_out = t_u.transpose()
+    Svd { u: u_out, s: t_s, vt: vt_out }
+}

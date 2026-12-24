@@ -1,0 +1,256 @@
+namespace bml.torch
+
+test "elementwise neg abs exp log sqrt power clamp div forward and grads" {
+    let s = Session.new()
+    let x0 = bml.array.Array.from_f64(2, 2, [0.5, 1.5, 2.5, -0.75])?
+    let x = s.param(x0.clone())?
+    let neg_id = neg(mut s, x)?
+    let nval = s.tensor(neg_id)?
+    assert (nval.get(0, 0)? + 0.5).abs() <= 1.0e-15 && (nval.get(1, 1)? - 0.75).abs() <= 1.0e-15
+    let abs_id = abs(mut s, x)?
+    assert (s.tensor(abs_id)?.get(1, 1)? - 0.75).abs() <= 1.0e-15
+    let clamped = clamp(mut s, x, -0.5, 1.0)?
+    let cval = s.tensor(clamped)?
+    assert cval.get(0, 0)? == 0.5 && cval.get(0, 1)? == 1.0 && cval.get(1, 0)? == 1.0 && cval.get(1, 1)? == -0.5
+    let bad_log = try { log(mut s, x)?; false } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_DOMAIN } => true, _ => false }
+    assert bad_log
+    let pos0 = bml.array.Array.from_f64(1, 3, [0.5, 1.5, 2.5])?
+    let p = s.param(pos0.clone())?
+    let t = s.leaf(bml.array.Array.from_f64(1, 3, [0.2, 0.4, 0.6])?)?
+    let e = exp(mut s, p)?
+    let loss_e = mse(mut s, e, t)?
+    s.zero_grad()
+    s.backward(loss_e)?
+    let ge = s.grad(p)?
+    let h = 1.0e-6
+    for j in 0..3 {
+        s.set_param(p, test_perturb(pos0, 0, j, h)?)?
+        let lp = s.tensor(mse(mut s, exp(mut s, p)?, t)?)?.get(0, 0)?
+        s.set_param(p, test_perturb(pos0, 0, j, -h)?)?
+        let lm = s.tensor(mse(mut s, exp(mut s, p)?, t)?)?.get(0, 0)?
+        assert (ge.get(0, j)? - (lp - lm) / (2.0 * h)).abs() <= 1.0e-6
+    }
+    s.set_param(p, pos0.clone())?
+    let lg = log(mut s, p)?
+    let loss_l = mse(mut s, lg, t)?
+    s.zero_grad()
+    s.backward(loss_l)?
+    let gl = s.grad(p)?
+    for j in 0..3 {
+        s.set_param(p, test_perturb(pos0, 0, j, h)?)?
+        let lp = s.tensor(mse(mut s, log(mut s, p)?, t)?)?.get(0, 0)?
+        s.set_param(p, test_perturb(pos0, 0, j, -h)?)?
+        let lm = s.tensor(mse(mut s, log(mut s, p)?, t)?)?.get(0, 0)?
+        assert (gl.get(0, j)? - (lp - lm) / (2.0 * h)).abs() <= 1.0e-6
+    }
+    s.set_param(p, pos0.clone())?
+    let pw = power(mut s, p, 2.0)?
+    assert (s.tensor(pw)?.get(0, 1)? - 2.25).abs() <= 1.0e-15
+    let bdiv = s.leaf(bml.array.Array.from_f64(1, 3, [2.0, 4.0, 5.0])?)?
+    let dv = div(mut s, p, bdiv)?
+    assert (s.tensor(dv)?.get(0, 2)? - 0.5).abs() <= 1.0e-15
+    let zero = s.leaf(bml.array.Array.from_f64(1, 1, [0.0])?)?
+    let bad_div = try { div(mut s, p, zero)?; false } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_DOMAIN } => true, _ => false }
+    assert bad_div
+}
+
+test "reductions transpose reshape slices and element routing gradients" {
+    let s = Session.new()
+    let x0 = bml.array.Array.from_f64(2, 3, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
+    let x = s.param(x0.clone())?
+    let sum_id = sum_all(mut s, x)?
+    assert s.tensor(sum_id)?.get(0, 0)? == 21.0
+    let mean_id = mean_all(mut s, x)?
+    assert s.tensor(mean_id)?.get(0, 0)? == 3.5
+    let axis0 = sum_axis0(mut s, x)?
+    assert s.tensor(axis0)?.to_f64_vec() == [5.0, 7.0, 9.0]
+    let axis1 = mean_axis1(mut s, x)?
+    assert s.tensor(axis1)?.shape() == (2, 1)
+    let tr = transpose(mut s, x)?
+    assert s.tensor(tr)?.shape() == (3, 2)
+    assert s.tensor(tr)?.get(2, 1)? == 6.0
+    let resh = reshape(mut s, x, 3, 2)?
+    assert s.tensor(resh)?.get(2, 0)? == 5.0
+    let rows = slice_rows(mut s, x, 1, 2)?
+    assert s.tensor(rows)?.shape() == (1, 3) && s.tensor(rows)?.get(0, 2)? == 6.0
+    let cols = slice_cols(mut s, x, 1, 3)?
+    assert s.tensor(cols)?.shape() == (2, 2) && s.tensor(cols)?.get(1, 1)? == 6.0
+    let elem = get_elem(mut s, x, 1, 2)?
+    assert s.tensor(elem)?.get(0, 0)? == 6.0
+    let scalar = s.leaf(bml.array.Array.from_f64(1, 1, [99.0])?)?
+    let replaced = set_elem(mut s, x, 0, 1, scalar)?
+    assert s.tensor(replaced)?.get(0, 1)? == 99.0 && s.tensor(replaced)?.get(0, 0)? == 1.0
+    let t = s.leaf(bml.array.Array.from_f64(1, 1, [10.0])?)?
+    let loss = mse(mut s, sum_all(mut s, x)?, t)?
+    s.zero_grad()
+    s.backward(loss)?
+    let gx = s.grad(x)?
+    for i in 0..2 {
+        for j in 0..3 {
+            assert (gx.get(i, j)? - 22.0).abs() <= 1.0e-12
+        }
+    }
+    let bad_reshape = try { reshape(mut s, x, 4, 2)?; false } catch { bml.core.Error.ShapeMismatch { rows: 4, cols: 2, len: 6 } => true, _ => false }
+    assert bad_reshape
+}
+
+test "cross entropy logits forward gradient and stability" {
+    let s = Session.new()
+    let z0 = bml.array.Array.from_f64(2, 3, [2.0, 0.5, -1.0, 0.3, 1.2, 0.1])?
+    let t0 = bml.array.Array.from_f64(2, 3, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0])?
+    let z = s.param(z0.clone())?
+    let t = s.leaf(t0.clone())?
+    let loss = cross_entropy_logits(mut s, z, t)?
+    s.backward(loss)?
+    let gz = s.grad(z)?
+    let h = 1.0e-6
+    for i in 0..2 {
+        for j in 0..3 {
+            s.set_param(z, test_perturb(z0, i, j, h)?)?
+            let lp = s.tensor(cross_entropy_logits(mut s, z, t)?)?.get(0, 0)?
+            s.set_param(z, test_perturb(z0, i, j, -h)?)?
+            let lm = s.tensor(cross_entropy_logits(mut s, z, t)?)?.get(0, 0)?
+            assert (gz.get(i, j)? - (lp - lm) / (2.0 * h)).abs() <= 1.0e-6
+        }
+    }
+    let big = s.leaf(bml.array.Array.from_f64(1, 2, [1000.0, 999.0])?)?
+    let bt = s.leaf(bml.array.Array.from_f64(1, 2, [1.0, 0.0])?)?
+    let bl = s.tensor(cross_entropy_logits(mut s, big, bt)?)?.get(0, 0)?
+    assert std.f64.is_finite(bl) && bl > 0.0 && bl < 0.32
+}
+
+test "layernorm batchnorm and dropout forward backward" {
+    let s = Session.new()
+    let x0 = bml.array.Array.from_f64(2, 3, [1.0, 2.0, 3.0, 4.0, 5.0, 7.0])?
+    let x = s.param(x0.clone())?
+    let ln = layer_norm(mut s, x, 1.0e-5)?
+    let lv = s.tensor(ln)?
+    let row0_mean = (lv.get(0, 0)? + lv.get(0, 1)? + lv.get(0, 2)?) / 3.0
+    assert row0_mean.abs() <= 1.0e-12
+    let gamma = s.param(bml.array.Array.from_f64(1, 3, [1.5, 0.5, 2.0])?)?
+    let beta = s.param(bml.array.Array.from_f64(1, 3, [0.25, -0.5, 0.0])?)?
+    let lna = layer_norm_affine(mut s, x, gamma, beta, 1.0e-5)?
+    let lav = s.tensor(lna)?
+    assert (lav.get(0, 0)? - (lv.get(0, 0)? * 1.5 + 0.25)).abs() <= 1.0e-12
+    let t = s.leaf(bml.array.Array.from_f64(2, 3, [0.0, 0.0, 0.0, 0.5, 0.5, 0.5])?)?
+    let loss = mse(mut s, lna, t)?
+    s.zero_grad()
+    s.backward(loss)?
+    let gx = s.grad(x)?
+    let h = 1.0e-6
+    for i in 0..2 {
+        for j in 0..3 {
+            s.set_param(x, test_perturb(x0, i, j, h)?)?
+            let lp = s.tensor(mse(mut s, layer_norm_affine(mut s, x, gamma, beta, 1.0e-5)?, t)?)?.get(0, 0)?
+            s.set_param(x, test_perturb(x0, i, j, -h)?)?
+            let lm = s.tensor(mse(mut s, layer_norm_affine(mut s, x, gamma, beta, 1.0e-5)?, t)?)?.get(0, 0)?
+            assert (gx.get(i, j)? - (lp - lm) / (2.0 * h)).abs() <= 1.0e-6
+        }
+    }
+    s.set_param(x, x0.clone())?
+    let bn = BatchNorm.new(mut s, 3)?
+    let train_out = bn.forward_train(mut s, x)?
+    assert s.tensor(train_out)?.shape() == (2, 3)
+    let infer_out = bn.forward_infer(mut s, x)?
+    assert s.tensor(infer_out)?.shape() == (2, 3)
+    let mask = s.leaf(bml.array.Array.from_f64(2, 3, [2.0, 0.0, 2.0, 0.0, 2.0, 0.0])?)?
+    let dropped = dropout_with_mask(mut s, x, mask)?
+    let dv = s.tensor(dropped)?
+    assert dv.get(0, 0)? == 2.0 && dv.get(0, 1)? == 0.0 && dv.get(1, 2)? == 0.0
+    let auto = dropout(mut s, x, 0.5, 42)?
+    assert s.tensor(auto)?.shape() == (2, 3)
+    let ev = dropout_eval(s, x)?
+    assert ev == x
+    let bad_keep = try { dropout(mut s, x, 0.0, 1)?; false } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_DOMAIN } => true, _ => false }
+    assert bad_keep
+    let bad_eps = try { layer_norm(mut s, x, 0.0)?; false } catch { bml.core.Error.InvalidConfig { code: ERR_NORM_CONFIG } => true, _ => false }
+    assert bad_eps
+}
+
+test "schedulers return explicit learning rates" {
+    let step = StepLr.new(0.1, 2, 0.5)
+    assert (StepLr.lr_at(step, 0)? - 0.1).abs() <= 1.0e-15
+    assert (StepLr.lr_at(step, 1)? - 0.1).abs() <= 1.0e-15
+    assert (StepLr.lr_at(step, 2)? - 0.05).abs() <= 1.0e-15
+    assert (StepLr.lr_at(step, 5)? - 0.025).abs() <= 1.0e-15
+    let ms = MultiStepLr.new(1.0, [2u64, 5], 0.1)
+    assert (MultiStepLr.lr_at(ms, 1)? - 1.0).abs() <= 1.0e-15
+    assert (MultiStepLr.lr_at(ms, 2)? - 0.1).abs() <= 1.0e-12
+    assert (MultiStepLr.lr_at(ms, 10)? - 0.01).abs() <= 1.0e-12
+    let cos = CosineAnnealingLr.new(1.0, 10, 0.1)
+    assert (CosineAnnealingLr.lr_at(cos, 0)? - 1.0).abs() <= 1.0e-15
+    assert (CosineAnnealingLr.lr_at(cos, 10)? - 0.1).abs() <= 1.0e-15
+    assert (CosineAnnealingLr.lr_at(cos, 5)? - 0.55).abs() <= 1.0e-12
+    let exp = ExponentialLr.new(1.0, 0.5)
+    assert (ExponentialLr.lr_at(exp, 3)? - 0.125).abs() <= 1.0e-15
+    let state = StepLrState.new(step)
+    assert (state.lr()? - 0.1).abs() <= 1.0e-15
+    assert (state.advance()? - 0.1).abs() <= 1.0e-15
+    assert (state.advance()? - 0.05).abs() <= 1.0e-15
+    state.reset()
+    assert (state.lr()? - 0.1).abs() <= 1.0e-15
+    let copied = Sgd.with_lr(Sgd { lr: 0.01, momentum: 0.25, weight_decay: 0.001 }, 0.05)
+    assert copied.lr == 0.05 && copied.momentum == 0.25 && copied.weight_decay == 0.001
+    let bad = try { StepLr.lr_at(StepLr { base_lr: 0.1, step_size: 0, gamma: 0.5 }, 0)?; false } catch { bml.core.Error.InvalidConfig { code: ERR_SCHED_CONFIG } => true, _ => false }
+    assert bad
+}
+
+test "RMSprop and Adagrad first steps match closed forms" {
+    let s = Session.new()
+    let p0 = bml.array.Array.from_f64(1, 2, [1.0, 2.0])?
+    let p = s.param(p0.clone())?
+    let t = s.leaf(bml.array.Array.from_f64(1, 2, [0.0, 0.0])?)?
+    let loss = mse(mut s, p, t)?
+    s.backward(loss)?
+    let g = s.grad(p)?
+    let opt = Rmsprop { lr: 0.1, alpha: 0.9, eps: 1.0e-8, weight_decay: 0.0 }
+    let state = Rmsprop.init(opt, s, [p])
+    Rmsprop.step(opt, mut s, [p], mut state)?
+    let after_rms = s.tensor(p)?
+    for j in 0..2 {
+        let gj = g.get(0, j)?
+        let cache = 0.1 * gj * gj
+        let expected = p0.get(0, j)? - 0.1 * gj / (cache.sqrt() + 1.0e-8)
+        assert (after_rms.get(0, j)? - expected).abs() <= 1.0e-12
+    }
+    let s2 = Session.new()
+    let p2 = s2.param(p0.clone())?
+    let t2 = s2.leaf(bml.array.Array.from_f64(1, 2, [0.0, 0.0])?)?
+    let loss2 = mse(mut s2, p2, t2)?
+    s2.backward(loss2)?
+    let g2 = s2.grad(p2)?
+    let ao = Adagrad { lr: 0.1, eps: 1.0e-8, weight_decay: 0.0 }
+    let ast = Adagrad.init(ao, s2, [p2])
+    Adagrad.step(ao, mut s2, [p2], mut ast)?
+    let after_ada = s2.tensor(p2)?
+    for j in 0..2 {
+        let gj = g2.get(0, j)?
+        let expected = p0.get(0, j)? - 0.1 * gj / ((gj * gj).sqrt() + 1.0e-8)
+        assert (after_ada.get(0, j)? - expected).abs() <= 1.0e-12
+    }
+}
+
+test "sequential rnn reset and truncate" {
+    let s = Session.new()
+    let dims: Vec<u64> = [2, 5, 3, 1]
+    let seq = Sequential.new(mut s, 11, dims, .Tanh)?
+    let x = s.leaf(bml.array.Array.from_f64(4, 2, [0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0])?)?
+    let y = Sequential.forward(seq, mut s, x)?
+    assert s.tensor(y)?.shape() == (4, 1)
+    assert Sequential.parameters(seq).len() == 6
+    let cell = RnnCell.new(mut s, 3, 2, 4)?
+    let h0 = s.leaf(bml.array.Array.zeros(.F64, 4, 4)?)?
+    let h1 = RnnCell.forward(cell, mut s, x, h0)?
+    assert s.tensor(h1)?.shape() == (4, 4)
+    assert RnnCell.parameters(cell).len() == 3
+    let keep = s.node_count()
+    let extra = s.leaf(bml.array.Array.from_f64(1, 1, [1.0])?)?
+    assert s.node_count() == keep + 1
+    s.truncate(keep)?
+    assert s.node_count() == keep
+    let gone = try { s.tensor(keep)?; false } catch { bml.core.Error.IndexOutOfBounds { index: _, len: _ } => true, _ => false }
+    assert gone
+    s.reset()
+    assert s.node_count() == 0 && s.parameters().is_empty()
+    let _ = extra
+}

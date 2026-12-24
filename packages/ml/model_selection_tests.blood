@@ -1,0 +1,279 @@
+namespace bml.ml
+
+priv fn msf_has(indices: [u64], value: u64) -> bool {
+    for i in 0..indices.len() {
+        if indices[i] == value {
+            return true
+        }
+    }
+    false
+}
+
+priv fn msf_count_label(v: bml.array.Vector, indices: [u64], label: f64) -> u64 {
+    let count: u64 = 0
+    for i in 0..indices.len() {
+        if (v.get(indices[i]) ?? 0.0) == label {
+            count += 1
+        }
+    }
+    count
+}
+
+test "model selection: KFold unshuffled partition and sizes" {
+    let folds = (KFold { n_splits: 5 }).split(10)?
+    assert folds.len() == 5
+    for f in 0..5 {
+        let n_test = folds[f].test_indices.len()
+        let n_train = folds[f].train_indices.len()
+        assert n_test == 2
+        assert n_train == 8
+        assert folds[f].test_indices[0] == 2 * f
+        assert folds[f].test_indices[1] == 2 * f + 1
+        for k in 0..10 {
+            let in_test = msf_has(folds[f].test_indices, k)
+            let in_train = msf_has(folds[f].train_indices, k)
+            assert in_test != in_train
+            if k == 2 * f || k == 2 * f + 1 {
+                assert in_test
+            } else {
+                assert in_train
+            }
+        }
+    }
+    for i in 0..10 {
+        let test_occurrences: u64 = 0
+        let train_occurrences: u64 = 0
+        for f in 0..5 {
+            if msf_has(folds[f].test_indices, i) { test_occurrences += 1 }
+            if msf_has(folds[f].train_indices, i) { train_occurrences += 1 }
+        }
+        assert test_occurrences == 1
+        assert train_occurrences == 4
+    }
+}
+
+test "model selection: KFold uneven folds put the remainder first" {
+    let folds = (KFold { n_splits: 3 }).split(7)?
+    assert folds.len() == 3
+    assert folds[0].test_indices.len() == 3
+    assert folds[1].test_indices.len() == 2
+    assert folds[2].test_indices.len() == 2
+    assert folds[0].test_indices[0] == 0 && folds[0].test_indices[1] == 1 && folds[0].test_indices[2] == 2
+    assert folds[1].test_indices[0] == 3 && folds[1].test_indices[1] == 4
+    assert folds[2].test_indices[0] == 5 && folds[2].test_indices[1] == 6
+    assert folds[0].train_indices.len() == 4
+    assert folds[1].train_indices.len() == 5
+    assert folds[2].train_indices.len() == 5
+
+    let tiny = (KFold { n_splits: 2 }).split(2)?
+    assert tiny.len() == 2
+    assert tiny[0].test_indices.len() == 1 && tiny[0].train_indices.len() == 1
+    assert tiny[1].test_indices.len() == 1 && tiny[1].train_indices.len() == 1
+    assert tiny[0].test_indices[0] != tiny[1].test_indices[0]
+}
+
+test "model selection: KFold shuffle is seeded and deterministic" {
+    let a = (KFold { n_splits: 4, shuffle: true, seed: 42 }).split(20)?
+    let b = (KFold { n_splits: 4, shuffle: true, seed: 42 }).split(20)?
+    assert a.len() == 4 && b.len() == 4
+    for f in 0..4 {
+        assert a[f].test_indices.len() == 5
+        assert a[f].train_indices.len() == 15
+        for t in 0..5 {
+            assert a[f].test_indices[t] == b[f].test_indices[t]
+        }
+        for t in 0..15 {
+            assert a[f].train_indices[t] == b[f].train_indices[t]
+        }
+        for k in 0..20 {
+            assert msf_has(a[f].test_indices, k) != msf_has(a[f].train_indices, k)
+        }
+    }
+    for i in 0..20 {
+        let test_occurrences: u64 = 0
+        for f in 0..4 {
+            if msf_has(a[f].test_indices, i) { test_occurrences += 1 }
+        }
+        assert test_occurrences == 1
+    }
+    let c = (KFold { n_splits: 4, shuffle: true, seed: 7 }).split(20)?
+    let differs = false
+    for t in 0..5 {
+        if a[0].test_indices[t] != c[0].test_indices[t] {
+            differs = true
+        }
+    }
+    assert differs
+}
+
+test "model selection: KFold validation errors" {
+    let one = try {
+        let f = (KFold { n_splits: 1 }).split(10)?
+        let _ = f.len()
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 1 } => true,
+        _ => false,
+    }
+    assert one
+    let zero = try {
+        let f = (KFold { n_splits: 0 }).split(10)?
+        let _ = f.len()
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 1 } => true,
+        _ => false,
+    }
+    assert zero
+    let empty = try {
+        let f = (KFold { n_splits: 5 }).split(0)?
+        let _ = f.len()
+        false
+    } catch {
+        bml.core.Error.EmptyInput => true,
+        _ => false,
+    }
+    assert empty
+    let too_many = try {
+        let f = (KFold { n_splits: 4 }).split(3)?
+        let _ = f.len()
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 2 } => true,
+        _ => false,
+    }
+    assert too_many
+}
+
+test "model selection: StratifiedKFold balanced classes" {
+    let y = bml.array.Vector.from_f64([0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0])
+    let folds = (StratifiedKFold { n_splits: 5 }).split(y)?
+    assert folds.len() == 5
+    for f in 0..5 {
+        assert folds[f].test_indices.len() == 2
+        assert folds[f].train_indices.len() == 8
+        assert msf_count_label(y, folds[f].test_indices, 0.0) == 1
+        assert msf_count_label(y, folds[f].test_indices, 1.0) == 1
+        assert msf_count_label(y, folds[f].train_indices, 0.0) == 4
+        assert msf_count_label(y, folds[f].train_indices, 1.0) == 4
+        for k in 0..10 {
+            assert msf_has(folds[f].test_indices, k) != msf_has(folds[f].train_indices, k)
+        }
+    }
+    for i in 0..10 {
+        let test_occurrences: u64 = 0
+        let train_occurrences: u64 = 0
+        for f in 0..5 {
+            if msf_has(folds[f].test_indices, i) { test_occurrences += 1 }
+            if msf_has(folds[f].train_indices, i) { train_occurrences += 1 }
+        }
+        assert test_occurrences == 1
+        assert train_occurrences == 4
+    }
+    // Unshuffled round-robin: class 0 indices 0..4 land in folds 0,1,2,3,4;
+    // class 1 indices 5..9 continue the cursor at fold 0.
+    assert folds[0].test_indices[0] == 0 && folds[0].test_indices[1] == 5
+    assert folds[1].test_indices[0] == 1 && folds[1].test_indices[1] == 6
+    assert folds[2].test_indices[0] == 2 && folds[2].test_indices[1] == 7
+    assert folds[3].test_indices[0] == 3 && folds[3].test_indices[1] == 8
+    assert folds[4].test_indices[0] == 4 && folds[4].test_indices[1] == 9
+}
+
+test "model selection: StratifiedKFold imbalanced and rare classes" {
+    let y = bml.array.Vector.from_f64([0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0])
+    let folds = (StratifiedKFold { n_splits: 3 }).split(y)?
+    assert folds.len() == 3
+    for f in 0..3 {
+        assert folds[f].test_indices.len() == 3
+        assert folds[f].train_indices.len() == 6
+        let c0 = msf_count_label(y, folds[f].test_indices, 0.0)
+        let c1 = msf_count_label(y, folds[f].test_indices, 1.0)
+        let c2 = msf_count_label(y, folds[f].test_indices, 2.0)
+        assert c0 == 1 || c0 == 2
+        assert c1 == 1
+        assert c2 == 0 || c2 == 1
+    }
+    assert folds[0].test_indices[0] == 0 && folds[0].test_indices[1] == 3 && folds[0].test_indices[2] == 6
+    assert folds[1].test_indices[0] == 1 && folds[1].test_indices[1] == 4 && folds[1].test_indices[2] == 7
+    assert folds[2].test_indices[0] == 2 && folds[2].test_indices[1] == 5 && folds[2].test_indices[2] == 8
+    for i in 0..9 {
+        let test_occurrences: u64 = 0
+        for f in 0..3 {
+            if msf_has(folds[f].test_indices, i) { test_occurrences += 1 }
+        }
+        assert test_occurrences == 1
+    }
+
+    let same = bml.array.Vector.from_f64([4.0, 4.0, 4.0, 4.0, 4.0, 4.0])
+    let sfolds = (StratifiedKFold { n_splits: 3 }).split(same)?
+    assert sfolds.len() == 3
+    for f in 0..3 {
+        assert sfolds[f].test_indices.len() == 2
+        assert msf_count_label(same, sfolds[f].test_indices, 4.0) == 2
+    }
+}
+
+test "model selection: StratifiedKFold shuffle determinism and errors" {
+    let y = bml.array.Vector.from_f64([0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0])
+    let a = (StratifiedKFold { n_splits: 5, shuffle: true, seed: 11 }).split(y)?
+    let b = (StratifiedKFold { n_splits: 5, shuffle: true, seed: 11 }).split(y)?
+    for f in 0..5 {
+        assert a[f].test_indices.len() == 2
+        assert msf_count_label(y, a[f].test_indices, 0.0) == 1
+        assert msf_count_label(y, a[f].test_indices, 1.0) == 1
+        for t in 0..2 {
+            assert a[f].test_indices[t] == b[f].test_indices[t]
+        }
+        for t in 0..8 {
+            assert a[f].train_indices[t] == b[f].train_indices[t]
+        }
+    }
+    let c = (StratifiedKFold { n_splits: 5, shuffle: true, seed: 12 }).split(y)?
+    let differs = false
+    for f in 0..5 {
+        for t in 0..2 {
+            if a[f].test_indices[t] != c[f].test_indices[t] {
+                differs = true
+            }
+        }
+    }
+    assert differs
+
+    let empty = try {
+        let f = (StratifiedKFold { n_splits: 2 }).split(bml.array.Vector.from_f64([]))?
+        let _ = f.len()
+        false
+    } catch {
+        bml.core.Error.EmptyInput => true,
+        _ => false,
+    }
+    assert empty
+    let one = try {
+        let f = (StratifiedKFold { n_splits: 1 }).split(y)?
+        let _ = f.len()
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 1 } => true,
+        _ => false,
+    }
+    assert one
+    let too_many = try {
+        let f = (StratifiedKFold { n_splits: 11 }).split(y)?
+        let _ = f.len()
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 2 } => true,
+        _ => false,
+    }
+    assert too_many
+    let bad_y = bml.array.Vector.from_f64([0.0, std.f64.NAN, 1.0, 0.0])
+    let non_finite = try {
+        let f = (StratifiedKFold { n_splits: 2 }).split(bad_y)?
+        let _ = f.len()
+        false
+    } catch {
+        bml.core.Error.NonFinite { index: 1 } => true,
+        _ => false,
+    }
+    assert non_finite
+}

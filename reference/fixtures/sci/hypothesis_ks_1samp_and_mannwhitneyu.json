@@ -1,0 +1,117 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "sci/hypothesis_ks_1samp_and_mannwhitneyu",
+  "module": "sci",
+  "upstream": {
+    "package": "scipy",
+    "version": "1.18.1",
+    "function": "scipy.stats.mannwhitneyu"
+  },
+  "operation": "hypothesis_ks_mwu",
+  "inputs": {
+    "ks_x": {
+      "dtype": "f64",
+      "shape": [
+        10
+      ],
+      "data": [
+        -1.2,
+        -0.3,
+        0.4,
+        0.9,
+        1.1,
+        1.6,
+        2.0,
+        2.5,
+        3.1,
+        3.8
+      ]
+    },
+    "mw_x": {
+      "dtype": "f64",
+      "shape": [
+        6
+      ],
+      "data": [
+        1.5,
+        2.0,
+        3.5,
+        2.0,
+        4.5,
+        5.0
+      ]
+    },
+    "mw_y": {
+      "dtype": "f64",
+      "shape": [
+        7
+      ],
+      "data": [
+        1.0,
+        2.0,
+        2.5,
+        3.0,
+        1.5,
+        2.2,
+        2.8
+      ]
+    }
+  },
+  "options": {
+    "norm_mean": 1.0,
+    "norm_std": 2.0
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "ks_stat": 0.18208857781104737,
+      "ks_pval": 0.8945966374880608,
+      "mwu_cont_u": 27.5,
+      "mwu_cont_pval": 0.3880873376065852,
+      "mwu_nocont_u": 27.5,
+      "mwu_nocont_pval": 0.3497803405687059
+    }
+  },
+  "comparators": {
+    "ks_stat": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "ks_pval": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "mwu_cont_u": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "mwu_cont_pval": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "mwu_nocont_u": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "mwu_nocont_pval": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-10,
+    "atol": 1e-12
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_numeric_core.py",
+    "recipe": "scipy.stats.ks_1samp(..., method='asymp') against Normal(1, 2) and mannwhitneyu with ties.",
+    "notes": "asymptotic KS one-sample test and Mann-Whitney U rank test",
+    "generated_on": "2026-12-23"
+  }
+}

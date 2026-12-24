@@ -1,0 +1,74 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "torch/tanh",
+  "module": "torch",
+  "upstream": {
+    "package": "torch",
+    "version": "2.16.0+cpu",
+    "function": "torch.tanh"
+  },
+  "operation": "tanh",
+  "inputs": {
+    "a": {
+      "dtype": "f64",
+      "shape": [
+        2,
+        3
+      ],
+      "data": [
+        [
+          1.0,
+          2.5,
+          -3.0
+        ],
+        [
+          4.5,
+          -1.5,
+          0.5
+        ]
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "out": {
+        "dtype": "f64",
+        "shape": [
+          2,
+          3
+        ],
+        "data": [
+          [
+            0.7615941559557649,
+            0.9866142981514303,
+            -0.9950547536867305
+          ],
+          [
+            0.9997532108480275,
+            -0.9051482536448664,
+            0.46211715726000974
+          ]
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "out": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-10,
+    "atol": 1e-12
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_torch.py",
+    "recipe": "torch.tanh(a).",
+    "notes": "PyTorch CPU f64 oracle; Blood explicit Session/Tape f64 semantics.",
+    "generated_on": "2026-12-23"
+  }
+}

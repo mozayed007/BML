@@ -1,0 +1,317 @@
+namespace bml.ml
+
+/// Binary logistic regression fitted with damped Newton / IRLS.
+@derive(Copy)
+pub struct LogisticRegression {
+    pub C: f64 = 1.0
+    pub fit_intercept: bool = true
+    pub max_iter: u64 = 100
+    pub tol: f64 = 1e-9
+}
+
+/// Fitted binary logistic model.
+pub struct FittedLogistic {
+    priv coefficients: bml.array.Vector
+    priv intercept: f64
+    priv classes: Vec<f64>
+    priv fit_intercept: bool
+    priv C: f64
+}
+
+priv fn stable_sigmoid(z: f64) -> f64 {
+    if z >= 0.0 {
+        1.0 / (1.0 + (-z).exp())
+    } else {
+        let e = z.exp()
+        e / (1.0 + e)
+    }
+}
+
+priv fn softplus(v: f64) -> f64 {
+    if v > 0.0 {
+        v + (-v).exp().log1p()
+    } else {
+        v.exp().log1p()
+    }
+}
+
+priv fn max_abs(values: [f64]) -> f64 {
+    let best: f64 = 0.0
+    for x in values {
+        let a = x.abs()
+        if a > best {
+            best = a
+        }
+    }
+    best
+}
+
+priv fn logistic_loss(x: bml.array.Array, z: [f64], w: [f64], b: f64, inv_c: f64) -> f64 fails { bml.core.Error } {
+    let p = w.len()
+    let loss: f64 = 0.0
+    for i in 0..x.rows() {
+        let eta = b
+        for j in 0..p {
+            eta += w[j] * x.get(i, j)?
+        }
+        loss += softplus(-z[i] * eta)
+    }
+    let sq: f64 = 0.0
+    for j in 0..p {
+        sq += w[j] * w[j]
+    }
+    loss + 0.5 * inv_c * sq
+}
+
+priv fn logistic_gradient(x: bml.array.Array, z: [f64], w: [f64], b: f64, inv_c: f64, k: u64) -> Vec<f64> fails { bml.core.Error } {
+    let p = w.len()
+    let d = p + k
+    let grad: Vec<f64> = []
+    for _ in 0..d {
+        grad.push(0.0)
+    }
+    for j in 0..p {
+        grad[j] = w[j] * inv_c
+    }
+    for i in 0..x.rows() {
+        let eta = b
+        for j in 0..p {
+            eta += w[j] * x.get(i, j)?
+        }
+        let q = stable_sigmoid(-z[i] * eta)
+        let g = z[i] * q
+        for j in 0..p {
+            grad[j] -= g * x.get(i, j)?
+        }
+        if k == 1 {
+            grad[p] -= g
+        }
+    }
+    grad
+}
+
+pub fn LogisticRegression.fit(model: LogisticRegression, x: bml.array.Array, y: bml.array.Vector) -> FittedLogistic fails { bml.core.Error } {
+    if !model.C.is_finite() || model.C <= 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 2 }
+    }
+    if !model.tol.is_finite() || model.tol < 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 3 }
+    }
+    validate_targets(x, y)?
+    let n = x.rows()
+    let p = x.cols()
+    let first = y.get(0)?
+    let second = first
+    let have_second = false
+    for i in 1..n {
+        let v = y.get(i)?
+        if v != first {
+            if !have_second {
+                have_second = true
+                second = v
+            } else if v != second {
+                fail bml.core.Error.UnsupportedMulticlass
+            }
+        }
+    }
+    if !have_second {
+        fail bml.core.Error.InvalidLabels
+    }
+    let classes: Vec<f64> = []
+    if first < second {
+        classes.push(first)
+        classes.push(second)
+    } else {
+        classes.push(second)
+        classes.push(first)
+    }
+    let positive = classes[1]
+    let z: Vec<f64> = []
+    for i in 0..n {
+        let yi = y.get(i)?
+        if yi == positive {
+            z.push(1.0)
+        } else {
+            z.push(-1.0)
+        }
+    }
+    let k: u64 = if model.fit_intercept { 1 } else { 0 }
+    let d = p + k
+    let inv_c = 1.0 / model.C
+    let w: Vec<f64> = []
+    for _ in 0..p {
+        w.push(0.0)
+    }
+    let b: f64 = 0.0
+    let converged = false
+    let iterations: u64 = 0
+    for iter in 0..model.max_iter {
+        iterations = iter + 1
+        let grad = logistic_gradient(x, z, w, b, inv_c, k)?
+        if max_abs(grad) <= model.tol {
+            converged = true
+            break
+        }
+        let hess: Vec<f64> = []
+        for _ in 0..(d * d) {
+            hess.push(0.0)
+        }
+        for j in 0..p {
+            hess[j * d + j] = inv_c
+        }
+        for i in 0..n {
+            let row: Vec<f64> = []
+            for j in 0..p {
+                row.push(x.get(i, j)?)
+            }
+            let eta = b
+            for j in 0..p {
+                eta += w[j] * row[j]
+            }
+            let q = stable_sigmoid(-z[i] * eta)
+            let s = q * (1.0 - q)
+            if s > 0.0 {
+                for a in 0..p {
+                    let sa = s * row[a]
+                    for c in 0..p {
+                        hess[a * d + c] += sa * row[c]
+                    }
+                }
+                if k == 1 {
+                    for a in 0..p {
+                        hess[a * d + p] += s * row[a]
+                        hess[p * d + a] += s * row[a]
+                    }
+                    hess[p * d + p] += s
+                }
+            }
+        }
+        let delta = solve_cholesky(hess, grad, d, 0.0)?
+        let old_obj = logistic_loss(x, z, w, b, inv_c)?
+        let gd: f64 = 0.0
+        for j in 0..d {
+            gd += grad[j] * delta[j]
+        }
+        let step: f64 = 1.0
+        let accepted = false
+        let next_w: Vec<f64> = []
+        let next_b: f64 = b
+        for _ in 0..80 {
+            let trial_w: Vec<f64> = []
+            for j in 0..p {
+                trial_w.push(w[j] - step * delta[j])
+            }
+            let trial_b = if k == 1 { b - step * delta[p] } else { b }
+            let trial_obj = logistic_loss(x, z, trial_w, trial_b, inv_c)?
+            if trial_obj <= old_obj - 1e-4 * step * gd {
+                next_w = move trial_w
+                next_b = trial_b
+                accepted = true
+                break
+            }
+            step *= 0.5
+        }
+        if !accepted {
+            converged = true
+            break
+        }
+        let max_step: f64 = 0.0
+        for j in 0..p {
+            let diff = (next_w[j] - w[j]).abs()
+            if diff > max_step {
+                max_step = diff
+            }
+        }
+        if k == 1 {
+            let diff = (next_b - b).abs()
+            if diff > max_step {
+                max_step = diff
+            }
+        }
+        w = move next_w
+        b = next_b
+        if max_step <= model.tol {
+            converged = true
+            break
+        }
+    }
+    if !converged {
+        let grad = logistic_gradient(x, z, w, b, inv_c, k)?
+        if max_abs(grad) <= model.tol {
+            converged = true
+        }
+    }
+    if !converged {
+        fail bml.core.Error.NoConvergence { iterations: iterations }
+    }
+    FittedLogistic {
+        coefficients: bml.array.Vector.from_f64(w)
+        intercept: b
+        classes
+        fit_intercept: model.fit_intercept
+        C: model.C
+    }
+}
+
+pub fn FittedLogistic.coefficients(f: FittedLogistic) -> bml.array.Vector {
+    f.coefficients.clone()
+}
+
+pub fn FittedLogistic.intercept(f: FittedLogistic) -> f64 {
+    f.intercept
+}
+
+pub fn FittedLogistic.classes(f: FittedLogistic) -> bml.array.Vector {
+    bml.array.Vector.from_f64(f.classes)
+}
+
+pub fn FittedLogistic.decision_function(f: FittedLogistic, x: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
+    let p = f.coefficients.len()
+    check_xy_cols(x, p)?
+    let out: Vec<f64> = []
+    for i in 0..x.rows() {
+        let acc: f64 = f.intercept
+        for j in 0..p {
+            acc += x.get(i, j)? * f.coefficients.get(j)?
+        }
+        out.push(acc)
+    }
+    bml.array.Vector.from_f64(out)
+}
+
+pub fn FittedLogistic.predict_proba(f: FittedLogistic, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    let p = f.coefficients.len()
+    check_xy_cols(x, p)?
+    let rows = x.rows()
+    let out: Vec<f64> = []
+    for i in 0..rows {
+        let acc: f64 = f.intercept
+        for j in 0..p {
+            acc += x.get(i, j)? * f.coefficients.get(j)?
+        }
+        let p1 = stable_sigmoid(acc)
+        let p0 = 1.0 - p1
+        out.push(p0)
+        out.push(p1)
+    }
+    bml.array.Array.from_f64(rows, 2, out)?
+}
+
+pub fn FittedLogistic.predict(f: FittedLogistic, x: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
+    let decisions = f.decision_function(x)?
+    let out: Vec<f64> = []
+    for i in 0..decisions.len() {
+        let d = decisions.get(i)?
+        if d > 0.0 {
+            out.push(f.classes[1])
+        } else {
+            out.push(f.classes[0])
+        }
+    }
+    bml.array.Vector.from_f64(out)
+}
+
+pub fn FittedLogistic.score(f: FittedLogistic, x: bml.array.Array, y: bml.array.Vector) -> f64 fails { bml.core.Error } {
+    let pred = f.predict(x)?
+    accuracy_score(y, pred)?
+}

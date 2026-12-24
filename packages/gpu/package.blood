@@ -1,0 +1,24 @@
+Package {
+    name: "bml.gpu"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "bml.core", source: .Path { path: "../core" } }
+        Dep { name: "bml.array", source: .Path { path: "../array" } }
+    ]
+    ffi: Ffi {
+        symbols: ["bml_cuda_*"]
+        linux: Link {
+            c_sources: ["cuda_shim.c"]
+            c_flags: ["-std=c11", "-O2", "-Wall", "-Wextra"]
+            libs: ["dl"]
+        }
+        macos: Link {
+            c_sources: ["cuda_shim.c"]
+            c_flags: ["-std=c11", "-O2", "-Wall", "-Wextra"]
+        }
+        windows: Link {
+            c_sources: ["cuda_shim.c"]
+        }
+    }
+}

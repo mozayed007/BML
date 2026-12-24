@@ -1,0 +1,178 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "ml/select_k_best_chi2",
+  "module": "ml",
+  "upstream": {
+    "package": "scikit-learn",
+    "version": "1.10.0",
+    "function": "sklearn.feature_selection.SelectKBest"
+  },
+  "operation": "select_k_best",
+  "inputs": {
+    "X": {
+      "dtype": "f64",
+      "shape": [
+        6,
+        4
+      ],
+      "data": [
+        [
+          10.0,
+          1.0,
+          0.2,
+          5.0
+        ],
+        [
+          12.0,
+          1.0,
+          0.1,
+          4.0
+        ],
+        [
+          9.0,
+          1.0,
+          0.3,
+          6.0
+        ],
+        [
+          1.0,
+          1.0,
+          8.0,
+          5.0
+        ],
+        [
+          0.5,
+          1.0,
+          9.5,
+          4.5
+        ],
+        [
+          1.5,
+          1.0,
+          7.5,
+          5.5
+        ]
+      ]
+    },
+    "y": {
+      "dtype": "i64",
+      "shape": [
+        6
+      ],
+      "data": [
+        0,
+        0,
+        0,
+        1,
+        1,
+        1
+      ]
+    }
+  },
+  "options": {
+    "score_func": "chi2",
+    "k": 2
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "scores": {
+        "dtype": "f64",
+        "shape": [
+          4
+        ],
+        "data": [
+          23.058823529411764,
+          0.0,
+          23.25625,
+          0.0
+        ]
+      },
+      "pvalues": {
+        "dtype": "f64",
+        "shape": [
+          4
+        ],
+        "data": [
+          1.571197824237625e-06,
+          1.0,
+          1.417889202909943e-06,
+          1.0
+        ]
+      },
+      "support_indices": {
+        "dtype": "i64",
+        "shape": [
+          2
+        ],
+        "data": [
+          0,
+          2
+        ]
+      },
+      "transform": {
+        "dtype": "f64",
+        "shape": [
+          6,
+          2
+        ],
+        "data": [
+          [
+            10.0,
+            0.2
+          ],
+          [
+            12.0,
+            0.1
+          ],
+          [
+            9.0,
+            0.3
+          ],
+          [
+            1.0,
+            8.0
+          ],
+          [
+            0.5,
+            9.5
+          ],
+          [
+            1.5,
+            7.5
+          ]
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "scores": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-09
+    },
+    "pvalues": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-09
+    },
+    "support_indices": {
+      "kind": "int_exact"
+    },
+    "transform": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-09
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-08,
+    "atol": 1e-09
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_ml_wave3.py",
+    "recipe": "SelectKBest(score_func=chi2, k=2) on 6x4 nonnegative feature matrix.",
+    "notes": "Wave 3 deterministic scikit-learn 1.10.0 oracle for bml.ml.",
+    "generated_on": "2026-12-23"
+  }
+}

@@ -1,0 +1,62 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "sci/expit_basic",
+  "module": "sci",
+  "upstream": {
+    "package": "scipy",
+    "version": "1.18.1",
+    "function": "scipy.special.expit"
+  },
+  "operation": "sigmoid",
+  "inputs": {
+    "x": {
+      "dtype": "f64",
+      "shape": [
+        5
+      ],
+      "data": [
+        -2.0,
+        -1.0,
+        0.0,
+        1.0,
+        2.0
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "out": {
+        "dtype": "f64",
+        "shape": [
+          5
+        ],
+        "data": [
+          0.11920292202211755,
+          0.2689414213699951,
+          0.5,
+          0.7310585786300049,
+          0.8807970779778823
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "out": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-10,
+    "atol": 1e-12
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_numeric_core.py",
+    "recipe": "scipy.special.expit(x).",
+    "notes": "logistic sigmoid, stable tails",
+    "generated_on": "2026-12-23"
+  }
+}

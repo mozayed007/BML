@@ -1,0 +1,205 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "preprocessing/scaler_f32_mean_false_std_true",
+  "module": "preprocessing",
+  "upstream": {
+    "package": "scikit-learn",
+    "version": "1.10.0",
+    "function": "sklearn.preprocessing.StandardScaler"
+  },
+  "operation": "standard_scaler",
+  "inputs": {
+    "X": {
+      "dtype": "f32",
+      "shape": [
+        5,
+        3
+      ],
+      "data": [
+        [
+          1.0,
+          2.5,
+          -1.0
+        ],
+        [
+          2.0,
+          2.5,
+          0.0
+        ],
+        [
+          3.0,
+          2.5,
+          1.0
+        ],
+        [
+          4.0,
+          2.5,
+          2.0
+        ],
+        [
+          5.0,
+          2.5,
+          6.0
+        ]
+      ]
+    }
+  },
+  "options": {
+    "with_mean": false,
+    "with_std": true
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "mean": {
+        "dtype": "f64",
+        "shape": [
+          3
+        ],
+        "data": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "var": {
+        "dtype": "f64",
+        "shape": [
+          3
+        ],
+        "data": [
+          2.0,
+          0.0,
+          5.840000000000001
+        ]
+      },
+      "scale": {
+        "dtype": "f64",
+        "shape": [
+          3
+        ],
+        "data": [
+          1.4142135623730951,
+          1.0,
+          2.4166091947189146
+        ]
+      },
+      "transform": {
+        "dtype": "f32",
+        "shape": [
+          5,
+          3
+        ],
+        "data": [
+          [
+            0.7071067690849304,
+            2.5,
+            -0.4138029217720032
+          ],
+          [
+            1.4142135381698608,
+            2.5,
+            0.0
+          ],
+          [
+            2.1213204860687256,
+            2.5,
+            0.4138029217720032
+          ],
+          [
+            2.8284270763397217,
+            2.5,
+            0.8276058435440063
+          ],
+          [
+            3.535533905029297,
+            2.5,
+            2.4828176498413086
+          ]
+        ]
+      },
+      "inverse_transform": {
+        "dtype": "f32",
+        "shape": [
+          5,
+          3
+        ],
+        "data": [
+          [
+            0.9999999403953552,
+            2.5,
+            -1.0
+          ],
+          [
+            1.9999998807907104,
+            2.5,
+            0.0
+          ],
+          [
+            3.000000238418579,
+            2.5,
+            1.0
+          ],
+          [
+            3.999999761581421,
+            2.5,
+            2.0
+          ],
+          [
+            5.0,
+            2.5,
+            6.0
+          ]
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "mean": {
+      "kind": "close",
+      "rtol": 1e-05,
+      "atol": 1e-06
+    },
+    "var": {
+      "kind": "close",
+      "rtol": 1e-05,
+      "atol": 1e-06
+    },
+    "scale": {
+      "kind": "close",
+      "rtol": 1e-05,
+      "atol": 1e-06
+    },
+    "transform": {
+      "kind": "close",
+      "rtol": 1e-05,
+      "atol": 1e-06
+    },
+    "inverse_transform": {
+      "kind": "close",
+      "rtol": 1e-05,
+      "atol": 1e-06
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-05,
+    "atol": 1e-06
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_preprocessing.py",
+    "recipe": "Hard-coded X [[1.0, 2.5, -1.0], [2.0, 2.5, 0.0], [3.0, 2.5, 1.0], [4.0, 2.5, 2.0], [5.0, 2.5, 6.0]] as f32; StandardScaler(with_mean=False, with_std=True).fit_transform(X); inverse_transform(transform). mean/scale are reported as effective centering/divisor vectors (zeros/ones when disabled); var is always the float64 population variance (ddof=0).",
+    "notes": "Column 1 is constant (zero variance): sklearn sets its scale to 1.0, so it is centered when with_mean=True but never divided by zero.",
+    "generated_on": "2026-12-23"
+  },
+  "metadata": {
+    "zero_variance_columns": [
+      1
+    ],
+    "stats_dtype": "f64",
+    "transform_dtype": "f32",
+    "inverse_transform_dtype": "f32",
+    "effective_mean_definition": "sklearn mean_ if with_mean else zeros(n_features)",
+    "effective_scale_definition": "sklearn scale_ if with_std else ones(n_features)",
+    "sklearn_1_10_notes": "StandardScaler in scikit-learn 1.10 stores mean_/var_/scale_ as float64 even for float32 X; transform/inverse_transform preserve float32 dtype. When with_std=False sklearn sets var_ and scale_ to None, so var here is numpy.var(X_f64, axis=0) and scale is the effective all-ones divisor. When with_std=True the expected var/scale/mean values are sklearn's own var_/scale_/mean_ attributes (verified equal to the numpy formulas)."
+  }
+}

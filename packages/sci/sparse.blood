@@ -1,0 +1,358 @@
+namespace bml.sci
+
+@derive(Copy, Eq)
+struct CooEntry {
+    row: u64
+    col: u64
+    value: f64
+}
+
+/// Canonical CSR sparse matrix with sorted, duplicate-free column indices in each row.
+pub struct Csr {
+    priv rows: u64
+    priv cols: u64
+    priv indptr: Vec<u64>
+    priv indices: Vec<u64>
+    priv data: Vec<f64>
+}
+
+priv fn csr_validate(rows: u64, cols: u64, indptr: [u64], indices: [u64], data: [f64]) -> () fails { bml.core.Error } {
+    if indptr.len() != rows + 1 {
+        fail bml.core.Error.ShapeMismatch { rows, cols, len: indptr.len() }
+    }
+    if indices.len() != data.len() {
+        fail bml.core.Error.DimensionMismatch { lhs: indices.len(), rhs: data.len() }
+    }
+    if indptr[0] != 0 || indptr[rows] != indices.len() {
+        fail bml.core.Error.InvalidConfig { code: 501 }
+    }
+    for p in indptr {
+        if p > indices.len() { fail bml.core.Error.InvalidConfig { code: 501 } }
+    }
+    for v in data {
+        if !std.f64.is_finite(v) { fail bml.core.Error.NonFinite { index: 0 } }
+    }
+    for i in 0..rows {
+        if indptr[i] > indptr[i + 1] { fail bml.core.Error.InvalidConfig { code: 502 } }
+        let previous: u64 = 0
+        for p in indptr[i]..indptr[i + 1] {
+            let c = indices[p]
+            if c >= cols { fail bml.core.Error.IndexOutOfBounds { index: c, len: cols } }
+            if p > indptr[i] && c <= previous { fail bml.core.Error.InvalidConfig { code: 503 } }
+            previous = c
+        }
+    }
+}
+
+/// Build and validate a CSR matrix from row pointers, column indices, and values.
+pub fn Csr.new(rows: u64, cols: u64, indptr: [u64], indices: [u64], data: [f64]) -> Csr fails { bml.core.Error } {
+    csr_validate(rows, cols, indptr, indices, data)?
+    let ptrs: Vec<u64> = []
+    for v in indptr { ptrs.push(v) }
+    let idx: Vec<u64> = []
+    for v in indices { idx.push(v) }
+    let vals: Vec<f64> = []
+    for v in data { vals.push(v) }
+    Csr { rows, cols, indptr: move ptrs, indices: move idx, data: move vals }
+}
+
+pub fn Csr.rows(a: Csr) -> u64 { a.rows }
+pub fn Csr.cols(a: Csr) -> u64 { a.cols }
+pub fn Csr.nnz(a: Csr) -> u64 { a.data.len() }
+pub fn Csr.shape(a: Csr) -> (u64, u64) { (a.rows, a.cols) }
+pub fn Csr.indptr(a: Csr) -> Vec<u64> { a.indptr.clone() }
+pub fn Csr.indices(a: Csr) -> Vec<u64> { a.indices.clone() }
+pub fn Csr.data(a: Csr) -> Vec<f64> { a.data.clone() }
+
+/// Convert a dense matrix to CSR, omitting exact zeros.
+pub fn Csr.from_dense(a: bml.array.Array) -> Csr {
+    let rows = a.rows()
+    let cols = a.cols()
+    let vals: Vec<f64> = []
+    let idx: Vec<u64> = []
+    let ptrs: Vec<u64> = [0]
+    for i in 0..rows {
+        for j in 0..cols {
+            let v = a.get(i, j) ?? 0.0
+            if v != 0.0 {
+                idx.push(j)
+                vals.push(v)
+            }
+        }
+        ptrs.push(idx.len())
+    }
+    Csr { rows, cols, indptr: move ptrs, indices: move idx, data: move vals }
+}
+
+/// Build canonical CSR from COO triplets. Duplicate coordinates are summed and exact zeros omitted.
+pub fn Csr.from_coo(rows: u64, cols: u64, row_idx: [u64], col_idx: [u64], values: [f64]) -> Csr fails { bml.core.Error } {
+    if row_idx.len() != col_idx.len() || row_idx.len() != values.len() {
+        fail bml.core.Error.DimensionMismatch { lhs: row_idx.len(), rhs: values.len() }
+    }
+    let entries: Vec<CooEntry> = []
+    for k in 0..row_idx.len() {
+        let r = row_idx[k]
+        let c = col_idx[k]
+        if r >= rows { fail bml.core.Error.IndexOutOfBounds { index: r, len: rows } }
+        if c >= cols { fail bml.core.Error.IndexOutOfBounds { index: c, len: cols } }
+        let v = values[k]
+        if !std.f64.is_finite(v) { fail bml.core.Error.NonFinite { index: k } }
+        entries.push(CooEntry { row: r, col: c, value: v })
+    }
+    entries.sort_by { a, b =>
+        if a.row < b.row { .Less }
+        else if a.row > b.row { .Greater }
+        else if a.col < b.col { .Less }
+        else if a.col > b.col { .Greater }
+        else { .Equal }
+    }
+    let ptrs: Vec<u64> = [0]
+    let idx: Vec<u64> = []
+    let vals: Vec<f64> = []
+    let row: u64 = 0
+    for e in entries {
+        while row < e.row {
+            ptrs.push(idx.len())
+            row += 1
+        }
+        if idx.len() > 0 && row == e.row && idx[idx.len() - 1] == e.col {
+            let last = idx.len() - 1
+            vals[last] += e.value
+            if vals[last] == 0.0 {
+                idx.pop() ?? 0u64
+                vals.pop() ?? 0.0
+            }
+        } else if e.value != 0.0 {
+            idx.push(e.col)
+            vals.push(e.value)
+        }
+    }
+    while row < rows {
+        ptrs.push(idx.len())
+        row += 1
+    }
+    Csr { rows, cols, indptr: move ptrs, indices: move idx, data: move vals }
+}
+
+pub fn Csr.get(a: Csr, row: u64, col: u64) -> f64 fails { bml.core.Error } {
+    if row >= a.rows { fail bml.core.Error.IndexOutOfBounds { index: row, len: a.rows } }
+    if col >= a.cols { fail bml.core.Error.IndexOutOfBounds { index: col, len: a.cols } }
+    for p in a.indptr[row]..a.indptr[row + 1] {
+        if a.indices[p] == col { return a.data[p] }
+        if a.indices[p] > col { break }
+    }
+    0.0
+}
+
+pub fn Csr.to_dense(a: Csr) -> bml.array.Array fails { bml.core.Error } {
+    let vals: Vec<f64> = []
+    for _ in 0..(a.rows * a.cols) { vals.push(0.0) }
+    for i in 0..a.rows {
+        for p in a.indptr[i]..a.indptr[i + 1] {
+            vals[i * a.cols + a.indices[p]] = a.data[p]
+        }
+    }
+    bml.array.Array.from_f64(a.rows, a.cols, vals)?
+}
+
+pub fn Csr.matvec(a: Csr, x: bml.array.Vector) -> bml.array.Vector fails { bml.core.Error } {
+    if x.len() != a.cols {
+        fail bml.core.Error.DimensionMismatch { lhs: a.cols, rhs: x.len() }
+    }
+    x.require_finite()?
+    let out: Vec<f64> = []
+    for i in 0..a.rows {
+        let acc: f64 = 0.0
+        for p in a.indptr[i]..a.indptr[i + 1] {
+            acc += a.data[p] * x.get(a.indices[p])?
+        }
+        out.push(acc)
+    }
+    bml.array.Vector.from_f64(out)
+}
+
+pub fn Csr.matmat(a: Csr, b: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    if a.cols != b.rows() {
+        fail bml.core.Error.DimensionMismatch { lhs: a.cols, rhs: b.rows() }
+    }
+    let vals: Vec<f64> = []
+    for i in 0..a.rows {
+        for j in 0..b.cols() {
+            let acc: f64 = 0.0
+            for p in a.indptr[i]..a.indptr[i + 1] {
+                acc += a.data[p] * b.get(a.indices[p], j)?
+            }
+            vals.push(acc)
+        }
+    }
+    bml.array.Array.from_f64(a.rows, b.cols(), vals)?
+}
+
+pub fn Csr.transpose(a: Csr) -> Csr fails { bml.core.Error } {
+    let rows: Vec<u64> = []
+    let cols: Vec<u64> = []
+    let vals: Vec<f64> = []
+    for i in 0..a.rows {
+        for p in a.indptr[i]..a.indptr[i + 1] {
+            rows.push(a.indices[p])
+            cols.push(i)
+            vals.push(a.data[p])
+        }
+    }
+    Csr.from_coo(a.cols, a.rows, rows, cols, vals)?
+}
+
+pub fn Csr.scale(a: Csr, s: f64) -> Csr fails { bml.core.Error } {
+    if !std.f64.is_finite(s) { fail bml.core.Error.NonFinite { index: 0 } }
+    let rows: Vec<u64> = []
+    let cols: Vec<u64> = []
+    let vals: Vec<f64> = []
+    for i in 0..a.rows {
+        for p in a.indptr[i]..a.indptr[i + 1] {
+            rows.push(i)
+            cols.push(a.indices[p])
+            vals.push(a.data[p] * s)
+        }
+    }
+    Csr.from_coo(a.rows, a.cols, rows, cols, vals)?
+}
+
+priv fn csr_entries(a: Csr) -> (Vec<u64>, Vec<u64>, Vec<f64>) {
+    let rows: Vec<u64> = []
+    let cols: Vec<u64> = []
+    let vals: Vec<f64> = []
+    for i in 0..a.rows {
+        for p in a.indptr[i]..a.indptr[i + 1] {
+            rows.push(i)
+            cols.push(a.indices[p])
+            vals.push(a.data[p])
+        }
+    }
+    (rows, cols, vals)
+}
+
+pub fn Csr.add(a: Csr, b: Csr) -> Csr fails { bml.core.Error } {
+    if a.shape() != b.shape() { fail bml.core.Error.DimensionMismatch { lhs: a.rows, rhs: b.rows } }
+    let (ar, ac, av) = csr_entries(a)
+    let (br, bc, bv) = csr_entries(b)
+    let rows: Vec<u64> = []
+    let cols: Vec<u64> = []
+    let vals: Vec<f64> = []
+    for x in ar { rows.push(x) }
+    for x in ac { cols.push(x) }
+    for x in av { vals.push(x) }
+    for x in br { rows.push(x) }
+    for x in bc { cols.push(x) }
+    for x in bv { vals.push(x) }
+    Csr.from_coo(a.rows, a.cols, rows, cols, vals)?
+}
+
+pub fn Csr.sub(a: Csr, b: Csr) -> Csr fails { bml.core.Error } {
+    let neg = b.scale(-1.0)?
+    a.add(neg)?
+}
+
+pub fn Csr.diagonal(a: Csr) -> bml.array.Vector fails { bml.core.Error } {
+    let n = if a.rows < a.cols { a.rows } else { a.cols }
+    let out: Vec<f64> = []
+    for i in 0..n { out.push(a.get(i, i)?) }
+    bml.array.Vector.from_f64(out)
+}
+
+/// Matrix-vector product as a standalone function.
+pub fn csr_matvec(a: Csr, x: bml.array.Vector) -> bml.array.Vector fails { bml.core.Error } {
+    a.matvec(x)?
+}
+
+/// Solve Ax = b by conjugate gradient for a symmetric positive-definite CSR matrix.
+/// Returns (solution, iterations, residual l2 norm). x0 defaults to zero when None.
+pub fn solve_cg(a: Csr, b: bml.array.Vector, x0: Option<bml.array.Vector>, tol: f64, max_iter: u64) -> (bml.array.Vector, u64, f64) fails { bml.core.Error } {
+    if a.rows != a.cols { fail bml.core.Error.InvalidShape { rows: a.rows, cols: a.cols } }
+    let n = a.rows
+    if b.len() != n { fail bml.core.Error.DimensionMismatch { lhs: n, rhs: b.len() } }
+    if !std.f64.is_finite(tol) || tol <= 0.0 || max_iter == 0 {
+        fail bml.core.Error.InvalidConfig { code: 504 }
+    }
+    b.require_finite()?
+    let x: Vec<f64> = []
+    match x0 {
+        .Some(v) => {
+            if v.len() != n { fail bml.core.Error.DimensionMismatch { lhs: n, rhs: v.len() } }
+            v.require_finite()?
+            for i in 0..n { x.push(v.get(i)?) }
+        }
+        .None => {
+            for _ in 0..n { x.push(0.0) }
+        }
+    }
+    let xv = bml.array.Vector.from_f64(x.clone())
+    let ax = a.matvec(xv.clone())?
+    let rvals: Vec<f64> = []
+    for i in 0..n { rvals.push(b.get(i)? - ax.get(i)?) }
+    let r = bml.array.Vector.from_f64(rvals)
+    let p = r.clone()
+    let rsold = r.dot(r.clone())?
+    let bnorm = b.dot(b.clone())?.sqrt()
+    let threshold = tol * if bnorm > 0.0 { bnorm } else { 1.0 }
+    let residual = rsold.sqrt()
+    if residual <= threshold {
+        return (xv, 0, residual)
+    }
+    let outcome = loop (iter: u64 = 1, x: Vec<f64> = x, r: bml.array.Vector = r, p: bml.array.Vector = p, rsold: f64 = rsold) {
+        let ap = a.matvec(p.clone())?
+        let pap = p.dot(ap.clone())?
+        if !std.f64.is_finite(pap) { fail bml.core.Error.NonFinite { index: iter } }
+        if pap <= 0.0 { fail bml.core.Error.Singular { pivot: iter } }
+        let alpha = rsold / pap
+        let next_x: Vec<f64> = []
+        for i in 0..n { next_x.push(x[i] + alpha * p.get(i)?) }
+        let rvals2: Vec<f64> = []
+        for i in 0..n { rvals2.push(r.get(i)? - alpha * ap.get(i)?) }
+        let r_new = bml.array.Vector.from_f64(rvals2)
+        let rsnew = r_new.dot(r_new.clone())?
+        let res = rsnew.sqrt()
+        if res <= threshold {
+            break (bml.array.Vector.from_f64(next_x), iter, res)
+        }
+        if iter >= max_iter {
+            fail bml.core.Error.NoConvergence { iterations: iter }
+        }
+        let beta = rsnew / rsold
+        let pvals: Vec<f64> = []
+        for i in 0..n { pvals.push(r_new.get(i)? + beta * p.get(i)?) }
+        continue(iter + 1, next_x, r_new, bml.array.Vector.from_f64(pvals), rsnew)
+    }
+    outcome
+}
+
+test "CSR construction, duplicates, access, transpose, and arithmetic" {
+    let dense = bml.array.Array.from_f64(2, 3, [1.0, 0.0, 2.0, 0.0, 3.0, 0.0])?
+    let a = Csr.from_dense(dense)
+    assert a.shape() == (2, 3) && a.nnz() == 3
+    assert a.get(0, 2)? == 2.0 && a.get(1, 0)? == 0.0
+    assert a.to_dense()?.get(1, 1)? == 3.0
+    let dup = Csr.from_coo(2, 3, [0u64, 0, 1], [2u64, 2, 1], [1.0, 1.0, 3.0])?
+    assert dup.get(0, 2)? == 2.0
+    assert a.add(dup)?.get(0, 2)? == 4.0
+    assert a.scale(2.0)?.get(1, 1)? == 6.0
+    let t = a.transpose()?
+    assert t.shape() == (3, 2) && t.get(2, 0)? == 2.0
+    let x = bml.array.Vector.from_f64([1.0, 2.0, 3.0])
+    let y = a.matvec(x.clone())?
+    assert y.get(0)? == 7.0 && y.get(1)? == 6.0
+    let bad = try { Csr.new(2, 2, [0u64, 2, 1], [0u64], [1.0])?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => false }
+    assert bad
+}
+
+test "conjugate gradient solves an SPD sparse system" {
+    let a = Csr.from_dense(bml.array.Array.from_f64(3, 3, [4.0, 1.0, 0.0, 1.0, 3.0, 1.0, 0.0, 1.0, 2.0])?)
+    let b = bml.array.Vector.from_f64([6.0, 10.0, 7.0])
+    let (x, iterations, residual) = solve_cg(a, b, .None, 1e-10, 100)?
+    assert iterations >= 1 && residual < 1e-8
+    assert (x.get(0)? - 0.9444444444444444).abs() < 1e-8
+    assert (x.get(1)? - 2.2222222222222223).abs() < 1e-8
+    assert (x.get(2)? - 2.3888888888888888).abs() < 1e-8
+    let a2 = Csr.from_dense(bml.array.Array.from_f64(2, 3, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0])?)
+    let bad = try { solve_cg(a2, bml.array.Vector.from_f64([1.0, 2.0]), .None, 1e-10, 10)?; false } catch { bml.core.Error.InvalidShape { rows: 2, cols: 3 } => true, _ => false }
+    assert bad
+}

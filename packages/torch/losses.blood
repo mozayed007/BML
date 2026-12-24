@@ -1,0 +1,50 @@
+namespace bml.torch
+
+/// Multiclass cross-entropy over raw logits, averaged over rows:
+/// mean_i( logsumexp(logits_i) - sum_j target_ij * logits_ij ).
+/// Targets are expected to be one-hot rows (any entries in [0, 1] are
+/// accepted; the loss and gradients use the general soft-target form).
+/// The logsumexp uses a max shift, so large-magnitude logits stay finite.
+/// Gradient wrt logits is (softmax - target) / N for one-hot targets.
+pub fn cross_entropy_logits(mut s: Session, logits_id: u64, targets_id: u64) -> u64 fails { bml.core.Error } {
+    let z = s.tensor(logits_id)?
+    let t = s.tensor(targets_id)?
+    if z.rows() != t.rows() || z.cols() != t.cols() {
+        fail bml.core.Error.ShapeMismatch { rows: z.rows(), cols: z.cols(), len: t.len() }
+    }
+    let rows = z.rows()
+    let cols = z.cols()
+    if rows == 0 || cols == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let zv = z.to_f64_vec()
+    let tv = t.to_f64_vec()
+    let total: f64 = 0.0
+    for i in 0..rows {
+        let base = i * cols
+        let mx = zv[base]
+        for j in 1..cols {
+            if zv[base + j] > mx {
+                mx = zv[base + j]
+            }
+        }
+        let shifted_sum: f64 = 0.0
+        let dot: f64 = 0.0
+        let target_sum: f64 = 0.0
+        for j in 0..cols {
+            let tij = tv[base + j]
+            if !(tij >= 0.0 && tij <= 1.0) {
+                fail bml.core.Error.InvalidConfig { code: ERR_TARGET_RANGE }
+            }
+            shifted_sum += (zv[base + j] - mx).exp()
+            dot += tij * zv[base + j]
+            target_sum += tij
+        }
+        let lse = mx + shifted_sum.ln()
+        total += target_sum * lse - dot
+    }
+    let loss = total / rows.to_f64()
+    let out = bml.array.Array.from_f64(1, 1, [loss])?
+    out.require_finite()?
+    push_node(mut s, move out, Op.CrossEntropyLogits(logits_id, targets_id))
+}

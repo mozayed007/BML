@@ -1,0 +1,155 @@
+namespace bml.torch
+
+// Forward CPU ops. Every op reads f64 node values, validates shapes, appends
+// one node with a fresh f64 value, and never mutates existing node values.
+
+pub fn add(mut s: Session, a_id: u64, b_id: u64) -> u64 fails { bml.core.Error } {
+    let av = s.tensor(a_id)?
+    let bv = s.tensor(b_id)?
+    let out = av.add(bv)?
+    let sh = binary_result_shape(s, a_id, b_id, out.clone())
+    push_node_shaped(mut s, move out, move sh, Op.Add(a_id, b_id))
+}
+
+pub fn sub(mut s: Session, a_id: u64, b_id: u64) -> u64 fails { bml.core.Error } {
+    let av = s.tensor(a_id)?
+    let bv = s.tensor(b_id)?
+    let out = av.sub(bv)?
+    let sh = binary_result_shape(s, a_id, b_id, out.clone())
+    push_node_shaped(mut s, move out, move sh, Op.Sub(a_id, b_id))
+}
+
+pub fn mul(mut s: Session, a_id: u64, b_id: u64) -> u64 fails { bml.core.Error } {
+    let av = s.tensor(a_id)?
+    let bv = s.tensor(b_id)?
+    let out = av.mul(bv)?
+    let sh = binary_result_shape(s, a_id, b_id, out.clone())
+    push_node_shaped(mut s, move out, move sh, Op.Mul(a_id, b_id))
+}
+
+pub fn matmul(mut s: Session, a_id: u64, b_id: u64) -> u64 fails { bml.core.Error } {
+    let av = s.tensor(a_id)?
+    let bv = s.tensor(b_id)?
+    if av.cols() != bv.rows() {
+        fail bml.core.Error.DimensionMismatch { lhs: av.cols(), rhs: bv.rows() }
+    }
+    let out = av.matmul(bv)?
+    push_node(mut s, move out, Op.Matmul(a_id, b_id))
+}
+
+pub fn relu(mut s: Session, a_id: u64) -> u64 fails { bml.core.Error } {
+    let x = s.tensor(a_id)?
+    let xs = x.to_f64_vec()
+    let ys: Vec<f64> = []
+    for v in xs {
+        ys.push(if v > 0.0 { v } else { 0.0 })
+    }
+    let out = bml.array.Array.from_f64(x.rows(), x.cols(), ys)?
+    let sh = unary_result_shape(s, a_id, out.clone())
+    push_node_shaped(mut s, move out, move sh, Op.Relu(a_id))
+}
+
+pub fn sigmoid(mut s: Session, a_id: u64) -> u64 fails { bml.core.Error } {
+    let x = s.tensor(a_id)?
+    let xs = x.to_f64_vec()
+    let ys: Vec<f64> = []
+    for v in xs {
+        ys.push(bml.sci.sigmoid(v))
+    }
+    let out = bml.array.Array.from_f64(x.rows(), x.cols(), ys)?
+    let sh = unary_result_shape(s, a_id, out.clone())
+    push_node_shaped(mut s, move out, move sh, Op.Sigmoid(a_id))
+}
+
+pub fn tanh(mut s: Session, a_id: u64) -> u64 fails { bml.core.Error } {
+    let x = s.tensor(a_id)?
+    let xs = x.to_f64_vec()
+    let ys: Vec<f64> = []
+    for v in xs {
+        ys.push(v.tanh())
+    }
+    let out = bml.array.Array.from_f64(x.rows(), x.cols(), ys)?
+    let sh = unary_result_shape(s, a_id, out.clone())
+    push_node_shaped(mut s, move out, move sh, Op.Tanh(a_id))
+}
+
+/// Row-wise softmax with max-shift for numerical stability.
+pub fn softmax_rows(mut s: Session, a_id: u64) -> u64 fails { bml.core.Error } {
+    let x = s.tensor(a_id)?
+    let rows = x.rows()
+    let cols = x.cols()
+    let ys: Vec<f64> = []
+    for i in 0..rows {
+        let mx = x.get(i, 0)?
+        for j in 1..cols {
+            let v = x.get(i, j)?
+            if v > mx {
+                mx = v
+            }
+        }
+        let exps: Vec<f64> = []
+        let sum: f64 = 0.0
+        for j in 0..cols {
+            let e = (x.get(i, j)? - mx).exp()
+            exps.push(e)
+            sum += e
+        }
+        for j in 0..cols {
+            ys.push(exps[j] / sum)
+        }
+    }
+    let out = bml.array.Array.from_f64(rows, cols, ys)?
+    push_node(mut s, move out, Op.SoftmaxRows(a_id))
+}
+
+/// Mean squared error: mean((pred - target)^2), returned as a 1 x 1 tensor.
+pub fn mse(mut s: Session, pred_id: u64, target_id: u64) -> u64 fails { bml.core.Error } {
+    let p = s.tensor(pred_id)?
+    let t = s.tensor(target_id)?
+    if p.rows() != t.rows() || p.cols() != t.cols() {
+        fail bml.core.Error.ShapeMismatch { rows: p.rows(), cols: p.cols(), len: t.len() }
+    }
+    let n = p.len()
+    if n == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let pv = p.to_f64_vec()
+    let tv = t.to_f64_vec()
+    let acc: f64 = 0.0
+    for i in 0..n {
+        let d = pv[i] - tv[i]
+        acc += d * d
+    }
+    let loss = acc / n.to_f64()
+    let out = bml.array.Array.from_f64(1, 1, [loss])?
+    push_node(mut s, move out, Op.Mse(pred_id, target_id))
+}
+
+/// Mean binary cross-entropy with logits:
+/// mean(softplus(logit) - target * logit), returned as a 1 x 1 tensor.
+/// Target values must lie in [0, 1].
+pub fn bce_with_logits(mut s: Session, logits_id: u64, target_id: u64) -> u64 fails { bml.core.Error } {
+    let z = s.tensor(logits_id)?
+    let t = s.tensor(target_id)?
+    if z.rows() != t.rows() || z.cols() != t.cols() {
+        fail bml.core.Error.ShapeMismatch { rows: z.rows(), cols: z.cols(), len: t.len() }
+    }
+    let n = z.len()
+    if n == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let zv = z.to_f64_vec()
+    let tv = t.to_f64_vec()
+    let acc: f64 = 0.0
+    for i in 0..n {
+        let ti = tv[i]
+        if !(ti >= 0.0 && ti <= 1.0) {
+            fail bml.core.Error.InvalidConfig { code: ERR_TARGET_RANGE }
+        }
+        let zi = zv[i]
+        acc += bml.sci.softplus(zi) - ti * zi
+    }
+    let loss = acc / n.to_f64()
+    let out = bml.array.Array.from_f64(1, 1, [loss])?
+    push_node(mut s, move out, Op.BceWithLogits(logits_id, target_id))
+}

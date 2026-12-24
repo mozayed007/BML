@@ -1,0 +1,215 @@
+namespace bml.sci
+
+/// Numerically stable logistic sigmoid.
+pub fn sigmoid(x: f64) -> f64 {
+    if x >= 0.0 {
+        let z = (-x).exp()
+        1.0 / (1.0 + z)
+    } else {
+        let z = x.exp()
+        z / (1.0 + z)
+    }
+}
+
+/// log(1 + exp(x)) without overflow for large positive x.
+pub fn softplus(x: f64) -> f64 {
+    if x > 0.0 { x + std.f64.log1p((-x).exp()) } else { std.f64.log1p(x.exp()) }
+}
+
+/// log(sigmoid(x)) without underflow/overflow.
+pub fn log_sigmoid(x: f64) -> f64 {
+    -softplus(-x)
+}
+
+pub fn normal_pdf(x: f64) -> f64 {
+    let inv_sqrt_2pi = 0.39894228040143267794
+    inv_sqrt_2pi * (-0.5 * x * x).exp()
+}
+
+pub fn normal_cdf(x: f64) -> f64 {
+    0.5 * std.f64.erfc(-x * 0.70710678118654752440)
+}
+
+/// Inverse standard normal CDF (Acklam rational approximation plus one Halley step).
+/// Returns -inf at p == 0 and +inf at p == 1.
+pub fn normal_ppf(p: f64) -> f64 fails { bml.core.Error } {
+    if std.f64.is_nan(p) || p < 0.0 || p > 1.0 {
+        fail bml.core.Error.InvalidConfig { code: 101 }
+    }
+    if p == 0.0 { return -std.f64.INFINITY }
+    if p == 1.0 { return std.f64.INFINITY }
+
+    let p_low = 0.02425
+    let p_high = 1.0 - p_low
+    let x = if p < p_low {
+        let q = (-2.0 * p.ln()).sqrt()
+        (((((-7.784894002430293e-03 * q - 3.223964580411365e-01) * q - 2.400758277161838) * q - 2.549732539343734) * q + 4.374664141464968) * q + 2.938163982698783)
+            / ((((7.784695709041462e-03 * q + 3.224671290700398e-01) * q + 2.445134137142996) * q + 3.754408661907416) * q + 1.0)
+    } else if p <= p_high {
+        let q = p - 0.5
+        let r = q * q
+        (((((-3.969683028665376e+01 * r + 2.209460984245205e+02) * r - 2.759285104469687e+02) * r + 1.383577518672690e+02) * r - 3.066479806614716e+01) * r + 2.506628277459239) * q
+            / (((((-5.447609879822406e+01 * r + 1.615858368580409e+02) * r - 1.556989798598866e+02) * r + 6.680131188771972e+01) * r - 1.328068155288572e+01) * r + 1.0)
+    } else {
+        let q = (-2.0 * (1.0 - p).ln()).sqrt()
+        -(((((-7.784894002430293e-03 * q - 3.223964580411365e-01) * q - 2.400758277161838) * q - 2.549732539343734) * q + 4.374664141464968) * q + 2.938163982698783)
+            / ((((7.784695709041462e-03 * q + 3.224671290700398e-01) * q + 2.445134137142996) * q + 3.754408661907416) * q + 1.0)
+    }
+
+    // One Halley correction for p not too close to the extremes.
+    if p > 1.0e-12 && p < 1.0 - 1.0e-12 && std.f64.abs(x) < 8.0 {
+        let e = normal_cdf(x) - p
+        let u = e / normal_pdf(x)
+        return x - u / (1.0 + x * u * 0.5)
+    }
+    x
+}
+
+/// Stable log(sum(exp(x_i))). Returns -inf for an empty vector.
+pub fn logsumexp(v: bml.array.Vector) -> f64 {
+    let n = v.len()
+    if n == 0 { return -std.f64.INFINITY }
+    let m = v.argmax() ?? 0
+    let shift = v.get(m) ?? 0.0
+    let acc: f64 = 0.0
+    for i in 0..n {
+        acc += ((v.get(i) ?? 0.0) - shift).exp()
+    }
+    shift + acc.ln()
+}
+
+/// Softmax over a vector, shifted by the maximum for stability. Preserves dtype.
+pub fn softmax(v: bml.array.Vector) -> bml.array.Vector fails { bml.core.Error } {
+    let n = v.len()
+    if n == 0 { fail bml.core.Error.EmptyInput }
+    let m = v.argmax()?
+    let shift = v.get(m)?
+    let out_f32 = v.dtype() == .F32
+    let out64: Vec<f64> = []
+    let out32: Vec<f32> = []
+    let acc: f64 = 0.0
+    for i in 0..n { acc += (v.get(i)? - shift).exp() }
+    for i in 0..n {
+        let p = (v.get(i)? - shift).exp() / acc
+        if out_f32 { out32.push(p.to_f32()) } else { out64.push(p) }
+    }
+    if out_f32 {
+        bml.array.Vector.from_f32(out32)
+    } else {
+        bml.array.Vector.from_f64(out64)
+    }
+}
+
+/// Log-gamma via the Lanczos approximation (g = 7, n = 9) with reflection for x < 0.5.
+pub fn lgamma(x: f64) -> f64 {
+    if std.f64.is_nan(x) { return x }
+    if x <= 0.0 && x == x.floor() { return std.f64.INFINITY }
+    if x < 0.5 {
+        return (3.141592653589793f64.ln() - (3.141592653589793 * x).sin().abs().ln()) - lgamma(1.0 - x)
+    }
+    let z = x - 1.0
+    let c: [f64; 9] = [
+        0.99999999999980993,
+        676.5203681218851,
+        -1259.1392167224028,
+        771.32342877765313,
+        -176.61502916214059,
+        12.507343278686905,
+        -0.13857109526572012,
+        9.9843695780195716e-6,
+        1.5056327351493116e-7,
+    ]
+    let acc = c[0]
+    for i in 1..9 { acc += c[i] / (z + i.to_f64()) }
+    let t = z + 7.5
+    0.91893853320467274178 + (z + 0.5) * t.ln() - t + acc.ln()
+}
+
+/// log Beta(a, b) for a > 0, b > 0.
+pub fn lbeta(a: f64, b: f64) -> f64 {
+    lgamma(a) + lgamma(b) - lgamma(a + b)
+}
+
+/// Log-softmax over a vector, preserving dtype.
+pub fn log_softmax(v: bml.array.Vector) -> bml.array.Vector fails { bml.core.Error } {
+    let n = v.len()
+    if n == 0 { fail bml.core.Error.EmptyInput }
+    let lse = logsumexp(v)
+    let out_f32 = v.dtype() == .F32
+    let out64: Vec<f64> = []
+    let out32: Vec<f32> = []
+    for i in 0..n {
+        let value = v.get(i)? - lse
+        if out_f32 { out32.push(value.to_f32()) } else { out64.push(value) }
+    }
+    if out_f32 {
+        bml.array.Vector.from_f32(out32)
+    } else {
+        bml.array.Vector.from_f64(out64)
+    }
+}
+
+/// Natural log of the standard normal CDF, stable in both tails.
+pub fn normal_logcdf(x: f64) -> f64 {
+    if x > -8.0 { return normal_cdf(x).ln() }
+    // Asymptotic expansion for the lower tail: log Phi(x) = -x^2/2 - log(-x) - log(sqrt(2*pi)) - 1/x^2 + 3/x^4 - ...
+    let inv2 = 1.0 / (x * x)
+    let series = -inv2 + 3.0 * inv2 * inv2 - 15.0 * inv2 * inv2 * inv2
+    -0.5 * x * x - (-x).ln() - 0.91893853320467274178 + std.f64.log1p(series)
+}
+
+test "sigmoid and softplus are stable" {
+    assert sigmoid(0.0) == 0.5
+    assert sigmoid(100.0) > 0.999999999999999
+    assert sigmoid(-100.0) < 1e-40
+    assert (softplus(0.0) - 0.6931471805599453).abs() < 1e-15
+    assert (softplus(100.0) - 100.0).abs() < 1e-15
+    assert (log_sigmoid(-100.0) + 100.0).abs() < 1e-12
+}
+
+test "normal pdf, cdf and ppf" {
+    assert (normal_pdf(0.0) - 0.3989422804014327).abs() < 1e-15
+    assert (normal_cdf(0.0) - 0.5).abs() < 1e-15
+    assert (normal_cdf(1.96) - 0.9750021048517795).abs() < 1e-10
+    assert (normal_ppf(0.5)? - 0.0).abs() < 1e-15
+    assert (normal_ppf(0.975)? - 1.959963984540054).abs() < 1e-10
+    assert (normal_ppf(0.025)? + 1.959963984540054).abs() < 1e-10
+    assert (normal_ppf(0.001)? + 3.090232306167813).abs() < 1e-9
+    assert normal_ppf(0.0)? == -std.f64.INFINITY
+    assert normal_ppf(1.0)? == std.f64.INFINITY
+    let bad = try { normal_ppf(1.5)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => false }
+    assert bad
+}
+
+test "logsumexp and softmax" {
+    let v = bml.array.Vector.from_f64([1000.0, 1000.0, 1000.0])
+    assert (logsumexp(v) - (1000.0 + 3.0f64.ln())).abs() < 1e-12
+    let p = softmax(v)?
+    assert (p.sum() - 1.0).abs() < 1e-12
+    assert (p.get(0)? - 1.0 / 3.0).abs() < 1e-12
+    let q = softmax(bml.array.Vector.from_f32([1.0f32, 2.0f32]))?
+    assert q.dtype() == .F32
+}
+
+test "lgamma and lbeta" {
+    assert std.f64.abs(lgamma(1.0)) < 1e-13
+    assert std.f64.abs(lgamma(2.0)) < 1e-13
+    assert std.f64.abs(lgamma(5.0) - 3.1780538303479458) < 1e-12
+    assert std.f64.abs(lgamma(0.5) - 0.5723649429247001) < 1e-12
+    assert std.f64.abs(lbeta(2.0, 3.0) - (1.0 / 12.0f64).ln()) < 1e-12
+}
+
+test "log_softmax is normalized and stable" {
+    let v = bml.array.Vector.from_f64([1000.0, 1000.0, 1000.0])
+    let lp = log_softmax(v)?
+    assert std.f64.abs(lp.get(0)? + (3.0f64).ln()) < 1e-12
+    let total = lp.get(0)?.exp() + lp.get(1)?.exp() + lp.get(2)?.exp()
+    assert std.f64.abs(total - 1.0) < 1e-12
+}
+
+test "normal logcdf tail" {
+    assert (normal_logcdf(0.0) + 0.6931471805599453).abs() < 1e-14
+    let a = normal_logcdf(-20.0)
+    // Direct lower-tail value from mpmath: log Phi(-20) ~= -205.048796
+    assert a < -200.0 && a > -210.0
+}

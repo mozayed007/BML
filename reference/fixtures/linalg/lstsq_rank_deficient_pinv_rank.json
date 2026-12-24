@@ -1,0 +1,200 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "linalg/lstsq_rank_deficient_pinv_rank",
+  "module": "linalg",
+  "upstream": {
+    "package": "numpy",
+    "version": "2.5.5",
+    "function": "numpy.linalg.pinv"
+  },
+  "operation": "lstsq_pinv_rank",
+  "inputs": {
+    "a_def": {
+      "dtype": "f64",
+      "shape": [
+        4,
+        3
+      ],
+      "data": [
+        [
+          1.0,
+          2.0,
+          5.0
+        ],
+        [
+          2.0,
+          -1.0,
+          0.0
+        ],
+        [
+          -1.0,
+          3.0,
+          5.0
+        ],
+        [
+          3.0,
+          1.0,
+          5.0
+        ]
+      ]
+    },
+    "b_def": {
+      "dtype": "f64",
+      "shape": [
+        4
+      ],
+      "data": [
+        4.0,
+        1.0,
+        3.0,
+        5.0
+      ]
+    },
+    "a_wide": {
+      "dtype": "f64",
+      "shape": [
+        3,
+        4
+      ],
+      "data": [
+        [
+          1.0,
+          0.5,
+          -1.0,
+          2.0
+        ],
+        [
+          0.0,
+          2.0,
+          1.5,
+          -0.5
+        ],
+        [
+          1.5,
+          -1.0,
+          2.0,
+          1.0
+        ]
+      ]
+    }
+  },
+  "options": {
+    "rcond": 1e-12,
+    "tol": 5.0
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "solution_def": {
+        "dtype": "f64",
+        "shape": [
+          3
+        ],
+        "data": [
+          0.5333333333333334,
+          0.06666666666666676,
+          0.666666666666667
+        ]
+      },
+      "residuals_len": 0,
+      "rank_def": 2,
+      "pinv_def": {
+        "dtype": "f64",
+        "shape": [
+          3,
+          4
+        ],
+        "data": [
+          [
+            0.011111111111111094,
+            0.1333333333333333,
+            -0.12222222222222222,
+            0.14444444444444443
+          ],
+          [
+            0.022222222222222244,
+            -0.06666666666666668,
+            0.08888888888888895,
+            -0.04444444444444446
+          ],
+          [
+            0.05555555555555556,
+            2.5509522425087938e-17,
+            0.05555555555555554,
+            0.05555555555555557
+          ]
+        ]
+      },
+      "pinv_wide": {
+        "dtype": "f64",
+        "shape": [
+          4,
+          3
+        ],
+        "data": [
+          [
+            0.13842239185750643,
+            0.019338422391857464,
+            0.16386768447837155
+          ],
+          [
+            0.1944020356234096,
+            0.3653944020356233,
+            -0.16692111959287528
+          ],
+          [
+            -0.1581679389312977,
+            0.17496183206106858,
+            0.2509923664122136
+          ],
+          [
+            0.30310432569974566,
+            -0.013536895674300218,
+            0.08529262086513993
+          ]
+        ]
+      },
+      "rank_default": 2,
+      "rank_tol": 1
+    }
+  },
+  "comparators": {
+    "solution_def": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    },
+    "residuals_len": {
+      "kind": "int_exact"
+    },
+    "rank_def": {
+      "kind": "int_exact"
+    },
+    "pinv_def": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    },
+    "pinv_wide": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    },
+    "rank_default": {
+      "kind": "int_exact"
+    },
+    "rank_tol": {
+      "kind": "int_exact"
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-09,
+    "atol": 1e-10
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_numeric_core.py",
+    "recipe": "Rank-deficient 4x3 lstsq (empty residuals), pinv on 4x3 and 3x4, and matrix_rank with default and explicit tol=5.0.",
+    "notes": "minimum-norm SVD lstsq, Moore-Penrose pseudoinverse, and numerical rank",
+    "generated_on": "2026-12-23"
+  }
+}

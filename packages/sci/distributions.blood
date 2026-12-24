@@ -1,0 +1,620 @@
+namespace bml.sci
+
+priv fn dist_priv_std_normal(mut rng: bml.core.SplitMix64) -> f64 {
+    let u1 = rng.next_f64()
+    let safe = if u1 > 0.0 { u1 } else { 1.0e-300 }
+    let u2 = rng.next_f64()
+    (-2.0 * safe.ln()).sqrt() * (TAU * u2).cos()
+}
+
+priv fn dist_priv_gamma_unit(shape: f64, mut rng: bml.core.SplitMix64) -> f64 {
+    let boost = shape < 1.0
+    let eff_shape = if boost { shape + 1.0 } else { shape }
+    // Marsaglia-Tsang (2000) exact rejection method for eff_shape >= 1
+    let d = eff_shape - (1.0 / 3.0)
+    let c = 1.0 / (9.0 * d).sqrt()
+    let draw = loop (step: u64 = 0) {
+        let z = dist_priv_std_normal(mut rng)
+        let base = 1.0 + c * z
+        if base <= 0.0 {
+            continue(step + 1)
+        }
+        let v = base * base * base
+        let u = 1.0 - rng.next_f64()
+        if u < 1.0 - 0.0331 * z * z * z * z {
+            break d * v
+        }
+        if u.ln() < 0.5 * z * z + d * (1.0 - v + v.ln()) {
+            break d * v
+        }
+        continue(step + 1)
+    }
+    if boost {
+        let u_boost = 1.0 - rng.next_f64()
+        draw * (u_boost.ln() / shape).exp()
+    } else {
+        draw
+    }
+}
+
+/// Normal distribution with explicit mean and standard deviation.
+@derive(Copy, Eq, Show)
+pub struct Normal {
+    pub mean: f64
+    pub std: f64
+}
+
+pub fn Normal.new(mean: f64, sigma: f64) -> Normal fails { bml.core.Error } {
+    if std.f64.is_nan(mean) || std.f64.is_nan(sigma) || !std.f64.is_finite(mean) || !std.f64.is_finite(sigma) || sigma <= 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 201 }
+    }
+    Normal { mean, std: sigma }
+}
+
+pub fn Normal.standard() -> Normal { Normal { mean: 0.0, std: 1.0 } }
+
+pub fn Normal.pdf(d: Normal, x: f64) -> f64 {
+    normal_pdf((x - d.mean) / d.std) / d.std
+}
+
+pub fn Normal.logpdf(d: Normal, x: f64) -> f64 {
+    let z = (x - d.mean) / d.std
+    -0.91893853320467274178 - z * z * 0.5 - d.std.ln()
+}
+
+pub fn Normal.cdf(d: Normal, x: f64) -> f64 {
+    normal_cdf((x - d.mean) / d.std)
+}
+
+pub fn Normal.ppf(d: Normal, p: f64) -> f64 fails { bml.core.Error } {
+    d.mean + d.std * normal_ppf(p)?
+}
+
+pub fn Normal.var(d: Normal) -> f64 {
+    d.std * d.std
+}
+
+/// Draw from the distribution with Box-Muller; the caller owns the RNG state.
+pub fn Normal.sample(d: Normal, mut rng: bml.core.SplitMix64) -> f64 {
+    d.mean + d.std * dist_priv_std_normal(mut rng)
+}
+
+/// Student's t distribution with `df > 0` degrees of freedom.
+@derive(Copy, Eq, Show)
+pub struct StudentT {
+    pub df: f64
+}
+
+pub fn StudentT.new(df: f64) -> StudentT fails { bml.core.Error } {
+    if !std.f64.is_finite(df) || df <= 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 202 }
+    }
+    StudentT { df }
+}
+
+pub fn StudentT.logpdf(d: StudentT, x: f64) -> f64 {
+    if std.f64.is_nan(x) { return x }
+    if !std.f64.is_finite(x) { return -std.f64.INFINITY }
+    let log_norm = lgamma((d.df + 1.0) * 0.5) - lgamma(d.df * 0.5) - 0.5 * (d.df * PI).ln()
+    log_norm - ((d.df + 1.0) * 0.5) * std.f64.log1p(x * x / d.df)
+}
+
+pub fn StudentT.pdf(d: StudentT, x: f64) -> f64 {
+    if std.f64.is_nan(x) { return x }
+    if !std.f64.is_finite(x) { return 0.0 }
+    d.logpdf(x).exp()
+}
+
+pub fn StudentT.cdf(d: StudentT, x: f64) -> f64 {
+    if std.f64.is_nan(x) { return x }
+    if x == -std.f64.INFINITY { return 0.0 }
+    if x == std.f64.INFINITY { return 1.0 }
+    t_cdf(x, d.df) ?? 0.5
+}
+
+pub fn StudentT.ppf(d: StudentT, p: f64) -> f64 fails { bml.core.Error } {
+    t_ppf(p, d.df)?
+}
+
+pub fn StudentT.mean(d: StudentT) -> f64 {
+    if d.df > 1.0 { 0.0 } else { std.f64.NAN }
+}
+
+pub fn StudentT.var(d: StudentT) -> f64 {
+    if d.df > 2.0 {
+        d.df / (d.df - 2.0)
+    } else if d.df > 1.0 {
+        std.f64.INFINITY
+    } else {
+        std.f64.NAN
+    }
+}
+
+pub fn StudentT.sample(d: StudentT, mut rng: bml.core.SplitMix64) -> f64 {
+    let z = dist_priv_std_normal(mut rng)
+    let chi2_draw = 2.0 * dist_priv_gamma_unit(0.5 * d.df, mut rng)
+    z / (chi2_draw / d.df).sqrt()
+}
+
+/// Chi-square distribution with `df > 0` degrees of freedom.
+@derive(Copy, Eq, Show)
+pub struct ChiSquare {
+    pub df: f64
+}
+
+pub fn ChiSquare.new(df: f64) -> ChiSquare fails { bml.core.Error } {
+    if !std.f64.is_finite(df) || df <= 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 203 }
+    }
+    ChiSquare { df }
+}
+
+pub fn ChiSquare.logpdf(d: ChiSquare, x: f64) -> f64 {
+    if std.f64.is_nan(x) { return x }
+    if x < 0.0 || x == std.f64.INFINITY { return -std.f64.INFINITY }
+    let half_df = 0.5 * d.df
+    if x == 0.0 {
+        if d.df < 2.0 { return std.f64.INFINITY }
+        if d.df == 2.0 { return -(2.0f64.ln()) }
+        return -std.f64.INFINITY
+    }
+    (half_df - 1.0) * x.ln() - 0.5 * x - half_df * (2.0f64.ln()) - lgamma(half_df)
+}
+
+pub fn ChiSquare.pdf(d: ChiSquare, x: f64) -> f64 {
+    if std.f64.is_nan(x) { return x }
+    if x < 0.0 || x == std.f64.INFINITY { return 0.0 }
+    d.logpdf(x).exp()
+}
+
+pub fn ChiSquare.cdf(d: ChiSquare, x: f64) -> f64 {
+    if std.f64.is_nan(x) { return x }
+    if x <= 0.0 { return 0.0 }
+    if x == std.f64.INFINITY { return 1.0 }
+    chi2_cdf(x, d.df) ?? 1.0
+}
+
+pub fn ChiSquare.ppf(d: ChiSquare, p: f64) -> f64 fails { bml.core.Error } {
+    chi2_ppf(p, d.df)?
+}
+
+pub fn ChiSquare.mean(d: ChiSquare) -> f64 { d.df }
+
+pub fn ChiSquare.var(d: ChiSquare) -> f64 { 2.0 * d.df }
+
+pub fn ChiSquare.sample(d: ChiSquare, mut rng: bml.core.SplitMix64) -> f64 {
+    2.0 * dist_priv_gamma_unit(0.5 * d.df, mut rng)
+}
+
+/// Exponential distribution parameterized by rate `lambda > 0` (`mean = 1 / rate`).
+@derive(Copy, Eq, Show)
+pub struct Exponential {
+    pub rate: f64
+}
+
+pub fn Exponential.new(rate: f64) -> Exponential fails { bml.core.Error } {
+    if !std.f64.is_finite(rate) || rate <= 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 204 }
+    }
+    Exponential { rate }
+}
+
+pub fn Exponential.from_scale(scale: f64) -> Exponential fails { bml.core.Error } {
+    if !std.f64.is_finite(scale) || scale <= 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 204 }
+    }
+    Exponential { rate: 1.0 / scale }
+}
+
+pub fn Exponential.logpdf(d: Exponential, x: f64) -> f64 {
+    if std.f64.is_nan(x) { return x }
+    if x < 0.0 || x == std.f64.INFINITY { return -std.f64.INFINITY }
+    d.rate.ln() - d.rate * x
+}
+
+pub fn Exponential.pdf(d: Exponential, x: f64) -> f64 {
+    if std.f64.is_nan(x) { return x }
+    if x < 0.0 || x == std.f64.INFINITY { return 0.0 }
+    d.rate * (-d.rate * x).exp()
+}
+
+pub fn Exponential.cdf(d: Exponential, x: f64) -> f64 {
+    if std.f64.is_nan(x) { return x }
+    if x <= 0.0 { return 0.0 }
+    if x == std.f64.INFINITY { return 1.0 }
+    1.0 - (-d.rate * x).exp()
+}
+
+pub fn Exponential.ppf(d: Exponential, p: f64) -> f64 fails { bml.core.Error } {
+    if std.f64.is_nan(p) || p < 0.0 || p > 1.0 {
+        fail bml.core.Error.InvalidConfig { code: 204 }
+    }
+    if p == 0.0 { return 0.0 }
+    if p == 1.0 { return std.f64.INFINITY }
+    -std.f64.log1p(-p) / d.rate
+}
+
+pub fn Exponential.mean(d: Exponential) -> f64 { 1.0 / d.rate }
+
+pub fn Exponential.var(d: Exponential) -> f64 { 1.0 / (d.rate * d.rate) }
+
+pub fn Exponential.sample(d: Exponential, mut rng: bml.core.SplitMix64) -> f64 {
+    let u = rng.next_f64()
+    -std.f64.log1p(-u) / d.rate
+}
+
+/// Gamma distribution with `shape > 0` (`k`) and `scale > 0` (`theta`), `mean = shape * scale`.
+@derive(Copy, Eq, Show)
+pub struct GammaDist {
+    pub shape: f64
+    pub scale: f64
+}
+
+pub fn GammaDist.new(shape: f64, scale: f64) -> GammaDist fails { bml.core.Error } {
+    if !std.f64.is_finite(shape) || !std.f64.is_finite(scale) || shape <= 0.0 || scale <= 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 205 }
+    }
+    GammaDist { shape, scale }
+}
+
+pub fn GammaDist.logpdf(d: GammaDist, x: f64) -> f64 {
+    if std.f64.is_nan(x) { return x }
+    if x < 0.0 || x == std.f64.INFINITY { return -std.f64.INFINITY }
+    if x == 0.0 {
+        if d.shape < 1.0 { return std.f64.INFINITY }
+        if d.shape == 1.0 { return -d.scale.ln() }
+        return -std.f64.INFINITY
+    }
+    (d.shape - 1.0) * x.ln() - (x / d.scale) - d.shape * d.scale.ln() - lgamma(d.shape)
+}
+
+pub fn GammaDist.pdf(d: GammaDist, x: f64) -> f64 {
+    if std.f64.is_nan(x) { return x }
+    if x < 0.0 || x == std.f64.INFINITY { return 0.0 }
+    d.logpdf(x).exp()
+}
+
+pub fn GammaDist.cdf(d: GammaDist, x: f64) -> f64 {
+    if std.f64.is_nan(x) { return x }
+    if x <= 0.0 { return 0.0 }
+    if x == std.f64.INFINITY { return 1.0 }
+    gammainc_p(d.shape, x / d.scale) ?? 1.0
+}
+
+pub fn GammaDist.ppf(d: GammaDist, p: f64) -> f64 fails { bml.core.Error } {
+    if std.f64.is_nan(p) || p < 0.0 || p > 1.0 {
+        fail bml.core.Error.InvalidConfig { code: 205 }
+    }
+    // Y ~ Gamma(k, theta) iff (2 / theta) * Y ~ ChiSquare(2 * k)
+    0.5 * d.scale * chi2_ppf(p, 2.0 * d.shape)?
+}
+
+pub fn GammaDist.mean(d: GammaDist) -> f64 { d.shape * d.scale }
+
+pub fn GammaDist.var(d: GammaDist) -> f64 { d.shape * d.scale * d.scale }
+
+pub fn GammaDist.sample(d: GammaDist, mut rng: bml.core.SplitMix64) -> f64 {
+    d.scale * dist_priv_gamma_unit(d.shape, mut rng)
+}
+
+/// Beta distribution on `[0, 1]` with `alpha > 0` and `beta > 0`.
+@derive(Copy, Eq, Show)
+pub struct BetaDist {
+    pub alpha: f64
+    pub beta: f64
+}
+
+pub fn BetaDist.new(alpha: f64, beta: f64) -> BetaDist fails { bml.core.Error } {
+    if !std.f64.is_finite(alpha) || !std.f64.is_finite(beta) || alpha <= 0.0 || beta <= 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 206 }
+    }
+    BetaDist { alpha, beta }
+}
+
+pub fn BetaDist.logpdf(d: BetaDist, x: f64) -> f64 {
+    if std.f64.is_nan(x) { return x }
+    if x < 0.0 || x > 1.0 { return -std.f64.INFINITY }
+    let lb = lbeta(d.alpha, d.beta)
+    if x == 0.0 {
+        if d.alpha < 1.0 { return std.f64.INFINITY }
+        if d.alpha == 1.0 { return -lb }
+        return -std.f64.INFINITY
+    }
+    if x == 1.0 {
+        if d.beta < 1.0 { return std.f64.INFINITY }
+        if d.beta == 1.0 { return -lb }
+        return -std.f64.INFINITY
+    }
+    (d.alpha - 1.0) * x.ln() + (d.beta - 1.0) * std.f64.log1p(-x) - lb
+}
+
+pub fn BetaDist.pdf(d: BetaDist, x: f64) -> f64 {
+    if std.f64.is_nan(x) { return x }
+    if x < 0.0 || x > 1.0 { return 0.0 }
+    d.logpdf(x).exp()
+}
+
+pub fn BetaDist.cdf(d: BetaDist, x: f64) -> f64 {
+    if std.f64.is_nan(x) { return x }
+    if x <= 0.0 { return 0.0 }
+    if x >= 1.0 { return 1.0 }
+    betainc(d.alpha, d.beta, x) ?? 0.0
+}
+
+pub fn BetaDist.ppf(d: BetaDist, p: f64) -> f64 fails { bml.core.Error } {
+    if std.f64.is_nan(p) || p < 0.0 || p > 1.0 {
+        fail bml.core.Error.InvalidConfig { code: 206 }
+    }
+    if p == 0.0 { return 0.0 }
+    if p == 1.0 { return 1.0 }
+    let root = loop (i: u64 = 0, lo: f64 = 0.0, hi: f64 = 1.0) {
+        if i >= 100 { break 0.5 * (lo + hi) }
+        let mid = 0.5 * (lo + hi)
+        let c = betainc(d.alpha, d.beta, mid)?
+        if c < p {
+            continue(i + 1, mid, hi)
+        }
+        continue(i + 1, lo, mid)
+    }
+    root
+}
+
+pub fn BetaDist.mean(d: BetaDist) -> f64 {
+    d.alpha / (d.alpha + d.beta)
+}
+
+pub fn BetaDist.var(d: BetaDist) -> f64 {
+    let s = d.alpha + d.beta
+    (d.alpha * d.beta) / (s * s * (s + 1.0))
+}
+
+pub fn BetaDist.sample(d: BetaDist, mut rng: bml.core.SplitMix64) -> f64 {
+    let ga = dist_priv_gamma_unit(d.alpha, mut rng)
+    let gb = dist_priv_gamma_unit(d.beta, mut rng)
+    let tot = ga + gb
+    if tot == 0.0 { 0.5 } else { ga / tot }
+}
+
+/// Discrete Poisson distribution with rate `mu > 0`.
+@derive(Copy, Eq, Show)
+pub struct PoissonDist {
+    pub mu: f64
+}
+
+pub fn PoissonDist.new(mu: f64) -> PoissonDist fails { bml.core.Error } {
+    if !std.f64.is_finite(mu) || mu <= 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 207 }
+    }
+    PoissonDist { mu }
+}
+
+pub fn PoissonDist.logpmf(d: PoissonDist, k: u64) -> f64 {
+    let kf = k.to_f64()
+    kf * d.mu.ln() - d.mu - lgamma(kf + 1.0)
+}
+
+pub fn PoissonDist.pmf(d: PoissonDist, k: u64) -> f64 {
+    d.logpmf(k).exp()
+}
+
+pub fn PoissonDist.cdf(d: PoissonDist, x: f64) -> f64 {
+    if std.f64.is_nan(x) { return x }
+    if x < 0.0 { return 0.0 }
+    if x == std.f64.INFINITY { return 1.0 }
+    let kf = x.floor()
+    gammainc_q(kf + 1.0, d.mu) ?? 1.0
+}
+
+pub fn PoissonDist.ppf(d: PoissonDist, p: f64) -> f64 fails { bml.core.Error } {
+    if std.f64.is_nan(p) || p < 0.0 || p > 1.0 {
+        fail bml.core.Error.InvalidConfig { code: 207 }
+    }
+    if p == 0.0 { return 0.0 }
+    if p == 1.0 { return std.f64.INFINITY }
+    if d.cdf(0.0) >= p { return 0.0 }
+    let hi_init = (d.mu + 10.0 * d.mu.sqrt() + 20.0).ceil().to_u64()
+    let (lo0, hi0) = loop (lo: u64 = 0, hi: u64 = hi_init) {
+        if d.cdf(hi.to_f64()) >= p {
+            break (lo, hi)
+        }
+        continue(hi, hi * 2)
+    }
+    let ans = loop (lo: u64 = lo0, hi: u64 = hi0) {
+        if lo + 1 >= hi {
+            break hi
+        }
+        let mid = lo + (hi - lo) / 2
+        if d.cdf(mid.to_f64()) >= p {
+            continue(lo, mid)
+        }
+        continue(mid, hi)
+    }
+    ans.to_f64()
+}
+
+pub fn PoissonDist.mean(d: PoissonDist) -> f64 { d.mu }
+
+pub fn PoissonDist.var(d: PoissonDist) -> f64 { d.mu }
+
+pub fn PoissonDist.sample_u64(d: PoissonDist, mut rng: bml.core.SplitMix64) -> u64 {
+    if d.mu < 15.0 {
+        // Exact exponential inter-arrival sum (Knuth in log-domain, zero underflow)
+        let acc: f64 = 0.0
+        let k: u64 = 0
+        let done = false
+        while !done {
+            let u = rng.next_f64()
+            acc += -std.f64.log1p(-u)
+            if acc > d.mu {
+                done = true
+            } else {
+                k += 1
+            }
+        }
+        return k
+    }
+    // Hormann (1993) PTRS exact transformed rejection for mu >= 15
+    let smu = d.mu.sqrt()
+    let b = 0.931 + 2.53 * smu
+    let a = -0.059 + 0.02483 * b
+    let vr = 0.9277 - 3.6224 / (b - 2.0)
+    let inv_alpha = 1.1239 + 1.1328 / (b - 3.4)
+    let ln_mu = d.mu.ln()
+    let draw = loop (step: u64 = 0) {
+        let u = rng.next_f64() - 0.5
+        let v = 1.0 - rng.next_f64()
+        let us = 0.5 - u.abs()
+        let kf = ((2.0 * a / us + b) * u + d.mu + 0.43).floor()
+        if kf < 0.0 {
+            continue(step + 1)
+        }
+        let k = kf.to_u64()
+        if us >= 0.07 && v <= vr {
+            break k
+        }
+        if us < 0.013 && v > us {
+            continue(step + 1)
+        }
+        let lhs = (v * inv_alpha / (a / (us * us) + b)).ln()
+        let rhs = -d.mu + kf * ln_mu - lgamma(kf + 1.0)
+        if lhs <= rhs {
+            break k
+        }
+        continue(step + 1)
+    }
+    draw
+}
+
+pub fn PoissonDist.sample(d: PoissonDist, mut rng: bml.core.SplitMix64) -> f64 {
+    d.sample_u64(mut rng).to_f64()
+}
+
+/// Discrete Binomial distribution for `n >= 1` trials and success probability `p in [0, 1]`.
+@derive(Copy, Eq, Show)
+pub struct BinomialDist {
+    pub n: u64
+    pub p: f64
+}
+
+pub fn BinomialDist.new(n: u64, p: f64) -> BinomialDist fails { bml.core.Error } {
+    if n == 0 || !std.f64.is_finite(p) || p < 0.0 || p > 1.0 {
+        fail bml.core.Error.InvalidConfig { code: 208 }
+    }
+    BinomialDist { n, p }
+}
+
+pub fn BinomialDist.logpmf(d: BinomialDist, k: u64) -> f64 {
+    if k > d.n {
+        return -std.f64.INFINITY
+    }
+    if d.p == 0.0 {
+        return if k == 0 { 0.0 } else { -std.f64.INFINITY }
+    }
+    if d.p == 1.0 {
+        return if k == d.n { 0.0 } else { -std.f64.INFINITY }
+    }
+    let nf = d.n.to_f64()
+    let kf = k.to_f64()
+    let nkf = (d.n - k).to_f64()
+    let log_comb = lgamma(nf + 1.0) - lgamma(kf + 1.0) - lgamma(nkf + 1.0)
+    log_comb + kf * d.p.ln() + nkf * std.f64.log1p(-d.p)
+}
+
+pub fn BinomialDist.pmf(d: BinomialDist, k: u64) -> f64 {
+    if k > d.n {
+        return 0.0
+    }
+    d.logpmf(k).exp()
+}
+
+pub fn BinomialDist.cdf(d: BinomialDist, x: f64) -> f64 {
+    if std.f64.is_nan(x) { return x }
+    if x < 0.0 { return 0.0 }
+    if x >= d.n.to_f64() { return 1.0 }
+    if d.p == 0.0 { return 1.0 }
+    if d.p == 1.0 { return 0.0 }
+    let k = x.floor().to_u64()
+    betainc((d.n - k).to_f64(), (k + 1).to_f64(), 1.0 - d.p) ?? 1.0
+}
+
+pub fn BinomialDist.ppf(d: BinomialDist, q: f64) -> f64 fails { bml.core.Error } {
+    if std.f64.is_nan(q) || q < 0.0 || q > 1.0 {
+        fail bml.core.Error.InvalidConfig { code: 208 }
+    }
+    if q == 0.0 { return 0.0 }
+    if q == 1.0 { return d.n.to_f64() }
+    if d.cdf(0.0) >= q { return 0.0 }
+    let ans = loop (lo: u64 = 0, hi: u64 = d.n) {
+        if lo + 1 >= hi {
+            break hi
+        }
+        let mid = lo + (hi - lo) / 2
+        if d.cdf(mid.to_f64()) >= q {
+            continue(lo, mid)
+        }
+        continue(mid, hi)
+    }
+    ans.to_f64()
+}
+
+pub fn BinomialDist.mean(d: BinomialDist) -> f64 {
+    d.n.to_f64() * d.p
+}
+
+pub fn BinomialDist.var(d: BinomialDist) -> f64 {
+    d.n.to_f64() * d.p * (1.0 - d.p)
+}
+
+pub fn BinomialDist.sample_u64(d: BinomialDist, mut rng: bml.core.SplitMix64) -> u64 {
+    if d.p <= 0.0 { return 0 }
+    if d.p >= 1.0 { return d.n }
+    if d.n <= 64 {
+        let hits: u64 = 0
+        for _ in 0..d.n {
+            if rng.next_f64() < d.p {
+                hits += 1
+            }
+        }
+        return hits
+    }
+    // Exact inverse-CDF binary search using O(1) incomplete-beta CDF
+    let u = rng.next_f64()
+    if u < d.cdf(0.0) {
+        return 0
+    }
+    let ans = loop (lo: u64 = 0, hi: u64 = d.n) {
+        if lo + 1 >= hi {
+            break hi
+        }
+        let mid = lo + (hi - lo) / 2
+        if u < d.cdf(mid.to_f64()) {
+            continue(lo, mid)
+        }
+        continue(mid, hi)
+    }
+    ans
+}
+
+pub fn BinomialDist.sample(d: BinomialDist, mut rng: bml.core.SplitMix64) -> f64 {
+    d.sample_u64(mut rng).to_f64()
+}
+
+test "normal distribution values" {
+    let n = Normal.new(2.0, 0.5)?
+    assert (n.cdf(2.0) - 0.5).abs() < 1e-15
+    assert (n.pdf(2.0) - 0.7978845608028654).abs() < 1e-14
+    assert (n.ppf(0.975)? - (2.0 + 0.5 * 1.959963984540054)).abs() < 1e-10
+    assert (n.logpdf(2.0) - (0.3989422804014327f64 / 0.5).ln()).abs() < 1e-12
+    let bad = try { Normal.new(0.0, 0.0)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => false }
+    assert bad
+}
+
+test "normal sampling is deterministic per seed" {
+    let n = Normal.standard()
+    let a = bml.core.SplitMix64.new(7)
+    let b = bml.core.SplitMix64.new(7)
+    let x = n.sample(mut a)
+    let y = n.sample(mut b)
+    assert x == y
+    assert std.f64.is_finite(x)
+}

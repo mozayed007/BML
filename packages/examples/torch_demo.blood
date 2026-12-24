@@ -1,0 +1,223 @@
+namespace bml.examples
+
+/// End-to-end explicit-Tape MLP training result.
+@derive(Copy)
+pub struct TorchDemoResult {
+    pub initial_loss: f64
+    pub final_loss: f64
+    pub accuracy: f64
+    pub reload_identical: bool
+    pub param_bytes: u64
+}
+
+/// End-to-end Conv2d + Embedding/TransformerEncoderLayer step and BMT2 reload result.
+@derive(Copy)
+pub struct TorchBreadthResult {
+    pub conv_loss_before: f64
+    pub conv_loss_after: f64
+    pub conv_bmt2_identical: bool
+    pub conv_bytes: u64
+    pub seq_loss_before: f64
+    pub seq_loss_after: f64
+    pub seq_bmt2_identical: bool
+    pub seq_bytes: u64
+}
+
+priv fn has_magic4(sealed_bytes: [u8], b0: u8, b1: u8, b2: u8, b3: u8) -> bool fails { bml.core.Error } {
+    let payload = bml.core.unseal(sealed_bytes)?
+    payload.len() >= 4 && payload[0] == b0 && payload[1] == b1 && payload[2] == b2 && payload[3] == b3
+}
+
+priv fn vec_f64_bits_equal(a: [f64], b: [f64]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if std.f64.to_bits(a[i]) != std.f64.to_bits(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Train a 2-8-1 ReLU MLP on XOR with BCE-with-logits and momentum SGD,
+/// serialize parameters, reload them into a fresh Session, and verify identical logits.
+pub fn run_torch_xor() -> TorchDemoResult fails { bml.core.Error } {
+    let s = bml.torch.Session.new()
+    let x = bml.torch.Session.leaf(mut s, bml.array.Array.from_f64(4, 2, [0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0])?)?
+    let y = bml.torch.Session.leaf(mut s, bml.array.Array.from_f64(4, 1, [0.0, 1.0, 1.0, 0.0])?)?
+    let m = bml.torch.Mlp.new(mut s, 7, 2, 8, 1)?
+    let params = bml.torch.Mlp.parameters(m)
+    let opt = bml.torch.Sgd { lr: 0.3, momentum: 0.9, weight_decay: 0.0 }
+    let state = bml.torch.Sgd.init(opt, s, params)
+    let logits0 = bml.torch.Mlp.forward(m, mut s, x)?
+    let loss0 = bml.torch.bce_with_logits(mut s, logits0, y)?
+    let initial = bml.torch.Session.tensor(s, loss0)?.get(0, 0)?
+    for _ in 0..300 {
+        let logits = bml.torch.Mlp.forward(m, mut s, x)?
+        let loss = bml.torch.bce_with_logits(mut s, logits, y)?
+        bml.torch.Session.zero_grad(mut s)
+        bml.torch.Session.backward(mut s, loss)?
+        bml.torch.Sgd.step(opt, mut s, params, mut state)?
+    }
+    let logits_f_id = bml.torch.Mlp.forward(m, mut s, x)?
+    let loss_f_id = bml.torch.bce_with_logits(mut s, logits_f_id, y)?
+    let final_loss = bml.torch.Session.tensor(s, loss_f_id)?.get(0, 0)?
+    let logits_f = bml.torch.Session.tensor(s, logits_f_id)?
+    let yv = bml.torch.Session.tensor(s, y)?
+    let correct: u64 = 0
+    for i in 0..4 {
+        let pred = if logits_f.get(i, 0)? > 0.0 { 1.0 } else { 0.0 }
+        if pred == yv.get(i, 0)? { correct += 1 }
+    }
+    let accuracy = correct.to_f64() / 4.0
+    // Sealed parameter persistence and reload into a fresh Session.
+    let encoded = bml.torch.Session.encode_params(s, params)?
+    let values = bml.torch.Session.decode_params(encoded)?
+    let s2 = bml.torch.Session.new()
+    let x2 = bml.torch.Session.leaf(mut s2, bml.array.Array.from_f64(4, 2, [0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0])?)?
+    let m2 = bml.torch.Mlp.new(mut s2, 7, 2, 8, 1)?
+    let p2 = bml.torch.Mlp.parameters(m2)
+    bml.torch.Session.load_params(mut s2, p2, values)?
+    let logits2_id = bml.torch.Mlp.forward(m2, mut s2, x2)?
+    let logits2 = bml.torch.Session.tensor(s2, logits2_id)?
+    let identical = logits2.shape() == logits_f.shape()
+    if identical {
+        for i in 0..logits_f.len() {
+            if std.f64.to_bits(logits_f.get_linear(i)?) != std.f64.to_bits(logits2.get_linear(i)?) {
+                identical = false
+            }
+        }
+    }
+    TorchDemoResult {
+        initial_loss: initial,
+        final_loss,
+        accuracy,
+        reload_identical: identical,
+        param_bytes: encoded.len(),
+    }
+}
+
+/// Run a Conv2d spatial training step and an Embedding + TransformerEncoderLayer
+/// causal sequence step, persisting and reloading both via BMT2 named ParamMaps.
+pub fn run_torch_conv_and_transformer() -> TorchBreadthResult fails { bml.core.Error } {
+    // 1. Tiny Conv2d image step: N=2, C=1, H=4, W=4 -> Conv2d(1 -> 2, k=3) -> (2, 2, 2, 2)
+    let sc = bml.torch.Session.new()
+    let img_vals: Vec<f64> = []
+    for i in 0..32 {
+        img_vals.push(((i % 7).to_f64() - 3.0) * 0.25)
+    }
+    let x_img = bml.torch.Session.leaf_4d(mut sc, 2, 1, 4, 4, img_vals)?
+    let target_img = bml.torch.Session.leaf_4d(mut sc, 2, 2, 2, 2, [
+        0.5, 0.2, 0.1, 0.4, -0.2, 0.3, 0.0, -0.1,
+        0.3, -0.2, 0.4, 0.2, 0.1, 0.5, -0.3, 0.2,
+    ])?
+    let conv = bml.torch.Conv2d.new(mut sc, 11, 1, 2, 3, 1, 0, true)?
+    let conv_params = bml.torch.Conv2d.parameters(conv)
+    let conv_opt = bml.torch.Sgd { lr: 0.15, momentum: 0.0, weight_decay: 0.0 }
+    let conv_state = bml.torch.Sgd.init(conv_opt, sc, conv_params)
+
+    let out0 = bml.torch.Conv2d.forward(conv, mut sc, x_img)?
+    let loss0_id = bml.torch.mse(mut sc, out0, target_img)?
+    let conv_loss_before = bml.torch.Session.tensor(sc, loss0_id)?.get(0, 0)?
+    for _ in 0..10 {
+        let feat = bml.torch.Conv2d.forward(conv, mut sc, x_img)?
+        let loss_id = bml.torch.mse(mut sc, feat, target_img)?
+        bml.torch.Session.zero_grad(mut sc)
+        bml.torch.Session.backward(mut sc, loss_id)?
+        bml.torch.Sgd.step(conv_opt, mut sc, conv_params, mut conv_state)?
+    }
+    let out_after_id = bml.torch.Conv2d.forward(conv, mut sc, x_img)?
+    let loss_after_id = bml.torch.mse(mut sc, out_after_id, target_img)?
+    let conv_loss_after = bml.torch.Session.tensor(sc, loss_after_id)?.get(0, 0)?
+    let conv_expected = bml.torch.Session.tensor_vec(sc, out_after_id)?
+    let conv_encoded = bml.torch.Conv2d.encode(conv, sc)?
+    let conv_magic_ok = has_magic4(conv_encoded, 'B', 'M', 'T', '2')?
+
+    let sc2 = bml.torch.Session.new()
+    let x_img2 = bml.torch.Session.leaf_4d(mut sc2, 2, 1, 4, 4, img_vals)?
+    let conv2 = bml.torch.Conv2d.new(mut sc2, 99, 1, 2, 3, 1, 0, true)?
+    bml.torch.Conv2d.load(conv2, mut sc2, conv_encoded)?
+    let out_reload_id = bml.torch.Conv2d.forward(conv2, mut sc2, x_img2)?
+    let conv_reloaded = bml.torch.Session.tensor_vec(sc2, out_reload_id)?
+    let conv_bmt2_identical = conv_magic_ok && vec_f64_bits_equal(conv_expected, conv_reloaded)
+
+    // 2. Embedding + TransformerEncoderLayer causal sequence step: B=2, S=3, d_model=4
+    let st = bml.torch.Session.new()
+    let tokens: Vec<u64> = [0, 1, 2, 3, 4, 5]
+    let target_seq = bml.torch.Session.leaf_3d(mut st, 2, 3, 4, [
+        0.2, -0.1, 0.3, 0.0,  0.1, 0.4, -0.2, 0.1,  -0.3, 0.2, 0.1, 0.5,
+        0.0, 0.3, -0.1, 0.2,  0.4, -0.2, 0.0, 0.1,  0.2, 0.1, -0.4, 0.3,
+    ])?
+    let emb = bml.torch.Embedding.new(mut st, 21, 8, 4)?
+    let enc = bml.torch.TransformerEncoderLayer.new(mut st, 22, 4, 2, 8)?
+    let seq_params = bml.torch.Embedding.parameters(emb)
+    let enc_params = bml.torch.TransformerEncoderLayer.parameters(enc)
+    for pid in enc_params {
+        seq_params.push(pid)
+    }
+    let adam = bml.torch.Adam { lr: 0.02, beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weight_decay: 0.0 }
+    let adam_state = bml.torch.Adam.init(adam, st, seq_params)
+
+    let e0 = bml.torch.Embedding.forward_batch(emb, mut st, 2, 3, tokens)?
+    let h0 = bml.torch.TransformerEncoderLayer.forward(enc, mut st, e0, .Causal)?
+    let sloss0 = bml.torch.mse(mut st, h0, target_seq)?
+    let seq_loss_before = bml.torch.Session.tensor(st, sloss0)?.get(0, 0)?
+    for _ in 0..8 {
+        let et = bml.torch.Embedding.forward_batch(emb, mut st, 2, 3, tokens)?
+        let ht = bml.torch.TransformerEncoderLayer.forward(enc, mut st, et, .Causal)?
+        let sloss = bml.torch.mse(mut st, ht, target_seq)?
+        bml.torch.Session.zero_grad(mut st)
+        bml.torch.Session.backward(mut st, sloss)?
+        bml.torch.Adam.step(adam, mut st, seq_params, mut adam_state)?
+    }
+    let ef = bml.torch.Embedding.forward_batch(emb, mut st, 2, 3, tokens)?
+    let hf = bml.torch.TransformerEncoderLayer.forward(enc, mut st, ef, .Causal)?
+    let sloss_f = bml.torch.mse(mut st, hf, target_seq)?
+    let seq_loss_after = bml.torch.Session.tensor(st, sloss_f)?.get(0, 0)?
+    let seq_expected = bml.torch.Session.tensor_vec(st, hf)?
+
+    let emb_bytes = bml.torch.Embedding.encode(emb, st)?
+    let enc_bytes = bml.torch.TransformerEncoderLayer.encode(enc, st)?
+    let seq_magic_ok = has_magic4(emb_bytes, 'B', 'M', 'T', '2')? && has_magic4(enc_bytes, 'B', 'M', 'T', '2')?
+
+    let st2 = bml.torch.Session.new()
+    let emb2 = bml.torch.Embedding.new(mut st2, 101, 8, 4)?
+    let enc2 = bml.torch.TransformerEncoderLayer.new(mut st2, 102, 4, 2, 8)?
+    bml.torch.Embedding.load(emb2, mut st2, emb_bytes)?
+    bml.torch.TransformerEncoderLayer.load(enc2, mut st2, enc_bytes)?
+    let ef2 = bml.torch.Embedding.forward_batch(emb2, mut st2, 2, 3, tokens)?
+    let hf2 = bml.torch.TransformerEncoderLayer.forward(enc2, mut st2, ef2, .Causal)?
+    let seq_reloaded = bml.torch.Session.tensor_vec(st2, hf2)?
+    let seq_bmt2_identical = seq_magic_ok && vec_f64_bits_equal(seq_expected, seq_reloaded)
+
+    TorchBreadthResult {
+        conv_loss_before,
+        conv_loss_after,
+        conv_bmt2_identical,
+        conv_bytes: conv_encoded.len(),
+        seq_loss_before,
+        seq_loss_after,
+        seq_bmt2_identical,
+        seq_bytes: emb_bytes.len() + enc_bytes.len(),
+    }
+}
+
+test "torch XOR MLP trains, reloads sealed parameters, and reproduces logits" {
+    let r = run_torch_xor()?
+    assert r.initial_loss > 0.5
+    assert r.final_loss < 0.05
+    assert r.accuracy == 1.0
+    assert r.reload_identical
+    assert r.param_bytes > 32
+}
+
+test "torch Conv2d and TransformerEncoderLayer train and reload BMT2 state" {
+    let r = run_torch_conv_and_transformer()?
+    assert r.conv_loss_after < r.conv_loss_before
+    assert r.conv_bmt2_identical
+    assert r.conv_bytes > 32
+    assert r.seq_loss_after < r.seq_loss_before
+    assert r.seq_bmt2_identical
+    assert r.seq_bytes > 64
+}

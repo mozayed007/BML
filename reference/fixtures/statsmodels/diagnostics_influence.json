@@ -1,0 +1,182 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "statsmodels/diagnostics_influence",
+  "module": "statsmodels",
+  "upstream": {
+    "package": "statsmodels",
+    "version": "0.15.0",
+    "function": "statsmodels.stats.outliers_influence.OLSInfluence"
+  },
+  "operation": "diagnostics_influence",
+  "inputs": {
+    "X": {
+      "dtype": "f64",
+      "shape": [
+        8,
+        3
+      ],
+      "data": [
+        [
+          -1.3971,
+          -1.7026,
+          1.4325
+        ],
+        [
+          0.9518,
+          0.7708,
+          -0.7719
+        ],
+        [
+          0.7159,
+          1.3185,
+          1.985
+        ],
+        [
+          0.479,
+          -0.0818,
+          2.1898
+        ],
+        [
+          0.5935,
+          -0.2851,
+          0.1723
+        ],
+        [
+          -1.5877,
+          -0.9156,
+          1.249
+        ],
+        [
+          -0.2621,
+          0.1523,
+          0.1261
+        ],
+        [
+          0.4042,
+          -0.2318,
+          -0.137
+        ]
+      ]
+    },
+    "y": {
+      "dtype": "f64",
+      "shape": [
+        8
+      ],
+      "data": [
+        2.836752,
+        -0.030287,
+        0.689356,
+        2.934847,
+        2.188608,
+        0.692382,
+        -0.252834,
+        1.727628
+      ]
+    }
+  },
+  "options": {
+    "add_intercept": true
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "leverage": {
+        "dtype": "f64",
+        "shape": [
+          8
+        ],
+        "data": [
+          0.5536606066191606,
+          0.5048869747646835,
+          0.7504821616009016,
+          0.6023624107523455,
+          0.37041077074387063,
+          0.5800502960994822,
+          0.34299928208529307,
+          0.295147497334263
+        ]
+      },
+      "standardized_residuals": {
+        "dtype": "f64",
+        "shape": [
+          8
+        ],
+        "data": [
+          0.868199666296007,
+          -0.1564474393065694,
+          1.7815922606118766,
+          -1.6126775049293907,
+          -0.19244229628873336,
+          -0.22393720619337404,
+          -1.1917074696383854,
+          1.0967782692866561
+        ]
+      },
+      "studentized_residuals": {
+        "dtype": "f64",
+        "shape": [
+          8
+        ],
+        "data": [
+          0.834623565189101,
+          -0.13590388938003184,
+          3.3954519003197285,
+          -2.3613327883445963,
+          -0.16743682750432665,
+          -0.19516254126451693,
+          -1.2850927284233333,
+          1.1358663144043983
+        ]
+      },
+      "cooks_distance": {
+        "dtype": "f64",
+        "shape": [
+          8
+        ],
+        "data": [
+          0.2337532421316811,
+          0.006239743566657538,
+          2.3866867272236716,
+          0.984930293835196,
+          0.005447125562180182,
+          0.017316530953863953,
+          0.18535602128120987,
+          0.12592690856025635
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "leverage": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "standardized_residuals": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "studentized_residuals": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "cooks_distance": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-08,
+    "atol": 1e-10
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_statsmodels.py",
+    "recipe": "OLS(y, add_constant(X)).fit().get_influence() leverage, standardized/studentized residuals, Cook's distance.",
+    "notes": "Wave 2 statsmodels 0.15.0 parity oracle for bml.statsmodels.",
+    "generated_on": "2026-12-23"
+  }
+}

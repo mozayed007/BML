@@ -1,0 +1,689 @@
+namespace bml.frame
+
+/// How fill_null replaces missing values in numeric columns.
+@derive(Copy, Eq, Show)
+pub enum FillMethod {
+    Constant
+    Mean
+}
+
+/// Sort direction for sort_by.
+@derive(Copy, Eq, Show)
+pub enum SortOrder {
+    Asc
+    Desc
+}
+
+/// Sum and count of valid values in a numeric column, f64 accumulation.
+/// Fails NonFinite { index: row } on a valid non-finite value.
+priv fn col_finite_sum(c: Column) -> (f64, u64) fails { bml.core.Error } {
+    let sum: f64 = 0.0
+    let count: u64 = 0
+    match c.data {
+        .F64(xs) => {
+            for i in 0..c.len {
+                if c.valid[i] {
+                    let x = xs[i]
+                    if !std.f64.is_finite(x) { fail bml.core.Error.NonFinite { index: i } }
+                    sum += x
+                    count += 1
+                }
+            }
+        }
+        .F32(xs) => {
+            for i in 0..c.len {
+                if c.valid[i] {
+                    let x = xs[i].to_f64()
+                    if !std.f64.is_finite(x) { fail bml.core.Error.NonFinite { index: i } }
+                    sum += x
+                    count += 1
+                }
+            }
+        }
+        .I64(xs) => {
+            for i in 0..c.len {
+                if c.valid[i] {
+                    sum += xs[i].to_f64()
+                    count += 1
+                }
+            }
+        }
+        _ => fail bml.core.Error.InvalidConfig { code: ERR_DTYPE },
+    }
+    (sum, count)
+}
+
+/// Replace nulls in a numeric column with a constant f64. F32 stays F32, I64
+/// stays I64 (the constant must be integral and in range), F64 stays F64.
+priv fn col_fill_constant(c: Column, value: f64) -> Column fails { bml.core.Error } {
+    if !std.f64.is_finite(value) {
+        fail bml.core.Error.InvalidConfig { code: ERR_INVALID_CONFIG }
+    }
+    let name = c.name()
+    match c.data {
+        .F64(xs) => {
+            let out: Vec<f64> = []
+            for i in 0..c.len {
+                if c.valid[i] { out.push(xs[i]) } else { out.push(value) }
+            }
+            Column.from_f64(name, out)
+        }
+        .F32(xs) => {
+            let f = value.to_f32()
+            if !std.f64.is_finite(f.to_f64()) {
+                fail bml.core.Error.InvalidConfig { code: ERR_VALUE_RANGE }
+            }
+            let out: Vec<f32> = []
+            for i in 0..c.len {
+                if c.valid[i] { out.push(xs[i]) } else { out.push(f) }
+            }
+            Column.from_f32(name, out)
+        }
+        .I64(xs) => {
+            if value.floor() != value || value < -9223372036854775808.0 || value >= 9223372036854775808.0 {
+                fail bml.core.Error.InvalidConfig { code: ERR_VALUE_RANGE }
+            }
+            let iv = value.to_i64()
+            let out: Vec<i64> = []
+            for i in 0..c.len {
+                if c.valid[i] { out.push(xs[i]) } else { out.push(iv) }
+            }
+            Column.from_i64(name, out)
+        }
+        _ => fail bml.core.Error.InvalidConfig { code: ERR_DTYPE },
+    }
+}
+
+/// Replace nulls in a numeric column with its valid-value mean. F32 stays F32,
+/// F64 stays F64, and I64 promotes to F64 because the mean can be fractional
+/// or out of i64 range. Fails EmptyInput when the column has no valid values.
+priv fn col_fill_mean(c: Column) -> Column fails { bml.core.Error } {
+    let parts = col_finite_sum(c)?
+    let sum = parts.0
+    let count = parts.1
+    if count == 0 { fail bml.core.Error.EmptyInput }
+    let mean = sum / count.to_f64()
+    let name = c.name()
+    match c.data {
+        .F64(xs) => {
+            let out: Vec<f64> = []
+            for i in 0..c.len {
+                if c.valid[i] { out.push(xs[i]) } else { out.push(mean) }
+            }
+            Column.from_f64(name, out)
+        }
+        .F32(xs) => {
+            let mf = mean.to_f32()
+            if !std.f64.is_finite(mf.to_f64()) {
+                fail bml.core.Error.NonFinite { index: 0 }
+            }
+            let out: Vec<f32> = []
+            for i in 0..c.len {
+                if c.valid[i] { out.push(xs[i]) } else { out.push(mf) }
+            }
+            Column.from_f32(name, out)
+        }
+        .I64(xs) => {
+            let out: Vec<f64> = []
+            for i in 0..c.len {
+                if c.valid[i] { out.push(xs[i].to_f64()) } else { out.push(mean) }
+            }
+            Column.from_f64(name, out)
+        }
+        _ => fail bml.core.Error.InvalidConfig { code: ERR_DTYPE },
+    }
+}
+
+/// Fill nulls in the named numeric columns. Constant fills with `value`
+/// (f64); Mean fills with the column's valid-value mean. Both keep existing
+/// non-null values and clear the null mask in the touched columns. Mean on an
+/// I64 column returns that column as F64. Missing names fail ERR_COLUMN_NOT_FOUND,
+/// non-numeric columns ERR_DTYPE, Mean with no valid values EmptyInput, and
+/// Constant with a non-finite or unrepresentable value ERR_INVALID_CONFIG or
+/// ERR_VALUE_RANGE.
+pub fn fill_null(df: DataFrame, names: [str], method: FillMethod, value: f64) -> DataFrame fails { bml.core.Error } {
+    for name in names {
+        if df_find_col(df, name).is_none() {
+            fail bml.core.Error.InvalidConfig { code: ERR_COLUMN_NOT_FOUND }
+        }
+    }
+    let out: Vec<Column> = []
+    for i in 0..df.cols.len() {
+        let nm = df.cols[i].name()
+        if str_list_contains(names, nm) {
+            let filled = match method {
+                .Constant => col_fill_constant(df.cols[i], value)?
+                .Mean => col_fill_mean(df.cols[i])?
+            }
+            out.push(filled)
+        } else {
+            out.push(df.cols[i].clone())
+        }
+    }
+    df_raw(out, df.nrows)
+}
+
+/// Fill nulls in the named numeric columns with each column's valid-value mean.
+pub fn fill_null_mean(df: DataFrame, names: [str]) -> DataFrame fails { bml.core.Error } {
+    fill_null(df, names, .Mean, 0.0)?
+}
+
+/// Fill nulls in one I64 column with an exact i64 constant.
+pub fn fill_null_i64(df: DataFrame, name: str, value: i64) -> DataFrame fails { bml.core.Error } {
+    let idx = match df_find_col(df, name) {
+        .Some(i) => i
+        .None => fail bml.core.Error.InvalidConfig { code: ERR_COLUMN_NOT_FOUND },
+    }
+    let c = df.cols[idx].clone()
+    let new_name = c.name()
+    let filled = match c.data {
+        .I64(xs) => {
+            let out: Vec<i64> = []
+            for i in 0..c.len {
+                if c.valid[i] { out.push(xs[i]) } else { out.push(value) }
+            }
+            Column.from_i64(new_name, out)
+        }
+        _ => fail bml.core.Error.InvalidConfig { code: ERR_DTYPE },
+    }
+    df.with_column(filled)?
+}
+
+/// Fill nulls in one Bool column with a constant.
+pub fn fill_null_bool(df: DataFrame, name: str, value: bool) -> DataFrame fails { bml.core.Error } {
+    let idx = match df_find_col(df, name) {
+        .Some(i) => i
+        .None => fail bml.core.Error.InvalidConfig { code: ERR_COLUMN_NOT_FOUND },
+    }
+    let c = df.cols[idx].clone()
+    let new_name = c.name()
+    let filled = match c.data {
+        .Bool(xs) => {
+            let out: Vec<bool> = []
+            for i in 0..c.len {
+                if c.valid[i] { out.push(xs[i]) } else { out.push(value) }
+            }
+            Column.from_bool(new_name, out)
+        }
+        _ => fail bml.core.Error.InvalidConfig { code: ERR_DTYPE },
+    }
+    df.with_column(filled)?
+}
+
+/// Fill nulls in one Str column with a constant.
+pub fn fill_null_str(df: DataFrame, name: str, value: str) -> DataFrame fails { bml.core.Error } {
+    let idx = match df_find_col(df, name) {
+        .Some(i) => i
+        .None => fail bml.core.Error.InvalidConfig { code: ERR_COLUMN_NOT_FOUND },
+    }
+    let c = df.cols[idx].clone()
+    let new_name = c.name()
+    let filled = match c.data {
+        .Str(xs) => {
+            let out: Vec<str> = []
+            for i in 0..c.len {
+                if c.valid[i] { out.push(xs[i].clone()) } else { out.push(value.clone()) }
+            }
+            Column.from_str(new_name, out)
+        }
+        _ => fail bml.core.Error.InvalidConfig { code: ERR_DTYPE },
+    }
+    df.with_column(filled)?
+}
+
+/// Drop rows with a null in any of the named columns. Missing names fail
+/// ERR_COLUMN_NOT_FOUND; an empty name list keeps every row.
+pub fn drop_nulls(df: DataFrame, names: [str]) -> DataFrame fails { bml.core.Error } {
+    for name in names {
+        if df_find_col(df, name).is_none() {
+            fail bml.core.Error.InvalidConfig { code: ERR_COLUMN_NOT_FOUND }
+        }
+    }
+    let keep: Vec<u64> = []
+    for i in 0..df.nrows {
+        let has_null = false
+        for name in names {
+            let idx = df_find_col(df, name) ?? 0
+            if df.cols[idx].is_null(i)? {
+                has_null = true
+            }
+        }
+        if !has_null { keep.push(i) }
+    }
+    DataFrame.take(df, keep)?
+}
+
+/// Drop rows with a null in any column.
+pub fn dropna(df: DataFrame) -> DataFrame fails { bml.core.Error } {
+    let names = df.columns()
+    drop_nulls(df, names)?
+}
+
+/// Stable row order indices for a column. Nulls always sort last; within the
+/// non-null values Desc reverses the dtype order. Valid NaNs sort after numbers.
+priv fn sorted_order(c: Column, descending: bool) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..c.len { order.push(i) }
+    let valid = c.valid_mask()
+    match c.data {
+        .F64(xs) => {
+            order.sort_by { a, b =>
+                let va = valid[a]
+                let vb = valid[b]
+                if !va && !vb { .Equal }
+                else if !va { .Greater }
+                else if !vb { .Less }
+                else {
+                    let xa = xs[a]
+                    let xb = xs[b]
+                    let ord: Ordering = if std.f64.is_nan(xa) && std.f64.is_nan(xb) { .Equal }
+                        else if std.f64.is_nan(xa) { .Greater }
+                        else if std.f64.is_nan(xb) { .Less }
+                        else if xa < xb { .Less }
+                        else if xa > xb { .Greater }
+                        else { .Equal }
+                    if descending { ord.reverse() } else { ord }
+                }
+            }
+        }
+        .F32(xs) => {
+            order.sort_by { a, b =>
+                let va = valid[a]
+                let vb = valid[b]
+                if !va && !vb { .Equal }
+                else if !va { .Greater }
+                else if !vb { .Less }
+                else {
+                    let xa = xs[a].to_f64()
+                    let xb = xs[b].to_f64()
+                    let ord: Ordering = if std.f64.is_nan(xa) && std.f64.is_nan(xb) { .Equal }
+                        else if std.f64.is_nan(xa) { .Greater }
+                        else if std.f64.is_nan(xb) { .Less }
+                        else if xa < xb { .Less }
+                        else if xa > xb { .Greater }
+                        else { .Equal }
+                    if descending { ord.reverse() } else { ord }
+                }
+            }
+        }
+        .I64(xs) => {
+            order.sort_by { a, b =>
+                let va = valid[a]
+                let vb = valid[b]
+                if !va && !vb { .Equal }
+                else if !va { .Greater }
+                else if !vb { .Less }
+                else {
+                    let ord: Ordering = if xs[a] < xs[b] { .Less }
+                        else if xs[a] > xs[b] { .Greater }
+                        else { .Equal }
+                    if descending { ord.reverse() } else { ord }
+                }
+            }
+        }
+        .Bool(xs) => {
+            order.sort_by { a, b =>
+                let va = valid[a]
+                let vb = valid[b]
+                if !va && !vb { .Equal }
+                else if !va { .Greater }
+                else if !vb { .Less }
+                else {
+                    let ord: Ordering = if xs[a] == xs[b] { .Equal }
+                        else if !xs[a] { .Less }
+                        else { .Greater }
+                    if descending { ord.reverse() } else { ord }
+                }
+            }
+        }
+        .Str(xs) => {
+            order.sort_by { a, b =>
+                let va = valid[a]
+                let vb = valid[b]
+                if !va && !vb { .Equal }
+                else if !va { .Greater }
+                else if !vb { .Less }
+                else {
+                    let ord: Ordering = std.text.cmp(xs[a], xs[b])
+                    if descending { ord.reverse() } else { ord }
+                }
+            }
+        }
+    }
+    order
+}
+
+/// Stable sort rows by a column. Nulls always sort last; equal keys keep their
+/// input order. Works for every dtype; valid NaNs sort after other numbers.
+pub fn sort_by(df: DataFrame, name: str, order_kind: SortOrder) -> DataFrame fails { bml.core.Error } {
+    let idx = match df_find_col(df, name) {
+        .Some(i) => i
+        .None => fail bml.core.Error.InvalidConfig { code: ERR_COLUMN_NOT_FOUND },
+    }
+    let c = df.cols[idx].clone()
+    let desc = order_kind == .Desc
+    let order = sorted_order(c, desc)
+    DataFrame.take(df, order)?
+}
+
+/// Ascending stable sort rows by a column; nulls last.
+pub fn sort_asc(df: DataFrame, name: str) -> DataFrame fails { bml.core.Error } {
+    sort_by(df, name, .Asc)?
+}
+
+/// Descending stable sort rows by a column; nulls last.
+pub fn sort_desc(df: DataFrame, name: str) -> DataFrame fails { bml.core.Error } {
+    sort_by(df, name, .Desc)?
+}
+
+/// Sorted valid finite values of a numeric column; fails NonFinite on a valid
+/// non-finite entry and ERR_NON_NUMERIC on a non-numeric column.
+priv fn numeric_sorted_values(c: Column) -> Vec<f64> fails { bml.core.Error } {
+    let out: Vec<f64> = []
+    match c.data {
+        .F64(xs) => {
+            for i in 0..c.len {
+                if c.valid[i] {
+                    let x = xs[i]
+                    if !std.f64.is_finite(x) { fail bml.core.Error.NonFinite { index: i } }
+                    out.push(x)
+                }
+            }
+        }
+        .F32(xs) => {
+            for i in 0..c.len {
+                if c.valid[i] {
+                    let x = xs[i].to_f64()
+                    if !std.f64.is_finite(x) { fail bml.core.Error.NonFinite { index: i } }
+                    out.push(x)
+                }
+            }
+        }
+        .I64(xs) => {
+            for i in 0..c.len {
+                if c.valid[i] { out.push(xs[i].to_f64()) }
+            }
+        }
+        _ => fail bml.core.Error.InvalidConfig { code: ERR_NON_NUMERIC },
+    }
+    out.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    out
+}
+
+/// Linear-interpolation quantile on sorted values (Hyndman-Fan type 7, the
+/// NumPy/pandas default). Requires xs.len() >= 1 and 0 <= q <= 1.
+priv fn quantile_type7(xs: [f64], q: f64) -> f64 {
+    let n = xs.len()
+    if n == 1 { return xs[0] }
+    let pos = q * (n - 1).to_f64()
+    let lo = pos.floor().to_u64()
+    let hi = pos.ceil().to_u64()
+    if lo == hi { return xs[lo] }
+    let frac = pos - lo.to_f64()
+    xs[lo] + frac * (xs[hi] - xs[lo])
+}
+
+/// Per-numeric-column summary frame over valid (non-null) finite values.
+/// Columns: column (Str), count (I64), mean, std, min, q1, median, q3, max (F64).
+/// Columns with no valid values have null mean/std/min/q1/median/q3/max; columns
+/// with one valid value have null std. std is the sample standard deviation
+/// (ddof = 1). Quartiles use linear interpolation (Hyndman-Fan type 7, NumPy
+/// default). Valid non-finite values fail NonFinite { index: row }. Non-numeric
+/// columns are ignored. Numeric columns appear in frame order.
+pub fn describe(df: DataFrame) -> DataFrame fails { bml.core.Error } {
+    let out_names: Vec<str> = []
+    let out_counts: Vec<i64> = []
+    let means: Vec<f64> = []
+    let stds: Vec<f64> = []
+    let mins: Vec<f64> = []
+    let q1s: Vec<f64> = []
+    let medians: Vec<f64> = []
+    let q3s: Vec<f64> = []
+    let maxs: Vec<f64> = []
+    let stat_valid: Vec<bool> = []
+    let std_valid: Vec<bool> = []
+    for j in 0..df.cols.len() {
+        let c = df.cols[j].clone()
+        if c.is_numeric() {
+            let xs = numeric_sorted_values(c)?
+            let n = xs.len()
+            out_names.push(c.name())
+            out_counts.push(n.to_i64())
+            if n == 0 {
+                means.push(0.0)
+                stds.push(0.0)
+                mins.push(0.0)
+                q1s.push(0.0)
+                medians.push(0.0)
+                q3s.push(0.0)
+                maxs.push(0.0)
+                stat_valid.push(false)
+                std_valid.push(false)
+            } else {
+                let total: f64 = 0.0
+                for x in xs { total += x }
+                let mean = total / n.to_f64()
+                means.push(mean)
+                mins.push(xs[0])
+                maxs.push(xs[n - 1])
+                q1s.push(quantile_type7(xs, 0.25))
+                medians.push(quantile_type7(xs, 0.5))
+                q3s.push(quantile_type7(xs, 0.75))
+                stat_valid.push(true)
+                if n >= 2 {
+                    let ss: f64 = 0.0
+                    for x in xs {
+                        let d = x - mean
+                        ss += d * d
+                    }
+                    stds.push((ss / (n - 1).to_f64()).sqrt())
+                    std_valid.push(true)
+                } else {
+                    stds.push(0.0)
+                    std_valid.push(false)
+                }
+            }
+        }
+    }
+    let cols: Vec<Column> = []
+    cols.push(Column.from_str("column", out_names))
+    cols.push(Column.from_i64("count", out_counts))
+    cols.push(Column.from_f64_masked("mean", means, stat_valid)?)
+    cols.push(Column.from_f64_masked("std", stds, std_valid)?)
+    cols.push(Column.from_f64_masked("min", mins, stat_valid)?)
+    cols.push(Column.from_f64_masked("q1", q1s, stat_valid)?)
+    cols.push(Column.from_f64_masked("median", medians, stat_valid)?)
+    cols.push(Column.from_f64_masked("q3", q3s, stat_valid)?)
+    cols.push(Column.from_f64_masked("max", maxs, stat_valid)?)
+    let rows = cols[0].len()
+    df_raw(cols, rows)
+}
+
+/// Complete numeric column as f64 values plus validity mask. Valid non-finite
+/// values fail NonFinite { index: row }.
+priv fn col_f64_complete(c: Column) -> (Vec<f64>, Vec<bool>) fails { bml.core.Error } {
+    let vals: Vec<f64> = []
+    let mask: Vec<bool> = []
+    match c.data {
+        .F64(xs) => {
+            for i in 0..c.len {
+                let ok = c.valid[i]
+                mask.push(ok)
+                if ok {
+                    let x = xs[i]
+                    if !std.f64.is_finite(x) { fail bml.core.Error.NonFinite { index: i } }
+                    vals.push(x)
+                } else {
+                    vals.push(0.0)
+                }
+            }
+        }
+        .F32(xs) => {
+            for i in 0..c.len {
+                let ok = c.valid[i]
+                mask.push(ok)
+                if ok {
+                    let x = xs[i].to_f64()
+                    if !std.f64.is_finite(x) { fail bml.core.Error.NonFinite { index: i } }
+                    vals.push(x)
+                } else {
+                    vals.push(0.0)
+                }
+            }
+        }
+        .I64(xs) => {
+            for i in 0..c.len {
+                let ok = c.valid[i]
+                mask.push(ok)
+                if ok { vals.push(xs[i].to_f64()) } else { vals.push(0.0) }
+            }
+        }
+        _ => fail bml.core.Error.InvalidConfig { code: ERR_NON_NUMERIC },
+    }
+    (vals, mask)
+}
+
+/// Pearson correlation matrix (k x k row-major f64 Array) for the named numeric
+/// columns, using pairwise complete observations (rows where both values are
+/// non-null). Undefined coefficients (fewer than 2 complete pairs or zero
+/// variance) are NaN in the Array. Diagonal entries are 1.0 when the column has
+/// at least 2 valid values, otherwise NaN. Missing/duplicate/non-numeric names
+/// fail as in to_array; valid non-finite values fail NonFinite { index: row }.
+pub fn corr(df: DataFrame, names: [str]) -> bml.array.Array fails { bml.core.Error } {
+    for i in 0..names.len() {
+        for j in 0..i {
+            if names[i] == names[j] {
+                fail bml.core.Error.InvalidConfig { code: ERR_DUPLICATE_COLUMN }
+            }
+        }
+    }
+    let cols: Vec<Column> = []
+    for name in names {
+        match df_find_col(df, name) {
+            .Some(idx) => {
+                let c = df.cols[idx].clone()
+                if !c.is_numeric() {
+                    fail bml.core.Error.InvalidConfig { code: ERR_NON_NUMERIC }
+                }
+                cols.push(c)
+            }
+            .None => fail bml.core.Error.InvalidConfig { code: ERR_COLUMN_NOT_FOUND },
+        }
+    }
+    let k = names.len()
+    let all_vals: Vec<Vec<f64>> = []
+    let all_masks: Vec<Vec<bool>> = []
+    for j in 0..k {
+        let parts = col_f64_complete(cols[j])?
+        all_vals.push(parts.0)
+        all_masks.push(parts.1)
+    }
+    let nrows = df.nrows
+    let out: Vec<f64> = []
+    for a in 0..k {
+        for b in 0..k {
+            if a == b {
+                let count: u64 = 0
+                for i in 0..nrows {
+                    if all_masks[a][i] { count += 1 }
+                }
+                if count >= 2 { out.push(1.0) } else { out.push(std.f64.NAN) }
+            } else {
+                let n: u64 = 0
+                let sx: f64 = 0.0
+                let sy: f64 = 0.0
+                for i in 0..nrows {
+                    if all_masks[a][i] && all_masks[b][i] {
+                        sx += all_vals[a][i]
+                        sy += all_vals[b][i]
+                        n += 1
+                    }
+                }
+                if n < 2 {
+                    out.push(std.f64.NAN)
+                } else {
+                    let mx = sx / n.to_f64()
+                    let my = sy / n.to_f64()
+                    let sxx: f64 = 0.0
+                    let syy: f64 = 0.0
+                    let sxy: f64 = 0.0
+                    for i in 0..nrows {
+                        if all_masks[a][i] && all_masks[b][i] {
+                            let dx = all_vals[a][i] - mx
+                            let dy = all_vals[b][i] - my
+                            sxx += dx * dx
+                            syy += dy * dy
+                            sxy += dx * dy
+                        }
+                    }
+                    if sxx == 0.0 || syy == 0.0 {
+                        out.push(std.f64.NAN)
+                    } else {
+                        out.push(sxy / (sxx * syy).sqrt())
+                    }
+                }
+            }
+        }
+    }
+    bml.array.Array.from_f64(k, k, out)?
+}
+
+/// Method alias of `bml.frame.fill_null`: `df.fill_null(names, method, value)`.
+pub fn DataFrame.fill_null(df: DataFrame, names: [str], method: FillMethod, value: f64) -> DataFrame fails { bml.core.Error } {
+    bml.frame.fill_null(df, names, method, value)?
+}
+
+/// Method alias of `bml.frame.fill_null_mean`: `df.fill_null_mean(names)`.
+pub fn DataFrame.fill_null_mean(df: DataFrame, names: [str]) -> DataFrame fails { bml.core.Error } {
+    bml.frame.fill_null_mean(df, names)?
+}
+
+/// Method alias of `bml.frame.fill_null_i64`: `df.fill_null_i64(name, value)`.
+pub fn DataFrame.fill_null_i64(df: DataFrame, name: str, value: i64) -> DataFrame fails { bml.core.Error } {
+    bml.frame.fill_null_i64(df, name, value)?
+}
+
+/// Method alias of `bml.frame.fill_null_bool`: `df.fill_null_bool(name, value)`.
+pub fn DataFrame.fill_null_bool(df: DataFrame, name: str, value: bool) -> DataFrame fails { bml.core.Error } {
+    bml.frame.fill_null_bool(df, name, value)?
+}
+
+/// Method alias of `bml.frame.fill_null_str`: `df.fill_null_str(name, value)`.
+pub fn DataFrame.fill_null_str(df: DataFrame, name: str, value: str) -> DataFrame fails { bml.core.Error } {
+    bml.frame.fill_null_str(df, name, value)?
+}
+
+/// Method alias of `bml.frame.drop_nulls`: `df.drop_nulls(names)`.
+pub fn DataFrame.drop_nulls(df: DataFrame, names: [str]) -> DataFrame fails { bml.core.Error } {
+    bml.frame.drop_nulls(df, names)?
+}
+
+/// Method alias of `bml.frame.dropna`: `df.dropna()`.
+pub fn DataFrame.dropna(df: DataFrame) -> DataFrame fails { bml.core.Error } {
+    bml.frame.dropna(df)?
+}
+
+/// Method alias of `bml.frame.sort_by`: `df.sort_by(name, order)`.
+pub fn DataFrame.sort_by(df: DataFrame, name: str, order_kind: SortOrder) -> DataFrame fails { bml.core.Error } {
+    bml.frame.sort_by(df, name, order_kind)?
+}
+
+/// Method alias of `bml.frame.sort_asc`: `df.sort_asc(name)`.
+pub fn DataFrame.sort_asc(df: DataFrame, name: str) -> DataFrame fails { bml.core.Error } {
+    bml.frame.sort_asc(df, name)?
+}
+
+/// Method alias of `bml.frame.sort_desc`: `df.sort_desc(name)`.
+pub fn DataFrame.sort_desc(df: DataFrame, name: str) -> DataFrame fails { bml.core.Error } {
+    bml.frame.sort_desc(df, name)?
+}
+
+/// Method alias of `bml.frame.describe`: `df.describe()`.
+pub fn DataFrame.describe(df: DataFrame) -> DataFrame fails { bml.core.Error } {
+    bml.frame.describe(df)?
+}
+
+/// Method alias of `bml.frame.corr`: `df.corr(names)`.
+pub fn DataFrame.corr(df: DataFrame, names: [str]) -> bml.array.Array fails { bml.core.Error } {
+    bml.frame.corr(df, names)?
+}

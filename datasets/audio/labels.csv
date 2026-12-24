@@ -1,0 +1,13 @@
+filename,label,class_name
+clip_00.wav,0,tone_440
+clip_01.wav,0,tone_440
+clip_02.wav,0,tone_440
+clip_03.wav,0,tone_440
+clip_04.wav,1,chirp_200_1600
+clip_05.wav,1,chirp_200_1600
+clip_06.wav,1,chirp_200_1600
+clip_07.wav,1,chirp_200_1600
+clip_08.wav,2,am_880
+clip_09.wav,2,am_880
+clip_10.wav,2,am_880
+clip_11.wav,2,am_880

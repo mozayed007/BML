@@ -1,0 +1,382 @@
+namespace bml.ml
+
+// Versioned, checksummed persistence for fitted models.
+// Payload layout: "BMML" | version u32 = 1 | model tag u32 | body.
+// The outer bml.core.seal envelope carries length and CRC-32.
+
+priv const CODEC_PAYLOAD_VERSION: u32 = 1
+priv const CODEC_TAG_SCALER: u32 = 1
+priv const CODEC_TAG_LINEAR: u32 = 2
+priv const CODEC_TAG_LOGISTIC: u32 = 3
+priv const CODEC_TAG_PIPELINE: u32 = 4
+
+priv fn write_header(mut out: Vec<u8>, tag: u32) {
+    out.push(0x42)
+    out.push(0x4D)
+    out.push(0x4D)
+    out.push(0x4C)
+    bml.core.push_u32_le(mut out, CODEC_PAYLOAD_VERSION)
+    bml.core.push_u32_le(mut out, tag)
+}
+
+priv fn need_bytes(bytes: [u8], at: u64, n: u64) -> () fails { bml.core.Error } {
+    let len = bytes.len()
+    if at > len || n > len - at {
+        fail bml.core.Error.InvalidFormat
+    }
+}
+
+priv fn check_header(payload: [u8], expected_tag: u32) -> u64 fails { bml.core.Error } {
+    if payload.len() < 12 {
+        fail bml.core.Error.InvalidFormat
+    }
+    if payload[0] != 0x42 || payload[1] != 0x4D || payload[2] != 0x4D || payload[3] != 0x4C {
+        fail bml.core.Error.InvalidFormat
+    }
+    if bml.core.read_u32_le(payload, 4) != CODEC_PAYLOAD_VERSION {
+        fail bml.core.Error.InvalidFormat
+    }
+    if bml.core.read_u32_le(payload, 8) != expected_tag {
+        fail bml.core.Error.InvalidFormat
+    }
+    12
+}
+
+priv fn read_flag(bytes: [u8], at: u64) -> bool fails { bml.core.Error } {
+    need_bytes(bytes, at, 1)?
+    let b = bytes[at]
+    if b == 0 {
+        false
+    } else if b == 1 {
+        true
+    } else {
+        fail bml.core.Error.InvalidFormat
+    }
+}
+
+priv fn read_f64_at(bytes: [u8], at: u64) -> f64 fails { bml.core.Error } {
+    need_bytes(bytes, at, 8)?
+    std.f64.from_bits(bml.core.read_u64_le(bytes, at))
+}
+
+priv fn encode_vector(mut out: Vec<u8>, v: bml.array.Vector) {
+    match v.dtype() {
+        .F64 => {
+            out.push(0)
+            let xs = v.to_f64_vec()
+            bml.core.push_u64_le(mut out, xs.len())
+            for x in xs {
+                bml.core.push_u64_le(mut out, std.f64.to_bits(x))
+            }
+        }
+        .F32 => {
+            out.push(1)
+            let xs = v.to_f32_vec()
+            bml.core.push_u64_le(mut out, xs.len())
+            for x in xs {
+                bml.core.push_u32_le(mut out, std.f32.to_bits(x))
+            }
+        }
+    }
+}
+
+priv fn decode_vector(bytes: [u8], start: u64) -> (bml.array.Vector, u64) fails { bml.core.Error } {
+    let at = start
+    need_bytes(bytes, at, 1)?
+    let dtype = bytes[at]
+    at += 1
+    need_bytes(bytes, at, 8)?
+    let n = bml.core.read_u64_le(bytes, at)
+    at += 8
+    if dtype != 0 && dtype != 1 {
+        fail bml.core.Error.InvalidFormat
+    }
+    let remaining = bytes.len() - at
+    if dtype == 0 {
+        if n > remaining / 8 {
+            fail bml.core.Error.InvalidFormat
+        }
+        let xs: Vec<f64> = []
+        for i in 0..n {
+            let bits = bml.core.read_u64_le(bytes, at + i * 8)
+            xs.push(std.f64.from_bits(bits))
+        }
+        (bml.array.Vector.from_f64(xs), at + n * 8)
+    } else {
+        if n > remaining / 4 {
+            fail bml.core.Error.InvalidFormat
+        }
+        let xs: Vec<f32> = []
+        for i in 0..n {
+            let bits = bml.core.read_u32_le(bytes, at + i * 4)
+            xs.push(std.f32.from_bits(bits))
+        }
+        (bml.array.Vector.from_f32(xs), at + n * 4)
+    }
+}
+
+priv fn check_decoded_vector(v: bml.array.Vector) -> () fails { bml.core.Error } {
+    for i in 0..v.len() {
+        if !(v.get(i)?).is_finite() {
+            fail bml.core.Error.InvalidFormat
+        }
+    }
+}
+
+priv fn encode_scaler_body(mut out: Vec<u8>, f: FittedScaler) {
+    let flag_mean: u8 = if f.with_mean { 1 } else { 0 }
+    let flag_std: u8 = if f.with_std { 1 } else { 0 }
+    out.push(flag_mean)
+    out.push(flag_std)
+    encode_vector(mut out, f.mean)
+    encode_vector(mut out, f.scale)
+}
+
+priv fn decode_scaler_body(bytes: [u8], start: u64) -> (FittedScaler, u64) fails { bml.core.Error } {
+    let at = start
+    let with_mean = read_flag(bytes, at)?
+    at += 1
+    let with_std = read_flag(bytes, at)?
+    at += 1
+    let (mean, next1) = decode_vector(bytes, at)?
+    at = next1
+    let (scale, next2) = decode_vector(bytes, at)?
+    at = next2
+    if mean.len() != scale.len() {
+        fail bml.core.Error.InvalidFormat
+    }
+    check_decoded_vector(mean)?
+    check_decoded_vector(scale)?
+    (FittedScaler { mean, scale, with_mean, with_std }, at)
+}
+
+priv fn encode_linear_body(mut out: Vec<u8>, f: FittedLinear) {
+    encode_vector(mut out, f.coefficients)
+    bml.core.push_u64_le(mut out, std.f64.to_bits(f.intercept))
+    let flag: u8 = if f.fit_intercept { 1 } else { 0 }
+    out.push(flag)
+}
+
+priv fn decode_linear_body(bytes: [u8], start: u64) -> (FittedLinear, u64) fails { bml.core.Error } {
+    let at = start
+    let (coeff, next1) = decode_vector(bytes, at)?
+    at = next1
+    match coeff.dtype() {
+        .F64 => {}
+        _ => fail bml.core.Error.InvalidFormat,
+    }
+    check_decoded_vector(coeff)?
+    let intercept = read_f64_at(bytes, at)?
+    at += 8
+    let fit_intercept = read_flag(bytes, at)?
+    at += 1
+    if !intercept.is_finite() {
+        fail bml.core.Error.InvalidFormat
+    }
+    (FittedLinear { coefficients: coeff, intercept, fit_intercept }, at)
+}
+
+priv fn encode_logistic_body(mut out: Vec<u8>, f: FittedLogistic) {
+    encode_vector(mut out, f.coefficients)
+    bml.core.push_u64_le(mut out, std.f64.to_bits(f.intercept))
+    let flag: u8 = if f.fit_intercept { 1 } else { 0 }
+    out.push(flag)
+    bml.core.push_u64_le(mut out, std.f64.to_bits(f.C))
+    let classes = bml.array.Vector.from_f64(f.classes.clone())
+    encode_vector(mut out, classes)
+}
+
+priv fn decode_logistic_body(bytes: [u8], start: u64) -> (FittedLogistic, u64) fails { bml.core.Error } {
+    let at = start
+    let (coeff, next1) = decode_vector(bytes, at)?
+    at = next1
+    match coeff.dtype() {
+        .F64 => {}
+        _ => fail bml.core.Error.InvalidFormat,
+    }
+    check_decoded_vector(coeff)?
+    let intercept = read_f64_at(bytes, at)?
+    at += 8
+    let fit_intercept = read_flag(bytes, at)?
+    at += 1
+    let c_value = read_f64_at(bytes, at)?
+    at += 8
+    if !intercept.is_finite() || !c_value.is_finite() || c_value <= 0.0 {
+        fail bml.core.Error.InvalidFormat
+    }
+    let (classes_vec, next2) = decode_vector(bytes, at)?
+    at = next2
+    match classes_vec.dtype() {
+        .F64 => {}
+        _ => fail bml.core.Error.InvalidFormat,
+    }
+    if classes_vec.len() != 2 {
+        fail bml.core.Error.InvalidFormat
+    }
+    check_decoded_vector(classes_vec)?
+    let c0 = classes_vec.get(0)?
+    let c1 = classes_vec.get(1)?
+    if !(c0 < c1) {
+        fail bml.core.Error.InvalidFormat
+    }
+    let classes = classes_vec.to_f64_vec()
+    (FittedLogistic {
+        coefficients: coeff
+        intercept
+        classes
+        fit_intercept
+        C: c_value
+    }, at)
+}
+
+pub fn FittedScaler.to_bytes(f: FittedScaler) -> Vec<u8> {
+    let payload: Vec<u8> = []
+    write_header(mut payload, CODEC_TAG_SCALER)
+    encode_scaler_body(mut payload, f)
+    let out: Vec<u8> = []
+    bml.core.seal(payload, mut out)
+    out
+}
+
+pub fn FittedScaler.from_bytes(bytes: [u8]) -> FittedScaler fails { bml.core.Error } {
+    let payload = bml.core.unseal(bytes)?
+    let at = check_header(payload, CODEC_TAG_SCALER)?
+    let (fs, next) = decode_scaler_body(payload, at)?
+    if next != payload.len() {
+        fail bml.core.Error.InvalidFormat
+    }
+    fs
+}
+
+pub fn FittedLinear.to_bytes(f: FittedLinear) -> Vec<u8> {
+    let payload: Vec<u8> = []
+    write_header(mut payload, CODEC_TAG_LINEAR)
+    encode_linear_body(mut payload, f)
+    let out: Vec<u8> = []
+    bml.core.seal(payload, mut out)
+    out
+}
+
+pub fn FittedLinear.from_bytes(bytes: [u8]) -> FittedLinear fails { bml.core.Error } {
+    let payload = bml.core.unseal(bytes)?
+    let at = check_header(payload, CODEC_TAG_LINEAR)?
+    let (fl, next) = decode_linear_body(payload, at)?
+    if next != payload.len() {
+        fail bml.core.Error.InvalidFormat
+    }
+    fl
+}
+
+pub fn FittedLogistic.to_bytes(f: FittedLogistic) -> Vec<u8> {
+    let payload: Vec<u8> = []
+    write_header(mut payload, CODEC_TAG_LOGISTIC)
+    encode_logistic_body(mut payload, f)
+    let out: Vec<u8> = []
+    bml.core.seal(payload, mut out)
+    out
+}
+
+pub fn FittedLogistic.from_bytes(bytes: [u8]) -> FittedLogistic fails { bml.core.Error } {
+    let payload = bml.core.unseal(bytes)?
+    let at = check_header(payload, CODEC_TAG_LOGISTIC)?
+    let (fl, next) = decode_logistic_body(payload, at)?
+    if next != payload.len() {
+        fail bml.core.Error.InvalidFormat
+    }
+    fl
+}
+
+pub fn FittedPipeline.to_bytes(fp: FittedPipeline) -> Vec<u8> {
+    let payload: Vec<u8> = []
+    write_header(mut payload, CODEC_TAG_PIPELINE)
+    let est: u8 = if fp.estimator == 0 { 0 } else { 1 }
+    payload.push(est)
+    bml.core.push_u64_le(mut payload, fp.stages.len())
+    for st in fp.stages {
+        match st {
+            FittedStage.Scaler(fs) => {
+                payload.push(1)
+                encode_scaler_body(mut payload, fs)
+            }
+            FittedStage.Linear(fl) => {
+                payload.push(2)
+                encode_linear_body(mut payload, fl)
+            }
+            FittedStage.Logistic(fl) => {
+                payload.push(3)
+                encode_logistic_body(mut payload, fl)
+            }
+        }
+    }
+    let out: Vec<u8> = []
+    bml.core.seal(payload, mut out)
+    out
+}
+
+pub fn FittedPipeline.from_bytes(bytes: [u8]) -> FittedPipeline fails { bml.core.Error } {
+    let payload = bml.core.unseal(bytes)?
+    let at = check_header(payload, CODEC_TAG_PIPELINE)?
+    need_bytes(payload, at, 9)?
+    let est_byte = payload[at]
+    at += 1
+    if est_byte != 0 && est_byte != 1 {
+        fail bml.core.Error.InvalidFormat
+    }
+    let estimator = est_byte.to_u64()
+    let count = bml.core.read_u64_le(payload, at)
+    at += 8
+    if count == 0 || count > payload.len() {
+        fail bml.core.Error.InvalidFormat
+    }
+    let stages: Vec<FittedStage> = []
+    for _ in 0..count {
+        need_bytes(payload, at, 1)?
+        let tag = payload[at]
+        at += 1
+        if tag == 1 {
+            let (fs, next) = decode_scaler_body(payload, at)?
+            at = next
+            stages.push(FittedStage.Scaler(fs))
+        } else if tag == 2 {
+            let (fl, next) = decode_linear_body(payload, at)?
+            at = next
+            stages.push(FittedStage.Linear(fl))
+        } else if tag == 3 {
+            let (fl, next) = decode_logistic_body(payload, at)?
+            at = next
+            stages.push(FittedStage.Logistic(fl))
+        } else {
+            fail bml.core.Error.InvalidFormat
+        }
+    }
+    if at != payload.len() {
+        fail bml.core.Error.InvalidFormat
+    }
+    let n = stages.len()
+    for i in 0..(n - 1) {
+        match stages[i] {
+            FittedStage.Scaler(_) => {}
+            _ => fail bml.core.Error.InvalidFormat,
+        }
+    }
+    let last_ok = false
+    if estimator == 0 {
+        match stages[n - 1] {
+            FittedStage.Linear(_) => {
+                last_ok = true
+            }
+            _ => {}
+        }
+    } else {
+        match stages[n - 1] {
+            FittedStage.Logistic(_) => {
+                last_ok = true
+            }
+            _ => {}
+        }
+    }
+    if !last_ok {
+        fail bml.core.Error.InvalidFormat
+    }
+    FittedPipeline { stages, estimator }
+}

@@ -1,0 +1,81 @@
+namespace bml.linalg
+
+/// Frobenius norm sqrt(sum_ij a_ij^2), computed with max-abs scaling to avoid
+/// overflow. Returns 0.0 for an empty matrix. Fails NonFinite for non-finite entries.
+pub fn frobenius_norm(a: bml.array.Array) -> f64 fails { bml.core.Error } {
+    let av = a.to_f64_vec()
+    check_finite(av)?
+    let amax = max_abs(av)
+    if amax == 0.0 {
+        return 0.0
+    }
+    let acc: f64 = 0.0
+    for i in 0..av.len() {
+        let qv = av[i] / amax
+        acc += qv * qv
+    }
+    amax * acc.sqrt()
+}
+
+/// Matrix 1-norm: maximum absolute column sum. Returns 0.0 for an empty
+/// matrix. Fails NonFinite for non-finite entries.
+pub fn matrix_1_norm(a: bml.array.Array) -> f64 fails { bml.core.Error } {
+    let m = a.rows()
+    let n = a.cols()
+    let av = a.to_f64_vec()
+    check_finite(av)?
+    if m == 0 || n == 0 {
+        return 0.0
+    }
+    let best: f64 = 0.0
+    for j in 0..n {
+        let sum: f64 = 0.0
+        for i in 0..m {
+            sum += av[i * n + j].abs()
+        }
+        if sum > best {
+            best = sum
+        }
+    }
+    best
+}
+
+/// Matrix infinity-norm: maximum absolute row sum. Returns 0.0 for an empty
+/// matrix. Fails NonFinite for non-finite entries.
+pub fn matrix_inf_norm(a: bml.array.Array) -> f64 fails { bml.core.Error } {
+    let m = a.rows()
+    let n = a.cols()
+    let av = a.to_f64_vec()
+    check_finite(av)?
+    if m == 0 || n == 0 {
+        return 0.0
+    }
+    let best: f64 = 0.0
+    for i in 0..m {
+        let sum: f64 = 0.0
+        for j in 0..n {
+            sum += av[i * n + j].abs()
+        }
+        if sum > best {
+            best = sum
+        }
+    }
+    best
+}
+
+/// Spectral 2-norm condition number s_max / s_min from the reduced SVD.
+/// Works for rectangular and square matrices; returns +inf when the largest
+/// singular value is 0 or the smallest is 0 (rank-deficient within the SVD
+/// rank tolerance 1e-12 * s_max). Fails EmptyInput for a zero-sized matrix,
+/// NonFinite for non-finite entries, and propagates SVD convergence failures.
+pub fn cond_2(a: bml.array.Array) -> f64 fails { bml.core.Error } {
+    let factor = svd(a)?
+    let svals = factor.s.to_f64_vec()
+    let k = svals.len()
+    let smax = svals[0]
+    let smin = svals[k - 1]
+    if smax == 0.0 || smin == 0.0 {
+        return std.f64.INFINITY
+    }
+    smax / smin
+}

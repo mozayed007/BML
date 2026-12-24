@@ -1,0 +1,155 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "frame/column_arithmetic_nulls",
+  "module": "frame",
+  "upstream": {
+    "package": "pandas",
+    "version": "3.1.2",
+    "function": "pandas.Series arithmetic"
+  },
+  "operation": "column_arithmetic",
+  "inputs": {
+    "frame": "{\"columns\":[{\"name\":\"a\",\"dtype\":\"f64\",\"data\":[10.0,0.0,6.0,-4.0,9.0],\"valid\":[true,false,true,true,true]},{\"name\":\"b\",\"dtype\":\"f64\",\"data\":[2.0,5.0,0.0,2.0,3.0],\"valid\":[true,true,false,true,true]}]}"
+  },
+  "options": {
+    "add_scalar": 2.5,
+    "mul_scalar": -1.5
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "columns": "a|b|a_plus_b|a_minus_b|a_mul_b|a_div_b",
+      "add_scalar": {
+        "dtype": "f64",
+        "shape": [
+          5
+        ],
+        "data": [
+          12.5,
+          0.0,
+          8.5,
+          -1.5,
+          11.5
+        ]
+      },
+      "mul_scalar": {
+        "dtype": "f64",
+        "shape": [
+          5
+        ],
+        "data": [
+          -15.0,
+          0.0,
+          -9.0,
+          6.0,
+          -13.5
+        ]
+      },
+      "scalar_valid": "1|0|1|1|1",
+      "col_add": {
+        "dtype": "f64",
+        "shape": [
+          5
+        ],
+        "data": [
+          12.0,
+          0.0,
+          0.0,
+          -2.0,
+          12.0
+        ]
+      },
+      "col_sub": {
+        "dtype": "f64",
+        "shape": [
+          5
+        ],
+        "data": [
+          8.0,
+          0.0,
+          0.0,
+          -6.0,
+          6.0
+        ]
+      },
+      "col_mul": {
+        "dtype": "f64",
+        "shape": [
+          5
+        ],
+        "data": [
+          20.0,
+          0.0,
+          0.0,
+          -8.0,
+          27.0
+        ]
+      },
+      "col_div": {
+        "dtype": "f64",
+        "shape": [
+          5
+        ],
+        "data": [
+          5.0,
+          0.0,
+          0.0,
+          -2.0,
+          3.0
+        ]
+      },
+      "pair_valid": "1|0|0|1|1"
+    }
+  },
+  "comparators": {
+    "columns": {
+      "kind": "exact"
+    },
+    "add_scalar": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    },
+    "mul_scalar": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    },
+    "scalar_valid": {
+      "kind": "exact"
+    },
+    "col_add": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    },
+    "col_sub": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    },
+    "col_mul": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    },
+    "col_div": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    },
+    "pair_valid": {
+      "kind": "exact"
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-12,
+    "atol": 1e-12
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_frame.py",
+    "recipe": "Series scalar (+2.5, *-1.5) and pairwise (+, -, *, /) arithmetic with null mask intersection.",
+    "notes": "pandas oracle for bml.frame; string outputs summarize schemas/keys/masks, numeric arrays compare values.",
+    "generated_on": "2026-12-23"
+  }
+}

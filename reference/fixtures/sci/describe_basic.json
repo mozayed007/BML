@@ -1,0 +1,96 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "sci/describe_basic",
+  "module": "sci",
+  "upstream": {
+    "package": "scipy",
+    "version": "1.18.1",
+    "function": "numpy descriptive statistics"
+  },
+  "operation": "describe",
+  "inputs": {
+    "v": {
+      "dtype": "f64",
+      "shape": [
+        5
+      ],
+      "data": [
+        1.0,
+        2.0,
+        3.0,
+        4.0,
+        10.0
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "count": 5,
+      "mean": 4.0,
+      "variance": 10.0,
+      "std": 3.1622776601683795,
+      "min": 1.0,
+      "q1": 2.0,
+      "median": 3.0,
+      "q3": 4.0,
+      "max": 10.0
+    }
+  },
+  "comparators": {
+    "count": {
+      "kind": "int_exact"
+    },
+    "mean": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    },
+    "variance": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    },
+    "std": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    },
+    "min": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    },
+    "q1": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    },
+    "median": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    },
+    "q3": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    },
+    "max": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-12,
+    "atol": 1e-12
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_numeric_core.py",
+    "recipe": "Populate mean, var(ddof=0), min/max, and np.quantile at .25/.5/.75.",
+    "notes": "count is an i64 exact comparator; all others close",
+    "generated_on": "2026-12-23"
+  }
+}

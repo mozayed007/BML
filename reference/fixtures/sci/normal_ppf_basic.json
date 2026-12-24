@@ -1,0 +1,62 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "sci/normal_ppf_basic",
+  "module": "sci",
+  "upstream": {
+    "package": "scipy",
+    "version": "1.18.1",
+    "function": "scipy.stats.norm.ppf"
+  },
+  "operation": "normal_ppf",
+  "inputs": {
+    "p": {
+      "dtype": "f64",
+      "shape": [
+        5
+      ],
+      "data": [
+        0.001,
+        0.025,
+        0.5,
+        0.975,
+        0.999
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "out": {
+        "dtype": "f64",
+        "shape": [
+          5
+        ],
+        "data": [
+          -3.090232306167813,
+          -1.9599639845400545,
+          0.0,
+          1.959963984540054,
+          3.090232306167813
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "out": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-09
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-08,
+    "atol": 1e-09
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_numeric_core.py",
+    "recipe": "scipy.stats.norm.ppf(p).",
+    "notes": "standard normal quantiles; Acklam + Halley vs SciPy",
+    "generated_on": "2026-12-23"
+  }
+}

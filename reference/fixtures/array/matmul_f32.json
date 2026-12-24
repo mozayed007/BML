@@ -1,0 +1,93 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "array/matmul_f32",
+  "module": "array",
+  "upstream": {
+    "package": "numpy",
+    "version": "2.5.5",
+    "function": "numpy.matmul"
+  },
+  "operation": "matmul",
+  "inputs": {
+    "a": {
+      "dtype": "f32",
+      "shape": [
+        2,
+        3
+      ],
+      "data": [
+        [
+          1.0,
+          2.5,
+          -3.0
+        ],
+        [
+          4.5,
+          -1.5,
+          0.5
+        ]
+      ]
+    },
+    "b": {
+      "dtype": "f32",
+      "shape": [
+        3,
+        2
+      ],
+      "data": [
+        [
+          0.30000001192092896,
+          -1.7000000476837158
+        ],
+        [
+          0.699999988079071,
+          2.0999999046325684
+        ],
+        [
+          -0.8999999761581421,
+          0.4000000059604645
+        ]
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "out": {
+        "dtype": "f32",
+        "shape": [
+          2,
+          2
+        ],
+        "data": [
+          [
+            4.75,
+            2.3499996662139893
+          ],
+          [
+            -0.1499999463558197,
+            -10.600000381469727
+          ]
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "out": {
+      "kind": "close",
+      "rtol": 2e-05,
+      "atol": 1e-05
+    }
+  },
+  "tolerance": {
+    "rtol": 2e-05,
+    "atol": 1e-05
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_array.py",
+    "recipe": "Hard-coded a [[1.0, 2.5, -3.0], [4.5, -1.5, 0.5]] (2,3) and b [[0.3, -1.7], [0.7, 2.1], [-0.9, 0.4]] (3,2) as f32; numpy.matmul(a, b) -> (2,2).",
+    "notes": "Blood accumulates matmul in f64 then rounds f32; NumPy f32 matmul rounds inside the kernel. Tolerance allows a few f32 ulps.",
+    "generated_on": "2026-12-23"
+  }
+}

@@ -1,0 +1,159 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "torch/clip_grad_norm_l2",
+  "module": "torch",
+  "upstream": {
+    "package": "torch",
+    "version": "2.16.0+cpu",
+    "function": "torch.nn.utils.clip_grad_norm_"
+  },
+  "operation": "clip_grad_norm",
+  "inputs": {
+    "X": {
+      "dtype": "f64",
+      "shape": [
+        4,
+        2
+      ],
+      "data": [
+        [
+          1.0,
+          2.0
+        ],
+        [
+          3.0,
+          -1.0
+        ],
+        [
+          0.5,
+          0.25
+        ],
+        [
+          -2.0,
+          1.5
+        ]
+      ]
+    },
+    "y": {
+      "dtype": "f64",
+      "shape": [
+        4,
+        2
+      ],
+      "data": [
+        [
+          3.0,
+          1.5
+        ],
+        [
+          1.0,
+          0.5
+        ],
+        [
+          2.0,
+          1.0
+        ],
+        [
+          -0.5,
+          -0.25
+        ]
+      ]
+    },
+    "W0": {
+      "dtype": "f64",
+      "shape": [
+        2,
+        2
+      ],
+      "data": [
+        [
+          0.2,
+          -0.1
+        ],
+        [
+          0.3,
+          0.4
+        ]
+      ]
+    },
+    "b0": {
+      "dtype": "f64",
+      "shape": [
+        1,
+        2
+      ],
+      "data": [
+        [
+          0.05,
+          -0.02
+        ]
+      ]
+    }
+  },
+  "options": {
+    "max_norm": 0.25
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "total_norm": 2.7195547839042056,
+      "grad_W": {
+        "dtype": "f64",
+        "shape": [
+          2,
+          2
+        ],
+        "data": [
+          [
+            -0.14219923426053976,
+            -0.1614464033422694
+          ],
+          [
+            -0.07339778657286447,
+            0.020281345330897194
+          ]
+        ]
+      },
+      "grad_b": {
+        "dtype": "f64",
+        "shape": [
+          1,
+          2
+        ],
+        "data": [
+          [
+            -0.09135223534313462,
+            -0.04550375496337272
+          ]
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "total_norm": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "grad_W": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "grad_b": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-08,
+    "atol": 1e-10
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_torch.py",
+    "recipe": "MSE(X@W0+b0, y).backward() then clip_grad_norm_([W0, b0], max_norm=0.25).",
+    "notes": "PyTorch CPU f64 oracle; Blood explicit Session/Tape f64 semantics.",
+    "generated_on": "2026-12-23"
+  }
+}

@@ -1,0 +1,50 @@
+{
+  "schema": "bml.versions.v1",
+  "stage": "stage1",
+  "generated_on": "2026-12-23",
+  "python": {
+    "version": "3.12.3",
+    "version_info": [
+      3,
+      12,
+      3
+    ],
+    "implementation": "CPython",
+    "executable": "reference/.venv/bin/python"
+  },
+  "platform": {
+    "system": "Linux",
+    "release": "6.18.58.1-microsoft-standard-WSL2",
+    "machine": "x86_64"
+  },
+  "venv": "reference/.venv",
+  "packages": {
+    "cloudpickle": "3.1.3",
+    "joblib": "1.6.0",
+    "narwhals": "2.31.0",
+    "numpy": "2.5.5",
+    "scikit-learn": "1.10.0",
+    "scipy": "1.18.1",
+    "threadpoolctl": "3.8.0"
+  },
+  "direct": [
+    "numpy",
+    "scipy",
+    "scikit-learn"
+  ],
+  "transitive": [
+    "cloudpickle",
+    "joblib",
+    "narwhals",
+    "threadpoolctl"
+  ],
+  "direct_pins": {
+    "numpy": "2.5.5",
+    "scipy": "1.18.1",
+    "scikit-learn": "1.10.0"
+  },
+  "requirements_lock": "reference/requirements-stage1.lock",
+  "planned_full_lock": "reference/requirements-full.lock",
+  "full_lock_installed": false,
+  "notes": "Stage 1 oracle venv only. torch/pandas/statsmodels from requirements-full.lock are planned and deliberately NOT installed. Blood runtime never calls Python."
+}

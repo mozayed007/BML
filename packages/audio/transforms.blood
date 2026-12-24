@@ -1,0 +1,839 @@
+namespace bml.audio
+
+// Deterministic spectral/cepstral transforms, linear & windowed-sinc resampling,
+// and seeded/injected-draw audio augmentations matching torchaudio conventions.
+
+priv const PI: f64 = 3.14159265358979323846
+priv const TAU: f64 = 6.28318530717958647692
+priv const LN_10: f64 = 2.30258509299404568402
+
+/// Mel frequency scale variant matching `torchaudio.functional.melscale_fbanks`:
+/// - `Htk`: `m = 2595 * log10(1 + f / 700)` (`torchaudio` default)
+/// - `Slaney`: linear `< 1000 Hz` (`f / (200/3)`), logarithmic `>= 1000 Hz` (`librosa` default)
+@derive(Copy, Eq, Show)
+pub enum MelScale {
+    Htk
+    Slaney
+}
+
+priv fn validate_finite_slice(xs: [f64]) -> () fails { bml.core.Error } {
+    if xs.is_empty() {
+        fail bml.core.Error.EmptyInput
+    }
+    for i in 0..xs.len() {
+        if !xs[i].is_finite() {
+            fail bml.core.Error.NonFinite { index: i }
+        }
+    }
+}
+
+/// Hann window `w[n] = 0.5 * (1 - cos(2 * pi * n / denom))` matching
+/// `torch.hann_window(win_length, periodic=periodic)`:
+/// `denom = win_length` when `periodic == true` (spectral analysis default),
+/// `denom = win_length - 1` when `periodic == false` (symmetric filter design).
+pub fn hann_window(win_length: u64, periodic: bool) -> bml.array.Vector fails { bml.core.Error } {
+    if win_length == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_TRANSFORM_CONFIG }
+    }
+    if win_length == 1 {
+        return bml.array.Vector.from_f64([1.0])
+    }
+    let denom = if periodic {
+        win_length.to_f64()
+    } else {
+        (win_length - 1).to_f64()
+    }
+    let out: Vec<f64> = []
+    for n in 0..win_length {
+        let w = 0.5 * (1.0 - (TAU * n.to_f64() / denom).cos())
+        out.push(w)
+    }
+    bml.array.Vector.from_f64(out)
+}
+
+priv fn build_centered_window(n_fft: u64, win_length: u64, window: [f64]) -> Vec<f64> fails { bml.core.Error } {
+    if n_fft == 0 || win_length == 0 || win_length > n_fft {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_TRANSFORM_CONFIG }
+    }
+    if window.len() != win_length {
+        fail bml.core.Error.DimensionMismatch { lhs: win_length, rhs: window.len() }
+    }
+    for i in 0..win_length {
+        if !window[i].is_finite() {
+            fail bml.core.Error.NonFinite { index: i }
+        }
+    }
+    let left_pad = (n_fft - win_length) / 2
+    let padded: Vec<f64> = []
+    for _ in 0..n_fft {
+        padded.push(0.0)
+    }
+    for i in 0..win_length {
+        padded[left_pad + i] = window[i]
+    }
+    padded
+}
+
+priv fn reflect_pad_1d(signal: [f64], pad: u64) -> Vec<f64> fails { bml.core.Error } {
+    let n = signal.len()
+    if pad == 0 {
+        return signal.to_vec()
+    }
+    if n <= pad {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_TRANSFORM_CONFIG }
+    }
+    let out: Vec<f64> = []
+    for k in 0..pad {
+        out.push(signal[pad - k])
+    }
+    for i in 0..n {
+        out.push(signal[i])
+    }
+    for k in 0..pad {
+        out.push(signal[n - 2 - k])
+    }
+    out
+}
+
+/// Short-Time Fourier Transform with an explicit `window` of length `win_length`,
+/// using `bml.sci.fft` and returning one-sided `(re, im)` arrays of shape
+/// `(n_fft / 2 + 1, n_frames)` matching `torch.stft(..., onesided=True, pad_mode="reflect")`.
+pub fn stft_windowed(
+    signal: [f64],
+    n_fft: u64,
+    hop_length: u64,
+    win_length: u64,
+    window: [f64],
+    center: bool,
+) -> (bml.array.Array, bml.array.Array) fails { bml.core.Error } {
+    validate_finite_slice(signal)?
+    if n_fft == 0 || hop_length == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_TRANSFORM_CONFIG }
+    }
+    let w_pad = build_centered_window(n_fft, win_length, window)?
+    let padded = if center {
+        reflect_pad_1d(signal, n_fft / 2)?
+    } else {
+        if signal.len() < n_fft {
+            fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_TRANSFORM_CONFIG }
+        }
+        signal.to_vec()
+    }
+
+    let n_frames = 1 + (padded.len() - n_fft) / hop_length
+    let n_freqs = n_fft / 2 + 1
+    let total = n_freqs * n_frames
+    let re_flat: Vec<f64> = []
+    let im_flat: Vec<f64> = []
+    for _ in 0..total {
+        re_flat.push(0.0)
+        im_flat.push(0.0)
+    }
+
+    for t in 0..n_frames {
+        let start = t * hop_length
+        let frame: Vec<f64> = []
+        for k in 0..n_fft {
+            frame.push(padded[start + k] * w_pad[k])
+        }
+        let spectrum = bml.sci.fft(bml.array.Vector.from_f64(frame))?
+        for f in 0..n_freqs {
+            let idx = f * n_frames + t
+            re_flat[idx] = spectrum[f].re
+            im_flat[idx] = spectrum[f].im
+        }
+    }
+
+    let re_arr = bml.array.Array.from_f64(n_freqs, n_frames, re_flat)?
+    let im_arr = bml.array.Array.from_f64(n_freqs, n_frames, im_flat)?
+    (re_arr, im_arr)
+}
+
+/// Short-Time Fourier Transform using a periodic `hann_window(win_length, true)`,
+/// returning `(re, im)` of shape `(n_fft / 2 + 1, n_frames)`.
+pub fn stft(
+    signal: [f64],
+    n_fft: u64,
+    hop_length: u64,
+    win_length: u64,
+    center: bool,
+) -> (bml.array.Array, bml.array.Array) fails { bml.core.Error } {
+    let win = hann_window(win_length, true)?
+    stft_windowed(signal, n_fft, hop_length, win_length, win.to_f64_vec(), center)?
+}
+
+/// Inverse Short-Time Fourier Transform with an explicit `window`, using
+/// Hermitian spectrum completion, `bml.sci.ifft_real`, and squared-window
+/// overlap-add normalization matching `torch.istft`.
+pub fn istft_windowed(
+    re: bml.array.Array,
+    im: bml.array.Array,
+    n_fft: u64,
+    hop_length: u64,
+    win_length: u64,
+    window: [f64],
+    center: bool,
+    length: Option<u64>,
+) -> bml.array.Vector fails { bml.core.Error } {
+    if re.rows() != im.rows() || re.cols() != im.cols() {
+        fail bml.core.Error.ShapeMismatch { rows: re.rows(), cols: re.cols(), len: im.len() }
+    }
+    re.require_finite()?
+    im.require_finite()?
+    if n_fft == 0 || hop_length == 0 || re.cols() == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_TRANSFORM_CONFIG }
+    }
+    let n_freqs = n_fft / 2 + 1
+    if re.rows() != n_freqs {
+        fail bml.core.Error.DimensionMismatch { lhs: n_freqs, rhs: re.rows() }
+    }
+    let w_pad = build_centered_window(n_fft, win_length, window)?
+    let n_frames = re.cols()
+    let full_len = n_fft + (n_frames - 1) * hop_length
+
+    let acc: Vec<f64> = []
+    let win_sq: Vec<f64> = []
+    for _ in 0..full_len {
+        acc.push(0.0)
+        win_sq.push(0.0)
+    }
+
+    for t in 0..n_frames {
+        let full_spec: Vec<bml.sci.Complex> = []
+        for f in 0..n_freqs {
+            full_spec.push(bml.sci.Complex.new(re.get(f, t)?, im.get(f, t)?))
+        }
+        for k in n_freqs..n_fft {
+            let mirror = n_fft - k
+            full_spec.push(full_spec[mirror].conj())
+        }
+        let frame_time = bml.sci.ifft_real(full_spec)?
+        let base = t * hop_length
+        for k in 0..n_fft {
+            let wk = w_pad[k]
+            acc[base + k] += frame_time.get(k)? * wk
+            win_sq[base + k] += wk * wk
+        }
+    }
+
+    let trim_start: u64 = if center { n_fft / 2 } else { 0 }
+    let default_end: u64 = if center {
+        if full_len <= n_fft {
+            fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_TRANSFORM_CONFIG }
+        }
+        full_len - (n_fft / 2)
+    } else {
+        full_len
+    }
+
+    let target_len = match length {
+        .Some(req) => req,
+        .None => default_end - trim_start,
+    }
+    if target_len == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_TRANSFORM_CONFIG }
+    }
+
+    let out: Vec<f64> = []
+    for i in 0..target_len {
+        let src = trim_start + i
+        if src < full_len {
+            let denom = win_sq[src]
+            if denom > 1.0e-11 {
+                out.push(acc[src] / denom)
+            } else if center {
+                fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_TRANSFORM_CONFIG }
+            } else {
+                out.push(0.0)
+            }
+        } else {
+            out.push(0.0)
+        }
+    }
+    bml.array.Vector.from_f64(out)
+}
+
+/// Inverse Short-Time Fourier Transform using periodic `hann_window(win_length, true)`.
+pub fn istft(
+    re: bml.array.Array,
+    im: bml.array.Array,
+    n_fft: u64,
+    hop_length: u64,
+    win_length: u64,
+    center: bool,
+    length: Option<u64>,
+) -> bml.array.Vector fails { bml.core.Error } {
+    let win = hann_window(win_length, true)?
+    istft_windowed(re, im, n_fft, hop_length, win_length, win.to_f64_vec(), center, length)?
+}
+
+/// Convert complex STFT `(re, im)` into `(re^2 + im^2)^(power / 2)` spectrogram.
+pub fn spectrogram_from_stft(
+    re: bml.array.Array,
+    im: bml.array.Array,
+    power: f64,
+) -> bml.array.Array fails { bml.core.Error } {
+    if re.rows() != im.rows() || re.cols() != im.cols() {
+        fail bml.core.Error.ShapeMismatch { rows: re.rows(), cols: re.cols(), len: im.len() }
+    }
+    re.require_finite()?
+    im.require_finite()?
+    if !power.is_finite() || power <= 0.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_TRANSFORM_CONFIG }
+    }
+    let rv = re.to_f64_vec()
+    let iv = im.to_f64_vec()
+    let out: Vec<f64> = []
+    for k in 0..rv.len() {
+        let mag2 = rv[k] * rv[k] + iv[k] * iv[k]
+        let val = if power == 2.0 {
+            mag2
+        } else if power == 1.0 {
+            mag2.sqrt()
+        } else {
+            mag2.pow(0.5 * power)
+        }
+        out.push(val)
+    }
+    bml.array.Array.from_f64(re.rows(), re.cols(), out)?
+}
+
+/// Compute `(n_fft / 2 + 1, n_frames)` magnitude (`power = 1.0`) or power
+/// (`power = 2.0`) spectrogram of `signal`.
+pub fn spectrogram(
+    signal: [f64],
+    n_fft: u64,
+    hop_length: u64,
+    win_length: u64,
+    center: bool,
+    power: f64,
+) -> bml.array.Array fails { bml.core.Error } {
+    let st = stft(signal, n_fft, hop_length, win_length, center)?
+    spectrogram_from_stft(st.0, st.1, power)?
+}
+
+priv fn hz_to_mel(hz: f64, scale: MelScale) -> f64 {
+    match scale {
+        .Htk => 2595.0 * ((1.0 + hz / 700.0).ln() / LN_10),
+        .Slaney => {
+            let f_sp = 200.0 / 3.0
+            if hz < 1000.0 {
+                hz / f_sp
+            } else {
+                let logstep = (6.4f64).ln() / 27.0
+                15.0 + (hz / 1000.0).ln() / logstep
+            }
+        }
+    }
+}
+
+priv fn mel_to_hz(mel: f64, scale: MelScale) -> f64 {
+    match scale {
+        .Htk => 700.0 * ((LN_10 * (mel / 2595.0)).exp() - 1.0),
+        .Slaney => {
+            let f_sp = 200.0 / 3.0
+            if mel < 15.0 {
+                f_sp * mel
+            } else {
+                let logstep = (6.4f64).ln() / 27.0
+                1000.0 * (logstep * (mel - 15.0)).exp()
+            }
+        }
+    }
+}
+
+/// Triangular mel filterbank matrix of shape `(n_mels, n_fft / 2 + 1)` with
+/// configurable `MelScale` (`Htk` or `Slaney`) and optional `slaney_norm`
+/// (`2 / (f_right - f_left)` unit-area normalization), matching
+/// `torchaudio.functional.melscale_fbanks` (transposed to `(n_mels, n_freqs)`).
+pub fn mel_filterbank_ex(
+    f_min: f64,
+    f_max: f64,
+    n_mels: u64,
+    n_fft: u64,
+    sample_rate: u64,
+    scale: MelScale,
+    slaney_norm: bool,
+) -> bml.array.Array fails { bml.core.Error } {
+    if !f_min.is_finite() || !f_max.is_finite() {
+        fail bml.core.Error.NonFinite { index: 0 }
+    }
+    if n_mels == 0 || n_fft == 0 || sample_rate == 0 || f_min < 0.0 || f_max <= f_min {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_TRANSFORM_CONFIG }
+    }
+    let nyquist = sample_rate.to_f64() * 0.5
+    if f_max > nyquist {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_TRANSFORM_CONFIG }
+    }
+
+    let n_freqs = n_fft / 2 + 1
+    let all_freqs: Vec<f64> = []
+    for k in 0..n_freqs {
+        all_freqs.push((sample_rate.to_f64() * k.to_f64()) / n_fft.to_f64())
+    }
+
+    let m_min = hz_to_mel(f_min, scale)
+    let m_max = hz_to_mel(f_max, scale)
+    let n_pts = n_mels + 2
+    let f_pts: Vec<f64> = []
+    for i in 0..n_pts {
+        let m = m_min + (m_max - m_min) * (i.to_f64() / (n_pts - 1).to_f64())
+        f_pts.push(mel_to_hz(m, scale))
+    }
+
+    let fb: Vec<f64> = []
+    for m in 0..n_mels {
+        let f_left = f_pts[m]
+        let f_center = f_pts[m + 1]
+        let f_right = f_pts[m + 2]
+        let left_width = f_center - f_left
+        let right_width = f_right - f_center
+        let enorm = if slaney_norm {
+            let span = f_right - f_left
+            if span > 0.0 { 2.0 / span } else { 0.0 }
+        } else {
+            1.0
+        }
+        for k in 0..n_freqs {
+            let fk = all_freqs[k]
+            let up = if left_width > 0.0 { (fk - f_left) / left_width } else { 0.0 }
+            let down = if right_width > 0.0 { (f_right - fk) / right_width } else { 0.0 }
+            let edge = if up < down { up } else { down }
+            let w = if edge > 0.0 { edge * enorm } else { 0.0 }
+            fb.push(w)
+        }
+    }
+
+    bml.array.Array.from_f64(n_mels, n_freqs, fb)?
+}
+
+/// Default HTK-scale unnormalized mel filterbank `(n_mels, n_fft / 2 + 1)`,
+/// matching `torchaudio.transforms.MelScale` defaults (`mel_scale="htk", norm=None`).
+pub fn mel_filterbank(
+    f_min: f64,
+    f_max: f64,
+    n_mels: u64,
+    n_fft: u64,
+    sample_rate: u64,
+) -> bml.array.Array fails { bml.core.Error } {
+    mel_filterbank_ex(f_min, f_max, n_mels, n_fft, sample_rate, MelScale.Htk, false)?
+}
+
+/// Compute `(n_mels, n_frames)` mel spectrogram (`mel_filterbank @ spectrogram`).
+pub fn mel_spectrogram(
+    signal: [f64],
+    sample_rate: u64,
+    n_fft: u64,
+    hop_length: u64,
+    win_length: u64,
+    n_mels: u64,
+    f_min: f64,
+    f_max: f64,
+    power: f64,
+    center: bool,
+) -> bml.array.Array fails { bml.core.Error } {
+    let spec = spectrogram(signal, n_fft, hop_length, win_length, center, power)?
+    let fb = mel_filterbank(f_min, f_max, n_mels, n_fft, sample_rate)?
+    fb.matmul(spec)?
+}
+
+/// General amplitude/power-to-decibel conversion matching
+/// `torchaudio.functional.amplitude_to_db(spec, multiplier, amin, db_multiplier, top_db)`:
+/// `db = multiplier * log10(max(spec, amin)) - multiplier * db_multiplier`,
+/// optionally clamped below at `max(db) - top_db`.
+pub fn amplitude_to_db_ex(
+    spec: bml.array.Array,
+    multiplier: f64,
+    amin: f64,
+    db_multiplier: f64,
+    top_db: Option<f64>,
+) -> bml.array.Array fails { bml.core.Error } {
+    if spec.is_empty() {
+        fail bml.core.Error.EmptyInput
+    }
+    spec.require_finite()?
+    if !multiplier.is_finite() || !amin.is_finite() || !db_multiplier.is_finite() || multiplier <= 0.0 || amin <= 0.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_TRANSFORM_CONFIG }
+    }
+    if top_db is .Some(tdb) {
+        if !tdb.is_finite() || tdb < 0.0 {
+            fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_TRANSFORM_CONFIG }
+        }
+    }
+
+    let xs = spec.to_f64_vec()
+    let out: Vec<f64> = []
+    let max_db: f64 = -1.0e308
+    for i in 0..xs.len() {
+        let clamped = if xs[i] > amin { xs[i] } else { amin }
+        let db = multiplier * (clamped.ln() / LN_10 - db_multiplier)
+        if i == 0 || db > max_db {
+            max_db = db
+        }
+        out.push(db)
+    }
+
+    if top_db is .Some(tdb) {
+        let floor_db = max_db - tdb
+        for i in 0..out.len() {
+            if out[i] < floor_db {
+                out[i] = floor_db
+            }
+        }
+    }
+
+    bml.array.Array.from_f64(spec.rows(), spec.cols(), out)?
+}
+
+/// Convert power (`is_power = true`: `10 * log10(max(x, 1e-10))`) or magnitude
+/// (`is_power = false`: `20 * log10(max(x, 1e-5))`) spectrogram to decibels,
+/// matching `torchaudio.transforms.AmplitudeToDB`.
+pub fn amplitude_to_db(
+    spec: bml.array.Array,
+    is_power: bool,
+    top_db: Option<f64>,
+) -> bml.array.Array fails { bml.core.Error } {
+    let multiplier = if is_power { 10.0 } else { 20.0 }
+    let amin = if is_power { 1.0e-10 } else { 1.0e-5 }
+    amplitude_to_db_ex(spec, multiplier, amin, 0.0, top_db)?
+}
+
+/// Orthonormal DCT-II matrix of shape `(n_mfcc, n_mels)`:
+/// `D[k, n] = scale_k * cos(pi * k * (n + 0.5) / n_mels)` with
+/// `scale_0 = sqrt(1 / n_mels)` and `scale_k = sqrt(2 / n_mels)` for `k >= 1`,
+/// matching `torchaudio.functional.create_dct(..., norm="ortho")` transposed
+/// so `D @ log_mel_db` yields `(n_mfcc, n_frames)`.
+pub fn dct_matrix(n_mfcc: u64, n_mels: u64) -> bml.array.Array fails { bml.core.Error } {
+    if n_mfcc == 0 || n_mels == 0 || n_mfcc > n_mels {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_TRANSFORM_CONFIG }
+    }
+    let s0 = (1.0 / n_mels.to_f64()).sqrt()
+    let sk = (2.0 / n_mels.to_f64()).sqrt()
+    let inv_mels = 1.0 / n_mels.to_f64()
+    let out: Vec<f64> = []
+    for k in 0..n_mfcc {
+        let scale = if k == 0 { s0 } else { sk }
+        let kf = k.to_f64()
+        for n in 0..n_mels {
+            let angle = PI * kf * (n.to_f64() + 0.5) * inv_mels
+            out.push(scale * angle.cos())
+        }
+    }
+    bml.array.Array.from_f64(n_mfcc, n_mels, out)?
+}
+
+/// Compute `(n_mfcc, n_frames)` Mel-Frequency Cepstral Coefficients from `signal`
+/// (`dct_matrix(n_mfcc, n_mels) @ amplitude_to_db(mel_spectrogram(..., power=2.0), true, top_db)`),
+/// matching `torchaudio.transforms.MFCC`.
+pub fn mfcc(
+    signal: [f64],
+    sample_rate: u64,
+    n_mfcc: u64,
+    n_fft: u64,
+    hop_length: u64,
+    win_length: u64,
+    n_mels: u64,
+    f_min: f64,
+    f_max: f64,
+    top_db: Option<f64>,
+    center: bool,
+) -> bml.array.Array fails { bml.core.Error } {
+    if n_mfcc == 0 || n_mfcc > n_mels {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_TRANSFORM_CONFIG }
+    }
+    let mel = mel_spectrogram(signal, sample_rate, n_fft, hop_length, win_length, n_mels, f_min, f_max, 2.0, center)?
+    let mel_db = amplitude_to_db(mel, true, top_db)?
+    let dct = dct_matrix(n_mfcc, n_mels)?
+    dct.matmul(mel_db)?
+}
+
+priv fn resampled_frame_count(in_frames: u64, orig_sr: u64, new_sr: u64) -> u64 fails { bml.core.Error } {
+    let prod = in_frames.checked_mul(new_sr) ?? 0
+    if in_frames != 0 && prod / in_frames != new_sr {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_TRANSFORM_CONFIG }
+    }
+    let num = prod.checked_add(orig_sr - 1) ?? 0
+    if num < prod {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_TRANSFORM_CONFIG }
+    }
+    let out_frames = num / orig_sr
+    if out_frames == 0 {
+        1
+    } else {
+        out_frames
+    }
+}
+
+/// Piecewise-linear waveform resampling from `wf.sample_rate` to `new_sample_rate`.
+pub fn resample_linear(wf: Waveform, new_sample_rate: u64) -> Waveform fails { bml.core.Error } {
+    let in_frames = validate_waveform_fields(wf.sample_rate, wf.channels, wf.samples)?
+    if new_sample_rate == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_TRANSFORM_CONFIG }
+    }
+    if new_sample_rate == wf.sample_rate {
+        return Waveform {
+            sample_rate: wf.sample_rate,
+            channels: wf.channels,
+            samples: wf.samples.clone(),
+        }
+    }
+    let out_frames = resampled_frame_count(in_frames, wf.sample_rate, new_sample_rate)?
+    let ratio = wf.sample_rate.to_f64() / new_sample_rate.to_f64()
+    let max_pos = (in_frames - 1).to_f64()
+    let out: Vec<f64> = []
+
+    for c in 0..wf.channels {
+        let c_base = c * in_frames
+        for j in 0..out_frames {
+            let pos_raw = j.to_f64() * ratio
+            let pos = if pos_raw >= max_pos { max_pos } else { pos_raw }
+            let i0 = pos.floor().to_u64()
+            let i1 = if i0 + 1 < in_frames { i0 + 1 } else { in_frames - 1 }
+            let frac = pos - i0.to_f64()
+            let v0 = wf.samples[c_base + i0]
+            let v1 = wf.samples[c_base + i1]
+            out.push(v0 + frac * (v1 - v0))
+        }
+    }
+    Waveform { sample_rate: new_sample_rate, channels: wf.channels, samples: out }
+}
+
+/// Bandlimited Hann-windowed sinc resampling with explicit `lowpass_filter_width`
+/// and `rolloff` matching `torchaudio.functional.resample(..., resampling_method="sinc_interp_hann")`.
+pub fn resample_sinc(
+    wf: Waveform,
+    new_sample_rate: u64,
+    lowpass_filter_width: u64,
+    rolloff: f64,
+) -> Waveform fails { bml.core.Error } {
+    let in_frames = validate_waveform_fields(wf.sample_rate, wf.channels, wf.samples)?
+    if new_sample_rate == 0 || lowpass_filter_width == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_TRANSFORM_CONFIG }
+    }
+    if !rolloff.is_finite() || rolloff <= 0.0 || rolloff > 1.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_TRANSFORM_CONFIG }
+    }
+    if new_sample_rate == wf.sample_rate {
+        return Waveform {
+            sample_rate: wf.sample_rate,
+            channels: wf.channels,
+            samples: wf.samples.clone(),
+        }
+    }
+
+    let out_frames = resampled_frame_count(in_frames, wf.sample_rate, new_sample_rate)?
+    let ratio = wf.sample_rate.to_f64() / new_sample_rate.to_f64()
+    let base_scale = if new_sample_rate < wf.sample_rate {
+        (new_sample_rate.to_f64() / wf.sample_rate.to_f64()) * rolloff
+    } else {
+        rolloff
+    }
+    let width_f = lowpass_filter_width.to_f64()
+    let half_support = width_f / base_scale
+    let in_frames_i64 = in_frames.to_i64()
+
+    let out: Vec<f64> = []
+    for c in 0..wf.channels {
+        let c_base = c * in_frames
+        for j in 0..out_frames {
+            let center_t = j.to_f64() * ratio
+            let lo_i = (center_t - half_support).ceil().to_i64()
+            let hi_i = (center_t + half_support).floor().to_i64()
+            let start_i = if lo_i < 0 { 0 } else { lo_i }
+            let end_i = if hi_i >= in_frames_i64 { in_frames_i64 - 1 } else { hi_i }
+            let acc: f64 = 0.0
+            if start_i <= end_i {
+                let idx_i = start_i
+                while idx_i <= end_i {
+                    let iu = idx_i.to_u64()
+                    let delta = (center_t - iu.to_f64()) * base_scale
+                    if delta.abs() < width_f {
+                        let win = 0.5 * (1.0 + (PI * delta / width_f).cos())
+                        let sinc_val = if delta.abs() < 1.0e-12 {
+                            1.0
+                        } else {
+                            let arg = PI * delta
+                            arg.sin() / arg
+                        }
+                        acc += wf.samples[c_base + iu] * (base_scale * win * sinc_val)
+                    }
+                    idx_i += 1
+                }
+            }
+            out.push(acc)
+        }
+    }
+
+    Waveform { sample_rate: new_sample_rate, channels: wf.channels, samples: out }
+}
+
+/// Bandlimited Hann-windowed sinc resampling with `torchaudio.functional.resample`
+/// defaults (`lowpass_filter_width = 6`, `rolloff = 0.99`).
+pub fn resample(wf: Waveform, new_sample_rate: u64) -> Waveform fails { bml.core.Error } {
+    resample_sinc(wf, new_sample_rate, 6, 0.99)?
+}
+
+/// SpecAugment time masking over an explicit injected frame interval `[t0, t0 + t_len)`
+/// on a `(n_bins, n_frames)` spectrogram.
+pub fn time_masking_range(
+    spec: bml.array.Array,
+    t0: u64,
+    t_len: u64,
+    mask_value: f64,
+) -> bml.array.Array fails { bml.core.Error } {
+    if spec.is_empty() {
+        fail bml.core.Error.EmptyInput
+    }
+    spec.require_finite()?
+    if !mask_value.is_finite() {
+        fail bml.core.Error.NonFinite { index: 0 }
+    }
+    let rows = spec.rows()
+    let cols = spec.cols()
+    if t0 > cols || t_len > cols - t0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_TRANSFORM_CONFIG }
+    }
+    let out = spec.to_f64_vec()
+    let t_end = t0 + t_len
+    for r in 0..rows {
+        let base = r * cols
+        for t in t0..t_end {
+            out[base + t] = mask_value
+        }
+    }
+    bml.array.Array.from_f64(rows, cols, out)?
+}
+
+/// Seeded `SplitMix64` SpecAugment time masking with mask width in `0..=max_time_mask`.
+pub fn time_masking(
+    spec: bml.array.Array,
+    max_time_mask: u64,
+    mask_value: f64,
+    seed: u64,
+) -> bml.array.Array fails { bml.core.Error } {
+    if spec.is_empty() {
+        fail bml.core.Error.EmptyInput
+    }
+    if max_time_mask > spec.cols() {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_TRANSFORM_CONFIG }
+    }
+    let rng = bml.core.SplitMix64.new(seed)
+    let t_len = rng.next_u64() % (max_time_mask + 1)
+    let span = spec.cols() - t_len + 1
+    let t0 = rng.next_u64() % span
+    time_masking_range(spec, t0, t_len, mask_value)?
+}
+
+/// SpecAugment frequency masking over an explicit injected bin interval `[f0, f0 + f_len)`
+/// on a `(n_bins, n_frames)` spectrogram.
+pub fn freq_masking_range(
+    spec: bml.array.Array,
+    f0: u64,
+    f_len: u64,
+    mask_value: f64,
+) -> bml.array.Array fails { bml.core.Error } {
+    if spec.is_empty() {
+        fail bml.core.Error.EmptyInput
+    }
+    spec.require_finite()?
+    if !mask_value.is_finite() {
+        fail bml.core.Error.NonFinite { index: 0 }
+    }
+    let rows = spec.rows()
+    let cols = spec.cols()
+    if f0 > rows || f_len > rows - f0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_TRANSFORM_CONFIG }
+    }
+    let out = spec.to_f64_vec()
+    let f_end = f0 + f_len
+    for r in f0..f_end {
+        let base = r * cols
+        for t in 0..cols {
+            out[base + t] = mask_value
+        }
+    }
+    bml.array.Array.from_f64(rows, cols, out)?
+}
+
+/// Seeded `SplitMix64` SpecAugment frequency masking with mask height in `0..=max_freq_mask`.
+pub fn freq_masking(
+    spec: bml.array.Array,
+    max_freq_mask: u64,
+    mask_value: f64,
+    seed: u64,
+) -> bml.array.Array fails { bml.core.Error } {
+    if spec.is_empty() {
+        fail bml.core.Error.EmptyInput
+    }
+    if max_freq_mask > spec.rows() {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_TRANSFORM_CONFIG }
+    }
+    let rng = bml.core.SplitMix64.new(seed)
+    let f_len = rng.next_u64() % (max_freq_mask + 1)
+    let span = spec.rows() - f_len + 1
+    let f0 = rng.next_u64() % span
+    freq_masking_range(spec, f0, f_len, mask_value)?
+}
+
+/// Add caller-injected `noise` (same `[C, T]` length as `wf.samples`) scaled per
+/// channel to achieve target `snr_db` decibels, matching `torchaudio.functional.add_noise`.
+pub fn add_noise_injected(wf: Waveform, noise: [f64], snr_db: f64) -> Waveform fails { bml.core.Error } {
+    let frames = validate_waveform_fields(wf.sample_rate, wf.channels, wf.samples)?
+    if noise.len() != wf.samples.len() {
+        fail bml.core.Error.DimensionMismatch { lhs: wf.samples.len(), rhs: noise.len() }
+    }
+    validate_finite_slice(noise)?
+    if !snr_db.is_finite() {
+        fail bml.core.Error.NonFinite { index: 0 }
+    }
+    let snr_linear = (LN_10 * (snr_db / 10.0)).exp()
+    if !snr_linear.is_finite() || snr_linear <= 0.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_TRANSFORM_CONFIG }
+    }
+
+    let out: Vec<f64> = []
+    for c in 0..wf.channels {
+        let base = c * frames
+        let sig_pow: f64 = 0.0
+        let noise_pow: f64 = 0.0
+        for t in 0..frames {
+            let sx = wf.samples[base + t]
+            let nx = noise[base + t]
+            sig_pow += sx * sx
+            noise_pow += nx * nx
+        }
+        if noise_pow <= 0.0 {
+            fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_TRANSFORM_CONFIG }
+        }
+        let scale = if sig_pow <= 0.0 {
+            0.0
+        } else {
+            (sig_pow / (snr_linear * noise_pow)).sqrt()
+        }
+        for t in 0..frames {
+            out.push(wf.samples[base + t] + scale * noise[base + t])
+        }
+    }
+    Waveform.new(wf.sample_rate, wf.channels, out)?
+}
+
+/// Add seeded `SplitMix64` Gaussian noise (via Box-Muller transform) scaled per
+/// channel to achieve exact target `snr_db` decibels.
+pub fn add_noise(wf: Waveform, snr_db: f64, seed: u64) -> Waveform fails { bml.core.Error } {
+    let _ = validate_waveform_fields(wf.sample_rate, wf.channels, wf.samples)?
+    let total = wf.samples.len()
+    let rng = bml.core.SplitMix64.new(seed)
+    let noise: Vec<f64> = []
+    while noise.len() < total {
+        let u1_raw = rng.next_f64()
+        let u1 = if u1_raw < 1.0e-15 { 1.0e-15 } else { u1_raw }
+        let u2 = rng.next_f64()
+        let mag = (-2.0 * u1.ln()).sqrt()
+        let theta = TAU * u2
+        noise.push(mag * theta.cos())
+        if noise.len() < total {
+            noise.push(mag * theta.sin())
+        }
+    }
+    add_noise_injected(wf, noise, snr_db)?
+}

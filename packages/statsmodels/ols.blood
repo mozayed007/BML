@@ -1,0 +1,553 @@
+namespace bml.statsmodels
+
+// Error codes carried by bml.core.Error.InvalidConfig { code }.
+/// Generic invalid option (non-positive max_iter, non-positive tol, ...).
+pub const ERR_BAD_CONFIG: u64 = 1
+/// WLS weight is not strictly positive.
+pub const ERR_BAD_WEIGHT: u64 = 2
+/// GLS covariance matrix is not usable.
+pub const ERR_BAD_SIGMA: u64 = 3
+/// Confidence level alpha is outside (0, 1).
+pub const ERR_BAD_ALPHA: u64 = 4
+/// Response lies outside the family's domain.
+pub const ERR_BAD_RESPONSE: u64 = 5
+
+/// Default two-sided confidence level for linear-model confidence intervals.
+pub const DEFAULT_ALPHA: f64 = 0.05
+
+/// Ordinary least squares regression.
+///
+/// With `add_intercept: true` (the default) the fitted parameter vector starts
+/// with the intercept and has length `p + 1`; with `add_intercept: false` it
+/// has length `p` and no constant is added.
+@derive(Copy)
+pub struct Ols {
+    pub add_intercept: bool = true
+}
+
+/// Fitted linear regression results shared by OLS, WLS, and GLS.
+///
+/// Conventions follow statsmodels:
+/// - `df_resid = n - k`, `df_model = k - 1` with an intercept and `k` without.
+/// - `ssr` is the residual sum of squares in the (weighted/whitened) space used
+///   for estimation; `fitted` and `residuals` are reported in the original
+///   outcome scale.
+/// - `tss` is centered around the mean when an intercept is present and
+///   uncentered otherwise; `ess = tss - ssr` (clamped at zero).
+/// - `r2 = 1 - ssr / tss`, `adj_r2 = 1 - ((n - k_const) / df_resid) * (1 - r2)`.
+/// - `fvalue = (ess / df_model) / (ssr / df_resid)` and its upper-tail F p-value.
+/// - `loglik = -n/2 * (ln(2*pi) + ln(ssr/n) + 1)` plus the model offset
+///   (WLS adds 0.5 * sum(ln w_i); GLS subtracts 0.5 * logdet(sigma)).
+/// - `aic = -2 * loglik + 2 * k`, `bic = -2 * loglik + k * ln(n)`.
+/// - When `ssr == 0`: `bse == 0`, `t = +/-inf` (or NaN for a zero estimate),
+///   `p = 0` for infinite t, `llf = +inf`, `aic/bic = -inf`, and `fvalue` is
+///   +inf (p = 0) if `ess > 0`, else 0 (p = 1). `df_model == 0` reports
+///   `fvalue = 0` and `f_pvalue = 1` (statsmodels reports NaN there).
+/// - When `tss == 0` (constant response), `r2` is 1 when `ssr` is numerically
+///   zero (within 1e-18 * (1 + uncentered_tss)) and 0 otherwise.
+pub struct OlsResults {
+    priv params: bml.array.Vector
+    priv bse: bml.array.Vector
+    priv tvalues: bml.array.Vector
+    priv pvalues: bml.array.Vector
+    priv conf_lower: bml.array.Vector
+    priv conf_upper: bml.array.Vector
+    priv residuals: bml.array.Vector
+    priv fitted: bml.array.Vector
+    priv nobs: u64
+    priv df_resid: u64
+    priv df_model: u64
+    priv r2: f64
+    priv adj_r2: f64
+    priv fvalue: f64
+    priv f_pvalue: f64
+    priv ssr: f64
+    priv ess: f64
+    priv tss: f64
+    priv loglik: f64
+    priv aic: f64
+    priv bic: f64
+    priv alpha: f64
+    priv name: str
+}
+
+/// Shared input validation for linear and GLM models.
+priv fn validate_design_inputs(x: bml.array.Array, y: bml.array.Vector, add_intercept: bool) -> () fails { bml.core.Error } {
+    let n = x.rows()
+    let p = x.cols()
+    if y.len() != n {
+        fail bml.core.Error.DimensionMismatch { lhs: n, rhs: y.len() }
+    }
+    if n == 0 || (p == 0 && !add_intercept) {
+        fail bml.core.Error.EmptyInput
+    }
+    let k = if add_intercept { p + 1 } else { p }
+    if n <= k {
+        fail bml.core.Error.InvalidShape { rows: n, cols: k }
+    }
+    x.require_finite()?
+    y.require_finite()?
+}
+
+/// Build the f64 design matrix, prepending a ones column when requested.
+priv fn build_design(x: bml.array.Array, add_intercept: bool) -> bml.array.Array fails { bml.core.Error } {
+    let n = x.rows()
+    let p = x.cols()
+    let k = if add_intercept { p + 1 } else { p }
+    let vals: Vec<f64> = []
+    for i in 0..n {
+        if add_intercept {
+            vals.push(1.0)
+        }
+        for j in 0..p {
+            vals.push(x.get(i, j)?)
+        }
+    }
+    bml.array.Array.from_f64(n, k, vals)?
+}
+
+/// Linear predictor eta = design * beta.
+priv fn linear_predict(design: bml.array.Array, beta: [f64], n: u64, k: u64) -> Vec<f64> fails { bml.core.Error } {
+    let out: Vec<f64> = []
+    for i in 0..n {
+        let acc: f64 = 0.0
+        for j in 0..k {
+            acc += design.get(i, j)? * beta[j]
+        }
+        out.push(acc)
+    }
+    out
+}
+
+/// Numerically safe ratio: 0/0 -> NaN, nonzero/0 -> +/-inf.
+priv fn safe_ratio(num: f64, den: f64) -> f64 {
+    if std.f64.is_nan(num) || std.f64.is_nan(den) { return std.f64.NAN }
+    if den == 0.0 {
+        if num == 0.0 { return std.f64.NAN }
+        return if num > 0.0 { std.f64.INFINITY } else { std.f64.NEG_INFINITY }
+    }
+    num / den
+}
+
+/// Check that a QR factor R has no numerically zero diagonal entry relative to
+/// the norm of the corresponding design column. Fails Singular { pivot: j }.
+priv fn check_qr_rank(design: bml.array.Array, r: bml.array.Array) -> () fails { bml.core.Error } {
+    let n = design.rows()
+    let k = design.cols()
+    for j in 0..k {
+        let acc: f64 = 0.0
+        for i in 0..n {
+            let v = design.get(i, j)?
+            acc += v * v
+        }
+        let col_norm = acc.sqrt()
+        let rjj = r.get(j, j)?
+        if !std.f64.is_finite(rjj) || rjj.abs() <= 1.0e-10 * col_norm {
+            fail bml.core.Error.Singular { pivot: j }
+        }
+    }
+}
+
+/// Fit a linear model from whitened data using Householder QR.
+///
+/// `design_w` and `y_w` are the whitened design and outcome used to estimate
+/// beta and SSR; `design_orig` and `y_orig` are used for fitted values and
+/// residuals in the original outcome scale. `centered_tss` and
+/// `uncentered_tss` are computed by the caller in the appropriate metric.
+priv fn fit_linear_core(
+    design_w: bml.array.Array,
+    y_w: bml.array.Vector,
+    design_orig: bml.array.Array,
+    y_orig: bml.array.Vector,
+    add_intercept: bool,
+    centered_tss: f64,
+    uncentered_tss: f64,
+    llf_offset: f64,
+    name: str,
+    alpha: f64,
+) -> OlsResults fails { bml.core.Error } {
+    let n = design_w.rows()
+    let k = design_w.cols()
+    let nf = n.to_f64()
+    let kf = k.to_f64()
+    let qr_res = bml.linalg.qr(design_w)?
+    let q = qr_res.q
+    let r = qr_res.r
+    check_qr_rank(design_w, r)?
+    // beta = R^{-1} Q^T y_w.
+    let rhs: Vec<f64> = []
+    for j in 0..k {
+        let acc: f64 = 0.0
+        for i in 0..n {
+            acc += q.get(i, j)? * y_w.get(i)?
+        }
+        rhs.push(acc)
+    }
+    let beta: Vec<f64> = []
+    for _ in 0..k {
+        beta.push(0.0)
+    }
+    for step in 0..k {
+        let i = k - 1 - step
+        let acc: f64 = rhs[i]
+        for j in i + 1..k {
+            acc -= r.get(i, j)? * beta[j]
+        }
+        let val = acc / r.get(i, i)?
+        if !std.f64.is_finite(val) {
+            fail bml.core.Error.NonFinite { index: i }
+        }
+        beta[i] = val
+    }
+    // White-space residuals and SSR.
+    let ssr: f64 = 0.0
+    for i in 0..n {
+        let pred: f64 = 0.0
+        for j in 0..k {
+            pred += design_w.get(i, j)? * beta[j]
+        }
+        let e = y_w.get(i)? - pred
+        ssr += e * e
+    }
+    // Original-scale fitted values and residuals.
+    let fitted_vals: Vec<f64> = []
+    let resid_vals: Vec<f64> = []
+    for i in 0..n {
+        let pred: f64 = 0.0
+        for j in 0..k {
+            pred += design_orig.get(i, j)? * beta[j]
+        }
+        fitted_vals.push(pred)
+        resid_vals.push(y_orig.get(i)? - pred)
+    }
+    let df_resid = n - k
+    let df_resid_f = df_resid.to_f64()
+    let k_const: u64 = if add_intercept { 1 } else { 0 }
+    let df_model = k - k_const
+    let df_model_f = df_model.to_f64()
+    // Sums of squares and R-squared.
+    let tss = if add_intercept { centered_tss } else { uncentered_tss }
+    let ess_raw = tss - ssr
+    let ess = if ess_raw < 0.0 { 0.0 } else { ess_raw }
+    let r2 = if tss == 0.0 {
+        let tol = 1.0e-18 * (1.0 + uncentered_tss)
+        if ssr <= tol { 1.0 } else { 0.0 }
+    } else {
+        let raw = 1.0 - ssr / tss
+        if raw > 1.0 { 1.0 } else if raw < 0.0 { 0.0 } else { raw }
+    }
+    let adj_r2 = 1.0 - ((n - k_const).to_f64() / df_resid_f) * (1.0 - r2)
+    // F statistic and p-value.
+    let fvalue: f64 = if df_model == 0 {
+        0.0
+    } else if ssr <= 0.0 {
+        if ess > 0.0 { std.f64.INFINITY } else { 0.0 }
+    } else if ess <= 0.0 {
+        0.0
+    } else {
+        (ess / df_model_f) / (ssr / df_resid_f)
+    }
+    let f_pvalue: f64 = if df_model == 0 {
+        1.0
+    } else if fvalue == std.f64.INFINITY {
+        0.0
+    } else if fvalue <= 0.0 {
+        1.0
+    } else {
+        f_sf(fvalue, df_model_f, df_resid_f)
+    }
+    // Covariance scale and (R^T R)^{-1} = R^{-1} R^{-T} diagonal.
+    let sigma2 = if ssr > 0.0 { ssr / df_resid_f } else { 0.0 }
+    let rinv: Vec<f64> = []
+    for _ in 0..(k * k) {
+        rinv.push(0.0)
+    }
+    for j in 0..k {
+        rinv[j * k + j] = 1.0 / r.get(j, j)?
+        let step: u64 = 1
+        while step <= j {
+            let i = j - step
+            let acc: f64 = 0.0
+            for l in i + 1..=j {
+                acc += r.get(i, l)? * rinv[l * k + j]
+            }
+            rinv[i * k + j] = -acc / r.get(i, i)?
+            step += 1
+        }
+    }
+    let bse_vals: Vec<f64> = []
+    let t_vals: Vec<f64> = []
+    let p_vals: Vec<f64> = []
+    for j in 0..k {
+        let acc: f64 = 0.0
+        for l in j..k {
+            let rv = rinv[j * k + l]
+            acc += rv * rv
+        }
+        let var = sigma2 * acc
+        let se = if std.f64.is_nan(var) { std.f64.NAN } else if var > 0.0 { var.sqrt() } else { 0.0 }
+        bse_vals.push(se)
+        let t = safe_ratio(beta[j], se)
+        t_vals.push(t)
+        p_vals.push(t_two_sided_pvalue(t, df_resid_f))
+    }
+    // Confidence intervals at the requested alpha.
+    let tcrit = t_ppf(1.0 - 0.5 * alpha, df_resid_f)?
+    let lo_vals: Vec<f64> = []
+    let hi_vals: Vec<f64> = []
+    for j in 0..k {
+        lo_vals.push(beta[j] - tcrit * bse_vals[j])
+        hi_vals.push(beta[j] + tcrit * bse_vals[j])
+    }
+    // Log likelihood, AIC, BIC.
+    let loglik = if ssr > 0.0 {
+        -0.5 * nf * (1.8378770664093453 + (ssr / nf).ln() + 1.0) + llf_offset
+    } else {
+        std.f64.INFINITY
+    }
+    let aic = -2.0 * loglik + 2.0 * kf
+    let bic = -2.0 * loglik + kf * nf.ln()
+    OlsResults {
+        params: bml.array.Vector.from_f64(beta)
+        bse: bml.array.Vector.from_f64(bse_vals)
+        tvalues: bml.array.Vector.from_f64(t_vals)
+        pvalues: bml.array.Vector.from_f64(p_vals)
+        conf_lower: bml.array.Vector.from_f64(lo_vals)
+        conf_upper: bml.array.Vector.from_f64(hi_vals)
+        residuals: bml.array.Vector.from_f64(resid_vals)
+        fitted: bml.array.Vector.from_f64(fitted_vals)
+        nobs: n
+        df_resid
+        df_model
+        r2
+        adj_r2
+        fvalue
+        f_pvalue
+        ssr
+        ess
+        tss
+        loglik
+        aic
+        bic
+        alpha
+        name: name.clone()
+    }
+}
+
+/// Fit an ordinary least squares model by Householder QR.
+///
+/// Fails:
+/// - `DimensionMismatch` when `y.len() != x.rows()`.
+/// - `EmptyInput` when there are no observations or no regressors without an
+///   intercept.
+/// - `InvalidShape { rows: n, cols: k }` when `n <= k` (no residual degrees of
+///   freedom), where `k = p + 1` with intercept and `p` without.
+/// - `NonFinite` when `x` or `y` contains NaN or infinity.
+/// - `Singular { pivot: j }` when the design is rank deficient: a QR diagonal
+///   entry satisfies |R_jj| <= 1e-10 * ||column_j||.
+pub fn Ols.fit(model: Ols, x: bml.array.Array, y: bml.array.Vector) -> OlsResults fails { bml.core.Error } {
+    validate_design_inputs(x, y, model.add_intercept)?
+    let n = x.rows()
+    let nf = n.to_f64()
+    let design = build_design(x, model.add_intercept)?
+    let yv = y.to_f64_vec()
+    let y64 = bml.array.Vector.from_f64(yv.clone())
+    let centered: f64 = if model.add_intercept {
+        let mean: f64 = 0.0
+        for i in 0..n {
+            mean += yv[i]
+        }
+        mean /= nf
+        let acc: f64 = 0.0
+        for i in 0..n {
+            let d = yv[i] - mean
+            acc += d * d
+        }
+        acc
+    } else {
+        0.0
+    }
+    let uncentered: f64 = 0.0
+    for i in 0..n {
+        uncentered += yv[i] * yv[i]
+    }
+    fit_linear_core(design.clone(), y64.clone(), design, y64, model.add_intercept, centered, uncentered, 0.0, "OLS", DEFAULT_ALPHA)?
+}
+
+/// Regression coefficients (intercept first when present).
+pub fn OlsResults.params(r: OlsResults) -> bml.array.Vector { r.params.clone() }
+
+/// Standard errors of the coefficients.
+pub fn OlsResults.bse(r: OlsResults) -> bml.array.Vector { r.bse.clone() }
+
+/// t statistics for the coefficients.
+pub fn OlsResults.tvalues(r: OlsResults) -> bml.array.Vector { r.tvalues.clone() }
+
+/// Two-sided p-values from the Student t distribution with df_resid degrees of freedom.
+pub fn OlsResults.pvalues(r: OlsResults) -> bml.array.Vector { r.pvalues.clone() }
+
+/// Lower bounds of the default (95%) confidence intervals.
+pub fn OlsResults.conf_int_lower(r: OlsResults) -> bml.array.Vector { r.conf_lower.clone() }
+
+/// Upper bounds of the default (95%) confidence intervals.
+pub fn OlsResults.conf_int_upper(r: OlsResults) -> bml.array.Vector { r.conf_upper.clone() }
+
+/// Lower confidence bounds at level `1 - alpha`. Fails InvalidConfig { code: 4 }
+/// when alpha is not finite or outside (0, 1).
+pub fn OlsResults.conf_int_lower_at(r: OlsResults, alpha: f64) -> bml.array.Vector fails { bml.core.Error } {
+    if !std.f64.is_finite(alpha) || alpha <= 0.0 || alpha >= 1.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_ALPHA }
+    }
+    let tcrit = t_ppf(1.0 - 0.5 * alpha, r.df_resid.to_f64())?
+    let out: Vec<f64> = []
+    for j in 0..r.params.len() {
+        out.push(r.params.get(j)? - tcrit * r.bse.get(j)?)
+    }
+    bml.array.Vector.from_f64(out)
+}
+
+/// Upper confidence bounds at level `1 - alpha`. Fails InvalidConfig { code: 4 }
+/// when alpha is not finite or outside (0, 1).
+pub fn OlsResults.conf_int_upper_at(r: OlsResults, alpha: f64) -> bml.array.Vector fails { bml.core.Error } {
+    if !std.f64.is_finite(alpha) || alpha <= 0.0 || alpha >= 1.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_ALPHA }
+    }
+    let tcrit = t_ppf(1.0 - 0.5 * alpha, r.df_resid.to_f64())?
+    let out: Vec<f64> = []
+    for j in 0..r.params.len() {
+        out.push(r.params.get(j)? + tcrit * r.bse.get(j)?)
+    }
+    bml.array.Vector.from_f64(out)
+}
+
+/// Residuals in the original outcome scale (weighted residuals are whitened
+/// during estimation but reported residuals are y - fitted).
+pub fn OlsResults.residuals(r: OlsResults) -> bml.array.Vector { r.residuals.clone() }
+
+/// Fitted values in the original outcome scale.
+pub fn OlsResults.fitted(r: OlsResults) -> bml.array.Vector { r.fitted.clone() }
+
+/// Number of observations.
+pub fn OlsResults.nobs(r: OlsResults) -> u64 { r.nobs }
+
+/// Residual degrees of freedom, n - k.
+pub fn OlsResults.df_resid(r: OlsResults) -> u64 { r.df_resid }
+
+/// Model degrees of freedom (k - 1 with intercept, k without).
+pub fn OlsResults.df_model(r: OlsResults) -> u64 { r.df_model }
+
+/// Coefficient of determination.
+pub fn OlsResults.r2(r: OlsResults) -> f64 { r.r2 }
+
+/// Adjusted coefficient of determination.
+pub fn OlsResults.adj_r2(r: OlsResults) -> f64 { r.adj_r2 }
+
+/// Overall F statistic.
+pub fn OlsResults.fvalue(r: OlsResults) -> f64 { r.fvalue }
+
+/// Upper-tail p-value of the overall F statistic.
+pub fn OlsResults.f_pvalue(r: OlsResults) -> f64 { r.f_pvalue }
+
+/// Residual sum of squares (whitened for WLS/GLS).
+pub fn OlsResults.ssr(r: OlsResults) -> f64 { r.ssr }
+
+/// Explained sum of squares, tss - ssr clamped at zero.
+pub fn OlsResults.ess(r: OlsResults) -> f64 { r.ess }
+
+/// Total sum of squares used for R-squared.
+pub fn OlsResults.tss(r: OlsResults) -> f64 { r.tss }
+
+/// Maximized Gaussian log likelihood (with model offset for WLS/GLS).
+pub fn OlsResults.loglik(r: OlsResults) -> f64 { r.loglik }
+
+/// Akaike information criterion, -2 loglik + 2 k.
+pub fn OlsResults.aic(r: OlsResults) -> f64 { r.aic }
+
+/// Bayesian information criterion, -2 loglik + k ln(n).
+pub fn OlsResults.bic(r: OlsResults) -> f64 { r.bic }
+
+/// Format a number into `out`, handling NaN and infinities explicitly so the
+/// summary never traps.
+priv fn push_fmt(mut out: str, x: f64, decimals: u8) {
+    if std.f64.is_nan(x) {
+        out.push("nan")
+    } else if x == std.f64.INFINITY {
+        out.push("inf")
+    } else if x == std.f64.NEG_INFINITY {
+        out.push("-inf")
+    } else {
+        std.text.push_f64_trimmed(mut out, x, decimals)
+    }
+}
+
+/// Plain-text regression summary table.
+pub fn OlsResults.summary(r: OlsResults) -> str {
+    let out: str = ""
+    out.push(r.name)
+    out.push(" Regression Results\n")
+    out.push("==============================================================================\n")
+    out.push("No. Observations: ")
+    std.text.push_u64(mut out, r.nobs)
+    out.push("   R-squared: ")
+    push_fmt(mut out, r.r2, 6)
+    out.push("\nDf Residuals: ")
+    std.text.push_u64(mut out, r.df_resid)
+    out.push("   Adj. R-squared: ")
+    push_fmt(mut out, r.adj_r2, 6)
+    out.push("\nDf Model: ")
+    std.text.push_u64(mut out, r.df_model)
+    out.push("   F-statistic: ")
+    push_fmt(mut out, r.fvalue, 4)
+    out.push("\nProb (F-statistic): ")
+    push_fmt(mut out, r.f_pvalue, 6)
+    out.push("   Log-Likelihood: ")
+    push_fmt(mut out, r.loglik, 4)
+    out.push("\nAIC: ")
+    push_fmt(mut out, r.aic, 4)
+    out.push("   BIC: ")
+    push_fmt(mut out, r.bic, 4)
+    out.push("\n==============================================================================\n")
+    out.push("                 coef    std err          t      P>|t|      [0.025      0.975]\n")
+    out.push("------------------------------------------------------------------------------\n")
+    let k = r.params.len()
+    for j in 0..k {
+        let idx = if r.name == "OLS" || r.add_intercept() && j == 0 { j } else { j + 1 }
+        let label: str = if r.add_intercept() && j == 0 { "const" } else { "x${idx}" }
+        out.push(label)
+        out.push("        ")
+        push_fmt(mut out, r.params.get(j) ?? 0.0, 4)
+        out.push("      ")
+        push_fmt(mut out, r.bse.get(j) ?? 0.0, 4)
+        out.push("      ")
+        push_fmt(mut out, r.tvalues.get(j) ?? 0.0, 4)
+        out.push("      ")
+        push_fmt(mut out, r.pvalues.get(j) ?? 0.0, 4)
+        out.push("      ")
+        push_fmt(mut out, r.conf_lower.get(j) ?? 0.0, 4)
+        out.push("      ")
+        push_fmt(mut out, r.conf_upper.get(j) ?? 0.0, 4)
+        out.push("\n")
+    }
+    out.push("==============================================================================\n")
+    out
+}
+
+priv fn OlsResults.add_intercept(r: OlsResults) -> bool {
+    r.k_const() == 1
+}
+
+priv fn OlsResults.k_const(r: OlsResults) -> u64 {
+    if r.df_model + 1 == r.params.len() { 1 } else { 0 }
+}
+
+test "ols exact line" {
+    let x = bml.array.Array.from_f64(5, 1, [1.0, 2.0, 3.0, 4.0, 5.0])?
+    let y = bml.array.Vector.from_f64([5.0, 8.0, 11.0, 14.0, 17.0])
+    let r = Ols.fit(Ols {}, x, y)?
+    let p = r.params()
+    assert (p.get(0)? - 2.0).abs() < 1e-10
+    assert (p.get(1)? - 3.0).abs() < 1e-10
+    assert r.ssr() < 1e-18
+    assert (r.r2() - 1.0).abs() < 1e-12
+    assert r.nobs() == 5 && r.df_resid() == 3 && r.df_model() == 1
+}

@@ -1,0 +1,112 @@
+namespace bml.linalg
+
+priv fn chol_t_max_diff(a: bml.array.Array, b: bml.array.Array) -> f64 fails { bml.core.Error } {
+    let av = a.to_f64_vec()
+    let bv = b.to_f64_vec()
+    if av.len() != bv.len() {
+        fail bml.core.Error.DimensionMismatch { lhs: av.len(), rhs: bv.len() }
+    }
+    let worst: f64 = 0.0
+    for i in 0..av.len() {
+        let d = (av[i] - bv[i]).abs()
+        if d > worst {
+            worst = d
+        }
+    }
+    worst
+}
+
+priv fn chol_t_random_lower(n: u64, seed: u64) -> bml.array.Array fails { bml.core.Error } {
+    let rng = bml.core.SplitMix64.new(seed)
+    let vals: Vec<f64> = []
+    for i in 0..n {
+        for j in 0..n {
+            if j < i {
+                vals.push(2.0 * rng.next_f64() - 1.0)
+            } else if i == j {
+                vals.push(1.0 + rng.next_f64())
+            } else {
+                vals.push(0.0)
+            }
+        }
+    }
+    bml.array.Array.from_f64(n, n, vals)?
+}
+
+test "cholesky matches known factorizations" {
+    let a2 = bml.array.Array.from_f64(2, 2, [4.0, 2.0, 2.0, 5.0])?
+    let l2 = cholesky(a2)?
+    assert l2.dtype() == .F64
+    let e2 = bml.array.Array.from_f64(2, 2, [2.0, 0.0, 1.0, 2.0])?
+    assert chol_t_max_diff(l2, e2)? < 1e-12
+    assert l2.get(0, 1)? == 0.0
+    let a3 = bml.array.Array.from_f64(3, 3, [4.0, 12.0, -16.0, 12.0, 37.0, -43.0, -16.0, -43.0, 98.0])?
+    let l3 = cholesky(a3)?
+    let e3 = bml.array.Array.from_f64(3, 3, [2.0, 0.0, 0.0, 6.0, 1.0, 0.0, -8.0, 5.0, 3.0])?
+    assert chol_t_max_diff(l3, e3)? < 1e-11
+    let a1 = bml.array.Array.from_f64(1, 1, [9.0])?
+    let l1 = cholesky(a1)?
+    assert (l1.get(0, 0)? - 3.0).abs() < 1e-12
+    let af = bml.array.Array.from_f32(2, 2, [4.0f32, 2.0f32, 2.0f32, 5.0f32])?
+    let lf = cholesky(af)?
+    assert lf.dtype() == .F64
+    assert chol_t_max_diff(lf, e2)? < 1e-6
+}
+
+test "cholesky random SPD matrices reconstruct" {
+    for s in 0..3 {
+        let n: u64 = 4 + s
+        let l0 = chol_t_random_lower(n, 200 + s * 31)?
+        let a = l0.matmul(l0.transpose())?
+        let l = cholesky(a)?
+        assert l.rows() == n
+        assert l.cols() == n
+        assert l.dtype() == .F64
+        let recon = l.matmul(l.transpose())?
+        assert chol_t_max_diff(recon, a)? < 1e-9
+        for i in 0..n {
+            for j in i + 1..n {
+                assert l.get(i, j)? == 0.0
+            }
+        }
+    }
+}
+
+test "cholesky rejects non-SPD and asymmetric matrices" {
+    let indefinite = bml.array.Array.from_f64(2, 2, [1.0, 2.0, 2.0, 1.0])?
+    let bad_indef = try { cholesky(indefinite)?; false } catch { bml.core.Error.Singular { pivot: 1 } => true, _ => false }
+    assert bad_indef
+    let negative = bml.array.Array.from_f64(2, 2, [-4.0, 0.0, 0.0, -1.0])?
+    let bad_neg = try { cholesky(negative)?; false } catch { bml.core.Error.Singular { pivot: 0 } => true, _ => false }
+    assert bad_neg
+    let psd_singular = bml.array.Array.from_f64(2, 2, [1.0, 1.0, 1.0, 1.0])?
+    let bad_psd = try { cholesky(psd_singular)?; false } catch { bml.core.Error.Singular { pivot: 1 } => true, _ => false }
+    assert bad_psd
+    let zero = bml.array.Array.zeros(.F64, 2, 2)?
+    let bad_zero = try { cholesky(zero)?; false } catch { bml.core.Error.Singular { pivot: 0 } => true, _ => false }
+    assert bad_zero
+    let asym = bml.array.Array.from_f64(2, 2, [4.0, 1.0, 2.0, 4.0])?
+    let bad_asym = try { cholesky(asym)?; false } catch { bml.core.Error.InvalidConfig { code: NOT_SYMMETRIC } => true, _ => false }
+    assert bad_asym
+    let nearly_sym = bml.array.Array.from_f64(2, 2, [4.0, 1.0, 1.000000000001, 4.0])?
+    let l = cholesky(nearly_sym)?
+    assert l.rows() == 2
+    let slightly_asym = bml.array.Array.from_f64(2, 2, [4.0, 1.0, 1.000001, 4.0])?
+    let bad_slight = try { cholesky(slightly_asym)?; false } catch { bml.core.Error.InvalidConfig { code: NOT_SYMMETRIC } => true, _ => false }
+    assert bad_slight
+}
+
+test "cholesky reports typed shape and non-finite errors" {
+    let rect = bml.array.Array.from_f64(2, 3, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0])?
+    let bad_shape = try { cholesky(rect)?; false } catch { bml.core.Error.InvalidShape { rows: 2, cols: 3 } => true, _ => false }
+    assert bad_shape
+    let empty = bml.array.Array.from_f64(0, 0, [])?
+    let bad_empty = try { cholesky(empty)?; false } catch { bml.core.Error.EmptyInput => true, _ => false }
+    assert bad_empty
+    let nan_m = bml.array.Array.from_f64(2, 2, [4.0, 1.0, 1.0, std.f64.NAN])?
+    let bad_nan = try { cholesky(nan_m)?; false } catch { bml.core.Error.NonFinite { index: 3 } => true, _ => false }
+    assert bad_nan
+    let inf_m = bml.array.Array.from_f64(2, 2, [4.0, 1.0, 1.0, std.f64.INFINITY])?
+    let bad_inf = try { cholesky(inf_m)?; false } catch { bml.core.Error.NonFinite { index: 3 } => true, _ => false }
+    assert bad_inf
+}

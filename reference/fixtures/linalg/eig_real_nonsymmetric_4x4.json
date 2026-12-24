@@ -1,0 +1,98 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "linalg/eig_real_nonsymmetric_4x4",
+  "module": "linalg",
+  "upstream": {
+    "package": "numpy",
+    "version": "2.5.5",
+    "function": "numpy.linalg.eigvals"
+  },
+  "operation": "eig_values",
+  "inputs": {
+    "a": {
+      "dtype": "f64",
+      "shape": [
+        4,
+        4
+      ],
+      "data": [
+        [
+          -129.75,
+          94.0,
+          -32.75,
+          23.5
+        ],
+        [
+          -90.0,
+          64.5,
+          -22.5,
+          15.0
+        ],
+        [
+          187.0,
+          -136.0,
+          48.0,
+          -34.0
+        ],
+        [
+          -80.0,
+          60.0,
+          -20.0,
+          19.5
+        ]
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "eig_re": {
+        "dtype": "f64",
+        "shape": [
+          4
+        ],
+        "data": [
+          -3.000000000000397,
+          -0.4999999999997223,
+          1.25000000000022,
+          4.500000000000013
+        ]
+      },
+      "eig_im": {
+        "dtype": "f64",
+        "shape": [
+          4
+        ],
+        "data": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "eig_re": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    },
+    "eig_im": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-09,
+    "atol": 1e-10
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_numeric_core.py",
+    "recipe": "numpy.linalg.eigvals(A) on dense nonsymmetric 4x4 real matrix with 4 distinct real eigenvalues.",
+    "notes": "Hessenberg + Francis double-shift QR real spectrum sorted ascending by real part",
+    "generated_on": "2026-12-23"
+  }
+}

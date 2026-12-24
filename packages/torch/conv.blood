@@ -1,0 +1,831 @@
+namespace bml.torch
+
+// Spatial 2D convolutional, pooling, and flattening layers over 4D NCHW
+// `(N, C, H, W)` tensors with exact analytical reverse-mode derivatives.
+
+priv fn conv_out_dim(in_dim: u64, kernel: u64, stride: u64, pad: u64) -> u64 fails { bml.core.Error } {
+    if in_dim == 0 || kernel == 0 || stride == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_CONV_CONFIG }
+    }
+    let padded = in_dim + 2 * pad
+    if padded < kernel {
+        fail bml.core.Error.InvalidConfig { code: ERR_CONV_CONFIG }
+    }
+    (padded - kernel) / stride + 1
+}
+
+priv fn pool_out_dim(in_dim: u64, kernel: u64, stride: u64, pad: u64) -> u64 fails { bml.core.Error } {
+    if in_dim == 0 || kernel == 0 || stride == 0 || pad * 2 > kernel {
+        fail bml.core.Error.InvalidConfig { code: ERR_CONV_CONFIG }
+    }
+    let padded = in_dim + 2 * pad
+    if padded < kernel {
+        fail bml.core.Error.InvalidConfig { code: ERR_CONV_CONFIG }
+    }
+    (padded - kernel) / stride + 1
+}
+
+/// Functional 2D cross-correlation over NCHW input `(N, C_in, H_in, W_in)` and
+/// weight `(C_out, C_in, kH, kW)`, with optional bias of length `C_out`.
+pub fn conv2d(
+    mut s: Session,
+    x_id: u64,
+    w_id: u64,
+    bias_id: Option<u64>,
+    stride_h: u64,
+    stride_w: u64,
+    pad_h: u64,
+    pad_w: u64,
+) -> u64 fails { bml.core.Error } {
+    let x_sh = s.shape_4d(x_id)?
+    let w_sh = s.shape_4d(w_id)?
+    let n_batch = x_sh.0
+    let c_in = x_sh.1
+    let h_in = x_sh.2
+    let w_in = x_sh.3
+    let c_out = w_sh.0
+    let w_cin = w_sh.1
+    let kh = w_sh.2
+    let kw = w_sh.3
+    if c_in != w_cin {
+        fail bml.core.Error.DimensionMismatch { lhs: c_in, rhs: w_cin }
+    }
+    let h_out = conv_out_dim(h_in, kh, stride_h, pad_h)?
+    let w_out = conv_out_dim(w_in, kw, stride_w, pad_w)?
+
+    let bias_vec: Vec<f64> = []
+    if bias_id is .Some(bid) {
+        let bv = s.tensor(bid)?
+        if bv.len() != c_out || (bv.rows() != 1 && bv.cols() != 1) {
+            fail bml.core.Error.InvalidConfig { code: ERR_CONV_CONFIG }
+        }
+        let braw = bv.to_f64_vec()
+        for v in braw {
+            bias_vec.push(v)
+        }
+    } else {
+        for _ in 0..c_out {
+            bias_vec.push(0.0)
+        }
+    }
+
+    let xv = s.tensor_vec(x_id)?
+    let wv = s.tensor_vec(w_id)?
+    let out_vals: Vec<f64> = []
+    let hw_in = h_in * w_in
+    let chw_in = c_in * hw_in
+    let k_hw = kh * kw
+    let ck_hw = c_in * k_hw
+
+    for n in 0..n_batch {
+        let x_n_base = n * chw_in
+        for co in 0..c_out {
+            let w_co_base = co * ck_hw
+            let b_val = bias_vec[co]
+            for oh in 0..h_out {
+                let ih_start = oh * stride_h
+                for ow in 0..w_out {
+                    let iw_start = ow * stride_w
+                    let acc: f64 = b_val
+                    for ci in 0..c_in {
+                        let x_nc_base = x_n_base + ci * hw_in
+                        let w_coc_base = w_co_base + ci * k_hw
+                        for r in 0..kh {
+                            let ih_pad = ih_start + r
+                            if ih_pad >= pad_h && (ih_pad - pad_h) < h_in {
+                                let ih = ih_pad - pad_h
+                                let x_row_base = x_nc_base + ih * w_in
+                                let w_row_base = w_coc_base + r * kw
+                                for c in 0..kw {
+                                    let iw_pad = iw_start + c
+                                    if iw_pad >= pad_w && (iw_pad - pad_w) < w_in {
+                                        let iw = iw_pad - pad_w
+                                        acc += xv[x_row_base + iw] * wv[w_row_base + c]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    out_vals.push(acc)
+                }
+            }
+        }
+    }
+
+    let out_shape = TensorShape.d4(n_batch, c_out, h_out, w_out)?
+    let storage = out_shape.as_2d_storage()
+    let out_arr = bml.array.Array.from_f64(storage.0, storage.1, out_vals)?
+    out_arr.require_finite()?
+    match bias_id {
+        .Some(bid) => push_node_shaped(mut s, move out_arr, move out_shape, Op.Conv2dBias(x_id, w_id, bid, stride_h, stride_w, pad_h, pad_w)),
+        .None => push_node_shaped(mut s, move out_arr, move out_shape, Op.Conv2d(x_id, w_id, stride_h, stride_w, pad_h, pad_w)),
+    }
+}
+
+priv fn conv2d_backward_arrays(
+    x_val: bml.array.Array,
+    x_sh: (u64, u64, u64, u64),
+    w_val: bml.array.Array,
+    w_sh: (u64, u64, u64, u64),
+    g_val: bml.array.Array,
+    out_sh: (u64, u64, u64, u64),
+    stride_h: u64,
+    stride_w: u64,
+    pad_h: u64,
+    pad_w: u64,
+) -> (bml.array.Array, bml.array.Array, Vec<f64>) fails { bml.core.Error } {
+    let n_batch = x_sh.0
+    let c_in = x_sh.1
+    let h_in = x_sh.2
+    let w_in = x_sh.3
+    let c_out = w_sh.0
+    let kh = w_sh.2
+    let kw = w_sh.3
+    let h_out = out_sh.2
+    let w_out = out_sh.3
+
+    let xv = x_val.to_f64_vec()
+    let wv = w_val.to_f64_vec()
+    let gv = g_val.to_f64_vec()
+
+    let dx: Vec<f64> = []
+    for _ in 0..xv.len() {
+        dx.push(0.0)
+    }
+    let dw: Vec<f64> = []
+    for _ in 0..wv.len() {
+        dw.push(0.0)
+    }
+    let db: Vec<f64> = []
+    for _ in 0..c_out {
+        db.push(0.0)
+    }
+
+    let hw_in = h_in * w_in
+    let chw_in = c_in * hw_in
+    let k_hw = kh * kw
+    let ck_hw = c_in * k_hw
+    let hw_out = h_out * w_out
+    let chw_out = c_out * hw_out
+
+    for n in 0..n_batch {
+        let x_n_base = n * chw_in
+        let g_n_base = n * chw_out
+        for co in 0..c_out {
+            let w_co_base = co * ck_hw
+            let g_nco_base = g_n_base + co * hw_out
+            let b_acc: f64 = 0.0
+            for oh in 0..h_out {
+                let ih_start = oh * stride_h
+                let g_row_base = g_nco_base + oh * w_out
+                for ow in 0..w_out {
+                    let iw_start = ow * stride_w
+                    let g = gv[g_row_base + ow]
+                    b_acc += g
+                    for ci in 0..c_in {
+                        let x_nc_base = x_n_base + ci * hw_in
+                        let w_coc_base = w_co_base + ci * k_hw
+                        for r in 0..kh {
+                            let ih_pad = ih_start + r
+                            if ih_pad >= pad_h && (ih_pad - pad_h) < h_in {
+                                let ih = ih_pad - pad_h
+                                let x_row_base = x_nc_base + ih * w_in
+                                let w_row_base = w_coc_base + r * kw
+                                for c in 0..kw {
+                                    let iw_pad = iw_start + c
+                                    if iw_pad >= pad_w && (iw_pad - pad_w) < w_in {
+                                        let iw = iw_pad - pad_w
+                                        let x_idx = x_row_base + iw
+                                        let w_idx = w_row_base + c
+                                        dx[x_idx] += g * wv[w_idx]
+                                        dw[w_idx] += g * xv[x_idx]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            db[co] += b_acc
+        }
+    }
+
+    let dx_arr = bml.array.Array.from_f64(x_val.rows(), x_val.cols(), dx)?
+    let dw_arr = bml.array.Array.from_f64(w_val.rows(), w_val.cols(), dw)?
+    (dx_arr, dw_arr, db)
+}
+
+/// 2D convolutional layer over NCHW inputs `(N, C_in, H, W)`.
+/// Weight shape is `(C_out, C_in, kernel_h, kernel_w)`; optional bias is `(1, C_out)`.
+@derive(Copy, Eq)
+pub struct Conv2d {
+    pub weight: u64
+    pub bias: Option<u64>
+    pub in_channels: u64
+    pub out_channels: u64
+    pub kernel_h: u64
+    pub kernel_w: u64
+    pub stride_h: u64
+    pub stride_w: u64
+    pub pad_h: u64
+    pub pad_w: u64
+}
+
+/// Create a Conv2d layer with asymmetric 2D kernel/stride/padding and Glorot-uniform
+/// weights drawn deterministically from `SplitMix64(seed)` (zero bias when `use_bias`).
+pub fn Conv2d.new_2d(
+    mut s: Session,
+    seed: u64,
+    in_channels: u64,
+    out_channels: u64,
+    kernel_h: u64,
+    kernel_w: u64,
+    stride_h: u64,
+    stride_w: u64,
+    pad_h: u64,
+    pad_w: u64,
+    use_bias: bool,
+) -> Conv2d fails { bml.core.Error } {
+    if in_channels == 0 || out_channels == 0 || kernel_h == 0 || kernel_w == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_ZERO_DIM }
+    }
+    if stride_h == 0 || stride_w == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_CONV_CONFIG }
+    }
+    let fan_in = in_channels * kernel_h * kernel_w
+    let fan_out = out_channels * kernel_h * kernel_w
+    let limit = (6.0 / (fan_in.to_f64() + fan_out.to_f64())).sqrt()
+    let rng = bml.core.SplitMix64.new(seed)
+    let count = out_channels * in_channels * kernel_h * kernel_w
+    let w_vals: Vec<f64> = []
+    for _ in 0..count {
+        let u = rng.next_f64()
+        w_vals.push((2.0 * u - 1.0) * limit)
+    }
+    let weight_id = Session.param_4d(mut s, out_channels, in_channels, kernel_h, kernel_w, w_vals)?
+    let bias_opt: Option<u64> = if use_bias {
+        let b_arr = bml.array.Array.zeros(.F64, 1, out_channels)?
+        let b_id = Session.param(mut s, b_arr)?
+        .Some(b_id)
+    } else {
+        .None
+    }
+    Conv2d {
+        weight: weight_id,
+        bias: bias_opt,
+        in_channels,
+        out_channels,
+        kernel_h,
+        kernel_w,
+        stride_h,
+        stride_w,
+        pad_h,
+        pad_w,
+    }
+}
+
+/// Create a Conv2d layer with square kernel, stride, and padding.
+pub fn Conv2d.new(
+    mut s: Session,
+    seed: u64,
+    in_channels: u64,
+    out_channels: u64,
+    kernel_size: u64,
+    stride: u64,
+    padding: u64,
+    use_bias: bool,
+) -> Conv2d fails { bml.core.Error } {
+    Conv2d.new_2d(mut s, seed, in_channels, out_channels, kernel_size, kernel_size, stride, stride, padding, padding, use_bias)?
+}
+
+/// Tracked parameter IDs `[weight]` or `[weight, bias]`.
+pub fn Conv2d.parameters(c: Conv2d) -> Vec<u64> {
+    let out: Vec<u64> = []
+    out.push(c.weight)
+    if c.bias is .Some(bid) {
+        out.push(bid)
+    }
+    out
+}
+
+/// Forward pass of `Conv2d` on a 4D NCHW input node.
+pub fn Conv2d.forward(c: Conv2d, mut s: Session, x_id: u64) -> u64 fails { bml.core.Error } {
+    let w_sh = s.shape_4d(c.weight)?
+    if w_sh.0 != c.out_channels || w_sh.1 != c.in_channels || w_sh.2 != c.kernel_h || w_sh.3 != c.kernel_w {
+        fail bml.core.Error.InvalidConfig { code: ERR_LAYER_SHAPE }
+    }
+    conv2d(mut s, x_id, c.weight, c.bias, c.stride_h, c.stride_w, c.pad_h, c.pad_w)?
+}
+
+/// Functional 2D max pooling over NCHW input `(N, C, H, W)`.
+/// Padded border cells are treated as `-infinity`; ties route to the first
+/// row-major `(kh, kw)` maximum.
+pub fn max_pool2d(
+    mut s: Session,
+    x_id: u64,
+    kernel_h: u64,
+    kernel_w: u64,
+    stride_h: u64,
+    stride_w: u64,
+    pad_h: u64,
+    pad_w: u64,
+) -> u64 fails { bml.core.Error } {
+    let x_sh = s.shape_4d(x_id)?
+    let n_batch = x_sh.0
+    let channels = x_sh.1
+    let h_in = x_sh.2
+    let w_in = x_sh.3
+    let h_out = pool_out_dim(h_in, kernel_h, stride_h, pad_h)?
+    let w_out = pool_out_dim(w_in, kernel_w, stride_w, pad_w)?
+
+    let xv = s.tensor_vec(x_id)?
+    let out_vals: Vec<f64> = []
+    let hw_in = h_in * w_in
+    let chw_in = channels * hw_in
+
+    for n in 0..n_batch {
+        let n_base = n * chw_in
+        for ch in 0..channels {
+            let nc_base = n_base + ch * hw_in
+            for oh in 0..h_out {
+                let ih_start = oh * stride_h
+                for ow in 0..w_out {
+                    let iw_start = ow * stride_w
+                    let found = false
+                    let best: f64 = 0.0
+                    for r in 0..kernel_h {
+                        let ih_pad = ih_start + r
+                        if ih_pad >= pad_h && (ih_pad - pad_h) < h_in {
+                            let ih = ih_pad - pad_h
+                            let row_base = nc_base + ih * w_in
+                            for c in 0..kernel_w {
+                                let iw_pad = iw_start + c
+                                if iw_pad >= pad_w && (iw_pad - pad_w) < w_in {
+                                    let iw = iw_pad - pad_w
+                                    let v = xv[row_base + iw]
+                                    if !found || v > best {
+                                        best = v
+                                        found = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !found {
+                        fail bml.core.Error.InvalidConfig { code: ERR_CONV_CONFIG }
+                    }
+                    out_vals.push(best)
+                }
+            }
+        }
+    }
+
+    let out_shape = TensorShape.d4(n_batch, channels, h_out, w_out)?
+    let storage = out_shape.as_2d_storage()
+    let out_arr = bml.array.Array.from_f64(storage.0, storage.1, out_vals)?
+    push_node_shaped(mut s, move out_arr, move out_shape, Op.MaxPool2d(x_id, kernel_h, kernel_w, stride_h, stride_w, pad_h, pad_w))
+}
+
+priv fn max_pool2d_backward_array(
+    x_val: bml.array.Array,
+    x_sh: (u64, u64, u64, u64),
+    g_val: bml.array.Array,
+    out_sh: (u64, u64, u64, u64),
+    kernel_h: u64,
+    kernel_w: u64,
+    stride_h: u64,
+    stride_w: u64,
+    pad_h: u64,
+    pad_w: u64,
+) -> bml.array.Array fails { bml.core.Error } {
+    let n_batch = x_sh.0
+    let channels = x_sh.1
+    let h_in = x_sh.2
+    let w_in = x_sh.3
+    let h_out = out_sh.2
+    let w_out = out_sh.3
+    let xv = x_val.to_f64_vec()
+    let gv = g_val.to_f64_vec()
+    let dx: Vec<f64> = []
+    for _ in 0..xv.len() {
+        dx.push(0.0)
+    }
+
+    let hw_in = h_in * w_in
+    let chw_in = channels * hw_in
+    let hw_out = h_out * w_out
+    let chw_out = channels * hw_out
+
+    for n in 0..n_batch {
+        let n_base = n * chw_in
+        let g_n_base = n * chw_out
+        for ch in 0..channels {
+            let nc_base = n_base + ch * hw_in
+            let g_nc_base = g_n_base + ch * hw_out
+            for oh in 0..h_out {
+                let ih_start = oh * stride_h
+                let g_row_base = g_nc_base + oh * w_out
+                for ow in 0..w_out {
+                    let iw_start = ow * stride_w
+                    let found = false
+                    let best: f64 = 0.0
+                    let best_idx: u64 = 0
+                    for r in 0..kernel_h {
+                        let ih_pad = ih_start + r
+                        if ih_pad >= pad_h && (ih_pad - pad_h) < h_in {
+                            let ih = ih_pad - pad_h
+                            let row_base = nc_base + ih * w_in
+                            for c in 0..kernel_w {
+                                let iw_pad = iw_start + c
+                                if iw_pad >= pad_w && (iw_pad - pad_w) < w_in {
+                                    let iw = iw_pad - pad_w
+                                    let idx = row_base + iw
+                                    let v = xv[idx]
+                                    if !found || v > best {
+                                        best = v
+                                        best_idx = idx
+                                        found = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !found {
+                        fail bml.core.Error.InvalidConfig { code: ERR_CONV_CONFIG }
+                    }
+                    dx[best_idx] += gv[g_row_base + ow]
+                }
+            }
+        }
+    }
+
+    bml.array.Array.from_f64(x_val.rows(), x_val.cols(), dx)?
+}
+
+/// 2D max-pooling layer over NCHW tensors.
+@derive(Copy, Eq)
+pub struct MaxPool2d {
+    pub kernel_h: u64
+    pub kernel_w: u64
+    pub stride_h: u64
+    pub stride_w: u64
+    pub pad_h: u64
+    pub pad_w: u64
+}
+
+pub fn MaxPool2d.new_2d(kernel_h: u64, kernel_w: u64, stride_h: u64, stride_w: u64, pad_h: u64, pad_w: u64) -> MaxPool2d fails { bml.core.Error } {
+    if kernel_h == 0 || kernel_w == 0 || stride_h == 0 || stride_w == 0 || pad_h * 2 > kernel_h || pad_w * 2 > kernel_w {
+        fail bml.core.Error.InvalidConfig { code: ERR_CONV_CONFIG }
+    }
+    MaxPool2d { kernel_h, kernel_w, stride_h, stride_w, pad_h, pad_w }
+}
+
+pub fn MaxPool2d.new(kernel_size: u64, stride: u64, padding: u64) -> MaxPool2d fails { bml.core.Error } {
+    MaxPool2d.new_2d(kernel_size, kernel_size, stride, stride, padding, padding)?
+}
+
+pub fn MaxPool2d.forward(pool: MaxPool2d, mut s: Session, x_id: u64) -> u64 fails { bml.core.Error } {
+    max_pool2d(mut s, x_id, pool.kernel_h, pool.kernel_w, pool.stride_h, pool.stride_w, pool.pad_h, pool.pad_w)?
+}
+
+/// Functional 2D average pooling over NCHW input `(N, C, H, W)` with explicit
+/// `count_include_pad` control.
+pub fn avg_pool2d_ex(
+    mut s: Session,
+    x_id: u64,
+    kernel_h: u64,
+    kernel_w: u64,
+    stride_h: u64,
+    stride_w: u64,
+    pad_h: u64,
+    pad_w: u64,
+    count_include_pad: bool,
+) -> u64 fails { bml.core.Error } {
+    let x_sh = s.shape_4d(x_id)?
+    let n_batch = x_sh.0
+    let channels = x_sh.1
+    let h_in = x_sh.2
+    let w_in = x_sh.3
+    let h_out = pool_out_dim(h_in, kernel_h, stride_h, pad_h)?
+    let w_out = pool_out_dim(w_in, kernel_w, stride_w, pad_w)?
+
+    let xv = s.tensor_vec(x_id)?
+    let out_vals: Vec<f64> = []
+    let hw_in = h_in * w_in
+    let chw_in = channels * hw_in
+    let full_area = (kernel_h * kernel_w).to_f64()
+
+    for n in 0..n_batch {
+        let n_base = n * chw_in
+        for ch in 0..channels {
+            let nc_base = n_base + ch * hw_in
+            for oh in 0..h_out {
+                let ih_start = oh * stride_h
+                for ow in 0..w_out {
+                    let iw_start = ow * stride_w
+                    let sum: f64 = 0.0
+                    let valid_count: u64 = 0
+                    for r in 0..kernel_h {
+                        let ih_pad = ih_start + r
+                        if ih_pad >= pad_h && (ih_pad - pad_h) < h_in {
+                            let ih = ih_pad - pad_h
+                            let row_base = nc_base + ih * w_in
+                            for c in 0..kernel_w {
+                                let iw_pad = iw_start + c
+                                if iw_pad >= pad_w && (iw_pad - pad_w) < w_in {
+                                    let iw = iw_pad - pad_w
+                                    sum += xv[row_base + iw]
+                                    valid_count += 1
+                                }
+                            }
+                        }
+                    }
+                    if valid_count == 0 {
+                        fail bml.core.Error.InvalidConfig { code: ERR_CONV_CONFIG }
+                    }
+                    let denom = if count_include_pad { full_area } else { valid_count.to_f64() }
+                    out_vals.push(sum / denom)
+                }
+            }
+        }
+    }
+
+    let out_shape = TensorShape.d4(n_batch, channels, h_out, w_out)?
+    let storage = out_shape.as_2d_storage()
+    let out_arr = bml.array.Array.from_f64(storage.0, storage.1, out_vals)?
+    let flag: u64 = if count_include_pad { 1 } else { 0 }
+    push_node_shaped(mut s, move out_arr, move out_shape, Op.AvgPool2d(x_id, kernel_h, kernel_w, stride_h, stride_w, pad_h, pad_w, flag))
+}
+
+/// Functional 2D average pooling with `count_include_pad = true`.
+pub fn avg_pool2d(
+    mut s: Session,
+    x_id: u64,
+    kernel_h: u64,
+    kernel_w: u64,
+    stride_h: u64,
+    stride_w: u64,
+    pad_h: u64,
+    pad_w: u64,
+) -> u64 fails { bml.core.Error } {
+    avg_pool2d_ex(mut s, x_id, kernel_h, kernel_w, stride_h, stride_w, pad_h, pad_w, true)?
+}
+
+priv fn avg_pool2d_backward_array(
+    x_val: bml.array.Array,
+    x_sh: (u64, u64, u64, u64),
+    g_val: bml.array.Array,
+    out_sh: (u64, u64, u64, u64),
+    kernel_h: u64,
+    kernel_w: u64,
+    stride_h: u64,
+    stride_w: u64,
+    pad_h: u64,
+    pad_w: u64,
+    count_include_pad: bool,
+) -> bml.array.Array fails { bml.core.Error } {
+    let n_batch = x_sh.0
+    let channels = x_sh.1
+    let h_in = x_sh.2
+    let w_in = x_sh.3
+    let h_out = out_sh.2
+    let w_out = out_sh.3
+    let gv = g_val.to_f64_vec()
+    let dx: Vec<f64> = []
+    for _ in 0..x_val.len() {
+        dx.push(0.0)
+    }
+
+    let hw_in = h_in * w_in
+    let chw_in = channels * hw_in
+    let hw_out = h_out * w_out
+    let chw_out = channels * hw_out
+    let full_area = (kernel_h * kernel_w).to_f64()
+
+    for n in 0..n_batch {
+        let n_base = n * chw_in
+        let g_n_base = n * chw_out
+        for ch in 0..channels {
+            let nc_base = n_base + ch * hw_in
+            let g_nc_base = g_n_base + ch * hw_out
+            for oh in 0..h_out {
+                let ih_start = oh * stride_h
+                let g_row_base = g_nc_base + oh * w_out
+                for ow in 0..w_out {
+                    let iw_start = ow * stride_w
+                    let valid_count: u64 = 0
+                    if !count_include_pad {
+                        for r in 0..kernel_h {
+                            let ih_pad = ih_start + r
+                            if ih_pad >= pad_h && (ih_pad - pad_h) < h_in {
+                                for c in 0..kernel_w {
+                                    let iw_pad = iw_start + c
+                                    if iw_pad >= pad_w && (iw_pad - pad_w) < w_in {
+                                        valid_count += 1
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let denom = if count_include_pad { full_area } else { valid_count.to_f64() }
+                    let share = gv[g_row_base + ow] / denom
+                    for r in 0..kernel_h {
+                        let ih_pad = ih_start + r
+                        if ih_pad >= pad_h && (ih_pad - pad_h) < h_in {
+                            let ih = ih_pad - pad_h
+                            let row_base = nc_base + ih * w_in
+                            for c in 0..kernel_w {
+                                let iw_pad = iw_start + c
+                                if iw_pad >= pad_w && (iw_pad - pad_w) < w_in {
+                                    let iw = iw_pad - pad_w
+                                    dx[row_base + iw] += share
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    bml.array.Array.from_f64(x_val.rows(), x_val.cols(), dx)?
+}
+
+/// 2D average-pooling layer over NCHW tensors.
+@derive(Copy, Eq)
+pub struct AvgPool2d {
+    pub kernel_h: u64
+    pub kernel_w: u64
+    pub stride_h: u64
+    pub stride_w: u64
+    pub pad_h: u64
+    pub pad_w: u64
+    pub count_include_pad: bool
+}
+
+pub fn AvgPool2d.new_2d(
+    kernel_h: u64,
+    kernel_w: u64,
+    stride_h: u64,
+    stride_w: u64,
+    pad_h: u64,
+    pad_w: u64,
+    count_include_pad: bool,
+) -> AvgPool2d fails { bml.core.Error } {
+    if kernel_h == 0 || kernel_w == 0 || stride_h == 0 || stride_w == 0 || pad_h * 2 > kernel_h || pad_w * 2 > kernel_w {
+        fail bml.core.Error.InvalidConfig { code: ERR_CONV_CONFIG }
+    }
+    AvgPool2d { kernel_h, kernel_w, stride_h, stride_w, pad_h, pad_w, count_include_pad }
+}
+
+pub fn AvgPool2d.new(kernel_size: u64, stride: u64, padding: u64) -> AvgPool2d fails { bml.core.Error } {
+    AvgPool2d.new_2d(kernel_size, kernel_size, stride, stride, padding, padding, true)?
+}
+
+pub fn AvgPool2d.forward(pool: AvgPool2d, mut s: Session, x_id: u64) -> u64 fails { bml.core.Error } {
+    avg_pool2d_ex(mut s, x_id, pool.kernel_h, pool.kernel_w, pool.stride_h, pool.stride_w, pool.pad_h, pool.pad_w, pool.count_include_pad)?
+}
+
+/// Functional 2D adaptive average pooling mapping `(N, C, H_in, W_in)` to
+/// `(N, C, out_h, out_w)` using floor/ceil bin boundaries:
+/// `start = (o * in_dim) / out_dim`, `end = ((o + 1) * in_dim + out_dim - 1) / out_dim`.
+pub fn adaptive_avg_pool2d(mut s: Session, x_id: u64, out_h: u64, out_w: u64) -> u64 fails { bml.core.Error } {
+    if out_h == 0 || out_w == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_CONV_CONFIG }
+    }
+    let x_sh = s.shape_4d(x_id)?
+    let n_batch = x_sh.0
+    let channels = x_sh.1
+    let h_in = x_sh.2
+    let w_in = x_sh.3
+    let xv = s.tensor_vec(x_id)?
+    let out_vals: Vec<f64> = []
+    let hw_in = h_in * w_in
+    let chw_in = channels * hw_in
+
+    for n in 0..n_batch {
+        let n_base = n * chw_in
+        for ch in 0..channels {
+            let nc_base = n_base + ch * hw_in
+            for oh in 0..out_h {
+                let h_start = (oh * h_in) / out_h
+                let h_end = ((oh + 1) * h_in + out_h - 1) / out_h
+                for ow in 0..out_w {
+                    let w_start = (ow * w_in) / out_w
+                    let w_end = ((ow + 1) * w_in + out_w - 1) / out_w
+                    let sum: f64 = 0.0
+                    for ih in h_start..h_end {
+                        let row_base = nc_base + ih * w_in
+                        for iw in w_start..w_end {
+                            sum += xv[row_base + iw]
+                        }
+                    }
+                    let count = ((h_end - h_start) * (w_end - w_start)).to_f64()
+                    out_vals.push(sum / count)
+                }
+            }
+        }
+    }
+
+    let out_shape = TensorShape.d4(n_batch, channels, out_h, out_w)?
+    let storage = out_shape.as_2d_storage()
+    let out_arr = bml.array.Array.from_f64(storage.0, storage.1, out_vals)?
+    push_node_shaped(mut s, move out_arr, move out_shape, Op.AdaptiveAvgPool2d(x_id, out_h, out_w))
+}
+
+priv fn adaptive_avg_pool2d_backward_array(
+    x_val: bml.array.Array,
+    x_sh: (u64, u64, u64, u64),
+    g_val: bml.array.Array,
+    out_h: u64,
+    out_w: u64,
+) -> bml.array.Array fails { bml.core.Error } {
+    let n_batch = x_sh.0
+    let channels = x_sh.1
+    let h_in = x_sh.2
+    let w_in = x_sh.3
+    let gv = g_val.to_f64_vec()
+    let dx: Vec<f64> = []
+    for _ in 0..x_val.len() {
+        dx.push(0.0)
+    }
+
+    let hw_in = h_in * w_in
+    let chw_in = channels * hw_in
+    let hw_out = out_h * out_w
+    let chw_out = channels * hw_out
+
+    for n in 0..n_batch {
+        let n_base = n * chw_in
+        let g_n_base = n * chw_out
+        for ch in 0..channels {
+            let nc_base = n_base + ch * hw_in
+            let g_nc_base = g_n_base + ch * hw_out
+            for oh in 0..out_h {
+                let h_start = (oh * h_in) / out_h
+                let h_end = ((oh + 1) * h_in + out_h - 1) / out_h
+                let g_row_base = g_nc_base + oh * out_w
+                for ow in 0..out_w {
+                    let w_start = (ow * w_in) / out_w
+                    let w_end = ((ow + 1) * w_in + out_w - 1) / out_w
+                    let count = ((h_end - h_start) * (w_end - w_start)).to_f64()
+                    let share = gv[g_row_base + ow] / count
+                    for ih in h_start..h_end {
+                        let row_base = nc_base + ih * w_in
+                        for iw in w_start..w_end {
+                            dx[row_base + iw] += share
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    bml.array.Array.from_f64(x_val.rows(), x_val.cols(), dx)?
+}
+
+/// 2D adaptive average-pooling layer over NCHW tensors.
+@derive(Copy, Eq)
+pub struct AdaptiveAvgPool2d {
+    pub out_h: u64
+    pub out_w: u64
+}
+
+pub fn AdaptiveAvgPool2d.new(out_h: u64, out_w: u64) -> AdaptiveAvgPool2d fails { bml.core.Error } {
+    if out_h == 0 || out_w == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_CONV_CONFIG }
+    }
+    AdaptiveAvgPool2d { out_h, out_w }
+}
+
+pub fn AdaptiveAvgPool2d.forward(pool: AdaptiveAvgPool2d, mut s: Session, x_id: u64) -> u64 fails { bml.core.Error } {
+    adaptive_avg_pool2d(mut s, x_id, pool.out_h, pool.out_w)?
+}
+
+/// Flatten an N-D tensor `(d0, d1, ..., dk)` (such as NCHW `(N, C, H, W)`) into
+/// a 2D `(d0, d1 * ... * dk)` tensor preserving batch dimension `d0`.
+pub fn flatten(mut s: Session, x_id: u64) -> u64 fails { bml.core.Error } {
+    let sh = s.shape_nd(x_id)?
+    let x = s.tensor(x_id)?
+    if sh.ndim() == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_SHAPE_RANK }
+    }
+    let batch = sh.dims[0]
+    let features = sh.numel() / batch
+    let out = x.reshape(batch, features)?
+    push_node(mut s, move out, Op.Flatten(x_id))
+}
+
+/// Flatten layer (`(N, C, H, W)` -> `(N, C * H * W)`).
+@derive(Copy, Eq)
+pub struct Flatten {
+    pub start_dim: u64
+}
+
+pub fn Flatten.new() -> Flatten {
+    Flatten { start_dim: 1 }
+}
+
+pub fn Flatten.forward(_f: Flatten, mut s: Session, x_id: u64) -> u64 fails { bml.core.Error } {
+    flatten(mut s, x_id)?
+}

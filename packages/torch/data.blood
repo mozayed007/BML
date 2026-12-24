@@ -1,0 +1,403 @@
+namespace bml.torch
+
+// Deterministic batch sampling, dataset loading (both SplitMix64-seeded and
+// injected-permutation variants for oracle parity), tape management helpers,
+// and L2 gradient norm clipping.
+
+/// Deterministic backward Fisher-Yates permutation of `0..dataset_len`
+/// driven by `bml.core.SplitMix64.new(seed)`.
+pub fn shuffle_indices(dataset_len: u64, seed: u64) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..dataset_len {
+        order.push(i)
+    }
+    if dataset_len > 1 {
+        let rng = bml.core.SplitMix64.new(seed)
+        for step in 0..(dataset_len - 1) {
+            let i = dataset_len - 1 - step
+            let j = rng.next_u64() % (i + 1)
+            let tmp = order[i]
+            order[i] = order[j]
+            order[j] = tmp
+        }
+    }
+    order
+}
+
+priv fn validate_permutation(dataset_len: u64, permutation: [u64]) -> Vec<u64> fails { bml.core.Error } {
+    if permutation.len() != dataset_len {
+        fail bml.core.Error.DimensionMismatch { lhs: dataset_len, rhs: permutation.len() }
+    }
+    let seen: Vec<bool> = []
+    for _ in 0..dataset_len {
+        seen.push(false)
+    }
+    let copied: Vec<u64> = []
+    for i in 0..dataset_len {
+        let idx = permutation[i]
+        if idx >= dataset_len {
+            fail bml.core.Error.IndexOutOfBounds { index: idx, len: dataset_len }
+        }
+        if seen[idx] {
+            fail bml.core.Error.InvalidConfig { code: ERR_DATA_CONFIG }
+        }
+        seen[idx] = true
+        copied.push(idx)
+    }
+    copied
+}
+
+/// Deterministic mini-batch index sampler over `0..dataset_len`.
+pub struct BatchSampler {
+    pub dataset_len: u64
+    pub batch_size: u64
+    pub drop_last: bool
+    priv order: Vec<u64>
+}
+
+/// Sequential (`0..dataset_len`) batch sampler.
+pub fn BatchSampler.sequential(
+    dataset_len: u64,
+    batch_size: u64,
+    drop_last: bool,
+) -> BatchSampler fails { bml.core.Error } {
+    if dataset_len == 0 || batch_size == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_DATA_CONFIG }
+    }
+    let order: Vec<u64> = []
+    for i in 0..dataset_len {
+        order.push(i)
+    }
+    BatchSampler { dataset_len, batch_size, drop_last, order }
+}
+
+/// Seeded `SplitMix64` shuffled batch sampler.
+pub fn BatchSampler.shuffled(
+    dataset_len: u64,
+    batch_size: u64,
+    drop_last: bool,
+    seed: u64,
+) -> BatchSampler fails { bml.core.Error } {
+    if dataset_len == 0 || batch_size == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_DATA_CONFIG }
+    }
+    let order = shuffle_indices(dataset_len, seed)
+    BatchSampler { dataset_len, batch_size, drop_last, order }
+}
+
+/// Batch sampler driven by an explicit caller-injected bijection of `0..dataset_len`
+/// for exact external-oracle parity.
+pub fn BatchSampler.from_permutation(
+    dataset_len: u64,
+    batch_size: u64,
+    drop_last: bool,
+    permutation: [u64],
+) -> BatchSampler fails { bml.core.Error } {
+    if dataset_len == 0 || batch_size == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_DATA_CONFIG }
+    }
+    let order = validate_permutation(dataset_len, permutation)?
+    BatchSampler { dataset_len, batch_size, drop_last, order }
+}
+
+/// Number of mini-batches yielded per epoch.
+pub fn BatchSampler.num_batches(bs: BatchSampler) -> u64 {
+    if bs.drop_last {
+        bs.dataset_len / bs.batch_size
+    } else {
+        (bs.dataset_len + bs.batch_size - 1) / bs.batch_size
+    }
+}
+
+/// Owned copy of the full underlying sample permutation.
+pub fn BatchSampler.permutation(bs: BatchSampler) -> Vec<u64> {
+    bs.order.clone()
+}
+
+/// Sample indices for `batch_idx` (`0 <= batch_idx < num_batches()`).
+pub fn BatchSampler.batch_indices(bs: BatchSampler, batch_idx: u64) -> Vec<u64> fails { bml.core.Error } {
+    let total = BatchSampler.num_batches(bs)
+    if batch_idx >= total {
+        fail bml.core.Error.IndexOutOfBounds { index: batch_idx, len: total }
+    }
+    let start = batch_idx * bs.batch_size
+    let end_raw = start + bs.batch_size
+    let end = if end_raw < bs.dataset_len { end_raw } else { bs.dataset_len }
+    let out: Vec<u64> = []
+    for i in start..end {
+        out.push(bs.order[i])
+    }
+    out
+}
+
+/// Materialize all mini-batch index vectors for the current epoch order.
+pub fn BatchSampler.all_batches(bs: BatchSampler) -> Vec<Vec<u64>> {
+    let total = BatchSampler.num_batches(bs)
+    let out: Vec<Vec<u64>> = []
+    for b in 0..total {
+        let start = b * bs.batch_size
+        let end_raw = start + bs.batch_size
+        let end = if end_raw < bs.dataset_len { end_raw } else { bs.dataset_len }
+        let batch: Vec<u64> = []
+        for i in start..end {
+            batch.push(bs.order[i])
+        }
+        out.push(batch)
+    }
+    out
+}
+
+/// Reshuffle the sampler order deterministically with a new `SplitMix64(seed)`.
+pub fn BatchSampler.reshuffle(mut bs: BatchSampler, seed: u64) {
+    bs.order = shuffle_indices(bs.dataset_len, seed)
+}
+
+/// One materialized mini-batch of features, N-D feature shape, targets, and source indices.
+pub struct DataBatch {
+    pub features: bml.array.Array
+    pub feature_shape: TensorShape
+    pub targets: bml.array.Array
+    pub indices: Vec<u64>
+}
+
+/// Append `batch.features` (preserving `batch.feature_shape`) and `batch.targets`
+/// as non-parameter leaves on `s`, returning `(features_id, targets_id)`.
+pub fn DataBatch.to_leaves(batch: DataBatch, mut s: Session) -> (u64, u64) fails { bml.core.Error } {
+    let x_id = Session.leaf_nd(mut s, batch.feature_shape.clone(), batch.features.to_f64_vec())?
+    let y_id = Session.leaf(mut s, batch.targets.clone())?
+    (x_id, y_id)
+}
+
+/// Deterministic in-memory dataset loader pairing feature tensors (2D or N-D
+/// batch-first) with 2D target matrices.
+pub struct DataLoader {
+    priv features: bml.array.Array
+    priv feature_shape: TensorShape
+    priv targets: bml.array.Array
+    priv sampler: BatchSampler
+    priv cursor: u64
+}
+
+priv fn validate_loader_arrays(
+    features: bml.array.Array,
+    feature_shape: TensorShape,
+    targets: bml.array.Array,
+) -> (bml.array.Array, TensorShape, bml.array.Array) fails { bml.core.Error } {
+    let f_norm = normalize_f64(features)?
+    let t_norm = normalize_f64(targets)?
+    let f_sh = TensorShape.new(feature_shape.dims.clone())?
+    if f_sh.numel() != f_norm.len() || f_sh.dims[0] != f_norm.rows() {
+        fail bml.core.Error.ShapeMismatch { rows: f_norm.rows(), cols: f_norm.cols(), len: f_sh.numel() }
+    }
+    if f_norm.rows() != t_norm.rows() {
+        fail bml.core.Error.DimensionMismatch { lhs: f_norm.rows(), rhs: t_norm.rows() }
+    }
+    (f_norm, f_sh, t_norm)
+}
+
+/// Create a `DataLoader` with explicit logical `feature_shape` (e.g. 4D NCHW or 3D BTD).
+pub fn DataLoader.new_shaped(
+    features: bml.array.Array,
+    feature_shape: TensorShape,
+    targets: bml.array.Array,
+    batch_size: u64,
+    shuffle: bool,
+    seed: u64,
+    drop_last: bool,
+) -> DataLoader fails { bml.core.Error } {
+    let checked = validate_loader_arrays(features, feature_shape, targets)?
+    let n = checked.0.rows()
+    let sampler = if shuffle {
+        BatchSampler.shuffled(n, batch_size, drop_last, seed)?
+    } else {
+        BatchSampler.sequential(n, batch_size, drop_last)?
+    }
+    DataLoader {
+        features: checked.0,
+        feature_shape: checked.1,
+        targets: checked.2,
+        sampler,
+        cursor: 0,
+    }
+}
+
+/// Create a 2D `(N x D)` `DataLoader` with optional `SplitMix64(seed)` shuffling.
+pub fn DataLoader.new(
+    features: bml.array.Array,
+    targets: bml.array.Array,
+    batch_size: u64,
+    shuffle: bool,
+    seed: u64,
+    drop_last: bool,
+) -> DataLoader fails { bml.core.Error } {
+    if features.rows() == 0 || features.cols() == 0 {
+        fail bml.core.Error.InvalidShape { rows: features.rows(), cols: features.cols() }
+    }
+    let sh = TensorShape.d2(features.rows(), features.cols())?
+    DataLoader.new_shaped(features, sh, targets, batch_size, shuffle, seed, drop_last)?
+}
+
+/// Create a `DataLoader` with explicit logical `feature_shape` and caller-injected
+/// sample `permutation` for exact external-oracle parity.
+pub fn DataLoader.from_permutation_shaped(
+    features: bml.array.Array,
+    feature_shape: TensorShape,
+    targets: bml.array.Array,
+    batch_size: u64,
+    permutation: [u64],
+    drop_last: bool,
+) -> DataLoader fails { bml.core.Error } {
+    let checked = validate_loader_arrays(features, feature_shape, targets)?
+    let n = checked.0.rows()
+    let sampler = BatchSampler.from_permutation(n, batch_size, drop_last, permutation)?
+    DataLoader {
+        features: checked.0,
+        feature_shape: checked.1,
+        targets: checked.2,
+        sampler,
+        cursor: 0,
+    }
+}
+
+/// Create a 2D `DataLoader` driven by an injected `permutation`.
+pub fn DataLoader.from_permutation(
+    features: bml.array.Array,
+    targets: bml.array.Array,
+    batch_size: u64,
+    permutation: [u64],
+    drop_last: bool,
+) -> DataLoader fails { bml.core.Error } {
+    if features.rows() == 0 || features.cols() == 0 {
+        fail bml.core.Error.InvalidShape { rows: features.rows(), cols: features.cols() }
+    }
+    let sh = TensorShape.d2(features.rows(), features.cols())?
+    DataLoader.from_permutation_shaped(features, sh, targets, batch_size, permutation, drop_last)?
+}
+
+/// Number of mini-batches in one epoch of this `DataLoader`.
+pub fn DataLoader.num_batches(dl: DataLoader) -> u64 {
+    BatchSampler.num_batches(dl.sampler)
+}
+
+/// Materialize mini-batch `batch_idx` without advancing the iteration cursor.
+pub fn DataLoader.batch_at(dl: DataLoader, batch_idx: u64) -> DataBatch fails { bml.core.Error } {
+    let idxs = BatchSampler.batch_indices(dl.sampler, batch_idx)?
+    let bsz = idxs.len()
+    let f_cols = dl.features.cols()
+    let t_cols = dl.targets.cols()
+    let fv = dl.features.to_f64_vec()
+    let tv = dl.targets.to_f64_vec()
+    let f_out: Vec<f64> = []
+    let t_out: Vec<f64> = []
+    for k in 0..bsz {
+        let row = idxs[k]
+        let fb = row * f_cols
+        for j in 0..f_cols {
+            f_out.push(fv[fb + j])
+        }
+        let tb = row * t_cols
+        for j in 0..t_cols {
+            t_out.push(tv[tb + j])
+        }
+    }
+    let batch_dims: Vec<u64> = []
+    batch_dims.push(bsz)
+    for d_i in 1..dl.feature_shape.ndim() {
+        batch_dims.push(dl.feature_shape.dims[d_i])
+    }
+    let batch_shape = TensorShape.new(batch_dims)?
+    let f_arr = bml.array.Array.from_f64(bsz, f_cols, f_out)?
+    let t_arr = bml.array.Array.from_f64(bsz, t_cols, t_out)?
+    DataBatch { features: f_arr, feature_shape: batch_shape, targets: t_arr, indices: idxs }
+}
+
+/// Yield the next mini-batch in the current epoch, or `.None` at epoch end.
+pub fn DataLoader.next_batch(mut dl: DataLoader) -> Option<DataBatch> fails { bml.core.Error } {
+    let total = BatchSampler.num_batches(dl.sampler)
+    if dl.cursor >= total {
+        return .None
+    }
+    let b = DataLoader.batch_at(dl, dl.cursor)?
+    dl.cursor += 1
+    .Some(b)
+}
+
+/// Rewind the iteration cursor to batch 0 keeping the existing sample order.
+pub fn DataLoader.reset(mut dl: DataLoader) {
+    dl.cursor = 0
+}
+
+/// Rewind the iteration cursor to batch 0 and reshuffle with `SplitMix64(seed)`.
+pub fn DataLoader.reset_shuffled(mut dl: DataLoader, seed: u64) {
+    BatchSampler.reshuffle(mut dl.sampler, seed)
+    dl.cursor = 0
+}
+
+/// Detach node `id` into a fresh non-parameter leaf on `s`.
+pub fn detach(mut s: Session, id: u64) -> u64 fails { bml.core.Error } {
+    Session.detach(mut s, id)?
+}
+
+/// Enter a no-grad block on `s`, returning a `NoGradGuard` to pass to `no_grad_exit`.
+pub fn no_grad_enter(mut s: Session) -> NoGradGuard {
+    Session.enter_no_grad(mut s)
+}
+
+/// Exit a no-grad block on `s`, restoring the previous grad-enabled flag.
+pub fn no_grad_exit(mut s: Session, guard: NoGradGuard) {
+    Session.exit_no_grad(mut s, guard)
+}
+
+/// Compact transient forward/backward tape nodes on `s` while keeping all
+/// tracked parameter leaves, IDs, shapes, values, and parameter gradients intact.
+pub fn compact_tape(mut s: Session) {
+    Session.compact_tape(mut s)
+}
+
+/// Alias for `compact_tape`.
+pub fn clear_tape(mut s: Session) {
+    Session.clear_tape(mut s)
+}
+
+/// Clip the global L2 norm of the gradients of `params` in-place to `max_norm`.
+/// Uses `clip_coef = max_norm / (total_norm + 1e-6)` when `clip_coef < 1.0`.
+/// Returns the unclipped `total_norm`.
+pub fn clip_grad_norm(mut s: Session, params: [u64], max_norm: f64) -> f64 fails { bml.core.Error } {
+    if !max_norm.is_finite() || max_norm < 0.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_OPTIM_CONFIG }
+    }
+    let n = params.len()
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if params[i] == params[j] {
+                fail bml.core.Error.InvalidConfig { code: ERR_DUPLICATE_PARAM }
+            }
+        }
+    }
+    let total_sq: f64 = 0.0
+    for i in 0..n {
+        let id = params[i]
+        ensure_param(s, id)?
+        let gv = s.nodes[id].grad.to_f64_vec()
+        for k in 0..gv.len() {
+            let v = gv[k]
+            if !v.is_finite() {
+                fail bml.core.Error.NonFinite { index: k }
+            }
+            total_sq += v * v
+        }
+    }
+    let total_norm = total_sq.sqrt()
+    if !total_norm.is_finite() {
+        fail bml.core.Error.NonFinite { index: 0 }
+    }
+    let clip_coef = max_norm / (total_norm + 1.0e-6)
+    if clip_coef < 1.0 {
+        for i in 0..n {
+            let id = params[i]
+            let scaled = s.nodes[id].grad.scale(clip_coef)
+            s.nodes[id].grad = scaled
+        }
+    }
+    total_norm
+}

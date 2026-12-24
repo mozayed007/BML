@@ -1,0 +1,233 @@
+namespace bml.ml
+
+priv fn km_test_blobs_x() -> bml.array.Array fails { bml.core.Error } {
+    bml.array.Array.from_f64(6, 2, [
+        0.0, 0.0,
+        0.2, 0.1,
+        0.1, 0.2,
+        5.0, 5.0,
+        5.1, 4.9,
+        5.2, 5.1,
+    ])?
+}
+
+test "cluster: KMeans separates two blobs with exact inertia" {
+    let x = km_test_blobs_x()?
+    let fit = (KMeans { n_clusters: 2, seed: 1 }).fit(x)?
+    assert fit.n_iter() >= 1 && fit.n_iter() <= 100
+    let labels = fit.labels()
+    assert labels.len() == 6
+    let a = labels.get(0)?
+    let b = labels.get(3)?
+    assert a != b
+    assert labels.get(1)? == a && labels.get(2)? == a
+    assert labels.get(4)? == b && labels.get(5)? == b
+    for i in 0..6 {
+        let v = labels.get(i)?
+        assert v == 0.0 || v == 1.0
+    }
+    let centers = fit.centers()?
+    assert centers.shape() == (2, 2)
+    for c in 0..2 {
+        let cx = centers.get(c, 0)?
+        let cy = centers.get(c, 1)?
+        let d_small = (cx - 0.1) * (cx - 0.1) + (cy - 0.1) * (cy - 0.1)
+        let d_large = (cx - 5.1) * (cx - 5.1) + (cy - 5.0) * (cy - 5.0)
+        assert d_small < 1e-20 || d_large < 1e-20
+    }
+    // Each blob has squared deviation sum 0.04 around its mean.
+    assert (fit.inertia() - 0.08).abs() < 1e-9
+
+    let train_pred = fit.predict(x)?
+    for i in 0..6 {
+        assert train_pred.get(i)? == labels.get(i)?
+    }
+    let fit_pred = (KMeans { n_clusters: 2, seed: 1 }).fit_predict(x)?
+    for i in 0..6 {
+        assert fit_pred.get(i)? == labels.get(i)?
+    }
+    let query = bml.array.Array.from_f64(2, 2, [0.05, 0.05, 5.0, 5.1])?
+    let qpred = fit.predict(query)?
+    assert qpred.get(0)? == a
+    assert qpred.get(1)? == b
+}
+
+test "cluster: KMeans determinism, n_init and max_iter" {
+    let x = km_test_blobs_x()?
+    let f1 = (KMeans { n_clusters: 2, seed: 7, n_init: 2 }).fit(x)?
+    let f2 = (KMeans { n_clusters: 2, seed: 7, n_init: 2 }).fit(x)?
+    let c1 = f1.centers()?
+    let c2 = f2.centers()?
+    for c in 0..2 {
+        for j in 0..2 {
+            assert c1.get(c, j)? == c2.get(c, j)?
+        }
+    }
+    assert f1.inertia() == f2.inertia()
+    assert f1.n_iter() == f2.n_iter()
+    for i in 0..6 {
+        assert f1.labels().get(i)? == f2.labels().get(i)?
+    }
+    assert (f1.inertia() - 0.08).abs() < 1e-9
+
+    let f3 = (KMeans { n_clusters: 2, seed: 42, n_init: 3 }).fit(x)?
+    assert (f3.inertia() - 0.08).abs() < 1e-9
+    assert f3.n_iter() <= 100
+
+    let one = (KMeans { n_clusters: 2, seed: 3, max_iter: 1 }).fit(x)?
+    assert one.n_iter() == 1
+    assert one.labels().len() == 6
+    assert one.inertia().is_finite() && one.inertia() >= 0.0
+}
+
+test "cluster: KMeans with k equal to n and duplicate points" {
+    let x = bml.array.Array.from_f64(3, 1, [0.0, 1.0, 2.0])?
+    let fit = (KMeans { n_clusters: 3, seed: 5 }).fit(x)?
+    assert fit.inertia() < 1e-12
+    let labels = fit.labels()
+    let seen0 = false
+    let seen1 = false
+    let seen2 = false
+    for i in 0..3 {
+        let l = labels.get(i)?
+        if l == 0.0 { seen0 = true }
+        if l == 1.0 { seen1 = true }
+        if l == 2.0 { seen2 = true }
+        assert fit.predict(x)?.get(i)? == fit.labels().get(i)?
+    }
+    assert seen0 && seen1 && seen2
+
+    let dup = bml.array.Array.from_f64(4, 1, [0.0, 0.0, 1.0, 1.0])?
+    let dfit = (KMeans { n_clusters: 2, seed: 2 }).fit(dup)?
+    assert dfit.inertia() < 1e-12
+    let dl = dfit.labels()
+    assert dl.get(0)? == dl.get(1)?
+    assert dl.get(2)? == dl.get(3)?
+    assert dl.get(0)? != dl.get(2)?
+
+    // All-identical points can leave a cluster empty under nearest-center ties;
+    // the model still returns finite centers, valid labels and zero inertia.
+    let same = bml.array.Array.from_f64(4, 1, [1.0, 1.0, 1.0, 1.0])?
+    let sfit = (KMeans { n_clusters: 2, seed: 0 }).fit(same)?
+    assert sfit.inertia().abs() < 1e-12
+    assert sfit.labels().len() == 4
+    let sc = sfit.centers()?
+    for c in 0..2 {
+        assert (sc.get(c, 0)? - 1.0).abs() < 1e-12
+    }
+    let sp = sfit.predict(same)?
+    assert sp.len() == 4
+    for i in 0..4 {
+        let v = sp.get(i)?
+        assert v == 0.0 || v == 1.0
+    }
+}
+
+test "cluster: KMeans config, shape and predict validation" {
+    let x = km_test_blobs_x()?
+
+    let zero_k = try {
+        let f = (KMeans { n_clusters: 0 }).fit(x)?
+        let _ = f.inertia()
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 1 } => true,
+        _ => false,
+    }
+    assert zero_k
+    let big_k = try {
+        let f = (KMeans { n_clusters: 7 }).fit(x)?
+        let _ = f.inertia()
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 2 } => true,
+        _ => false,
+    }
+    assert big_k
+    let zero_iter = try {
+        let f = (KMeans { n_clusters: 2, max_iter: 0 }).fit(x)?
+        let _ = f.inertia()
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 3 } => true,
+        _ => false,
+    }
+    assert zero_iter
+    let bad_tol = try {
+        let f = (KMeans { n_clusters: 2, tol: -1e-3 }).fit(x)?
+        let _ = f.inertia()
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 4 } => true,
+        _ => false,
+    }
+    assert bad_tol
+    let nan_tol = try {
+        let f = (KMeans { n_clusters: 2, tol: std.f64.NAN }).fit(x)?
+        let _ = f.inertia()
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 4 } => true,
+        _ => false,
+    }
+    assert nan_tol
+    let zero_init = try {
+        let f = (KMeans { n_clusters: 2, n_init: 0 }).fit(x)?
+        let _ = f.inertia()
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 5 } => true,
+        _ => false,
+    }
+    assert zero_init
+
+    let empty = try {
+        let f = (KMeans { n_clusters: 1 }).fit(bml.array.Array.from_f64(0, 2, [])?)?
+        let _ = f.inertia()
+        false
+    } catch {
+        bml.core.Error.EmptyInput => true,
+        _ => false,
+    }
+    assert empty
+
+    let bad_x = bml.array.Array.from_f64(2, 2, [0.0, 1.0, std.f64.NAN, 2.0])?
+    let non_finite = try {
+        let f = (KMeans { n_clusters: 1 }).fit(bad_x)?
+        let _ = f.inertia()
+        false
+    } catch {
+        bml.core.Error.NonFinite { index: 2 } => true,
+        _ => false,
+    }
+    assert non_finite
+
+    let fit = (KMeans { n_clusters: 2, seed: 1 }).fit(x)?
+    let wrong_cols = try {
+        let p = fit.predict(bml.array.Array.from_f64(1, 3, [1.0, 2.0, 3.0])?)?
+        let _ = p.len()
+        false
+    } catch {
+        bml.core.Error.DimensionMismatch { lhs: 3, rhs: 2 } => true,
+        _ => false,
+    }
+    assert wrong_cols
+    let predict_empty = try {
+        let p = fit.predict(bml.array.Array.from_f64(0, 2, [])?)?
+        let _ = p.len()
+        false
+    } catch {
+        bml.core.Error.EmptyInput => true,
+        _ => false,
+    }
+    assert predict_empty
+    let predict_bad = try {
+        let p = fit.predict(bml.array.Array.from_f64(1, 2, [0.0, std.f64.INFINITY])?)?
+        let _ = p.len()
+        false
+    } catch {
+        bml.core.Error.NonFinite { index: 1 } => true,
+        _ => false,
+    }
+    assert predict_bad
+}

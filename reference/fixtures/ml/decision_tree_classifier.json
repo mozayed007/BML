@@ -1,0 +1,160 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "ml/decision_tree_classifier",
+  "module": "ml",
+  "upstream": {
+    "package": "scikit-learn",
+    "version": "1.10.0",
+    "function": "sklearn.tree.DecisionTreeClassifier"
+  },
+  "operation": "decision_tree_classifier",
+  "inputs": {
+    "X": {
+      "dtype": "f64",
+      "shape": [
+        8,
+        1
+      ],
+      "data": [
+        [
+          0.0
+        ],
+        [
+          1.0
+        ],
+        [
+          2.0
+        ],
+        [
+          3.0
+        ],
+        [
+          4.0
+        ],
+        [
+          5.0
+        ],
+        [
+          6.0
+        ],
+        [
+          7.0
+        ]
+      ]
+    },
+    "y": {
+      "dtype": "i64",
+      "shape": [
+        8
+      ],
+      "data": [
+        0,
+        0,
+        0,
+        0,
+        1,
+        1,
+        1,
+        1
+      ]
+    },
+    "X_eval": {
+      "dtype": "f64",
+      "shape": [
+        4,
+        1
+      ],
+      "data": [
+        [
+          0.5
+        ],
+        [
+          2.5
+        ],
+        [
+          4.5
+        ],
+        [
+          6.5
+        ]
+      ]
+    },
+    "y_eval": {
+      "dtype": "i64",
+      "shape": [
+        4
+      ],
+      "data": [
+        0,
+        0,
+        1,
+        1
+      ]
+    }
+  },
+  "options": {
+    "criterion": 0,
+    "max_depth": 2,
+    "min_samples_split": 2,
+    "min_samples_leaf": 1
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "classes": {
+        "dtype": "i64",
+        "shape": [
+          2
+        ],
+        "data": [
+          0,
+          1
+        ]
+      },
+      "predict": {
+        "dtype": "i64",
+        "shape": [
+          4
+        ],
+        "data": [
+          0,
+          0,
+          1,
+          1
+        ]
+      },
+      "score": 1.0,
+      "depth": 1,
+      "n_leaves": 2
+    }
+  },
+  "comparators": {
+    "classes": {
+      "kind": "int_exact"
+    },
+    "predict": {
+      "kind": "int_exact"
+    },
+    "score": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "depth": {
+      "kind": "int_exact"
+    },
+    "n_leaves": {
+      "kind": "int_exact"
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-10,
+    "atol": 1e-12
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_ml_wave2.py",
+    "recipe": "DecisionTreeClassifier(criterion='gini', max_depth=2) on 8x1 step data; eval midpoints.",
+    "notes": "Stage 4 wave-2 sklearn oracle; Blood-native API semantics documented in bml.ml.",
+    "generated_on": "2026-12-23"
+  }
+}

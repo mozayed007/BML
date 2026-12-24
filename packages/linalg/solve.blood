@@ -1,0 +1,260 @@
+namespace bml.linalg
+
+/// Relative pivot threshold used by `solve`, `solve_matrix`, `inv`, and `det`.
+/// A pivot with absolute value <= SINGULAR_TOL * max_abs(A) marks the matrix singular.
+pub const SINGULAR_TOL: f64 = 1e-14
+
+priv fn check_finite(values: [f64]) fails { bml.core.Error } {
+    for i in 0..values.len() {
+        if !values[i].is_finite() {
+            fail bml.core.Error.NonFinite { index: i }
+        }
+    }
+}
+
+priv fn max_abs(values: [f64]) -> f64 {
+    let best: f64 = 0.0
+    for i in 0..values.len() {
+        let x = values[i].abs()
+        if x > best {
+            best = x
+        }
+    }
+    best
+}
+
+/// Shared Gaussian elimination with partial pivoting on [A | B] in f64.
+/// A is n x n, B is n x rhs; returns X row-major (n x rhs).
+/// Fails InvalidShape for non-square A, EmptyInput for n == 0 or rhs == 0,
+/// DimensionMismatch when B.rows != A.rows, NonFinite for any non-finite entry
+/// in A (flat row-major index) or B (flat row-major index), and Singular { pivot: k }
+/// when the best pivot in column k has |pivot| <= SINGULAR_TOL * max_abs(A).
+priv fn solve_core(a: bml.array.Array, b: bml.array.Array) -> Vec<f64> fails { bml.core.Error } {
+    let n = a.rows()
+    let acols = a.cols()
+    if acols != n {
+        fail bml.core.Error.InvalidShape { rows: n, cols: acols }
+    }
+    if n == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let brow = b.rows()
+    if brow != n {
+        fail bml.core.Error.DimensionMismatch { lhs: n, rhs: brow }
+    }
+    let rhs = b.cols()
+    if rhs == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let av = a.to_f64_vec()
+    let bv = b.to_f64_vec()
+    check_finite(av)?
+    check_finite(bv)?
+    let amax = max_abs(av)
+    let w = n + rhs
+    let aug: Vec<f64> = []
+    for i in 0..n {
+        for j in 0..n {
+            aug.push(av[i * n + j])
+        }
+        for j in 0..rhs {
+            aug.push(bv[i * rhs + j])
+        }
+    }
+    let tol = SINGULAR_TOL * amax
+    for k in 0..n {
+        let p = k
+        let best = aug[k * w + k].abs()
+        for i in k + 1..n {
+            let cand = aug[i * w + k].abs()
+            if cand > best {
+                best = cand
+                p = i
+            }
+        }
+        if !best.is_finite() {
+            fail bml.core.Error.NonFinite { index: k }
+        }
+        if best <= tol {
+            fail bml.core.Error.Singular { pivot: k }
+        }
+        if p != k {
+            for j in 0..w {
+                let tmp = aug[k * w + j]
+                aug[k * w + j] = aug[p * w + j]
+                aug[p * w + j] = tmp
+            }
+        }
+        let d = aug[k * w + k]
+        for i in k + 1..n {
+            let factor = aug[i * w + k] / d
+            if factor != 0.0 {
+                aug[i * w + k] = 0.0
+                for j in k + 1..w {
+                    aug[i * w + j] = aug[i * w + j] - factor * aug[k * w + j]
+                }
+            }
+        }
+    }
+    let x: Vec<f64> = []
+    for _ in 0..(n * rhs) {
+        x.push(0.0)
+    }
+    for ii in 0..n {
+        let i = n - 1 - ii
+        let d = aug[i * w + i]
+        if !d.is_finite() || d == 0.0 {
+            fail bml.core.Error.Singular { pivot: i }
+        }
+        for c in 0..rhs {
+            let acc = aug[i * w + n + c]
+            for j in i + 1..n {
+                acc -= aug[i * w + j] * x[j * rhs + c]
+            }
+            let val = acc / d
+            if !val.is_finite() {
+                fail bml.core.Error.NonFinite { index: i * rhs + c }
+            }
+            x[i * rhs + c] = val
+        }
+    }
+    x
+}
+
+/// Solve the square linear system A x = b with partial-pivoting Gaussian elimination.
+/// Inputs may be f64 or f32; all arithmetic and the returned Vector use f64.
+/// Fails InvalidShape if A is not square, EmptyInput if A is 0 x 0,
+/// DimensionMismatch if b.len() != A.rows, NonFinite if A or b contains a
+/// non-finite value, and Singular { pivot: k } when column k has no pivot with
+/// |pivot| > 1e-14 * max_abs(A).
+pub fn solve(a: bml.array.Array, b: bml.array.Vector) -> bml.array.Vector fails { bml.core.Error } {
+    let n = a.rows()
+    if a.cols() != n {
+        fail bml.core.Error.InvalidShape { rows: n, cols: a.cols() }
+    }
+    if n == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    if b.len() != n {
+        fail bml.core.Error.DimensionMismatch { lhs: n, rhs: b.len() }
+    }
+    let bvals = b.to_f64_vec()
+    let bmat = bml.array.Array.from_f64(n, 1, bvals)?
+    let x = solve_core(a, bmat)?
+    bml.array.Vector.from_f64(x)
+}
+
+/// Solve A X = B for an n x n matrix A and an n x rhs matrix B.
+/// Uses partial-pivoting Gaussian elimination in f64 and always returns an f64
+/// Array of shape n x B.cols. Fails InvalidShape for non-square A, EmptyInput
+/// for A.rows == 0 or B.cols == 0, DimensionMismatch when B.rows != A.rows,
+/// NonFinite for non-finite inputs, and Singular { pivot: k } as in `solve`.
+pub fn solve_matrix(a: bml.array.Array, b: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    let n = a.rows()
+    let acols = a.cols()
+    if acols != n {
+        fail bml.core.Error.InvalidShape { rows: n, cols: acols }
+    }
+    if n == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let brow = b.rows()
+    if brow != n {
+        fail bml.core.Error.DimensionMismatch { lhs: n, rhs: brow }
+    }
+    let rhs = b.cols()
+    if rhs == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let x = solve_core(a, b)?
+    bml.array.Array.from_f64(n, rhs, x)?
+}
+
+/// Matrix inverse computed by solving A X = I with partial-pivoting elimination.
+/// Returns an f64 n x n Array. Fails InvalidShape for non-square A, EmptyInput
+/// for a 0 x 0 matrix, NonFinite for non-finite entries, and Singular as in `solve`.
+pub fn inv(a: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    let n = a.rows()
+    let acols = a.cols()
+    if acols != n {
+        fail bml.core.Error.InvalidShape { rows: n, cols: acols }
+    }
+    if n == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let eye: Vec<f64> = []
+    for i in 0..n {
+        for j in 0..n {
+            if i == j {
+                eye.push(1.0)
+            } else {
+                eye.push(0.0)
+            }
+        }
+    }
+    let id = bml.array.Array.from_f64(n, n, eye)?
+    let x = solve_core(a, id)?
+    bml.array.Array.from_f64(n, n, x)?
+}
+
+/// Determinant of a square matrix via partial-pivoting elimination.
+/// Returns 0.0 when the matrix is singular under the threshold
+/// |pivot| <= 1e-14 * max_abs(A). Fails InvalidShape for non-square A,
+/// EmptyInput for a 0 x 0 matrix, and NonFinite for non-finite entries.
+pub fn det(a: bml.array.Array) -> f64 fails { bml.core.Error } {
+    let n = a.rows()
+    let acols = a.cols()
+    if acols != n {
+        fail bml.core.Error.InvalidShape { rows: n, cols: acols }
+    }
+    if n == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let av = a.to_f64_vec()
+    check_finite(av)?
+    let amax = max_abs(av)
+    let tol = SINGULAR_TOL * amax
+    let lu: Vec<f64> = []
+    for i in 0..(n * n) {
+        lu.push(av[i])
+    }
+    let sign: f64 = 1.0
+    let product: f64 = 1.0
+    for k in 0..n {
+        let p = k
+        let best = lu[k * n + k].abs()
+        for i in k + 1..n {
+            let cand = lu[i * n + k].abs()
+            if cand > best {
+                best = cand
+                p = i
+            }
+        }
+        if !best.is_finite() {
+            fail bml.core.Error.NonFinite { index: k }
+        }
+        if best <= tol {
+            return 0.0
+        }
+        if p != k {
+            for j in 0..n {
+                let tmp = lu[k * n + j]
+                lu[k * n + j] = lu[p * n + j]
+                lu[p * n + j] = tmp
+            }
+            sign = -sign
+        }
+        let pivot = lu[k * n + k]
+        product *= pivot
+        for i in k + 1..n {
+            let factor = lu[i * n + k] / pivot
+            if factor != 0.0 {
+                lu[i * n + k] = 0.0
+                for j in k + 1..n {
+                    lu[i * n + j] = lu[i * n + j] - factor * lu[k * n + j]
+                }
+            }
+        }
+    }
+    sign * product
+}

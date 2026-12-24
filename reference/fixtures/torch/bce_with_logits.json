@@ -1,0 +1,75 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "torch/bce_with_logits",
+  "module": "torch",
+  "upstream": {
+    "package": "torch",
+    "version": "2.16.0+cpu",
+    "function": "torch.nn.functional.binary_cross_entropy_with_logits"
+  },
+  "operation": "bce_with_logits",
+  "inputs": {
+    "logits": {
+      "dtype": "f64",
+      "shape": [
+        2,
+        3
+      ],
+      "data": [
+        [
+          0.4,
+          -1.2,
+          0.7
+        ],
+        [
+          2.0,
+          0.1,
+          -0.5
+        ]
+      ]
+    },
+    "target": {
+      "dtype": "f64",
+      "shape": [
+        2,
+        3
+      ],
+      "data": [
+        [
+          0.2,
+          0.7,
+          0.1
+        ],
+        [
+          0.1,
+          0.2,
+          0.7
+        ]
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "loss": 1.0741475706533485
+    }
+  },
+  "comparators": {
+    "loss": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-10,
+    "atol": 1e-12
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_torch.py",
+    "recipe": "F.binary_cross_entropy_with_logits(logits, target, reduction='mean').",
+    "notes": "PyTorch CPU f64 oracle; Blood explicit Session/Tape f64 semantics.",
+    "generated_on": "2026-12-23"
+  }
+}

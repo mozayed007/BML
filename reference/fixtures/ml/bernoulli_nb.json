@@ -1,0 +1,252 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "ml/bernoulli_nb",
+  "module": "ml",
+  "upstream": {
+    "package": "scikit-learn",
+    "version": "1.10.0",
+    "function": "sklearn.naive_bayes.BernoulliNB"
+  },
+  "operation": "bernoulli_nb",
+  "inputs": {
+    "X": {
+      "dtype": "f64",
+      "shape": [
+        6,
+        3
+      ],
+      "data": [
+        [
+          1.0,
+          0.0,
+          1.0
+        ],
+        [
+          1.0,
+          1.0,
+          0.0
+        ],
+        [
+          0.0,
+          1.0,
+          1.0
+        ],
+        [
+          0.0,
+          0.0,
+          1.0
+        ],
+        [
+          1.0,
+          1.0,
+          1.0
+        ],
+        [
+          0.0,
+          1.0,
+          0.0
+        ]
+      ]
+    },
+    "y": {
+      "dtype": "i64",
+      "shape": [
+        6
+      ],
+      "data": [
+        0,
+        0,
+        0,
+        1,
+        1,
+        1
+      ]
+    },
+    "X_eval": {
+      "dtype": "f64",
+      "shape": [
+        6,
+        3
+      ],
+      "data": [
+        [
+          1.0,
+          0.0,
+          1.0
+        ],
+        [
+          1.0,
+          1.0,
+          0.0
+        ],
+        [
+          0.0,
+          1.0,
+          1.0
+        ],
+        [
+          0.0,
+          0.0,
+          1.0
+        ],
+        [
+          1.0,
+          1.0,
+          1.0
+        ],
+        [
+          0.0,
+          1.0,
+          0.0
+        ]
+      ]
+    },
+    "y_eval": {
+      "dtype": "i64",
+      "shape": [
+        6
+      ],
+      "data": [
+        0,
+        0,
+        0,
+        1,
+        1,
+        1
+      ]
+    }
+  },
+  "options": {
+    "alpha": 1.0
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "classes": {
+        "dtype": "i64",
+        "shape": [
+          2
+        ],
+        "data": [
+          0,
+          1
+        ]
+      },
+      "feature_log_prob": {
+        "dtype": "f64",
+        "shape": [
+          2,
+          3
+        ],
+        "data": [
+          [
+            -0.5108256237659905,
+            -0.5108256237659905,
+            -0.5108256237659905
+          ],
+          [
+            -0.916290731874155,
+            -0.5108256237659905,
+            -0.5108256237659905
+          ]
+        ]
+      },
+      "class_log_prior": {
+        "dtype": "f64",
+        "shape": [
+          2
+        ],
+        "data": [
+          -0.6931471805599452,
+          -0.6931471805599452
+        ]
+      },
+      "predict_proba": {
+        "dtype": "f64",
+        "shape": [
+          6,
+          2
+        ],
+        "data": [
+          [
+            0.6000000000000001,
+            0.39999999999999997
+          ],
+          [
+            0.6000000000000001,
+            0.39999999999999997
+          ],
+          [
+            0.39999999999999997,
+            0.6000000000000001
+          ],
+          [
+            0.39999999999999997,
+            0.6000000000000001
+          ],
+          [
+            0.6000000000000001,
+            0.39999999999999997
+          ],
+          [
+            0.39999999999999997,
+            0.6000000000000001
+          ]
+        ]
+      },
+      "predict": {
+        "dtype": "i64",
+        "shape": [
+          6
+        ],
+        "data": [
+          0,
+          0,
+          1,
+          1,
+          0,
+          1
+        ]
+      },
+      "score": 0.6666666666666666
+    }
+  },
+  "comparators": {
+    "classes": {
+      "kind": "int_exact"
+    },
+    "feature_log_prob": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-11
+    },
+    "class_log_prior": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-11
+    },
+    "predict_proba": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-11
+    },
+    "predict": {
+      "kind": "int_exact"
+    },
+    "score": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-11
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-09,
+    "atol": 1e-11
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_ml_wave2.py",
+    "recipe": "BernoulliNB(alpha=1.0, binarize=0.0) on 6x3 binary data; eval on training X.",
+    "notes": "Stage 4 wave-2 sklearn oracle; Blood-native API semantics documented in bml.ml.",
+    "generated_on": "2026-12-23"
+  }
+}

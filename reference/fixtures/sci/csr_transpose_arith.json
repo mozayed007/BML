@@ -1,0 +1,235 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "sci/csr_transpose_arith",
+  "module": "sci",
+  "upstream": {
+    "package": "scipy",
+    "version": "1.18.1",
+    "function": "scipy.sparse.csr_matrix"
+  },
+  "operation": "csr_transpose_arith",
+  "inputs": {
+    "a": {
+      "dtype": "f64",
+      "shape": [
+        3,
+        4
+      ],
+      "data": [
+        [
+          1.0,
+          0.0,
+          2.0,
+          0.0
+        ],
+        [
+          0.0,
+          -3.0,
+          0.0,
+          1.5
+        ],
+        [
+          0.5,
+          0.0,
+          0.0,
+          -2.0
+        ]
+      ]
+    },
+    "b": {
+      "dtype": "f64",
+      "shape": [
+        3,
+        4
+      ],
+      "data": [
+        [
+          0.0,
+          1.0,
+          -2.0,
+          0.0
+        ],
+        [
+          2.5,
+          3.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.5,
+          0.0,
+          4.0,
+          1.0
+        ]
+      ]
+    }
+  },
+  "options": {
+    "scale": 2.5
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "transpose_nnz": 6,
+      "transpose_dense": {
+        "dtype": "f64",
+        "shape": [
+          4,
+          3
+        ],
+        "data": [
+          [
+            1.0,
+            0.0,
+            0.5
+          ],
+          [
+            0.0,
+            -3.0,
+            0.0
+          ],
+          [
+            2.0,
+            0.0,
+            0.0
+          ],
+          [
+            0.0,
+            1.5,
+            -2.0
+          ]
+        ]
+      },
+      "sum_nnz": 7,
+      "sum_dense": {
+        "dtype": "f64",
+        "shape": [
+          3,
+          4
+        ],
+        "data": [
+          [
+            1.0,
+            1.0,
+            0.0,
+            0.0
+          ],
+          [
+            2.5,
+            0.0,
+            0.0,
+            1.5
+          ],
+          [
+            1.0,
+            0.0,
+            4.0,
+            -1.0
+          ]
+        ]
+      },
+      "diff_nnz": 8,
+      "diff_dense": {
+        "dtype": "f64",
+        "shape": [
+          3,
+          4
+        ],
+        "data": [
+          [
+            1.0,
+            -1.0,
+            4.0,
+            0.0
+          ],
+          [
+            -2.5,
+            -6.0,
+            0.0,
+            1.5
+          ],
+          [
+            0.0,
+            0.0,
+            -4.0,
+            -3.0
+          ]
+        ]
+      },
+      "scaled_dense": {
+        "dtype": "f64",
+        "shape": [
+          3,
+          4
+        ],
+        "data": [
+          [
+            2.5,
+            0.0,
+            5.0,
+            0.0
+          ],
+          [
+            0.0,
+            -7.5,
+            0.0,
+            3.75
+          ],
+          [
+            1.25,
+            0.0,
+            0.0,
+            -5.0
+          ]
+        ]
+      },
+      "total_sum": 10.0
+    }
+  },
+  "comparators": {
+    "transpose_nnz": {
+      "kind": "int_exact"
+    },
+    "transpose_dense": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    },
+    "sum_nnz": {
+      "kind": "int_exact"
+    },
+    "sum_dense": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    },
+    "diff_nnz": {
+      "kind": "int_exact"
+    },
+    "diff_dense": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    },
+    "scaled_dense": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    },
+    "total_sum": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-12,
+    "atol": 1e-12
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_numeric_core.py",
+    "recipe": "CSR transpose, add, sub (with cancellation elimination), scale, and sum.",
+    "notes": "exact cancellations drop from nnz",
+    "generated_on": "2026-12-23"
+  }
+}

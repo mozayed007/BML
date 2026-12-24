@@ -1,0 +1,199 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "sci/spatial_knn_euclidean_manhattan",
+  "module": "sci",
+  "upstream": {
+    "package": "scipy",
+    "version": "1.18.1",
+    "function": "scipy.spatial.distance.cdist"
+  },
+  "operation": "spatial_knn",
+  "inputs": {
+    "train": {
+      "dtype": "f64",
+      "shape": [
+        6,
+        2
+      ],
+      "data": [
+        [
+          2.0,
+          2.0
+        ],
+        [
+          1.0,
+          0.0
+        ],
+        [
+          -1.5,
+          0.5
+        ],
+        [
+          0.0,
+          1.0
+        ],
+        [
+          3.0,
+          -1.0
+        ],
+        [
+          -0.5,
+          -0.5
+        ]
+      ]
+    },
+    "queries": {
+      "dtype": "f64",
+      "shape": [
+        3,
+        2
+      ],
+      "data": [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          2.2,
+          1.5
+        ],
+        [
+          -1.0,
+          0.2
+        ]
+      ]
+    }
+  },
+  "options": {
+    "k": 3
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "euc_indices": {
+        "dtype": "i64",
+        "shape": [
+          3,
+          3
+        ],
+        "data": [
+          [
+            5,
+            1,
+            3
+          ],
+          [
+            0,
+            1,
+            3
+          ],
+          [
+            2,
+            5,
+            3
+          ]
+        ]
+      },
+      "euc_distances": {
+        "dtype": "f64",
+        "shape": [
+          3,
+          3
+        ],
+        "data": [
+          [
+            0.7071067811865476,
+            1.0,
+            1.0
+          ],
+          [
+            0.5385164807134505,
+            1.9209372712298547,
+            2.2561028345356955
+          ],
+          [
+            0.58309518948453,
+            0.8602325267042626,
+            1.2806248474865698
+          ]
+        ]
+      },
+      "man_indices": {
+        "dtype": "i64",
+        "shape": [
+          3,
+          3
+        ],
+        "data": [
+          [
+            1,
+            3,
+            5
+          ],
+          [
+            0,
+            1,
+            3
+          ],
+          [
+            2,
+            5,
+            3
+          ]
+        ]
+      },
+      "man_distances": {
+        "dtype": "f64",
+        "shape": [
+          3,
+          3
+        ],
+        "data": [
+          [
+            1.0,
+            1.0,
+            1.0
+          ],
+          [
+            0.7000000000000002,
+            2.7,
+            2.7
+          ],
+          [
+            0.8,
+            1.2,
+            1.8
+          ]
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "euc_indices": {
+      "kind": "int_exact"
+    },
+    "euc_distances": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "man_indices": {
+      "kind": "int_exact"
+    },
+    "man_distances": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-10,
+    "atol": 1e-12
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_numeric_core.py",
+    "recipe": "Exact k-NN (k=3) under Euclidean and Manhattan distances with deterministic smaller-index tie-breaking.",
+    "notes": "includes equidistant query [0,0] vs [1,0] (idx 1) and [0,1] (idx 3)",
+    "generated_on": "2026-12-23"
+  }
+}

@@ -1,0 +1,206 @@
+namespace bml.statsmodels
+
+// Nonparametric survival analysis: Kaplan-Meier product-limit estimator
+// with right censoring and Greenwood standard errors.
+
+/// Survival duration must be finite and non-negative.
+pub const ERR_BAD_DURATION: u64 = 50
+/// Event indicator must be 0.0 (right-censored) or 1.0 (observed event).
+pub const ERR_BAD_EVENT: u64 = 51
+
+/// Kaplan-Meier product-limit survival estimator for right-censored duration data.
+///
+/// Tie convention at time `t`: observed events (`event_observed == 1.0`) occur
+/// immediately prior to right-censorings (`event_observed == 0.0`) at the same
+/// timestamp, so subjects censored at `t` remain in the risk set `n_j` for
+/// events at `t`.
+///
+/// `times` holds all distinct sorted observation times `t_0 < t_1 < ... < t_{m-1}`
+/// present in `durations`, and `survival` holds `S(t_j) = prod_{l <= j} (1 - d_l / n_l)`.
+/// `median_survival` returns `inf { t_j : S(t_j) <= 0.5 }`, or `NaN` when the
+/// estimated survival function never drops to or below `0.5`.
+@derive(Copy)
+pub struct KaplanMeier {}
+
+/// Fitted Kaplan-Meier survival curve and risk-set table.
+pub struct KaplanMeierResults {
+    priv times: bml.array.Vector
+    priv survival: bml.array.Vector
+    priv bse: bml.array.Vector
+    priv at_risk: bml.array.Vector
+    priv events: bml.array.Vector
+    priv censored: bml.array.Vector
+    priv median_survival: f64
+    priv nobs: u64
+    priv total_events: u64
+}
+
+pub fn KaplanMeierResults.times(r: KaplanMeierResults) -> bml.array.Vector { r.times.clone() }
+pub fn KaplanMeierResults.survival(r: KaplanMeierResults) -> bml.array.Vector { r.survival.clone() }
+pub fn KaplanMeierResults.bse(r: KaplanMeierResults) -> bml.array.Vector { r.bse.clone() }
+pub fn KaplanMeierResults.at_risk(r: KaplanMeierResults) -> bml.array.Vector { r.at_risk.clone() }
+pub fn KaplanMeierResults.events(r: KaplanMeierResults) -> bml.array.Vector { r.events.clone() }
+pub fn KaplanMeierResults.censored(r: KaplanMeierResults) -> bml.array.Vector { r.censored.clone() }
+pub fn KaplanMeierResults.median_survival(r: KaplanMeierResults) -> f64 { r.median_survival }
+pub fn KaplanMeierResults.nobs(r: KaplanMeierResults) -> u64 { r.nobs }
+pub fn KaplanMeierResults.total_events(r: KaplanMeierResults) -> u64 { r.total_events }
+
+/// Evaluate the right-continuous step survival function `S(t)` at any `t`.
+/// Returns `1.0` before the first observed time, `S(t_j)` on `[t_j, t_{j+1})`,
+/// and `NaN` when `t` is `NaN`.
+pub fn KaplanMeierResults.predict(r: KaplanMeierResults, t: f64) -> f64 {
+    if std.f64.is_nan(t) {
+        return std.f64.NAN
+    }
+    let m = r.times.len()
+    if m == 0 {
+        return 1.0
+    }
+    let first_t = r.times.get(0) ?? 0.0
+    if t < first_t {
+        return 1.0
+    }
+    let val: f64 = 1.0
+    for j in 0..m {
+        let tj = r.times.get(j) ?? 0.0
+        if tj <= t {
+            val = r.survival.get(j) ?? val
+        }
+    }
+    val
+}
+
+/// Smallest observed time `t_j` with `1 - S(t_j) >= q` (`S(t_j) <= 1 - q`),
+/// or `NaN` if the survival curve never reaches `1 - q`.
+/// Fails `InvalidConfig { code: ERR_BAD_ALPHA }` when `q` is outside `(0, 1)`.
+pub fn KaplanMeierResults.quantile(r: KaplanMeierResults, q: f64) -> f64 fails { bml.core.Error } {
+    if !std.f64.is_finite(q) || q <= 0.0 || q >= 1.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_ALPHA }
+    }
+    let target = 1.0 - q
+    let m = r.times.len()
+    for j in 0..m {
+        let sj = r.survival.get(j)?
+        if sj <= target + 1.0e-12 {
+            return r.times.get(j)?
+        }
+    }
+    std.f64.NAN
+}
+
+priv fn km_fit_core(durations: bml.array.Vector, event_observed: bml.array.Vector) -> KaplanMeierResults fails { bml.core.Error } {
+    let n = durations.len()
+    if event_observed.len() != n {
+        fail bml.core.Error.DimensionMismatch { lhs: n, rhs: event_observed.len() }
+    }
+    if n == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    durations.require_finite()?
+    event_observed.require_finite()?
+
+    let tv = durations.to_f64_vec()
+    let ev = event_observed.to_f64_vec()
+    for i in 0..n {
+        if tv[i] < 0.0 {
+            fail bml.core.Error.InvalidConfig { code: ERR_BAD_DURATION }
+        }
+        if ev[i] != 0.0 && ev[i] != 1.0 {
+            fail bml.core.Error.InvalidConfig { code: ERR_BAD_EVENT }
+        }
+    }
+
+    // Sort observation indices by ascending duration.
+    let order: Vec<u64> = []
+    for i in 0..n { order.push(i) }
+    order.sort_by { a, b =>
+        let ta = tv[a]
+        let tb = tv[b]
+        if ta < tb { .Less } else if ta > tb { .Greater } else if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+
+    let uniq_t: Vec<f64> = []
+    let risk_v: Vec<f64> = []
+    let event_v: Vec<f64> = []
+    let cens_v: Vec<f64> = []
+    let surv_v: Vec<f64> = []
+    let bse_v: Vec<f64> = []
+
+    let n_risk: u64 = n
+    let surv: f64 = 1.0
+    let greenwood_acc: f64 = 0.0
+    let total_events: u64 = 0
+    let median_surv: f64 = std.f64.NAN
+    let have_median: bool = false
+
+    let idx: u64 = 0
+    while idx < n {
+        let cur_t = tv[order[idx]]
+        let d_j: u64 = 0
+        let c_j: u64 = 0
+        while idx < n && tv[order[idx]] == cur_t {
+            if ev[order[idx]] == 1.0 {
+                d_j += 1
+            } else {
+                c_j += 1
+            }
+            idx += 1
+        }
+        total_events += d_j
+        let nf = n_risk.to_f64()
+        let df = d_j.to_f64()
+        if d_j > 0 {
+            surv = surv * ((n_risk - d_j).to_f64() / nf)
+            if n_risk > d_j {
+                greenwood_acc += df / (nf * (n_risk - d_j).to_f64())
+            }
+        }
+        let se = if surv <= 0.0 || n_risk == d_j && d_j > 0 {
+            0.0
+        } else {
+            surv * greenwood_acc.sqrt()
+        }
+        if !have_median && surv <= 0.5 + 1.0e-12 {
+            median_surv = cur_t
+            have_median = true
+        }
+        uniq_t.push(cur_t)
+        risk_v.push(nf)
+        event_v.push(df)
+        cens_v.push(c_j.to_f64())
+        surv_v.push(surv)
+        bse_v.push(se)
+        n_risk = n_risk - d_j - c_j
+    }
+
+    KaplanMeierResults {
+        times: bml.array.Vector.from_f64(uniq_t)
+        survival: bml.array.Vector.from_f64(surv_v)
+        bse: bml.array.Vector.from_f64(bse_v)
+        at_risk: bml.array.Vector.from_f64(risk_v)
+        events: bml.array.Vector.from_f64(event_v)
+        censored: bml.array.Vector.from_f64(cens_v)
+        median_survival: median_surv
+        nobs: n
+        total_events
+    }
+}
+
+/// Fit the Kaplan-Meier product-limit survival curve from non-negative
+/// `durations` and 0/1 `event_observed` indicators (`1.0` = event, `0.0` = censored).
+pub fn KaplanMeier.fit(km: KaplanMeier, durations: bml.array.Vector, event_observed: bml.array.Vector) -> KaplanMeierResults fails { bml.core.Error } {
+    let _ = km
+    km_fit_core(durations, event_observed)?
+}
+
+/// Fit Kaplan-Meier when all observations are uncensored events (`event_observed = 1`).
+pub fn KaplanMeier.fit_uncensored(km: KaplanMeier, durations: bml.array.Vector) -> KaplanMeierResults fails { bml.core.Error } {
+    let _ = km
+    let ones = bml.array.Vector.filled(.F64, durations.len(), 1.0)
+    km_fit_core(durations, ones)?
+}
+
+/// Convenience free function for Kaplan-Meier product-limit estimation.
+pub fn kaplan_meier(durations: bml.array.Vector, event_observed: bml.array.Vector) -> KaplanMeierResults fails { bml.core.Error } {
+    km_fit_core(durations, event_observed)?
+}

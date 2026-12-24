@@ -1,0 +1,203 @@
+namespace bml.ml
+
+/// Principal component analysis fitted on centered data via the sample
+/// covariance matrix Xc^T Xc / (n - 1) and `bml.linalg.eigh`.
+///
+/// `n_components == 0` selects `min(n_samples, n_features)`. Eigenvalues are
+/// ordered descending and negative numerical noise is clipped to zero.
+/// Each component's sign is fixed deterministically so its largest-absolute
+/// loading (lowest feature index on ties) is positive. Requires n_samples >= 2.
+@derive(Copy)
+pub struct PCA {
+    pub n_components: u64 = 0
+}
+
+/// Fitted PCA model.
+pub struct FittedPCA {
+    priv mean: Vec<f64>
+    priv components: Vec<f64>
+    priv explained_variance: Vec<f64>
+    priv explained_variance_ratio: Vec<f64>
+    priv n_features: u64
+    priv n_components: u64
+    priv total_variance: f64
+}
+
+pub fn PCA.fit(model: PCA, x: bml.array.Array) -> FittedPCA fails { bml.core.Error } {
+    validate_design_matrix(x)?
+    let n = x.rows()
+    let p = x.cols()
+    if n < 2 {
+        fail bml.core.Error.InvalidConfig { code: 1 }
+    }
+    let max_k = if n < p { n } else { p }
+    let k = if model.n_components == 0 { max_k } else { model.n_components }
+    if k == 0 || k > max_k {
+        fail bml.core.Error.InvalidConfig { code: 2 }
+    }
+    let nf = n.to_f64()
+    let mean: Vec<f64> = []
+    for j in 0..p {
+        let sum: f64 = 0.0
+        for i in 0..n {
+            sum += x.get(i, j)?
+        }
+        mean.push(sum / nf)
+    }
+    let cov: Vec<f64> = []
+    for _ in 0..(p * p) {
+        cov.push(0.0)
+    }
+    for i in 0..n {
+        for j in 0..p {
+            let dj = x.get(i, j)? - mean[j]
+            for l in 0..p {
+                cov[j * p + l] += dj * (x.get(i, l)? - mean[l])
+            }
+        }
+    }
+    let denom = (n - 1).to_f64()
+    for idx in 0..(p * p) {
+        cov[idx] /= denom
+    }
+    let total_variance: f64 = 0.0
+    for j in 0..p {
+        total_variance += cov[j * p + j]
+    }
+    if total_variance < 0.0 {
+        total_variance = 0.0
+    }
+    let cov_arr = bml.array.Array.from_f64(p, p, cov)?
+    let eig = bml.linalg.eigh(cov_arr)?
+    let eigvals = eig.values.to_f64_vec()
+    let eigvecs = eig.vectors.to_f64_vec()
+
+    let components: Vec<f64> = []
+    let explained_variance: Vec<f64> = []
+    for comp in 0..k {
+        let col = p - 1 - comp
+        let start = components.len()
+        for j in 0..p {
+            components.push(eigvecs[j * p + col])
+        }
+        // Deterministic sign: largest-absolute loading positive (lowest index on ties).
+        let best: u64 = 0
+        let best_abs = components[start].abs()
+        for j in 1..p {
+            let a = components[start + j].abs()
+            if a > best_abs {
+                best = j
+                best_abs = a
+            }
+        }
+        if components[start + best] < 0.0 {
+            for j in 0..p {
+                components[start + j] = -components[start + j]
+            }
+        }
+        let value = eigvals[col]
+        if value > 0.0 {
+            explained_variance.push(value)
+        } else {
+            explained_variance.push(0.0)
+        }
+    }
+    let explained_variance_ratio: Vec<f64> = []
+    for j in 0..k {
+        if total_variance > 0.0 {
+            explained_variance_ratio.push(explained_variance[j] / total_variance)
+        } else {
+            explained_variance_ratio.push(0.0)
+        }
+    }
+    FittedPCA {
+        mean
+        components
+        explained_variance
+        explained_variance_ratio
+        n_features: p
+        n_components: k
+        total_variance
+    }
+}
+
+pub fn FittedPCA.transform(f: FittedPCA, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    s4_check_predict_x(x, f.n_features)?
+    let rows = x.rows()
+    let out: Vec<f64> = []
+    for i in 0..rows {
+        for c in 0..f.n_components {
+            let acc: f64 = 0.0
+            for j in 0..f.n_features {
+                acc += (x.get(i, j)? - f.mean[j]) * f.components[c * f.n_features + j]
+            }
+            out.push(acc)
+        }
+    }
+    bml.array.Array.from_f64(rows, f.n_components, out)?
+}
+
+pub fn FittedPCA.inverse_transform(f: FittedPCA, z: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    s4_check_predict_x(z, f.n_components)?
+    let rows = z.rows()
+    let out: Vec<f64> = []
+    for i in 0..rows {
+        for j in 0..f.n_features {
+            let acc = f.mean[j]
+            for c in 0..f.n_components {
+                acc += z.get(i, c)? * f.components[c * f.n_features + j]
+            }
+            out.push(acc)
+        }
+    }
+    bml.array.Array.from_f64(rows, f.n_features, out)?
+}
+
+/// Fit a PCA model and return the transformed training matrix.
+pub fn PCA.fit_transform(model: PCA, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    let fitted = model.fit(x)?
+    fitted.transform(x)?
+}
+
+/// Reconstruction R^2: 1 - SSE / SST against the training feature mean,
+/// with 1.0 for zero SST and zero error and 0.0 for zero SST with error.
+pub fn FittedPCA.score(f: FittedPCA, x: bml.array.Array) -> f64 fails { bml.core.Error } {
+    let z = f.transform(x)?
+    let recon = f.inverse_transform(z)?
+    let sse: f64 = 0.0
+    let sst: f64 = 0.0
+    for i in 0..x.rows() {
+        for j in 0..f.n_features {
+            let v = x.get(i, j)?
+            let d = v - recon.get(i, j)?
+            sse += d * d
+            let dc = v - f.mean[j]
+            sst += dc * dc
+        }
+    }
+    if sst == 0.0 {
+        if sse == 0.0 { 1.0 } else { 0.0 }
+    } else {
+        1.0 - sse / sst
+    }
+}
+
+pub fn FittedPCA.components(f: FittedPCA) -> bml.array.Array fails { bml.core.Error } {
+    bml.array.Array.from_f64(f.n_components, f.n_features, f.components.clone())?
+}
+
+pub fn FittedPCA.explained_variance(f: FittedPCA) -> bml.array.Vector {
+    bml.array.Vector.from_f64(f.explained_variance.clone())
+}
+
+pub fn FittedPCA.explained_variance_ratio(f: FittedPCA) -> bml.array.Vector {
+    bml.array.Vector.from_f64(f.explained_variance_ratio.clone())
+}
+
+pub fn FittedPCA.mean(f: FittedPCA) -> bml.array.Vector {
+    bml.array.Vector.from_f64(f.mean.clone())
+}
+
+pub fn FittedPCA.n_components(f: FittedPCA) -> u64 {
+    f.n_components
+}

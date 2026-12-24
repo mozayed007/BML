@@ -1,0 +1,328 @@
+namespace bml.sci
+
+/// Boundary behavior for 1-D linear interpolation `interp1d_linear`.
+@derive(Copy, Eq, Show)
+pub enum InterpBoundary {
+    /// Fail with `InvalidConfig { code: 710 }` when a query falls outside `[x[0], x[n-1]]`.
+    Reject
+    /// Clamp out-of-range queries to `y[0]` (left) or `y[n-1]` (right).
+    Clamp
+    /// Linearly extrapolate using the first or last segment slope.
+    Extrapolate
+    /// Return a constant `value` for any out-of-range query.
+    Fill { value: f64 }
+}
+
+/// Boundary condition for `CubicSpline`.
+@derive(Copy, Eq, Show)
+pub enum SplineBc {
+    /// Second derivative vanishes at both endpoints (`S''(x_0) = S''(x_{n-1}) = 0`).
+    Natural
+    /// Third derivative is continuous across `x_1` and `x_{n-2}` (SciPy `bc_type='not-a-knot'`).
+    NotAKnot
+}
+
+/// Piecewise cubic polynomial spline on strictly increasing knots `x_0 < ... < x_{n-1}`.
+/// On segment `i` (`[x_i, x_{i+1}]`) with `t = x - x_i`:
+/// `S_i(x) = a[i] + b[i]*t + c[i]*t^2 + d[i]*t^3`.
+pub struct CubicSpline {
+    priv knots: Vec<f64>
+    priv a: Vec<f64>
+    priv b: Vec<f64>
+    priv c: Vec<f64>
+    priv d: Vec<f64>
+}
+
+priv fn interp_priv_validate_knots(x: bml.array.Vector, y: bml.array.Vector) -> (Vec<f64>, Vec<f64>) fails { bml.core.Error } {
+    let n = x.len()
+    if n != y.len() {
+        fail bml.core.Error.DimensionMismatch { lhs: n, rhs: y.len() }
+    }
+    if n < 2 {
+        fail bml.core.Error.EmptyInput
+    }
+    x.require_finite()?
+    y.require_finite()?
+    let xv = x.to_f64_vec()
+    let yv = y.to_f64_vec()
+    for i in 1..n {
+        if !(xv[i] > xv[i - 1]) {
+            fail bml.core.Error.InvalidConfig { code: 701 }
+        }
+    }
+    (xv, yv)
+}
+
+priv fn interp_priv_find_segment(knots: [f64], xq: f64) -> u64 {
+    let n = knots.len()
+    if xq <= knots[0] {
+        return 0
+    }
+    if xq >= knots[n - 1] {
+        return n - 2
+    }
+    let lo: u64 = 0
+    let hi: u64 = n - 1
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if knots[mid] <= xq {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// 1-D piecewise linear interpolation with configurable boundary handling.
+pub fn interp1d_linear(
+    x: bml.array.Vector,
+    y: bml.array.Vector,
+    x_new: bml.array.Vector,
+    boundary: InterpBoundary,
+) -> bml.array.Vector fails { bml.core.Error } {
+    let (xv, yv) = interp_priv_validate_knots(x, y)?
+    x_new.require_finite()?
+    let n = xv.len()
+    let out: Vec<f64> = []
+    for q in 0..x_new.len() {
+        let xq = x_new.get(q)?
+        if xq < xv[0] {
+            match boundary {
+                .Reject => { fail bml.core.Error.InvalidConfig { code: 710 } }
+                .Clamp => { out.push(yv[0]) }
+                .Fill { value } => { out.push(value) }
+                .Extrapolate => {
+                    let slope = (yv[1] - yv[0]) / (xv[1] - xv[0])
+                    out.push(yv[0] + (xq - xv[0]) * slope)
+                }
+            }
+        } else if xq > xv[n - 1] {
+            match boundary {
+                .Reject => { fail bml.core.Error.InvalidConfig { code: 710 } }
+                .Clamp => { out.push(yv[n - 1]) }
+                .Fill { value } => { out.push(value) }
+                .Extrapolate => {
+                    let slope = (yv[n - 1] - yv[n - 2]) / (xv[n - 1] - xv[n - 2])
+                    out.push(yv[n - 1] + (xq - xv[n - 1]) * slope)
+                }
+            }
+        } else {
+            let seg = interp_priv_find_segment(xv, xq)
+            let x0 = xv[seg]
+            let x1 = xv[seg + 1]
+            let y0 = yv[seg]
+            let y1 = yv[seg + 1]
+            out.push(y0 + (xq - x0) * (y1 - y0) / (x1 - x0))
+        }
+    }
+    bml.array.Vector.from_f64(out)
+}
+
+/// Solve an `n x n` tridiagonal system (`sub[1..n]`, `diag[0..n]`, `sup[0..n-1]`, `rhs[0..n]`) via Thomas algorithm.
+priv fn interp_priv_solve_tridiag(
+    sub: [f64],
+    diag: [f64],
+    sup: [f64],
+    rhs: [f64],
+) -> Vec<f64> fails { bml.core.Error } {
+    let n = diag.len()
+    let cp: Vec<f64> = []
+    let dp: Vec<f64> = []
+    for _ in 0..n {
+        cp.push(0.0)
+        dp.push(0.0)
+    }
+    if diag[0] == 0.0 || !diag[0].is_finite() {
+        fail bml.core.Error.Singular { pivot: 0 }
+    }
+    cp[0] = sup[0] / diag[0]
+    dp[0] = rhs[0] / diag[0]
+    for i in 1..n {
+        let denom = diag[i] - sub[i] * cp[i - 1]
+        if denom == 0.0 || !denom.is_finite() {
+            fail bml.core.Error.Singular { pivot: i }
+        }
+        if i + 1 < n {
+            cp[i] = sup[i] / denom
+        }
+        dp[i] = (rhs[i] - sub[i] * dp[i - 1]) / denom
+    }
+    let sol: Vec<f64> = []
+    for _ in 0..n {
+        sol.push(0.0)
+    }
+    sol[n - 1] = dp[n - 1]
+    let step: u64 = 1
+    while step < n {
+        let i = n - 1 - step
+        sol[i] = dp[i] - cp[i] * sol[i + 1]
+        step += 1
+    }
+    sol
+}
+
+/// Fit a `C^2` cubic spline with either `SplineBc.Natural` or `SplineBc.NotAKnot` boundary conditions.
+pub fn CubicSpline.fit(
+    x: bml.array.Vector,
+    y: bml.array.Vector,
+    bc: SplineBc,
+) -> CubicSpline fails { bml.core.Error } {
+    let (xv, yv) = interp_priv_validate_knots(x, y)?
+    let n = xv.len()
+    if n == 2 {
+        let h0 = xv[1] - xv[0]
+        let slope = (yv[1] - yv[0]) / h0
+        return CubicSpline {
+            knots: move xv,
+            a: [yv[0]],
+            b: [slope],
+            c: [0.0],
+            d: [0.0],
+        }
+    }
+
+    let h: Vec<f64> = []
+    let delta: Vec<f64> = []
+    for i in 0..(n - 1) {
+        let hi = xv[i + 1] - xv[i]
+        h.push(hi)
+        delta.push((yv[i + 1] - yv[i]) / hi)
+    }
+
+    let sub: Vec<f64> = []
+    let diag: Vec<f64> = []
+    let sup: Vec<f64> = []
+    let rhs: Vec<f64> = []
+    for _ in 0..n {
+        sub.push(0.0)
+        diag.push(0.0)
+        sup.push(0.0)
+        rhs.push(0.0)
+    }
+
+    // Interior C^2 continuity equations for i = 1 .. n-2
+    for i in 1..(n - 1) {
+        sub[i] = h[i]
+        diag[i] = 2.0 * (h[i - 1] + h[i])
+        sup[i] = h[i - 1]
+        rhs[i] = 3.0 * (h[i] * delta[i - 1] + h[i - 1] * delta[i])
+    }
+
+    match bc {
+        .Natural => {
+            diag[0] = 2.0
+            sup[0] = 1.0
+            rhs[0] = 3.0 * delta[0]
+
+            sub[n - 1] = 1.0
+            diag[n - 1] = 2.0
+            rhs[n - 1] = 3.0 * delta[n - 2]
+        }
+        .NotAKnot => {
+            if n == 3 {
+                // Unique quadratic passing through all 3 knots (d_0 = d_1 = 0)
+                diag[0] = 1.0
+                sup[0] = 1.0
+                rhs[0] = 2.0 * delta[0]
+
+                sub[2] = 1.0
+                diag[2] = 1.0
+                rhs[2] = 2.0 * delta[1]
+            } else {
+                let d0 = h[0] + h[1]
+                diag[0] = h[1] * d0
+                sup[0] = d0 * d0
+                rhs[0] = delta[0] * h[1] * (3.0 * h[0] + 2.0 * h[1]) + delta[1] * h[0] * h[0]
+
+                let hp = h[n - 3]
+                let hl = h[n - 2]
+                let dn = hp + hl
+                sub[n - 1] = dn * dn
+                diag[n - 1] = hp * dn
+                rhs[n - 1] = delta[n - 2] * hp * (2.0 * hp + 3.0 * hl) + delta[n - 3] * hl * hl
+            }
+        }
+    }
+
+    let slopes = interp_priv_solve_tridiag(sub, diag, sup, rhs)?
+    let a: Vec<f64> = []
+    let b: Vec<f64> = []
+    let c: Vec<f64> = []
+    let d: Vec<f64> = []
+    for i in 0..(n - 1) {
+        let hi = h[i]
+        let di = delta[i]
+        let si = slopes[i]
+        let si1 = slopes[i + 1]
+        a.push(yv[i])
+        b.push(si)
+        c.push((3.0 * di - 2.0 * si - si1) / hi)
+        d.push((si + si1 - 2.0 * di) / (hi * hi))
+    }
+    CubicSpline {
+        knots: move xv,
+        a: move a,
+        b: move b,
+        c: move c,
+        d: move d,
+    }
+}
+
+pub fn CubicSpline.natural(x: bml.array.Vector, y: bml.array.Vector) -> CubicSpline fails { bml.core.Error } {
+    CubicSpline.fit(x, y, .Natural)?
+}
+
+pub fn CubicSpline.not_a_knot(x: bml.array.Vector, y: bml.array.Vector) -> CubicSpline fails { bml.core.Error } {
+    CubicSpline.fit(x, y, .NotAKnot)?
+}
+
+/// Evaluate the spline at a single scalar `xq` (extrapolates smoothly with the outer cubic panels).
+pub fn CubicSpline.eval(sp: CubicSpline, xq: f64) -> f64 fails { bml.core.Error } {
+    if !std.f64.is_finite(xq) {
+        fail bml.core.Error.NonFinite { index: 0 }
+    }
+    let seg = interp_priv_find_segment(sp.knots, xq)
+    let t = xq - sp.knots[seg]
+    sp.a[seg] + t * (sp.b[seg] + t * (sp.c[seg] + t * sp.d[seg]))
+}
+
+/// Evaluate the spline at each element of `x_new`.
+pub fn CubicSpline.eval_vec(sp: CubicSpline, x_new: bml.array.Vector) -> bml.array.Vector fails { bml.core.Error } {
+    x_new.require_finite()?
+    let out: Vec<f64> = []
+    for i in 0..x_new.len() {
+        out.push(sp.eval(x_new.get(i)?)?)
+    }
+    bml.array.Vector.from_f64(out)
+}
+
+/// First derivative `S'(xq)` at scalar `xq`.
+pub fn CubicSpline.derivative(sp: CubicSpline, xq: f64) -> f64 fails { bml.core.Error } {
+    if !std.f64.is_finite(xq) {
+        fail bml.core.Error.NonFinite { index: 0 }
+    }
+    let seg = interp_priv_find_segment(sp.knots, xq)
+    let t = xq - sp.knots[seg]
+    sp.b[seg] + t * (2.0 * sp.c[seg] + 3.0 * sp.d[seg] * t)
+}
+
+/// First derivative `S'(x)` evaluated at each element of `x_new`.
+pub fn CubicSpline.derivative_vec(sp: CubicSpline, x_new: bml.array.Vector) -> bml.array.Vector fails { bml.core.Error } {
+    x_new.require_finite()?
+    let out: Vec<f64> = []
+    for i in 0..x_new.len() {
+        out.push(sp.derivative(x_new.get(i)?)?)
+    }
+    bml.array.Vector.from_f64(out)
+}
+
+/// Second derivative `S''(xq)` at scalar `xq`.
+pub fn CubicSpline.second_derivative(sp: CubicSpline, xq: f64) -> f64 fails { bml.core.Error } {
+    if !std.f64.is_finite(xq) {
+        fail bml.core.Error.NonFinite { index: 0 }
+    }
+    let seg = interp_priv_find_segment(sp.knots, xq)
+    let t = xq - sp.knots[seg]
+    2.0 * sp.c[seg] + 6.0 * sp.d[seg] * t
+}

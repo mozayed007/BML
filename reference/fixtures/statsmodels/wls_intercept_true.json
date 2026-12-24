@@ -1,0 +1,237 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "statsmodels/wls_intercept_true",
+  "module": "statsmodels",
+  "upstream": {
+    "package": "statsmodels",
+    "version": "0.15.0",
+    "function": "statsmodels.api.WLS"
+  },
+  "operation": "wls",
+  "inputs": {
+    "X": {
+      "dtype": "f64",
+      "shape": [
+        8,
+        3
+      ],
+      "data": [
+        [
+          -1.3971,
+          -1.7026,
+          1.4325
+        ],
+        [
+          0.9518,
+          0.7708,
+          -0.7719
+        ],
+        [
+          0.7159,
+          1.3185,
+          1.985
+        ],
+        [
+          0.479,
+          -0.0818,
+          2.1898
+        ],
+        [
+          0.5935,
+          -0.2851,
+          0.1723
+        ],
+        [
+          -1.5877,
+          -0.9156,
+          1.249
+        ],
+        [
+          -0.2621,
+          0.1523,
+          0.1261
+        ],
+        [
+          0.4042,
+          -0.2318,
+          -0.137
+        ]
+      ]
+    },
+    "y": {
+      "dtype": "f64",
+      "shape": [
+        8
+      ],
+      "data": [
+        2.836752,
+        -0.030287,
+        0.689356,
+        2.934847,
+        2.188608,
+        0.692382,
+        -0.252834,
+        1.727628
+      ]
+    },
+    "weights": {
+      "dtype": "f64",
+      "shape": [
+        8
+      ],
+      "data": [
+        1.0,
+        2.0,
+        1.0,
+        3.0,
+        1.0,
+        2.0,
+        1.0,
+        1.0
+      ]
+    }
+  },
+  "options": {
+    "add_intercept": true,
+    "weights": [
+      1.0,
+      2.0,
+      1.0,
+      3.0,
+      1.0,
+      2.0,
+      1.0,
+      1.0
+    ]
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "params": {
+        "dtype": "f64",
+        "shape": [
+          4
+        ],
+        "data": [
+          0.5510965733955566,
+          1.587043144746095,
+          -1.9736051229327298,
+          0.7046206303407634
+        ]
+      },
+      "bse": {
+        "dtype": "f64",
+        "shape": [
+          4
+        ],
+        "data": [
+          0.07342325157797387,
+          0.10136449923835479,
+          0.12028363678592187,
+          0.051664737509619044
+        ]
+      },
+      "tvalues": {
+        "dtype": "f64",
+        "shape": [
+          4
+        ],
+        "data": [
+          7.5057500390091585,
+          15.656794604334038,
+          -16.407926927295257,
+          13.638327886783044
+        ]
+      },
+      "pvalues": {
+        "dtype": "f64",
+        "shape": [
+          4
+        ],
+        "data": [
+          0.0016859826152764263,
+          9.718968829312115e-05,
+          8.07714425610112e-05,
+          0.00016737829514565012
+        ]
+      },
+      "fitted": {
+        "dtype": "f64",
+        "shape": [
+          8
+        ],
+        "data": [
+          2.703467731139196,
+          -0.003507254751693556,
+          0.48373435735889725,
+          3.015709395105037,
+          2.177087634958199,
+          0.7184521903350025,
+          -0.07659483357907937,
+          1.5535280536410503
+        ]
+      },
+      "ssr": 0.1439585101475153,
+      "llf": 5.961631805565609,
+      "aic": -3.923263611131217,
+      "bic": -3.605497444411874
+    }
+  },
+  "comparators": {
+    "params": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "bse": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "tvalues": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "pvalues": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "fitted": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "ssr": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "llf": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "aic": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "bic": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-08,
+    "atol": 1e-10
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_statsmodels.py",
+    "recipe": "sm.WLS(y, sm.add_constant(X), weights=w).fit().",
+    "notes": "Linear-model parameters, inference, fitted values, SSR, log-likelihood, AIC/BIC.",
+    "generated_on": "2026-12-23"
+  }
+}

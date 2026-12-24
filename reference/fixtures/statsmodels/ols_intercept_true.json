@@ -1,0 +1,314 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "statsmodels/ols_intercept_true",
+  "module": "statsmodels",
+  "upstream": {
+    "package": "statsmodels",
+    "version": "0.15.0",
+    "function": "statsmodels.api.OLS"
+  },
+  "operation": "ols",
+  "inputs": {
+    "X": {
+      "dtype": "f64",
+      "shape": [
+        8,
+        3
+      ],
+      "data": [
+        [
+          -1.3971,
+          -1.7026,
+          1.4325
+        ],
+        [
+          0.9518,
+          0.7708,
+          -0.7719
+        ],
+        [
+          0.7159,
+          1.3185,
+          1.985
+        ],
+        [
+          0.479,
+          -0.0818,
+          2.1898
+        ],
+        [
+          0.5935,
+          -0.2851,
+          0.1723
+        ],
+        [
+          -1.5877,
+          -0.9156,
+          1.249
+        ],
+        [
+          -0.2621,
+          0.1523,
+          0.1261
+        ],
+        [
+          0.4042,
+          -0.2318,
+          -0.137
+        ]
+      ]
+    },
+    "y": {
+      "dtype": "f64",
+      "shape": [
+        8
+      ],
+      "data": [
+        2.836752,
+        -0.030287,
+        0.689356,
+        2.934847,
+        2.188608,
+        0.692382,
+        -0.252834,
+        1.727628
+      ]
+    }
+  },
+  "options": {
+    "add_intercept": true
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "params": {
+        "dtype": "f64",
+        "shape": [
+          4
+        ],
+        "data": [
+          0.549908648549559,
+          1.6289887698115741,
+          -2.002255917433996,
+          0.7367117045431874
+        ]
+      },
+      "bse": {
+        "dtype": "f64",
+        "shape": [
+          4
+        ],
+        "data": [
+          0.07990063916425165,
+          0.11601195189667028,
+          0.11729821926336155,
+          0.06307459767946232
+        ]
+      },
+      "tvalues": {
+        "dtype": "f64",
+        "shape": [
+          4
+        ],
+        "data": [
+          6.882406127178938,
+          14.041559883954754,
+          -17.069789550159065,
+          11.680006399518703
+        ]
+      },
+      "pvalues": {
+        "dtype": "f64",
+        "shape": [
+          4
+        ],
+        "data": [
+          0.002335665696907529,
+          0.00014926091567241318,
+          6.908230013954133e-05,
+          0.0003072193012691906
+        ]
+      },
+      "conf_lower": {
+        "dtype": "f64",
+        "shape": [
+          4
+        ],
+        "data": [
+          0.32806891003979743,
+          1.306887953823622,
+          -2.3279279841561733,
+          0.5615885465537241
+        ]
+      },
+      "conf_upper": {
+        "dtype": "f64",
+        "shape": [
+          4
+        ],
+        "data": [
+          0.7717483870593206,
+          1.9510895857995263,
+          -1.676583850711818,
+          0.9118348625326506
+        ]
+      },
+      "residuals": {
+        "dtype": "f64",
+        "shape": [
+          8
+        ],
+        "data": [
+          0.09832311997295484,
+          -0.01866053376120496,
+          0.15085598476083184,
+          -0.17238309394407514,
+          -0.0258840721859519,
+          -0.024599615696730304,
+          -0.16374046169964385,
+          0.15608867255381909
+        ]
+      },
+      "fitted": {
+        "dtype": "f64",
+        "shape": [
+          8
+        ],
+        "data": [
+          2.7384288800270453,
+          -0.011626466238795041,
+          0.5385000152391681,
+          3.107230093944075,
+          2.214492072185952,
+          0.7169816156967304,
+          -0.08909353830035616,
+          1.5715393274461809
+        ]
+      },
+      "nobs": 8,
+      "df_resid": 4,
+      "df_model": 3,
+      "r2": 0.9894659713497239,
+      "adj_r2": 0.9815654498620169,
+      "fvalue": 125.24058986350387,
+      "f_pvalue": 0.00020732877736202073,
+      "ssr": 0.11493884943994159,
+      "ess": 10.79625697656806,
+      "tss": 10.911195826008,
+      "loglik": 5.619678045263456,
+      "aic": -3.239356090526911,
+      "bic": -2.921589923807568
+    }
+  },
+  "comparators": {
+    "params": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "bse": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "tvalues": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "pvalues": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "conf_lower": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "conf_upper": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "residuals": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "fitted": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "nobs": {
+      "kind": "int_exact"
+    },
+    "df_resid": {
+      "kind": "int_exact"
+    },
+    "df_model": {
+      "kind": "int_exact"
+    },
+    "r2": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "adj_r2": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "fvalue": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "f_pvalue": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "ssr": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "ess": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "tss": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "loglik": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "aic": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "bic": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-08,
+    "atol": 1e-10
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_statsmodels.py",
+    "recipe": "statsmodels.api.OLS(y, sm.add_constant(X)).fit() on deterministic 8x3 linear_data.",
+    "notes": "Householder QR in Blood vs statsmodels pinv/SVD; tight well-conditioned 8x3 data.",
+    "generated_on": "2026-12-23"
+  }
+}

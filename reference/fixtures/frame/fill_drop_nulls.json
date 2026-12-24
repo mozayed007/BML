@@ -1,0 +1,69 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "frame/fill_drop_nulls",
+  "module": "frame",
+  "upstream": {
+    "package": "pandas",
+    "version": "3.1.2",
+    "function": "pandas.Series.fillna / DataFrame.dropna"
+  },
+  "operation": "fill_drop_nulls",
+  "inputs": {
+    "frame": "{\"columns\":[{\"name\":\"k\",\"dtype\":\"str\",\"data\":[\"a\",\"b\",\"a\",\"b\"],\"valid\":[true,true,true,true]},{\"name\":\"v\",\"dtype\":\"f64\",\"data\":[1.0,0.0,3.0,6.0],\"valid\":[true,false,true,true]}]}"
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "filled_v": {
+        "dtype": "f64",
+        "shape": [
+          4
+        ],
+        "data": [
+          1.0,
+          3.3333333333333335,
+          3.0,
+          6.0
+        ]
+      },
+      "dropped_k": "a|a|b",
+      "dropped_v": {
+        "dtype": "f64",
+        "shape": [
+          3
+        ],
+        "data": [
+          1.0,
+          3.0,
+          6.0
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "filled_v": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    },
+    "dropped_k": {
+      "kind": "exact"
+    },
+    "dropped_v": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-12,
+    "atol": 1e-12
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_frame.py",
+    "recipe": "fill numeric null with column mean; drop rows with null in v.",
+    "notes": "pandas oracle for bml.frame; string outputs summarize schemas/keys/masks, numeric arrays compare values.",
+    "generated_on": "2026-12-23"
+  }
+}

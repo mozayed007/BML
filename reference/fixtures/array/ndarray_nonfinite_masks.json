@@ -1,0 +1,145 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "array/ndarray_nonfinite_masks",
+  "module": "array",
+  "upstream": {
+    "package": "numpy",
+    "version": "2.5.5",
+    "function": "numpy.isnan"
+  },
+  "operation": "ndarray_nonfinite_masks",
+  "inputs": {
+    "num": {
+      "dtype": "f64",
+      "shape": [
+        2,
+        3
+      ],
+      "data": [
+        [
+          0.0,
+          2.5,
+          -1.5
+        ],
+        [
+          4.0,
+          0.0,
+          -3.0
+        ]
+      ]
+    },
+    "den": {
+      "dtype": "f64",
+      "shape": [
+        2,
+        3
+      ],
+      "data": [
+        [
+          0.0,
+          0.0,
+          0.0
+        ],
+        [
+          2.0,
+          1.0,
+          0.0
+        ]
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "nan_mask": {
+        "dtype": "f64",
+        "shape": [
+          2,
+          3
+        ],
+        "data": [
+          [
+            1.0,
+            0.0,
+            0.0
+          ],
+          [
+            0.0,
+            0.0,
+            0.0
+          ]
+        ]
+      },
+      "pos_inf_mask": {
+        "dtype": "f64",
+        "shape": [
+          2,
+          3
+        ],
+        "data": [
+          [
+            0.0,
+            1.0,
+            0.0
+          ],
+          [
+            0.0,
+            0.0,
+            0.0
+          ]
+        ]
+      },
+      "neg_inf_mask": {
+        "dtype": "f64",
+        "shape": [
+          2,
+          3
+        ],
+        "data": [
+          [
+            0.0,
+            0.0,
+            1.0
+          ],
+          [
+            0.0,
+            0.0,
+            1.0
+          ]
+        ]
+      },
+      "first_non_finite": 0
+    }
+  },
+  "comparators": {
+    "nan_mask": {
+      "kind": "close",
+      "rtol": 0.0,
+      "atol": 0.0
+    },
+    "pos_inf_mask": {
+      "kind": "close",
+      "rtol": 0.0,
+      "atol": 0.0
+    },
+    "neg_inf_mask": {
+      "kind": "close",
+      "rtol": 0.0,
+      "atol": 0.0
+    },
+    "first_non_finite": {
+      "kind": "int_exact"
+    }
+  },
+  "tolerance": {
+    "rtol": 0.0,
+    "atol": 0.0
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_array.py",
+    "recipe": "IEEE-754 num / den producing NaN, +Inf, -Inf, finite values; isnan/isposinf/isneginf indicator masks.",
+    "notes": "JSON inputs and expected masks remain finite while exercising IEEE-754 non-finite detection",
+    "generated_on": "2026-12-23"
+  }
+}

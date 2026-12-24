@@ -1,0 +1,122 @@
+namespace bml.torch
+
+test "Session leaf param tensor parameters and set_param" {
+    let s = Session.new()
+    let x = s.leaf(bml.array.Array.from_f64(2, 2, [1.0, 2.0, 3.0, 4.0])?)?
+    let w = s.param(bml.array.Array.from_f64(1, 2, [0.5, -0.5])?)?
+    assert s.parameters().len() == 1
+    assert s.parameters()[0] == w
+    assert s.tensor(x)?.get(1, 0)? == 3.0
+    let z = add(mut s, x, w)?
+    let zv = s.tensor(z)?
+    assert zv.shape() == (2, 2)
+    assert zv.get(0, 0)? == 1.5 && zv.get(0, 1)? == 1.5
+    assert zv.get(1, 0)? == 3.5 && zv.get(1, 1)? == 3.5
+    // Forward values are immutable even after a parameter is replaced.
+    s.set_param(w, bml.array.Array.from_f64(1, 2, [10.0, 20.0])?)?
+    assert s.tensor(w)?.get(0, 0)? == 10.0 && s.tensor(w)?.get(0, 1)? == 20.0
+    assert s.tensor(z)?.get(0, 0)? == 1.5
+    // A new forward op sees the updated parameter value.
+    let z2 = add(mut s, x, w)?
+    assert s.tensor(z2)?.get(0, 0)? == 11.0 && s.tensor(z2)?.get(1, 1)? == 24.0
+    // Gradients start at zero and are owned copies.
+    let g0 = s.grad(w)?
+    assert g0.shape() == (1, 2) && g0.sum() == 0.0
+    // Non-parameter leaf cannot be set.
+    let bad_leaf = try { s.set_param(x, bml.array.Array.zeros(.F64, 2, 2)?)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => false }
+    assert bad_leaf
+    // Non-leaf node cannot be set.
+    let bad_node = try { s.set_param(z, bml.array.Array.zeros(.F64, 2, 2)?)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => false }
+    assert bad_node
+    // Shape mismatch is rejected.
+    let bad_shape = try { s.set_param(w, bml.array.Array.zeros(.F64, 2, 1)?)?; false } catch { bml.core.Error.ShapeMismatch { rows: 1, cols: 2, len: 2 } => true, _ => false }
+    assert bad_shape
+    // Non-finite parameter value is rejected.
+    let bad_value = try { s.set_param(w, bml.array.Array.from_f64(1, 2, [1.0, std.f64.NAN])?)?; false } catch { bml.core.Error.NonFinite { index: 1 } => true, _ => false }
+    assert bad_value
+}
+
+test "Session rejects invalid leaves ids and non-scalar backward" {
+    let s = Session.new()
+    let empty = try { s.leaf(bml.array.Array.zeros(.F64, 0, 2)?)?; false } catch { bml.core.Error.InvalidShape { rows: 0, cols: 2 } => true, _ => false }
+    assert empty
+    let non_finite = try { s.leaf(bml.array.Array.from_f64(1, 2, [1.0, std.f64.INFINITY])?)?; false } catch { bml.core.Error.NonFinite { index: 1 } => true, _ => false }
+    assert non_finite
+    let x = s.param(bml.array.Array.from_f64(2, 2, [1.0, 2.0, 3.0, 4.0])?)?
+    let missing_tensor = try { s.tensor(99)?; false } catch { bml.core.Error.IndexOutOfBounds { index: 99, len: 1 } => true, _ => false }
+    assert missing_tensor
+    let missing_grad = try { s.grad(99)?; false } catch { bml.core.Error.IndexOutOfBounds { index: 99, len: 1 } => true, _ => false }
+    assert missing_grad
+    let missing_backward = try { s.backward(99)?; false } catch { bml.core.Error.IndexOutOfBounds { index: 99, len: 1 } => true, _ => false }
+    assert missing_backward
+    let non_scalar = try { s.backward(x)?; false } catch { bml.core.Error.ShapeMismatch { rows: 2, cols: 2, len: 1 } => true, _ => false }
+    assert non_scalar
+}
+
+test "Session normalizes f32 inputs to f64 values" {
+    let s = Session.new()
+    let x = s.leaf(bml.array.Array.from_f32(1, 2, [1.5f32, -2.25f32])?)?
+    let y = s.param(bml.array.Array.from_f64(1, 2, [0.5, 0.25])?)?
+    let z = add(mut s, x, y)?
+    let zv = s.tensor(z)?
+    assert zv.dtype() == .F64
+    assert zv.get(0, 0)? == 2.0 && zv.get(0, 1)? == -2.0
+    let target = s.leaf(bml.array.Array.zeros(.F64, 1, 2)?)?
+    let loss = mse(mut s, z, target)?
+    s.backward(loss)?
+    let gy = s.grad(y)?
+    assert gy.dtype() == .F64
+    assert (gy.get(0, 0)? - 2.0).abs() <= 1.0e-12
+    assert (gy.get(0, 1)? - (-2.0)).abs() <= 1.0e-12
+}
+
+test "Session zero_grad resets gradients and backward accumulates leaf gradients" {
+    let s = Session.new()
+    let x = s.param(bml.array.Array.from_f64(2, 2, [1.0, 2.0, 3.0, 4.0])?)?
+    let target = s.leaf(bml.array.Array.zeros(.F64, 2, 2)?)?
+    let loss = mse(mut s, x, target)?
+    assert s.tensor(loss)?.shape() == (1, 1)
+    assert s.tensor(loss)?.get(0, 0)? == 7.5
+    s.backward(loss)?
+    let g1 = s.grad(x)?
+    assert g1.shape() == (2, 2)
+    assert g1.get(0, 0)? == 0.5 && g1.get(0, 1)? == 1.0
+    assert g1.get(1, 0)? == 1.5 && g1.get(1, 1)? == 2.0
+    // Backward without zero_grad accumulates leaf gradients.
+    s.backward(loss)?
+    let g2 = s.grad(x)?
+    assert g2.get(0, 0)? == 1.0 && g2.get(0, 1)? == 2.0
+    assert g2.get(1, 0)? == 3.0 && g2.get(1, 1)? == 4.0
+    // The loss node itself is re-seeded to 1.0, not doubled.
+    assert s.grad(loss)?.get(0, 0)? == 1.0
+    // zero_grad clears all gradients.
+    s.zero_grad()
+    let gz = s.grad(x)?
+    assert gz.sum() == 0.0
+    assert s.grad(loss)?.get(0, 0)? == 0.0
+    // A fresh backward after zero_grad returns the original gradient.
+    s.backward(loss)?
+    let g3 = s.grad(x)?
+    assert g3.get(0, 0)? == 0.5 && g3.get(1, 1)? == 2.0
+    // Target gradient is the negated prediction gradient.
+    let gt = s.grad(target)?
+    assert gt.get(0, 0)? == -0.5 && gt.get(1, 1)? == -2.0
+}
+
+test "backward accumulates contributions from a shared parent" {
+    let s = Session.new()
+    let x = s.param(bml.array.Array.from_f64(1, 2, [2.0, 3.0])?)?
+    let sq = mul(mut s, x, x)?
+    let y = add(mut s, sq, x)?
+    let target = s.leaf(bml.array.Array.zeros(.F64, 1, 2)?)?
+    let loss = mse(mut s, y, target)?
+    s.backward(loss)?
+    // d/dx mean((x^2 + x)^2) = (x^2 + x)(2x + 1)
+    let g = s.grad(x)?
+    assert (g.get(0, 0)? - 30.0).abs() <= 1e-12
+    assert (g.get(0, 1)? - 84.0).abs() <= 1e-12
+    // Shared intermediate node gradient is correct too.
+    let gsq = s.grad(sq)?
+    assert (gsq.get(0, 0)? - 6.0).abs() <= 1e-12
+    assert (gsq.get(0, 1)? - 12.0).abs() <= 1e-12
+}

@@ -1,0 +1,65 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "metrics/r2_score_basic",
+  "module": "metrics",
+  "upstream": {
+    "package": "scikit-learn",
+    "version": "1.10.0",
+    "function": "sklearn.metrics.r2_score"
+  },
+  "operation": "r2_score",
+  "inputs": {
+    "y_true": {
+      "dtype": "f64",
+      "shape": [
+        6
+      ],
+      "data": [
+        1.0,
+        2.0,
+        3.0,
+        4.0,
+        5.0,
+        6.0
+      ]
+    },
+    "y_pred": {
+      "dtype": "f64",
+      "shape": [
+        6
+      ],
+      "data": [
+        1.2,
+        1.8,
+        3.1,
+        3.9,
+        5.4,
+        5.6
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "score": 0.976
+    }
+  },
+  "comparators": {
+    "score": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-12,
+    "atol": 1e-12
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_metrics.py",
+    "recipe": "Hard-coded y_true=[1,2,3,4,5,6], y_pred=[1.2,1.8,3.1,3.9,5.4,5.6]; r2_score(y_true, y_pred), default force_finite=True.",
+    "notes": "R^2 = 1 - SS_res / SS_tot",
+    "generated_on": "2026-12-23"
+  }
+}

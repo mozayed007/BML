@@ -1,0 +1,299 @@
+namespace bml.audio
+
+// Error codes used with bml.core.Error.InvalidConfig across bml.audio.
+priv const ERR_WAV_CONFIG: u64 = 800
+priv const ERR_AUDIO_TRANSFORM_CONFIG: u64 = 801
+priv const ERR_AUDIO_MODEL_CONFIG: u64 = 802
+
+/// Multi-channel floating-point audio waveform in channel-major `[C, T]` layout
+/// matching `torchaudio.load` (`samples[c * num_frames + t]`).
+/// PCM16 codecs normalize 16-bit signed integers `[-32768, 32767]` to `[-1.0, 1.0)`.
+pub struct Waveform {
+    pub sample_rate: u64
+    pub channels: u64
+    pub samples: Vec<f64>
+}
+
+priv fn validate_waveform_fields(sample_rate: u64, channels: u64, samples: [f64]) -> u64 fails { bml.core.Error } {
+    if sample_rate == 0 || channels == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_WAV_CONFIG }
+    }
+    if samples.is_empty() {
+        fail bml.core.Error.EmptyInput
+    }
+    if samples.len() % channels != 0 {
+        fail bml.core.Error.ShapeMismatch {
+            rows: channels,
+            cols: samples.len() / channels,
+            len: samples.len(),
+        }
+    }
+    for i in 0..samples.len() {
+        if !samples[i].is_finite() {
+            fail bml.core.Error.NonFinite { index: i }
+        }
+    }
+    samples.len() / channels
+}
+
+/// Construct a validated channel-major `[C, T]` `Waveform`.
+pub fn Waveform.new(sample_rate: u64, channels: u64, samples: [f64]) -> Waveform fails { bml.core.Error } {
+    let _ = validate_waveform_fields(sample_rate, channels, samples)?
+    let copied: Vec<f64> = []
+    for x in samples {
+        copied.push(x)
+    }
+    Waveform { sample_rate, channels, samples: copied }
+}
+
+/// Number of time frames `T = samples.len() / channels`.
+pub fn Waveform.num_frames(wf: Waveform) -> u64 {
+    if wf.channels == 0 {
+        0
+    } else {
+        wf.samples.len() / wf.channels
+    }
+}
+
+/// Duration in seconds `T / sample_rate`.
+pub fn Waveform.duration_seconds(wf: Waveform) -> f64 {
+    if wf.sample_rate == 0 {
+        0.0
+    } else {
+        wf.num_frames().to_f64() / wf.sample_rate.to_f64()
+    }
+}
+
+/// Read sample at `(channel, frame)`.
+pub fn Waveform.get(wf: Waveform, channel: u64, frame: u64) -> f64 fails { bml.core.Error } {
+    let frames = validate_waveform_fields(wf.sample_rate, wf.channels, wf.samples)?
+    if channel >= wf.channels {
+        fail bml.core.Error.IndexOutOfBounds { index: channel, len: wf.channels }
+    }
+    if frame >= frames {
+        fail bml.core.Error.IndexOutOfBounds { index: frame, len: frames }
+    }
+    wf.samples[channel * frames + frame]
+}
+
+/// Extract `channel` as a 1D `bml.array.Vector` of length `T`.
+pub fn Waveform.channel_vector(wf: Waveform, channel: u64) -> bml.array.Vector fails { bml.core.Error } {
+    let frames = validate_waveform_fields(wf.sample_rate, wf.channels, wf.samples)?
+    if channel >= wf.channels {
+        fail bml.core.Error.IndexOutOfBounds { index: channel, len: wf.channels }
+    }
+    let start = channel * frames
+    bml.array.Vector.from_f64(wf.samples[start..(start + frames)])
+}
+
+/// Convert `Waveform` into a 2D `(channels x num_frames)` `bml.array.Array`.
+pub fn Waveform.to_array(wf: Waveform) -> bml.array.Array fails { bml.core.Error } {
+    let frames = validate_waveform_fields(wf.sample_rate, wf.channels, wf.samples)?
+    bml.array.Array.from_f64(wf.channels, frames, wf.samples)?
+}
+
+priv fn push_u16_le(mut out: Vec<u8>, value: u32) {
+    out.push((value & 0xFF).to_u8())
+    out.push(((value >> 8) & 0xFF).to_u8())
+}
+
+priv fn read_u16_le(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32() | (bytes[at + 1].to_u32() << 8)
+}
+
+priv fn f64_to_pcm16_u16(sample: f64) -> u32 {
+    let scaled = sample * 32768.0
+    let rounded = if scaled >= 0.0 {
+        (scaled + 0.5).floor()
+    } else {
+        (scaled - 0.5).ceil()
+    }
+    let clamped_i64: i64 = if rounded <= -32768.0 {
+        -32768
+    } else if rounded >= 32767.0 {
+        32767
+    } else {
+        rounded.to_i64()
+    }
+    let bits_i64 = if clamped_i64 < 0 {
+        clamped_i64 + 65536
+    } else {
+        clamped_i64
+    }
+    bits_i64.to_u64().to_u32()
+}
+
+priv fn pcm16_u16_to_f64(raw: u32) -> f64 {
+    let signed: i64 = if raw >= 32768u32 {
+        raw.to_u64().to_i64() - 65536
+    } else {
+        raw.to_u64().to_i64()
+    }
+    signed.to_f64() * (1.0 / 32768.0)
+}
+
+/// Encode a `[C, T]` `Waveform` into canonical RIFF/WAVE 16-bit signed little-endian
+/// PCM bytes (44-byte header + frame-interleaved `[T, C]` 16-bit samples).
+pub fn encode_wav_pcm16(wf: Waveform) -> Vec<u8> fails { bml.core.Error } {
+    let num_frames = validate_waveform_fields(wf.sample_rate, wf.channels, wf.samples)?
+    if wf.channels > 65535 || wf.sample_rate > 0xFFFFFFFF {
+        fail bml.core.Error.InvalidConfig { code: ERR_WAV_CONFIG }
+    }
+    let block_align = wf.channels * 2
+    if block_align > 65535 {
+        fail bml.core.Error.InvalidConfig { code: ERR_WAV_CONFIG }
+    }
+    let byte_rate = wf.sample_rate.checked_mul(block_align) ?? 0
+    if byte_rate == 0 || byte_rate / wf.sample_rate != block_align || byte_rate > 0xFFFFFFFF {
+        fail bml.core.Error.InvalidConfig { code: ERR_WAV_CONFIG }
+    }
+    let data_bytes = num_frames.checked_mul(block_align) ?? 0
+    if data_bytes == 0 || data_bytes / num_frames != block_align || data_bytes > (0xFFFFFFFF - 36) {
+        fail bml.core.Error.InvalidConfig { code: ERR_WAV_CONFIG }
+    }
+    let riff_size = 36 + data_bytes
+
+    let out: Vec<u8> = []
+    // RIFF header
+    out.push('R')
+    out.push('I')
+    out.push('F')
+    out.push('F')
+    bml.core.push_u32_le(mut out, riff_size.to_u32())
+    out.push('W')
+    out.push('A')
+    out.push('V')
+    out.push('E')
+
+    // fmt subchunk (16 bytes, PCM = 1)
+    out.push('f')
+    out.push('m')
+    out.push('t')
+    out.push(' ')
+    bml.core.push_u32_le(mut out, 16u32)
+    push_u16_le(mut out, 1u32)
+    push_u16_le(mut out, wf.channels.to_u32())
+    bml.core.push_u32_le(mut out, wf.sample_rate.to_u32())
+    bml.core.push_u32_le(mut out, byte_rate.to_u32())
+    push_u16_le(mut out, block_align.to_u32())
+    push_u16_le(mut out, 16u32)
+
+    // data subchunk (frame-interleaved [T, C] PCM16 LE)
+    out.push('d')
+    out.push('a')
+    out.push('t')
+    out.push('a')
+    bml.core.push_u32_le(mut out, data_bytes.to_u32())
+
+    for t in 0..num_frames {
+        for c in 0..wf.channels {
+            let s = wf.samples[c * num_frames + t]
+            push_u16_le(mut out, f64_to_pcm16_u16(s))
+        }
+    }
+    out
+}
+
+/// Decode a RIFF/WAVE 16-bit signed PCM byte buffer into a channel-major `[C, T]`
+/// `Waveform` normalized to `[-1.0, 1.0)`.
+pub fn decode_wav_pcm16(bytes: [u8]) -> Waveform fails { bml.core.Error } {
+    if bytes.len() < 44 {
+        fail bml.core.Error.InvalidFormat
+    }
+    if bytes[0] != 'R' || bytes[1] != 'I' || bytes[2] != 'F' || bytes[3] != 'F' {
+        fail bml.core.Error.InvalidFormat
+    }
+    let riff_size = bml.core.read_u32_le(bytes, 4).to_u64()
+    if riff_size != bytes.len() - 8 {
+        fail bml.core.Error.InvalidFormat
+    }
+    if bytes[8] != 'W' || bytes[9] != 'A' || bytes[10] != 'V' || bytes[11] != 'E' {
+        fail bml.core.Error.InvalidFormat
+    }
+
+    let pos: u64 = 12
+    let saw_fmt = false
+    let saw_data = false
+    let channels: u64 = 0
+    let sample_rate: u64 = 0
+    let block_align: u64 = 0
+    let data_offset: u64 = 0
+    let data_size: u64 = 0
+
+    while pos < bytes.len() {
+        if bytes.len() - pos < 8 {
+            fail bml.core.Error.InvalidFormat
+        }
+        let c0 = bytes[pos]
+        let c1 = bytes[pos + 1]
+        let c2 = bytes[pos + 2]
+        let c3 = bytes[pos + 3]
+        let chunk_len = bml.core.read_u32_le(bytes, pos + 4).to_u64()
+        let body_start = pos + 8
+        if chunk_len > bytes.len() - body_start {
+            fail bml.core.Error.InvalidFormat
+        }
+
+        if c0 == 'f' && c1 == 'm' && c2 == 't' && c3 == ' ' {
+            if saw_fmt || saw_data || chunk_len < 16 {
+                fail bml.core.Error.InvalidFormat
+            }
+            let audio_fmt = read_u16_le(bytes, body_start)
+            let ch = read_u16_le(bytes, body_start + 2).to_u64()
+            let sr = bml.core.read_u32_le(bytes, body_start + 4).to_u64()
+            let byte_rate = bml.core.read_u32_le(bytes, body_start + 8).to_u64()
+            let align = read_u16_le(bytes, body_start + 12).to_u64()
+            let bits = read_u16_le(bytes, body_start + 14).to_u64()
+            if audio_fmt != 1u32 || ch == 0 || sr == 0 || bits != 16 {
+                fail bml.core.Error.InvalidFormat
+            }
+            if align != ch * 2 || byte_rate != sr * align {
+                fail bml.core.Error.InvalidFormat
+            }
+            channels = ch
+            sample_rate = sr
+            block_align = align
+            saw_fmt = true
+        } else if c0 == 'd' && c1 == 'a' && c2 == 't' && c3 == 'a' {
+            if !saw_fmt || saw_data {
+                fail bml.core.Error.InvalidFormat
+            }
+            if chunk_len == 0 || chunk_len % block_align != 0 {
+                fail bml.core.Error.InvalidFormat
+            }
+            data_offset = body_start
+            data_size = chunk_len
+            saw_data = true
+        }
+
+        // RIFF chunks are word-aligned (padded with 1 byte if chunk_len is odd).
+        let pad: u64 = if chunk_len % 2 == 1 { 1 } else { 0 }
+        let advance = chunk_len + pad
+        if advance > bytes.len() - body_start {
+            fail bml.core.Error.InvalidFormat
+        }
+        pos = body_start + advance
+    }
+
+    if !saw_fmt || !saw_data {
+        fail bml.core.Error.InvalidFormat
+    }
+
+    let num_frames = data_size / block_align
+    let total_samples = channels * num_frames
+    let samples: Vec<f64> = []
+    for _ in 0..total_samples {
+        samples.push(0.0)
+    }
+
+    let cursor = data_offset
+    for t in 0..num_frames {
+        for c in 0..channels {
+            let raw = read_u16_le(bytes, cursor)
+            cursor += 2
+            samples[c * num_frames + t] = pcm16_u16_to_f64(raw)
+        }
+    }
+
+    Waveform { sample_rate, channels, samples }
+}

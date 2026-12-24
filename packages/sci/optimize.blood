@@ -1,0 +1,409 @@
+namespace bml.sci
+
+/// Closed scalar function family for storable/reusable root-finding and quadrature specifications
+/// (since Blood 0.0.19 closures are second-class call-site literals and cannot be stored in structs).
+pub enum ScalarFn {
+    /// `sum_{k=0..m} coeffs[k] * x^k` (ascending powers).
+    Polynomial { coeffs: Vec<f64> }
+    /// `cos(x) - x` (unique real root at Dottie number `~0.7390851332151607`).
+    CosMinusX
+    /// `exp(x) - c`.
+    ExpMinusConstant { c: f64 }
+    /// `sin(freq * x + phase) + bias`.
+    SinWave { freq: f64, phase: f64, bias: f64 }
+    /// Unnormalized Gaussian `exp(-0.5 * ((x - mean) / std)^2)`.
+    GaussianBell { mean: f64, std: f64 }
+}
+
+pub fn ScalarFn.eval(spec: ScalarFn, x: f64) -> f64 {
+    match spec {
+        .Polynomial { coeffs } => {
+            let acc: f64 = 0.0
+            let p: f64 = 1.0
+            for c in coeffs {
+                acc += c * p
+                p *= x
+            }
+            acc
+        }
+        .CosMinusX => x.cos() - x,
+        .ExpMinusConstant { c } => x.exp() - c,
+        .SinWave { freq, phase, bias } => (freq * x + phase).sin() + bias,
+        .GaussianBell { mean, std } => {
+            let z = (x - mean) / std
+            (-0.5 * z * z).exp()
+        }
+    }
+}
+
+/// Least-squares solution via reduced SVD: x = V S^+ U^T b.
+/// Zero singular values (relative threshold 1e-12 * s_max) are treated as zero,
+/// giving the minimum-norm least-squares solution.
+pub fn least_squares(a: bml.array.Array, b: bml.array.Vector) -> bml.array.Vector fails { bml.core.Error } {
+    if a.is_empty() || b.is_empty() { fail bml.core.Error.EmptyInput }
+    if a.rows() != b.len() { fail bml.core.Error.DimensionMismatch { lhs: a.rows(), rhs: b.len() } }
+    a.require_finite()?
+    b.require_finite()?
+    let fact = bml.linalg.svd(a.clone())?
+    let smax = if fact.s.len() > 0 { fact.s.get(0)? } else { 0.0 }
+    let utb = fact.u.transpose().matvec(b.clone())?
+    let scaled: Vec<f64> = []
+    for j in 0..fact.s.len() {
+        let s = fact.s.get(j)?
+        if smax > 0.0 && s > 1e-12 * smax {
+            scaled.push(utb.get(j)? / s)
+        } else {
+            scaled.push(0.0)
+        }
+    }
+    let scaled_vec = bml.array.Vector.from_f64(scaled)
+    let v = fact.vt.transpose()
+    let x = v.matvec(scaled_vec)?
+    x.require_finite()?
+    x
+}
+
+/// Brent's (1973) bracketed scalar root finder on `[a, b]` where `f(a)` and `f(b)` straddle zero.
+/// Combines inverse quadratic interpolation, secant steps, and guaranteed bisection fallback.
+/// Returns `(root, iterations, converged)`.
+pub fn brentq(
+    f: f64 -> f64,
+    a: f64,
+    b: f64,
+    xtol: f64,
+    max_iter: u64,
+) -> (f64, u64, bool) fails { bml.core.Error } {
+    if !std.f64.is_finite(a) || !std.f64.is_finite(b) || a == b || !std.f64.is_finite(xtol) || xtol <= 0.0 || max_iter == 0 {
+        fail bml.core.Error.InvalidConfig { code: 803 }
+    }
+    let fa0 = f(a)
+    let fb0 = f(b)
+    if !std.f64.is_finite(fa0) || !std.f64.is_finite(fb0) {
+        fail bml.core.Error.NonFinite { index: 0 }
+    }
+    if fa0 == 0.0 {
+        return (a, 0, true)
+    }
+    if fb0 == 0.0 {
+        return (b, 0, true)
+    }
+    if (fa0 > 0.0 && fb0 > 0.0) || (fa0 < 0.0 && fb0 < 0.0) {
+        fail bml.core.Error.InvalidConfig { code: 804 }
+    }
+
+    let eps = 2.220446049250313e-16
+    let xpre = a
+    let xcur = b
+    let fpre = fa0
+    let fcur = fb0
+    let xblk = a
+    let fblk = fa0
+    let spre = b - a
+    let scur = b - a
+
+    for iter in 1..=max_iter {
+        if fcur != 0.0 && ((fcur > 0.0 && fblk > 0.0) || (fcur < 0.0 && fblk < 0.0)) {
+            xblk = xpre
+            fblk = fpre
+            spre = xcur - xpre
+            scur = spre
+        }
+        if fblk.abs() < fcur.abs() {
+            xpre = xcur
+            xcur = xblk
+            xblk = xpre
+
+            fpre = fcur
+            fcur = fblk
+            fblk = fpre
+        }
+        let delta = 0.5 * (xtol + 4.0 * eps * xcur.abs())
+        let sbis = 0.5 * (xblk - xcur)
+        if fcur == 0.0 || sbis.abs() <= delta {
+            return (xcur, iter, true)
+        }
+
+        if spre.abs() > delta && fcur.abs() < fpre.abs() {
+            let stry = if xpre == xblk {
+                // Secant step
+                -fcur * (xcur - xpre) / (fcur - fpre)
+            } else {
+                // Inverse quadratic interpolation
+                let dpre = (fpre - fcur) / (xpre - xcur)
+                let dblk = (fblk - fcur) / (xblk - xcur)
+                -fcur * (fblk * dblk - fpre * dpre) / (dblk * dpre * (fblk - fpre))
+            };
+            let bound1 = 3.0 * sbis.abs() - delta
+            let bound2 = spre.abs()
+            let min_bound = if bound1 < bound2 { bound1 } else { bound2 }
+            if 2.0 * stry.abs() < min_bound {
+                spre = scur
+                scur = stry
+            } else {
+                spre = sbis
+                scur = sbis
+            }
+        } else {
+            spre = sbis
+            scur = sbis
+        }
+
+        xpre = xcur
+        fpre = fcur
+        if scur.abs() > delta {
+            xcur += scur
+        } else {
+            xcur += if sbis > 0.0 { delta } else { -delta }
+        }
+        fcur = f(xcur)
+        if !std.f64.is_finite(fcur) {
+            fail bml.core.Error.NonFinite { index: iter }
+        }
+    }
+    (xcur, max_iter, false)
+}
+
+/// Brent's bracketed root finder specialized to a closed `ScalarFn` specification.
+pub fn brentq_fn(
+    spec: ScalarFn,
+    a: f64,
+    b: f64,
+    xtol: f64,
+    max_iter: u64,
+) -> (f64, u64, bool) fails { bml.core.Error } {
+    brentq({ x => spec.eval(x) }, a, b, xtol, max_iter)?
+}
+
+/// Golden-section minimization of a unimodal scalar objective on [a, b].
+/// Returns (x, f(x), iterations, converged).
+pub fn minimize_scalar_golden(f: f64 -> f64, a: f64, b: f64, tol: f64, max_iter: u64) -> (f64, f64, u64, bool) fails { bml.core.Error } {
+    if !std.f64.is_finite(a) || !std.f64.is_finite(b) || !(a < b) || !std.f64.is_finite(tol) || tol <= 0.0 || max_iter == 0 {
+        fail bml.core.Error.InvalidConfig { code: 801 }
+    }
+    let inv_phi = 0.38196601125010515179
+    let lo = a
+    let hi = b
+    let c = lo + inv_phi * (hi - lo)
+    let d = hi - inv_phi * (hi - lo)
+    let fc = f(c)
+    let fd = f(d)
+    if !std.f64.is_finite(fc) || !std.f64.is_finite(fd) { fail bml.core.Error.NonFinite { index: 0 } }
+    let outcome = loop (iter: u64 = 1, lo: f64 = lo, hi: f64 = hi, c: f64 = c, d: f64 = d, fc: f64 = fc, fd: f64 = fd) {
+        if hi - lo <= tol {
+            let x = 0.5 * (lo + hi)
+            break (x, f(x), iter - 1, true)
+        }
+        if iter > max_iter {
+            let x = 0.5 * (lo + hi)
+            break (x, f(x), iter - 1, false)
+        }
+        let next = if fc < fd {
+            let nd = c
+            let nfd = fc
+            let nlo = lo
+            let nhi = d
+            let nc = nlo + inv_phi * (nhi - nlo)
+            let nfc = f(nc)
+            if !std.f64.is_finite(nfc) { fail bml.core.Error.NonFinite { index: iter } }
+            (nlo, nhi, nc, nd, nfc, nfd)
+        } else {
+            let nc = d
+            let nfc = fd
+            let nlo = c
+            let nhi = hi
+            let nd = nhi - inv_phi * (nhi - nlo)
+            let nfd = f(nd)
+            if !std.f64.is_finite(nfd) { fail bml.core.Error.NonFinite { index: iter } }
+            (nlo, nhi, nc, nd, nfc, nfd)
+        }
+        continue(iter + 1, next.0, next.1, next.2, next.3, next.4, next.5)
+    }
+    outcome
+}
+
+priv fn nm_sort(simplex: Vec<bml.array.Vector>, values: Vec<f64>) -> (Vec<bml.array.Vector>, Vec<f64>) {
+    let order: Vec<u64> = []
+    for i in 0..values.len() { order.push(i) }
+    for i in 0..order.len() {
+        for j in i + 1..order.len() {
+            if values[order[j]] < values[order[i]] {
+                let tmp = order[i]
+                order[i] = order[j]
+                order[j] = tmp
+            }
+        }
+    }
+    let sorted_x: Vec<bml.array.Vector> = []
+    let sorted_f: Vec<f64> = []
+    for idx in order {
+        sorted_x.push(simplex[idx].clone())
+        sorted_f.push(values[idx])
+    }
+    (sorted_x, sorted_f)
+}
+
+priv fn nm_centroid(simplex: Vec<bml.array.Vector>, exclude_last: bool) -> bml.array.Vector fails { bml.core.Error } {
+    let n = simplex.len()
+    let count = if exclude_last { n - 1 } else { n }
+    let dim = simplex[0].len()
+    let sums: Vec<f64> = []
+    for _ in 0..dim { sums.push(0.0) }
+    for i in 0..count {
+        for j in 0..dim { sums[j] += simplex[i].get(j)? }
+    }
+    let out: Vec<f64> = []
+    for j in 0..dim { out.push(sums[j] / count.to_f64()) }
+    bml.array.Vector.from_f64(out)
+}
+
+/// Nelder-Mead minimization for a small dense objective.
+/// Returns (best_x, best_f, iterations, converged).
+pub fn nelder_mead(objective: bml.array.Vector -> f64, x0: bml.array.Vector, step: f64, tol: f64, max_iter: u64) -> (bml.array.Vector, f64, u64, bool) fails { bml.core.Error } {
+    let n = x0.len()
+    if n == 0 { fail bml.core.Error.EmptyInput }
+    if !std.f64.is_finite(step) || step <= 0.0 || !std.f64.is_finite(tol) || tol <= 0.0 || max_iter == 0 {
+        fail bml.core.Error.InvalidConfig { code: 802 }
+    }
+    x0.require_finite()?
+    let simplex0: Vec<bml.array.Vector> = [x0.clone()]
+    for j in 0..n {
+        let vals: Vec<f64> = []
+        for i in 0..n { vals.push(x0.get(i)? + if i == j { step } else { 0.0 }) }
+        simplex0.push(bml.array.Vector.from_f64(vals))
+    }
+    let values0: Vec<f64> = []
+    for x in simplex0 {
+        let fx = objective(x.clone())
+        if !std.f64.is_finite(fx) { fail bml.core.Error.NonFinite { index: 0 } }
+        values0.push(fx)
+    }
+    let sorted0 = nm_sort(simplex0, values0)
+    let outcome = loop (iter: u64 = 1, simplex: Vec<bml.array.Vector> = sorted0.0, values: Vec<f64> = sorted0.1) {
+        let best = simplex[0].clone()
+        let worst = simplex[n].clone()
+        let f_best = values[0]
+        let f_worst = values[n]
+        let f_second = values[n - 1]
+        let f_spread = std.f64.abs(f_worst - f_best)
+        if f_spread <= tol {
+            break (best, f_best, iter - 1, true)
+        }
+        if iter > max_iter {
+            break (best, f_best, iter - 1, false)
+        }
+        let centroid = nm_centroid(simplex.clone(), true)?
+        // Reflected point.
+        let refl_vals: Vec<f64> = []
+        for j in 0..n { refl_vals.push(centroid.get(j)? + (centroid.get(j)? - worst.get(j)?)) }
+        let xr = bml.array.Vector.from_f64(refl_vals)
+        let fr = objective(xr.clone())
+        if !std.f64.is_finite(fr) { fail bml.core.Error.NonFinite { index: iter } }
+        let next_simplex: Vec<bml.array.Vector> = []
+        let next_values: Vec<f64> = []
+        if fr < f_best {
+            // Expansion.
+            let exp_vals: Vec<f64> = []
+            for j in 0..n { exp_vals.push(centroid.get(j)? + 2.0 * (xr.get(j)? - centroid.get(j)?)) }
+            let xe = bml.array.Vector.from_f64(exp_vals)
+            let fe = objective(xe.clone())
+            if !std.f64.is_finite(fe) { fail bml.core.Error.NonFinite { index: iter } }
+            for x in simplex.clone() { next_simplex.push(x.clone()) }
+            for v in values.clone() { next_values.push(v) }
+            next_simplex[n] = if fe < fr { xe } else { xr }
+            next_values[n] = if fe < fr { fe } else { fr }
+        } else if fr < f_second {
+            for x in simplex.clone() { next_simplex.push(x.clone()) }
+            for v in values.clone() { next_values.push(v) }
+            next_simplex[n] = xr
+            next_values[n] = fr
+        } else {
+            // Contraction.
+            let outside = fr < f_worst
+            let con_vals: Vec<f64> = []
+            if outside {
+                for j in 0..n { con_vals.push(centroid.get(j)? + 0.5 * (xr.get(j)? - centroid.get(j)?)) }
+            } else {
+                for j in 0..n { con_vals.push(centroid.get(j)? - 0.5 * (centroid.get(j)? - worst.get(j)?)) }
+            }
+            let xc = bml.array.Vector.from_f64(con_vals)
+            let fc = objective(xc.clone())
+            if !std.f64.is_finite(fc) { fail bml.core.Error.NonFinite { index: iter } }
+            if (!outside && fc < f_worst) || (outside && fc <= fr) {
+                for x in simplex.clone() { next_simplex.push(x.clone()) }
+                for v in values.clone() { next_values.push(v) }
+                next_simplex[n] = xc
+                next_values[n] = fc
+            } else {
+                // Shrink toward the best point.
+                for i in 0..=n {
+                    if i == 0 {
+                        next_simplex.push(best.clone())
+                        next_values.push(f_best)
+                    } else {
+                        let vals: Vec<f64> = []
+                        for j in 0..n { vals.push(best.get(j)? + 0.5 * (simplex[i].get(j)? - best.get(j)?)) }
+                        let shrunk = bml.array.Vector.from_f64(vals)
+                        let fshrunk = objective(shrunk.clone())
+                        if !std.f64.is_finite(fshrunk) { fail bml.core.Error.NonFinite { index: iter } }
+                        next_simplex.push(shrunk)
+                        next_values.push(fshrunk)
+                    }
+                }
+            }
+        }
+        let sorted = nm_sort(next_simplex, next_values)
+        continue(iter + 1, sorted.0, sorted.1)
+    }
+    outcome
+}
+
+test "least squares via SVD, including underdetermined minimum norm" {
+    let a = bml.array.Array.from_f64(3, 2, [1.0, 1.0, 1.0, 2.0, 1.0, 3.0])?
+    let b = bml.array.Vector.from_f64([3.0, 5.0, 7.0])
+    let x = least_squares(a.clone(), b.clone())?
+    assert (x.get(0)? - 1.0).abs() < 1e-10
+    assert (x.get(1)? - 2.0).abs() < 1e-10
+    let au = bml.array.Array.from_f64(2, 3, [1.0, 1.0, 0.0, 0.0, 1.0, 1.0])?
+    let bu = bml.array.Vector.from_f64([2.0, 3.0])
+    let xu = least_squares(au, bu)?
+    assert (xu.get(0)? - 1.0 / 3.0).abs() < 1e-10
+    assert (xu.get(1)? - 5.0 / 3.0).abs() < 1e-10
+    assert (xu.get(2)? - 4.0 / 3.0).abs() < 1e-10
+}
+
+test "golden section finds a scalar minimum" {
+    let (x, fx, iterations, converged) = minimize_scalar_golden({ t => (t - 0.7) * (t - 0.7) + 0.25 }, -2.0, 3.0, 1e-10, 200)?
+    assert converged && iterations >= 1
+    assert (x - 0.7).abs() < 1e-7
+    assert (fx - 0.25).abs() < 1e-12
+    let bad = try { minimize_scalar_golden({ t => t }, 1.0, 1.0, 1e-8, 10)?; false } catch { bml.core.Error.InvalidConfig { code: 801 } => true, _ => false }
+    assert bad
+}
+
+test "Nelder-Mead minimizes a quadratic bowl" {
+    let (x, fx, iterations, converged) = nelder_mead({ v => ((v.get(0) ?? 0.0) - 1.5) * ((v.get(0) ?? 0.0) - 1.5) + 2.0 * ((v.get(1) ?? 0.0) + 0.5) * ((v.get(1) ?? 0.0) + 0.5) }, bml.array.Vector.from_f64([0.0, 0.0]), 0.5, 1e-10, 500)?
+    assert converged
+    assert iterations >= 1
+    assert (x.get(0)? - 1.5).abs() < 1e-4
+    assert (x.get(1)? + 0.5).abs() < 1e-4
+    assert fx.abs() < 1e-9
+}
+
+test "brentq and brentq_fn solve bracketed nonlinear roots accurately" {
+    // x^3 - x - 2 = 0 -> root at ~1.5213797068045676
+    let (r_poly, it1, conv1) = brentq_fn(ScalarFn.Polynomial { coeffs: [-2.0, -1.0, 0.0, 1.0] }, 1.0, 2.0, 1e-13, 100)?
+    assert conv1 && it1 <= 30
+    assert (r_poly * r_poly * r_poly - r_poly - 2.0).abs() < 1e-12
+
+    // cos(x) - x = 0 -> Dottie number ~0.7390851332151607
+    let (r_cos, _, conv2) = brentq_fn(ScalarFn.CosMinusX, 0.0, 1.0, 1e-13, 100)?
+    assert conv2
+    assert (r_cos - 0.7390851332151607).abs() < 1e-12
+
+    // Direct closure call and non-bracketing rejection
+    let (r_sq, _, conv3) = brentq({ t => t * t - 2.0 }, 0.0, 2.0, 1e-13, 100)?
+    let two: f64 = 2.0
+    assert conv3 && (r_sq - two.sqrt()).abs() < 1e-12
+    let bad_bracket = try { brentq({ t => t * t + 1.0 }, -1.0, 1.0, 1e-10, 50)?; false } catch { bml.core.Error.InvalidConfig { code: 804 } => true, _ => false }
+    assert bad_bracket
+}

@@ -1,0 +1,372 @@
+namespace bml.ml
+
+test "tree: classifier perfect split with gini and entropy" {
+    let x = bml.array.Array.from_f64(6, 1, [0.0, 1.0, 2.0, 3.0, 4.0, 5.0])?
+    let y = bml.array.Vector.from_f64([0.0, 0.0, 0.0, 1.0, 1.0, 1.0])
+    let query = bml.array.Array.from_f64(3, 1, [0.25, 2.75, 4.5])?
+
+    let gini = (DecisionTreeClassifier { criterion: 0 }).fit(x, y)?
+    assert gini.depth() == 1
+    assert gini.n_leaves() == 2
+    assert gini.classes().len() == 2
+    assert gini.classes().get(0)? == 0.0
+    assert gini.classes().get(1)? == 1.0
+    let gp = gini.predict(query)?
+    assert gp.get(0)? == 0.0 && gp.get(1)? == 1.0 && gp.get(2)? == 1.0
+    let train_pred = gini.predict(x)?
+    for i in 0..6 {
+        assert train_pred.get(i)? == y.get(i)?
+    }
+    assert (gini.score(x, y)? - 1.0).abs() < 1e-12
+    let gi = gini.feature_importances()
+    assert gi.len() == 1
+    assert (gi.get(0)? - 1.0).abs() < 1e-12
+
+    let entropy = (DecisionTreeClassifier { criterion: 1 }).fit(x, y)?
+    assert entropy.depth() == 1
+    assert entropy.n_leaves() == 2
+    let ep = entropy.predict(query)?
+    assert ep.get(0)? == 0.0 && ep.get(1)? == 1.0 && ep.get(2)? == 1.0
+    assert (entropy.score(x, y)? - 1.0).abs() < 1e-12
+    assert (entropy.feature_importances().get(0)? - 1.0).abs() < 1e-12
+
+    let bounded = (DecisionTreeClassifier { max_depth: 1 }).fit(x, y)?
+    assert bounded.depth() == 1 && bounded.n_leaves() == 2
+    assert (bounded.score(x, y)? - 1.0).abs() < 1e-12
+    let unlimited = (DecisionTreeClassifier { max_depth: 0 }).fit(x, y)?
+    assert unlimited.depth() == 1 && unlimited.n_leaves() == 2
+}
+
+test "tree: classifier feature tie favors lower feature index and multiclass" {
+    let xt = bml.array.Array.from_f64(4, 2, [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0])?
+    let yt = bml.array.Vector.from_f64([0.0, 0.0, 1.0, 1.0])
+    let tie = (DecisionTreeClassifier {}).fit(xt, yt)?
+    assert tie.depth() == 1 && tie.n_leaves() == 2
+    let imp = tie.feature_importances()
+    assert imp.len() == 2
+    assert (imp.get(0)? - 1.0).abs() < 1e-12
+    assert imp.get(1)?.abs() < 1e-12
+    assert (tie.score(xt, yt)? - 1.0).abs() < 1e-12
+
+    let xm = bml.array.Array.from_f64(6, 1, [0.0, 1.0, 2.0, 3.0, 4.0, 5.0])?
+    let ym = bml.array.Vector.from_f64([2.0, 2.0, 0.0, 0.0, 1.0, 1.0])
+    let multi = (DecisionTreeClassifier {}).fit(xm, ym)?
+    let classes = multi.classes()
+    assert classes.len() == 3
+    assert classes.get(0)? == 0.0 && classes.get(1)? == 1.0 && classes.get(2)? == 2.0
+    assert multi.depth() == 2
+    assert multi.n_leaves() == 3
+    let mp = multi.predict(xm)?
+    for i in 0..6 {
+        assert mp.get(i)? == ym.get(i)?
+    }
+    assert (multi.score(xm, ym)? - 1.0).abs() < 1e-12
+    let mi = multi.feature_importances()
+    assert mi.len() == 1 && (mi.get(0)? - 1.0).abs() < 1e-12
+}
+
+test "tree: classifier max_depth and min_samples limits" {
+    let x = bml.array.Array.from_f64(4, 1, [0.0, 1.0, 2.0, 3.0])?
+    let y = bml.array.Vector.from_f64([0.0, 1.0, 0.0, 1.0])
+    let d1 = (DecisionTreeClassifier { max_depth: 1 }).fit(x, y)?
+    assert d1.depth() == 1 && d1.n_leaves() == 2
+    let p1 = d1.predict(x)?
+    assert p1.get(0)? == 0.0 && p1.get(1)? == 1.0 && p1.get(2)? == 1.0 && p1.get(3)? == 1.0
+    assert (d1.score(x, y)? - 0.75).abs() < 1e-12
+
+    let d2 = (DecisionTreeClassifier { max_depth: 2 }).fit(x, y)?
+    assert d2.depth() == 2 && d2.n_leaves() == 3
+    let p2 = d2.predict(x)?
+    assert p2.get(0)? == 0.0 && p2.get(1)? == 1.0 && p2.get(2)? == 0.0 && p2.get(3)? == 0.0
+    assert (d2.score(x, y)? - 0.75).abs() < 1e-12
+
+    let d3 = (DecisionTreeClassifier { max_depth: 3 }).fit(x, y)?
+    assert d3.depth() == 3 && d3.n_leaves() == 4
+    let p3 = d3.predict(x)?
+    for i in 0..4 {
+        assert p3.get(i)? == y.get(i)?
+    }
+    assert (d3.score(x, y)? - 1.0).abs() < 1e-12
+    let d0 = (DecisionTreeClassifier {}).fit(x, y)?
+    assert d0.depth() == 3 && d0.n_leaves() == 4
+    assert (d0.score(x, y)? - 1.0).abs() < 1e-12
+
+    let y2 = bml.array.Vector.from_f64([0.0, 0.0, 1.0, 1.0])
+    let split4 = (DecisionTreeClassifier { min_samples_split: 4 }).fit(x, y2)?
+    assert split4.depth() == 1 && split4.n_leaves() == 2
+    assert (split4.score(x, y2)? - 1.0).abs() < 1e-12
+    let nostop = (DecisionTreeClassifier { min_samples_split: 5 }).fit(x, y2)?
+    assert nostop.depth() == 0 && nostop.n_leaves() == 1
+    let np0 = nostop.predict(x)?
+    for i in 0..4 {
+        assert np0.get(i)? == 0.0
+    }
+    assert (nostop.score(x, y2)? - 0.5).abs() < 1e-12
+    let ni = nostop.feature_importances()
+    assert ni.len() == 1 && ni.get(0)? == 0.0
+
+    let y3 = bml.array.Vector.from_f64([0.0, 0.0, 0.0, 1.0])
+    let leaf2 = (DecisionTreeClassifier { min_samples_leaf: 2 }).fit(x, y3)?
+    assert leaf2.depth() == 1 && leaf2.n_leaves() == 2
+    let lp = leaf2.predict(x)?
+    // Only threshold 1.5 satisfies min_samples_leaf=2; the right child [0, 1]
+    // cannot split further and ties to the lower class index 0.
+    assert lp.get(0)? == 0.0 && lp.get(1)? == 0.0 && lp.get(2)? == 0.0 && lp.get(3)? == 0.0
+    assert (leaf2.score(x, y3)? - 0.75).abs() < 1e-12
+    let leaf3 = (DecisionTreeClassifier { min_samples_leaf: 3 }).fit(x, y3)?
+    assert leaf3.depth() == 0 && leaf3.n_leaves() == 1
+    assert leaf3.feature_importances().get(0)? == 0.0
+    assert (leaf3.score(x, y3)? - 0.75).abs() < 1e-12
+}
+
+test "tree: classifier constant labels and constant features become leaves" {
+    let x = bml.array.Array.from_f64(3, 2, [0.0, 1.0, 2.0, 3.0, 4.0, 5.0])?
+    let y = bml.array.Vector.from_f64([7.0, 7.0, 7.0])
+    let fit = (DecisionTreeClassifier {}).fit(x, y)?
+    assert fit.depth() == 0
+    assert fit.n_leaves() == 1
+    let classes = fit.classes()
+    assert classes.len() == 1 && classes.get(0)? == 7.0
+    let pred = fit.predict(bml.array.Array.from_f64(2, 2, [-10.0, 10.0, 5.0, 5.0])?)?
+    assert pred.get(0)? == 7.0 && pred.get(1)? == 7.0
+    assert (fit.score(x, y)? - 1.0).abs() < 1e-12
+    let imp = fit.feature_importances()
+    assert imp.len() == 2 && imp.get(0)? == 0.0 && imp.get(1)? == 0.0
+
+    let xc = bml.array.Array.from_f64(4, 2, [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0])?
+    let yc = bml.array.Vector.from_f64([0.0, 0.0, 1.0, 1.0])
+    let cfit = (DecisionTreeClassifier {}).fit(xc, yc)?
+    assert cfit.depth() == 0 && cfit.n_leaves() == 1
+    // Majority tie goes to the lower class index.
+    let cp = cfit.predict(xc)?
+    for i in 0..4 {
+        assert cp.get(i)? == 0.0
+    }
+    assert (cfit.score(xc, yc)? - 0.5).abs() < 1e-12
+    let ci = cfit.feature_importances()
+    assert ci.get(0)? == 0.0 && ci.get(1)? == 0.0
+}
+
+test "tree: regressor exact split, depth and feature importances" {
+    let x = bml.array.Array.from_f64(6, 1, [0.0, 1.0, 2.0, 3.0, 4.0, 5.0])?
+    let y = bml.array.Vector.from_f64([0.0, 0.0, 0.0, 10.0, 10.0, 10.0])
+    let fit = (DecisionTreeRegressor {}).fit(x, y)?
+    assert fit.depth() == 1 && fit.n_leaves() == 2
+    let pred = fit.predict(x)?
+    for i in 0..6 {
+        assert pred.get(i)? == y.get(i)?
+    }
+    assert (fit.score(x, y)? - 1.0).abs() < 1e-12
+    let imp = fit.feature_importances()
+    assert imp.len() == 1 && (imp.get(0)? - 1.0).abs() < 1e-12
+
+    let x2 = bml.array.Array.from_f64(4, 1, [0.0, 1.0, 2.0, 3.0])?
+    let y2 = bml.array.Vector.from_f64([0.0, 1.0, 10.0, 11.0])
+    let shallow = (DecisionTreeRegressor { max_depth: 1 }).fit(x2, y2)?
+    assert shallow.depth() == 1 && shallow.n_leaves() == 2
+    let sp = shallow.predict(x2)?
+    assert (sp.get(0)? - 0.5).abs() < 1e-12
+    assert (sp.get(1)? - 0.5).abs() < 1e-12
+    assert (sp.get(2)? - 10.5).abs() < 1e-12
+    assert (sp.get(3)? - 10.5).abs() < 1e-12
+    assert (shallow.score(x2, y2)? - (100.0 / 101.0)).abs() < 1e-12
+    let deep = (DecisionTreeRegressor { max_depth: 2 }).fit(x2, y2)?
+    assert deep.depth() == 2 && deep.n_leaves() == 4
+    let dp = deep.predict(x2)?
+    for i in 0..4 {
+        assert (dp.get(i)? - y2.get(i)?).abs() < 1e-12
+    }
+    assert (deep.score(x2, y2)? - 1.0).abs() < 1e-12
+    assert (deep.feature_importances().get(0)? - 1.0).abs() < 1e-12
+}
+
+test "tree: regressor limits, constant targets and per-feature importance" {
+    let x = bml.array.Array.from_f64(4, 1, [0.0, 1.0, 2.0, 3.0])?
+    let y = bml.array.Vector.from_f64([1.0, 1.0, 3.0, 3.0])
+    let leaf = (DecisionTreeRegressor { min_samples_leaf: 3 }).fit(x, y)?
+    assert leaf.depth() == 0 && leaf.n_leaves() == 1
+    let lp = leaf.predict(x)?
+    for i in 0..4 {
+        assert (lp.get(i)? - 2.0).abs() < 1e-12
+    }
+    assert leaf.score(x, y)?.abs() < 1e-12
+    assert leaf.feature_importances().get(0)? == 0.0
+
+    let yc = bml.array.Vector.from_f64([5.0, 5.0, 5.0, 5.0])
+    let cfit = (DecisionTreeRegressor {}).fit(x, yc)?
+    assert cfit.depth() == 0 && cfit.n_leaves() == 1
+    let cp = cfit.predict(x)?
+    for i in 0..4 {
+        assert cp.get(i)? == 5.0
+    }
+    assert (cfit.score(x, yc)? - 1.0).abs() < 1e-12
+    assert cfit.feature_importances().get(0)? == 0.0
+
+    let x2 = bml.array.Array.from_f64(4, 2, [0.0, 0.0, 2.0, 0.0, 1.0, 1.0, 3.0, 1.0])?
+    let y2 = bml.array.Vector.from_f64([0.0, 0.0, 1.0, 1.0])
+    let ff = (DecisionTreeRegressor {}).fit(x2, y2)?
+    assert ff.depth() == 1 && ff.n_leaves() == 2
+    let imp = ff.feature_importances()
+    assert imp.len() == 2
+    assert imp.get(0)?.abs() < 1e-12
+    assert (imp.get(1)? - 1.0).abs() < 1e-12
+    assert (ff.score(x2, y2)? - 1.0).abs() < 1e-12
+
+    let min_split = (DecisionTreeRegressor { min_samples_split: 5 }).fit(x, y)?
+    assert min_split.depth() == 0 && min_split.n_leaves() == 1
+}
+
+test "tree: f32 inputs and validation errors" {
+    let xf = bml.array.Array.from_f32(4, 1, [0.0f32, 1.0f32, 2.0f32, 3.0f32])?
+    let yf = bml.array.Vector.from_f32([0.0f32, 0.0f32, 1.0f32, 1.0f32])
+    let ffit = (DecisionTreeClassifier {}).fit(xf, yf)?
+    let fp = ffit.predict(xf)?
+    assert fp.dtype() == .F64
+    assert (ffit.score(xf, yf)? - 1.0).abs() < 1e-12
+
+    let x = bml.array.Array.from_f64(4, 1, [0.0, 1.0, 2.0, 3.0])?
+    let y = bml.array.Vector.from_f64([0.0, 0.0, 1.0, 1.0])
+
+    let bad_criterion = try {
+        let f = (DecisionTreeClassifier { criterion: 2 }).fit(x, y)?
+        let _ = f.depth()
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 1 } => true,
+        _ => false,
+    }
+    assert bad_criterion
+    let bad_split = try {
+        let f = (DecisionTreeClassifier { min_samples_split: 1 }).fit(x, y)?
+        let _ = f.depth()
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 2 } => true,
+        _ => false,
+    }
+    assert bad_split
+    let bad_leaf = try {
+        let f = (DecisionTreeClassifier { min_samples_leaf: 0 }).fit(x, y)?
+        let _ = f.depth()
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 3 } => true,
+        _ => false,
+    }
+    assert bad_leaf
+    let reg_split = try {
+        let f = (DecisionTreeRegressor { min_samples_split: 1 }).fit(x, y)?
+        let _ = f.depth()
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 2 } => true,
+        _ => false,
+    }
+    assert reg_split
+    let reg_leaf = try {
+        let f = (DecisionTreeRegressor { min_samples_leaf: 0 }).fit(x, y)?
+        let _ = f.depth()
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 3 } => true,
+        _ => false,
+    }
+    assert reg_leaf
+
+    let shape = try {
+        let f = (DecisionTreeClassifier {}).fit(x, bml.array.Vector.from_f64([0.0, 1.0]))?
+        let _ = f.depth()
+        false
+    } catch {
+        bml.core.Error.ShapeMismatch { rows: 4, cols: 1, len: 2 } => true,
+        _ => false,
+    }
+    assert shape
+    let bad_x = bml.array.Array.from_f64(2, 2, [0.0, 1.0, std.f64.NAN, 3.0])?
+    let y2 = bml.array.Vector.from_f64([0.0, 1.0])
+    let non_finite_x = try {
+        let f = (DecisionTreeClassifier {}).fit(bad_x, y2)?
+        let _ = f.depth()
+        false
+    } catch {
+        bml.core.Error.NonFinite { index: 2 } => true,
+        _ => false,
+    }
+    assert non_finite_x
+    let clean_two = bml.array.Array.from_f64(2, 2, [1.0, 2.0, 3.0, 4.0])?
+    let non_finite_y = try {
+        let f = (DecisionTreeRegressor {}).fit(clean_two, bml.array.Vector.from_f64([0.0, std.f64.INFINITY]))?
+        let _ = f.depth()
+        false
+    } catch {
+        bml.core.Error.NonFinite { index: 1 } => true,
+        _ => false,
+    }
+    assert non_finite_y
+    let empty = try {
+        let f = (DecisionTreeClassifier {}).fit(bml.array.Array.from_f64(0, 2, [])?, bml.array.Vector.from_f64([]))?
+        let _ = f.depth()
+        false
+    } catch {
+        bml.core.Error.EmptyInput => true,
+        _ => false,
+    }
+    assert empty
+
+    let fit = (DecisionTreeClassifier {}).fit(x, y)?
+    let rfit = (DecisionTreeRegressor {}).fit(x, y)?
+    let wrong_cols = try {
+        let p = fit.predict(bml.array.Array.from_f64(1, 2, [1.0, 2.0])?)?
+        let _ = p.len()
+        false
+    } catch {
+        bml.core.Error.DimensionMismatch { lhs: 2, rhs: 1 } => true,
+        _ => false,
+    }
+    assert wrong_cols
+    let predict_empty = try {
+        let p = fit.predict(bml.array.Array.from_f64(0, 1, [])?)?
+        let _ = p.len()
+        false
+    } catch {
+        bml.core.Error.EmptyInput => true,
+        _ => false,
+    }
+    assert predict_empty
+    let predict_bad = try {
+        let p = fit.predict(bml.array.Array.from_f64(1, 1, [std.f64.NAN])?)?
+        let _ = p.len()
+        false
+    } catch {
+        bml.core.Error.NonFinite { index: 0 } => true,
+        _ => false,
+    }
+    assert predict_bad
+    let reg_predict_bad = try {
+        let p = rfit.predict(bml.array.Array.from_f64(1, 1, [std.f64.INFINITY])?)?
+        let _ = p.len()
+        false
+    } catch {
+        bml.core.Error.NonFinite { index: 0 } => true,
+        _ => false,
+    }
+    assert reg_predict_bad
+    let score_bad = try {
+        let s = fit.score(x, bml.array.Vector.from_f64([1.0, 0.0]))?
+        let _ = s
+        false
+    } catch {
+        bml.core.Error.DimensionMismatch { lhs: 2, rhs: 4 } => true,
+        _ => false,
+    }
+    assert score_bad
+    let reg_score_bad = try {
+        let s = rfit.score(bml.array.Array.from_f64(1, 2, [1.0, 2.0])?, bml.array.Vector.from_f64([1.0]))?
+        let _ = s
+        false
+    } catch {
+        bml.core.Error.DimensionMismatch { lhs: 2, rhs: 1 } => true,
+        _ => false,
+    }
+    assert reg_score_bad
+}

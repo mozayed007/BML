@@ -1,0 +1,162 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "frame/expanding_ewm_windows",
+  "module": "frame",
+  "upstream": {
+    "package": "pandas",
+    "version": "3.1.2",
+    "function": "pandas.Series.expanding / ewm"
+  },
+  "operation": "expanding_ewm",
+  "inputs": {
+    "frame": "{\"columns\":[{\"name\":\"v\",\"dtype\":\"f64\",\"data\":[3.0,0.0,6.0,9.0,0.0,15.0],\"valid\":[true,false,true,true,false,true]}]}"
+  },
+  "options": {
+    "min_periods": 2,
+    "alpha": 0.4,
+    "halflife": 2.0
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "expanding_sum": {
+        "dtype": "f64",
+        "shape": [
+          6
+        ],
+        "data": [
+          0.0,
+          0.0,
+          9.0,
+          18.0,
+          18.0,
+          33.0
+        ]
+      },
+      "expanding_mean": {
+        "dtype": "f64",
+        "shape": [
+          6
+        ],
+        "data": [
+          0.0,
+          0.0,
+          4.5,
+          6.0,
+          6.0,
+          8.25
+        ]
+      },
+      "expanding_std": {
+        "dtype": "f64",
+        "shape": [
+          6
+        ],
+        "data": [
+          0.0,
+          0.0,
+          2.1213203435596424,
+          3.0,
+          3.0,
+          5.123475382979799
+        ]
+      },
+      "expanding_valid": "0|0|1|1|1|1",
+      "ewm_adj": {
+        "dtype": "f64",
+        "shape": [
+          6
+        ],
+        "data": [
+          3.0,
+          3.0,
+          5.205882352941177,
+          7.295154185022028,
+          7.295154185022028,
+          11.954140866873066
+        ]
+      },
+      "ewm_adj_valid": "1|1|1|1|1|1",
+      "ewm_unadj_ign": {
+        "dtype": "f64",
+        "shape": [
+          6
+        ],
+        "data": [
+          0.0,
+          0.0,
+          4.2,
+          6.12,
+          6.12,
+          9.672
+        ]
+      },
+      "ewm_unadj_ign_valid": "0|0|1|1|1|1",
+      "ewm_halflife": {
+        "dtype": "f64",
+        "shape": [
+          6
+        ],
+        "data": [
+          3.0,
+          3.0,
+          5.0,
+          6.941125496954281,
+          6.941125496954281,
+          10.910369000290068
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "expanding_sum": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    },
+    "expanding_mean": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    },
+    "expanding_std": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    },
+    "expanding_valid": {
+      "kind": "exact"
+    },
+    "ewm_adj": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    },
+    "ewm_adj_valid": {
+      "kind": "exact"
+    },
+    "ewm_unadj_ign": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    },
+    "ewm_unadj_ign_valid": {
+      "kind": "exact"
+    },
+    "ewm_halflife": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-12,
+    "atol": 1e-12
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_frame.py",
+    "recipe": "Series.expanding(min_periods=2) and Series.ewm(alpha=0.4 / halflife=2.0) with adjust and ignore_na modes.",
+    "notes": "pandas oracle for bml.frame; string outputs summarize schemas/keys/masks, numeric arrays compare values.",
+    "generated_on": "2026-12-23"
+  }
+}

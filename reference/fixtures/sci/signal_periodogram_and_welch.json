@@ -1,0 +1,139 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "sci/signal_periodogram_and_welch",
+  "module": "sci",
+  "upstream": {
+    "package": "scipy",
+    "version": "1.18.1",
+    "function": "scipy.signal.welch"
+  },
+  "operation": "signal_psd",
+  "inputs": {
+    "x": {
+      "dtype": "f64",
+      "shape": [
+        16
+      ],
+      "data": [
+        3.5,
+        3.60712321175656,
+        0.9696699141100896,
+        -0.2012261366469127,
+        0.25,
+        -0.20122613664691275,
+        0.9696699141100882,
+        3.6071232117565595,
+        3.5000000000000004,
+        2.2213039129896304,
+        2.0303300858899114,
+        0.3727990119007236,
+        -1.25,
+        0.37279901190072146,
+        2.030330085889911,
+        2.2213039129896286
+      ]
+    }
+  },
+  "options": {
+    "fs": 16.0,
+    "nperseg": 8,
+    "noverlap": 4
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "periodogram_freqs": {
+        "dtype": "f64",
+        "shape": [
+          9
+        ],
+        "data": [
+          0.0,
+          1.0,
+          2.0,
+          3.0,
+          4.0,
+          5.0,
+          6.0,
+          7.0,
+          8.0
+        ]
+      },
+      "periodogram_psd": {
+        "dtype": "f64",
+        "shape": [
+          9
+        ],
+        "data": [
+          3.9000081373841526e-33,
+          6.413346714809495e-32,
+          2.0,
+          6.162975822039155e-33,
+          6.259272319258517e-33,
+          0.2812500000000003,
+          1.2261893055766746e-32,
+          1.6370404527291505e-32,
+          3.009265538105056e-32
+        ]
+      },
+      "welch_freqs": {
+        "dtype": "f64",
+        "shape": [
+          5
+        ],
+        "data": [
+          0.0,
+          2.0,
+          4.0,
+          6.0,
+          8.0
+        ]
+      },
+      "welch_psd": {
+        "dtype": "f64",
+        "shape": [
+          5
+        ],
+        "data": [
+          0.31488026451626555,
+          0.6476709353849116,
+          0.2344946394427563,
+          0.066445142638335,
+          0.0035656547782626034
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "periodogram_freqs": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "periodogram_psd": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "welch_freqs": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "welch_psd": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-10,
+    "atol": 1e-12
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_numeric_core.py",
+    "recipe": "One-sided mean-detrended periodogram (boxcar) and Welch PSD (periodic Hann, nperseg=8, noverlap=4).",
+    "notes": "power spectral density estimation",
+    "generated_on": "2026-12-23"
+  }
+}

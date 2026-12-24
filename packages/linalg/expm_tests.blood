@@ -1,0 +1,78 @@
+namespace bml.linalg
+
+priv fn expm_t_max_diff(a: bml.array.Array, b: bml.array.Array) -> f64 fails { bml.core.Error } {
+    let av = a.to_f64_vec()
+    let bv = b.to_f64_vec()
+    if av.len() != bv.len() {
+        fail bml.core.Error.DimensionMismatch { lhs: av.len(), rhs: bv.len() }
+    }
+    let worst: f64 = 0.0
+    for i in 0..av.len() {
+        let d = (av[i] - bv[i]).abs()
+        if d > worst {
+            worst = d
+        }
+    }
+    worst
+}
+
+test "expm matches analytical diagonal, nilpotent, and skew-symmetric rotation cases" {
+    // Zero matrix -> Identity
+    let z = bml.array.Array.zeros(.F64, 3, 3)?
+    assert expm_t_max_diff(expm(z)?, bml.array.Array.identity(3))? == 0.0
+
+    // Diagonal matrix (including large norm triggering multiple squarings)
+    let d = bml.array.Array.from_f64(3, 3, [20.0, 0.0, 0.0, 0.0, -3.5, 0.0, 0.0, 0.0, 0.75])?
+    let ed = expm(d)?
+    let expected_d = bml.array.Array.from_f64(
+        3,
+        3,
+        [20.0f64.exp(), 0.0, 0.0, 0.0, (-3.5f64).exp(), 0.0, 0.0, 0.0, 0.75f64.exp()],
+    )?
+    assert (ed.get(0, 0)? - expected_d.get(0, 0)?).abs() / expected_d.get(0, 0)? < 1e-13
+    assert (ed.get(1, 1)? - expected_d.get(1, 1)?).abs() < 1e-14
+    assert (ed.get(2, 2)? - expected_d.get(2, 2)?).abs() < 1e-14
+
+    // Strictly upper-triangular nilpotent 3x3: N = [[0, 2, 3], [0, 0, 4], [0, 0, 0]], N^2 = [[0, 0, 8], ...], N^3 = 0
+    // exp(N) = I + N + N^2 / 2 = [[1, 2, 7], [0, 1, 4], [0, 0, 1]]
+    let nilp = bml.array.Array.from_f64(3, 3, [0.0, 2.0, 3.0, 0.0, 0.0, 4.0, 0.0, 0.0, 0.0])?
+    let expected_nilp = bml.array.Array.from_f64(3, 3, [1.0, 2.0, 7.0, 0.0, 1.0, 4.0, 0.0, 0.0, 1.0])?
+    assert expm_t_max_diff(expm(nilp)?, expected_nilp)? < 1e-13
+
+    // Skew-symmetric 2x2 generator [[0, -theta], [theta, 0]] -> 2D rotation [[cos(theta), -sin(theta)], [sin(theta), cos(theta)]]
+    // Use theta = 10.0 (> theta_13 so squaring path is exercised too!)
+    let theta: f64 = 10.0
+    let skew = bml.array.Array.from_f64(2, 2, [0.0, -theta, theta, 0.0])?
+    let rot = expm(skew)?
+    let expected_rot = bml.array.Array.from_f64(2, 2, [theta.cos(), -theta.sin(), theta.sin(), theta.cos()])?
+    assert expm_t_max_diff(rot, expected_rot)? < 1e-12
+    assert expm_t_max_diff(rot.transpose().matmul(rot)?, bml.array.Array.identity(2))? < 1e-12
+}
+
+test "expm satisfies exp(A) * exp(-A) = I and det(exp(A)) = exp(trace(A))" {
+    let a = bml.array.Array.from_f64(
+        3,
+        3,
+        [0.5, -1.2, 0.8, 0.7, -0.3, 1.5, -0.4, 0.9, 0.2],
+    )?
+    let ea = expm(a)?
+    let ena = expm(a.mul_scalar(-1.0))?
+    assert expm_t_max_diff(ea.matmul(ena)?, bml.array.Array.identity(3))? < 1e-12
+    let det_ea = det(ea)?
+    let exp_tr = a.trace()?.exp()
+    assert (det_ea - exp_tr).abs() < 1e-12
+}
+
+test "expm reports typed shape and non-finite errors" {
+    let rect = bml.array.Array.from_f64(2, 3, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0])?
+    let bad_shape = try { expm(rect)?; false } catch { bml.core.Error.InvalidShape { rows: 2, cols: 3 } => true, _ => false }
+    assert bad_shape
+
+    let empty = bml.array.Array.from_f64(0, 0, [])?
+    let bad_empty = try { expm(empty)?; false } catch { bml.core.Error.EmptyInput => true, _ => false }
+    assert bad_empty
+
+    let nan_m = bml.array.Array.from_f64(2, 2, [0.0, 1.0, std.f64.NAN, 0.0])?
+    let bad_nan = try { expm(nan_m)?; false } catch { bml.core.Error.NonFinite { index: 2 } => true, _ => false }
+    assert bad_nan
+}

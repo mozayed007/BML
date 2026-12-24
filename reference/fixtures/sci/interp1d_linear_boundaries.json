@@ -1,0 +1,134 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "sci/interp1d_linear_boundaries",
+  "module": "sci",
+  "upstream": {
+    "package": "scipy",
+    "version": "1.18.1",
+    "function": "scipy.interpolate.interp1d"
+  },
+  "operation": "interp1d_linear_boundaries",
+  "inputs": {
+    "x": {
+      "dtype": "f64",
+      "shape": [
+        5
+      ],
+      "data": [
+        0.0,
+        0.5,
+        1.5,
+        3.0,
+        4.0
+      ]
+    },
+    "y": {
+      "dtype": "f64",
+      "shape": [
+        5
+      ],
+      "data": [
+        1.0,
+        2.5,
+        0.5,
+        3.5,
+        2.0
+      ]
+    },
+    "x_new": {
+      "dtype": "f64",
+      "shape": [
+        7
+      ],
+      "data": [
+        -1.0,
+        -0.25,
+        0.0,
+        0.25,
+        2.25,
+        4.0,
+        5.0
+      ]
+    }
+  },
+  "options": {
+    "fill_value": -99.0
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "clamp": {
+        "dtype": "f64",
+        "shape": [
+          7
+        ],
+        "data": [
+          1.0,
+          1.0,
+          1.0,
+          1.75,
+          2.0,
+          2.0,
+          2.0
+        ]
+      },
+      "extrapolate": {
+        "dtype": "f64",
+        "shape": [
+          7
+        ],
+        "data": [
+          -2.0,
+          0.25,
+          1.0,
+          1.75,
+          2.0,
+          2.0,
+          0.5
+        ]
+      },
+      "fill": {
+        "dtype": "f64",
+        "shape": [
+          7
+        ],
+        "data": [
+          -99.0,
+          -99.0,
+          1.0,
+          1.75,
+          2.0,
+          2.0,
+          -99.0
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "clamp": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    },
+    "extrapolate": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    },
+    "fill": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-12,
+    "atol": 1e-12
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_numeric_core.py",
+    "recipe": "scipy.interpolate.interp1d linear with Clamp, Extrapolate, and Fill(-99.0) boundary modes.",
+    "notes": "1-D piecewise linear interpolation boundary modes",
+    "generated_on": "2026-12-23"
+  }
+}

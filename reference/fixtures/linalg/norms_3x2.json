@@ -1,0 +1,76 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "linalg/norms_3x2",
+  "module": "linalg",
+  "upstream": {
+    "package": "numpy",
+    "version": "2.5.5",
+    "function": "numpy.linalg.norm"
+  },
+  "operation": "norms",
+  "inputs": {
+    "a": {
+      "dtype": "f64",
+      "shape": [
+        3,
+        2
+      ],
+      "data": [
+        [
+          1.0,
+          2.0
+        ],
+        [
+          3.0,
+          4.0
+        ],
+        [
+          5.0,
+          6.0
+        ]
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "frobenius": 9.539392014169456,
+      "one_norm": 12.0,
+      "inf_norm": 11.0,
+      "cond_2": 18.521305341258145
+    }
+  },
+  "comparators": {
+    "frobenius": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    },
+    "one_norm": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    },
+    "inf_norm": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    },
+    "cond_2": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-09,
+    "atol": 1e-10
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_numeric_core.py",
+    "recipe": "Frobenius, 1-norm, infinity-norm, and 2-condition number of a 3x2 matrix.",
+    "notes": "matrix norms; cond_2 = s_max / s_min",
+    "generated_on": "2026-12-23"
+  }
+}

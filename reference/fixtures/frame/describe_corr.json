@@ -1,0 +1,157 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "frame/describe_corr",
+  "module": "frame",
+  "upstream": {
+    "package": "pandas",
+    "version": "3.1.2",
+    "function": "pandas.DataFrame.describe / corr"
+  },
+  "operation": "describe_corr",
+  "inputs": {
+    "frame": "{\"columns\":[{\"name\":\"x\",\"dtype\":\"f64\",\"data\":[1.0,2.0,3.0,4.0,10.0],\"valid\":[true,true,true,true,true]},{\"name\":\"y\",\"dtype\":\"f64\",\"data\":[2.0,4.0,5.0,4.0,0.0],\"valid\":[true,true,true,true,false]}]}"
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "count": {
+        "dtype": "i64",
+        "shape": [
+          2
+        ],
+        "data": [
+          5,
+          4
+        ]
+      },
+      "mean": {
+        "dtype": "f64",
+        "shape": [
+          2
+        ],
+        "data": [
+          4.0,
+          3.75
+        ]
+      },
+      "std": {
+        "dtype": "f64",
+        "shape": [
+          2
+        ],
+        "data": [
+          3.5355339059327378,
+          1.2583057392117916
+        ]
+      },
+      "min": {
+        "dtype": "f64",
+        "shape": [
+          2
+        ],
+        "data": [
+          1.0,
+          2.0
+        ]
+      },
+      "q1": {
+        "dtype": "f64",
+        "shape": [
+          2
+        ],
+        "data": [
+          2.0,
+          3.5
+        ]
+      },
+      "median": {
+        "dtype": "f64",
+        "shape": [
+          2
+        ],
+        "data": [
+          3.0,
+          4.0
+        ]
+      },
+      "q3": {
+        "dtype": "f64",
+        "shape": [
+          2
+        ],
+        "data": [
+          4.0,
+          4.25
+        ]
+      },
+      "corr": {
+        "dtype": "f64",
+        "shape": [
+          2,
+          2
+        ],
+        "data": [
+          [
+            1.0,
+            0.7181848464596079
+          ],
+          [
+            0.7181848464596079,
+            1.0
+          ]
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "count": {
+      "kind": "int_exact"
+    },
+    "mean": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    },
+    "std": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    },
+    "min": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    },
+    "q1": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    },
+    "median": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    },
+    "q3": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    },
+    "corr": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-12,
+    "atol": 1e-12
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_frame.py",
+    "recipe": "df.describe() (sample std ddof=1, linear quantiles) and df[['x','y']].corr() pairwise-complete.",
+    "notes": "pandas oracle for bml.frame; string outputs summarize schemas/keys/masks, numeric arrays compare values.",
+    "generated_on": "2026-12-23"
+  }
+}

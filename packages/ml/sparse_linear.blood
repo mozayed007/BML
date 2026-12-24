@@ -1,0 +1,545 @@
+namespace bml.ml
+
+/// Lasso regression by cyclic coordinate descent (no internal scaling;
+/// center only when `fit_intercept` is true). Objective:
+/// `(1 / (2n)) ||y - Xw - b||^2 + alpha * ||w||_1`.
+/// `tol` is the maximum coefficient change over one full cycle.
+/// Fits return the shared `FittedLinear` type.
+@derive(Copy)
+pub struct Lasso {
+    pub alpha: f64 = 1.0
+    pub fit_intercept: bool = true
+    pub max_iter: u64 = 1000
+    pub tol: f64 = 1e-4
+}
+
+/// Elastic-net regression by cyclic coordinate descent (no internal
+/// scaling; center only when `fit_intercept` is true). Objective:
+/// `(1 / (2n)) ||y - Xw - b||^2 + alpha * (l1_ratio * ||w||_1 +
+/// 0.5 * (1 - l1_ratio) * ||w||^2)`.
+/// Fits return the shared `FittedLinear` type.
+@derive(Copy)
+pub struct ElasticNet {
+    pub alpha: f64 = 1.0
+    pub l1_ratio: f64 = 0.5
+    pub fit_intercept: bool = true
+    pub max_iter: u64 = 1000
+    pub tol: f64 = 1e-4
+}
+
+/// Loss for `SGDClassifier` (closed enum).
+@derive(Copy, Eq, Show)
+pub enum SgdClassifierLoss {
+    Log
+    Hinge
+}
+
+/// Loss for `SGDRegressor` (closed enum).
+@derive(Copy, Eq, Show)
+pub enum SgdRegressorLoss {
+    Squared
+    Absolute
+}
+
+/// Binary SGD classifier. Samples are visited in a seeded shuffled order
+/// each epoch (`SplitMix64` seeded with `seed + epoch`). The per-epoch
+/// step is `eta0 / (1 + 0.05 * epoch)`; no feature scaling is performed,
+/// so badly scaled features need large `max_iter` or a `Pipeline` scaler.
+/// `max_iter` counts epochs. Training stops when the largest parameter
+/// change over an epoch is at most `tol` (best-effort otherwise).
+@derive(Copy)
+pub struct SGDClassifier {
+    pub loss: SgdClassifierLoss = .Log
+    pub alpha: f64 = 1e-4
+    pub fit_intercept: bool = true
+    pub max_iter: u64 = 1000
+    pub tol: f64 = 1e-3
+    pub eta0: f64 = 0.5
+    pub seed: u64 = 0
+}
+
+/// SGD regressor with squared or absolute loss, same sampling, schedule,
+/// and no-internal-scaling semantics as `SGDClassifier`.
+/// Fits return the shared `FittedLinear` type.
+@derive(Copy)
+pub struct SGDRegressor {
+    pub loss: SgdRegressorLoss = .Squared
+    pub alpha: f64 = 1e-4
+    pub fit_intercept: bool = true
+    pub max_iter: u64 = 1000
+    pub tol: f64 = 1e-3
+    pub eta0: f64 = 0.02
+    pub seed: u64 = 0
+}
+
+/// Huber regressor fitted by IRLS weighted ridge on centered data.
+/// `delta` is the Huber threshold in target units (absolute, unlike
+/// scikit-learn whose epsilon scales delta by an MAD estimate); the L2
+/// penalty is `alpha`. Fits return the shared `FittedLinear` type.
+@derive(Copy)
+pub struct HuberRegressor {
+    pub alpha: f64 = 0.0001
+    pub delta: f64 = 1.35
+    pub fit_intercept: bool = true
+    pub max_iter: u64 = 100
+    pub tol: f64 = 1e-6
+}
+
+/// Fitted binary SGD classifier.
+pub struct FittedSgdClassifier {
+    priv coefficients: bml.array.Vector
+    priv intercept_v: f64
+    priv classes: Vec<f64>
+    priv loss: SgdClassifierLoss
+    priv n_iter_v: u64
+}
+
+priv fn sparse_soft_threshold(v: f64, thr: f64) -> f64 {
+    if v > thr {
+        v - thr
+    } else if v < -thr {
+        v + thr
+    } else {
+        0.0
+    }
+}
+
+/// Centered design shared by the coordinate-descent and Huber fits.
+/// Returns (centered flat X, centered y, xbar, ybar).
+priv fn sparse_centered(x: bml.array.Array, y: bml.array.Vector, fit_intercept: bool) -> (Vec<f64>, Vec<f64>, Vec<f64>, f64) fails { bml.core.Error } {
+    let n = x.rows()
+    let p = x.cols()
+    let nf = n.to_f64()
+    let xbar: Vec<f64> = []
+    let ybar: f64 = if fit_intercept { y.sum() / nf } else { 0.0 }
+    for j in 0..p {
+        if fit_intercept {
+            let sum: f64 = 0.0
+            for i in 0..n {
+                sum += x.get(i, j)?
+            }
+            xbar.push(sum / nf)
+        } else {
+            xbar.push(0.0)
+        }
+    }
+    let xc: Vec<f64> = []
+    let yc: Vec<f64> = []
+    for i in 0..n {
+        for j in 0..p {
+            xc.push(x.get(i, j)? - xbar[j])
+        }
+        let yi = y.get(i)?
+        yc.push(if fit_intercept { yi - ybar } else { yi })
+    }
+    (xc, yc, xbar, ybar)
+}
+
+priv fn sparse_intercept_from(xbar: [f64], ybar: f64, w: [f64], fit_intercept: bool) -> f64 {
+    if !fit_intercept {
+        return 0.0
+    }
+    let dot: f64 = 0.0
+    for j in 0..xbar.len() {
+        dot += xbar[j] * w[j]
+    }
+    ybar - dot
+}
+
+priv fn sparse_fit_cd(x: bml.array.Array, y: bml.array.Vector, fit_intercept: bool, alpha: f64, l1_ratio: f64, max_iter: u64, tol: f64) -> FittedLinear fails { bml.core.Error } {
+    if !alpha.is_finite() || alpha < 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 31 }
+    }
+    if !l1_ratio.is_finite() || l1_ratio < 0.0 || l1_ratio > 1.0 {
+        fail bml.core.Error.InvalidConfig { code: 32 }
+    }
+    if max_iter == 0 {
+        fail bml.core.Error.InvalidConfig { code: 33 }
+    }
+    if !tol.is_finite() || tol < 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 34 }
+    }
+    validate_targets(x, y)?
+    let n = x.rows()
+    let p = x.cols()
+    let nf = n.to_f64()
+    let (xc, yc, xbar, ybar) = sparse_centered(x, y, fit_intercept)?
+    let zsq: Vec<f64> = []
+    for j in 0..p {
+        let acc: f64 = 0.0
+        for i in 0..n {
+            let v = xc[i * p + j]
+            acc += v * v
+        }
+        zsq.push(acc / nf)
+    }
+    let resid = yc.clone()
+    let w: Vec<f64> = []
+    for _ in 0..p {
+        w.push(0.0)
+    }
+    let l1 = alpha * l1_ratio
+    let l2 = alpha * (1.0 - l1_ratio)
+    for _iter in 0..max_iter {
+        let max_change: f64 = 0.0
+        for j in 0..p {
+            let rho_acc: f64 = 0.0
+            for i in 0..n {
+                let xij = xc[i * p + j]
+                rho_acc += xij * (resid[i] + w[j] * xij)
+            }
+            let rho = rho_acc / nf
+            let denom = zsq[j] + l2
+            let new_w = if denom <= 0.0 {
+                0.0
+            } else {
+                sparse_soft_threshold(rho, l1) / denom
+            }
+            let delta = new_w - w[j]
+            if delta != 0.0 {
+                for i in 0..n {
+                    resid[i] -= delta * xc[i * p + j]
+                }
+                w[j] = new_w
+            }
+            if delta.abs() > max_change {
+                max_change = delta.abs()
+            }
+        }
+        if max_change <= tol {
+            break
+        }
+    }
+    FittedLinear {
+        coefficients: bml.array.Vector.from_f64(w.clone())
+        intercept: sparse_intercept_from(xbar, ybar, w, fit_intercept)
+        fit_intercept
+    }
+}
+
+pub fn Lasso.fit(model: Lasso, x: bml.array.Array, y: bml.array.Vector) -> FittedLinear fails { bml.core.Error } {
+    sparse_fit_cd(x, y, model.fit_intercept, model.alpha, 1.0, model.max_iter, model.tol)?
+}
+
+pub fn ElasticNet.fit(model: ElasticNet, x: bml.array.Array, y: bml.array.Vector) -> FittedLinear fails { bml.core.Error } {
+    sparse_fit_cd(x, y, model.fit_intercept, model.alpha, model.l1_ratio, model.max_iter, model.tol)?
+}
+
+pub fn HuberRegressor.fit(model: HuberRegressor, x: bml.array.Array, y: bml.array.Vector) -> FittedLinear fails { bml.core.Error } {
+    if !model.alpha.is_finite() || model.alpha < 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 31 }
+    }
+    if !model.delta.is_finite() || model.delta <= 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 35 }
+    }
+    if model.max_iter == 0 {
+        fail bml.core.Error.InvalidConfig { code: 33 }
+    }
+    if !model.tol.is_finite() || model.tol < 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 34 }
+    }
+    validate_targets(x, y)?
+    let n = x.rows()
+    let p = x.cols()
+    let yv = s4_vector_values(y)
+    let w: Vec<f64> = []
+    for _ in 0..p {
+        w.push(0.0)
+    }
+    let b: f64 = if model.fit_intercept { bml.sci.median(y)? } else { 0.0 }
+    for _iter in 0..model.max_iter {
+        let weights: Vec<f64> = []
+        let u_sum: f64 = 0.0
+        for i in 0..n {
+            let pred: f64 = b
+            for j in 0..p {
+                pred += w[j] * x.get(i, j)?
+            }
+            let r = (yv[i] - pred).abs()
+            let u = if r <= model.delta { 1.0 } else { model.delta / r }
+            weights.push(u)
+            u_sum += u
+        }
+        let xbar: Vec<f64> = []
+        let ybar: f64 = 0.0
+        if model.fit_intercept && u_sum > 0.0 {
+            let y_acc: f64 = 0.0
+            for i in 0..n {
+                y_acc += weights[i] * yv[i]
+            }
+            ybar = y_acc / u_sum
+            for j in 0..p {
+                let x_acc: f64 = 0.0
+                for i in 0..n {
+                    x_acc += weights[i] * x.get(i, j)?
+                }
+                xbar.push(x_acc / u_sum)
+            }
+        } else {
+            for _ in 0..p {
+                xbar.push(0.0)
+            }
+        }
+        let gram: Vec<f64> = []
+        for _ in 0..(p * p) {
+            gram.push(0.0)
+        }
+        let rhs: Vec<f64> = []
+        for _ in 0..p {
+            rhs.push(0.0)
+        }
+        for i in 0..n {
+            let u = weights[i]
+            let yci = if model.fit_intercept { yv[i] - ybar } else { yv[i] }
+            for j in 0..p {
+                let xij = x.get(i, j)? - xbar[j]
+                rhs[j] += u * xij * yci
+                for k2 in 0..p {
+                    let xik = x.get(i, k2)? - xbar[k2]
+                    gram[j * p + k2] += u * xij * xik
+                }
+            }
+        }
+        for j in 0..p {
+            gram[j * p + j] += model.alpha
+        }
+        let new_w = solve_cholesky(gram, rhs, p, 0.0)?
+        let new_b = sparse_intercept_from(xbar, ybar, new_w, model.fit_intercept)
+        let max_change: f64 = (new_b - b).abs()
+        for j in 0..p {
+            let d = (new_w[j] - w[j]).abs()
+            if d > max_change {
+                max_change = d
+            }
+            w[j] = new_w[j]
+        }
+        b = new_b
+        if max_change <= model.tol {
+            break
+        }
+    }
+    FittedLinear {
+        coefficients: bml.array.Vector.from_f64(w.clone())
+        intercept: b
+        fit_intercept: model.fit_intercept
+    }
+}
+
+priv fn sparse_shuffled_order(n: u64, seed: u64) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..n {
+        order.push(i)
+    }
+    let rng = bml.core.SplitMix64.new(seed)
+    let i: u64 = n
+    while i > 1 {
+        i -= 1
+        let j = rng.next_u64() % (i + 1)
+        let tmp = order[i]
+        order[i] = order[j]
+        order[j] = tmp
+    }
+    order
+}
+
+priv fn sparse_epoch_max_change(w_old: [f64], w: [f64], b_old: f64, b: f64) -> f64 {
+    let best: f64 = (b - b_old).abs()
+    for j in 0..w.len() {
+        let d = (w[j] - w_old[j]).abs()
+        if d > best {
+            best = d
+        }
+    }
+    best
+}
+
+pub fn SGDClassifier.fit(model: SGDClassifier, x: bml.array.Array, y: bml.array.Vector) -> FittedSgdClassifier fails { bml.core.Error } {
+    if !model.alpha.is_finite() || model.alpha < 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 31 }
+    }
+    if !model.eta0.is_finite() || model.eta0 <= 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 36 }
+    }
+    if !model.tol.is_finite() || model.tol < 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 34 }
+    }
+    if model.max_iter == 0 {
+        fail bml.core.Error.InvalidConfig { code: 33 }
+    }
+    validate_targets(x, y)?
+    let n = x.rows()
+    let p = x.cols()
+    let (classes, z) = svm_binary_signs(y)?
+    let w: Vec<f64> = []
+    for _ in 0..p {
+        w.push(0.0)
+    }
+    let b: f64 = 0.0
+    let epochs_run: u64 = 0
+    for epoch in 0..model.max_iter {
+        epochs_run = epoch + 1
+        let w_old = w.clone()
+        let b_old = b
+        let eta = model.eta0 / (1.0 + epoch.to_f64() * 0.05)
+        let order = sparse_shuffled_order(n, model.seed.wrapping_add(epoch))
+        for t in 0..n {
+            let i = order[t]
+            let s: f64 = b
+            for j in 0..p {
+                s += w[j] * x.get(i, j)?
+            }
+            let g: f64 = match model.loss {
+                .Log => -z[i] * stable_sigmoid(-z[i] * s),
+                .Hinge => {
+                    if z[i] * s < 1.0 { -z[i] } else { 0.0 }
+                }
+            }
+            for j in 0..p {
+                w[j] -= eta * (model.alpha * w[j] + g * x.get(i, j)?)
+            }
+            if model.fit_intercept {
+                b -= eta * g
+            }
+        }
+        if sparse_epoch_max_change(w_old, w, b_old, b) <= model.tol {
+            break
+        }
+    }
+    FittedSgdClassifier {
+        coefficients: bml.array.Vector.from_f64(w)
+        intercept_v: b
+        classes
+        loss: model.loss
+        n_iter_v: epochs_run
+    }
+}
+
+pub fn FittedSgdClassifier.coefficients(f: FittedSgdClassifier) -> bml.array.Vector {
+    f.coefficients.clone()
+}
+
+pub fn FittedSgdClassifier.intercept(f: FittedSgdClassifier) -> f64 {
+    f.intercept_v
+}
+
+pub fn FittedSgdClassifier.classes(f: FittedSgdClassifier) -> bml.array.Vector {
+    bml.array.Vector.from_f64(f.classes.clone())
+}
+
+pub fn FittedSgdClassifier.n_iter(f: FittedSgdClassifier) -> u64 {
+    f.n_iter_v
+}
+
+pub fn FittedSgdClassifier.decision_function(f: FittedSgdClassifier, x: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
+    let p = f.coefficients.len()
+    s4_check_predict_x(x, p)?
+    let out: Vec<f64> = []
+    for i in 0..x.rows() {
+        let acc: f64 = f.intercept_v
+        for j in 0..p {
+            acc += x.get(i, j)? * f.coefficients.get(j)?
+        }
+        out.push(acc)
+    }
+    bml.array.Vector.from_f64(out)
+}
+
+pub fn FittedSgdClassifier.predict(f: FittedSgdClassifier, x: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
+    let decisions = f.decision_function(x)?
+    let out: Vec<f64> = []
+    for i in 0..decisions.len() {
+        if (decisions.get(i)?) > 0.0 {
+            out.push(f.classes[1])
+        } else {
+            out.push(f.classes[0])
+        }
+    }
+    bml.array.Vector.from_f64(out)
+}
+
+/// Class probabilities; only defined for log loss. Hinge fits fail with
+/// `InvalidConfig` because a hinge score is not a probability.
+pub fn FittedSgdClassifier.predict_proba(f: FittedSgdClassifier, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    match f.loss {
+        .Log => {}
+        .Hinge => fail bml.core.Error.InvalidConfig { code: 37 },
+    }
+    let decisions = f.decision_function(x)?
+    let rows = decisions.len()
+    let out: Vec<f64> = []
+    for i in 0..rows {
+        let p1 = stable_sigmoid(decisions.get(i)?)
+        out.push(1.0 - p1)
+        out.push(p1)
+    }
+    bml.array.Array.from_f64(rows, 2, out)?
+}
+
+pub fn FittedSgdClassifier.score(f: FittedSgdClassifier, x: bml.array.Array, y: bml.array.Vector) -> f64 fails { bml.core.Error } {
+    let pred = f.predict(x)?
+    accuracy_score(y, pred)?
+}
+
+pub fn SGDRegressor.fit(model: SGDRegressor, x: bml.array.Array, y: bml.array.Vector) -> FittedLinear fails { bml.core.Error } {
+    if !model.alpha.is_finite() || model.alpha < 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 31 }
+    }
+    if !model.eta0.is_finite() || model.eta0 <= 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 36 }
+    }
+    if !model.tol.is_finite() || model.tol < 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 34 }
+    }
+    if model.max_iter == 0 {
+        fail bml.core.Error.InvalidConfig { code: 33 }
+    }
+    validate_targets(x, y)?
+    let n = x.rows()
+    let p = x.cols()
+    let yv = s4_vector_values(y)
+    let w: Vec<f64> = []
+    for _ in 0..p {
+        w.push(0.0)
+    }
+    let b: f64 = 0.0
+    for epoch in 0..model.max_iter {
+        let w_old = w.clone()
+        let b_old = b
+        let eta = model.eta0 / (1.0 + epoch.to_f64() * 0.05)
+        let order = sparse_shuffled_order(n, model.seed.wrapping_add(epoch))
+        for t in 0..n {
+            let i = order[t]
+            let pred: f64 = b
+            for j in 0..p {
+                pred += w[j] * x.get(i, j)?
+            }
+            let diff = pred - yv[i]
+            let g: f64 = match model.loss {
+                .Squared => diff,
+                .Absolute => {
+                    if diff > 0.0 {
+                        1.0
+                    } else if diff < 0.0 {
+                        -1.0
+                    } else {
+                        0.0
+                    }
+                }
+            }
+            for j in 0..p {
+                w[j] -= eta * (model.alpha * w[j] + g * x.get(i, j)?)
+            }
+            if model.fit_intercept {
+                b -= eta * g
+            }
+        }
+        if sparse_epoch_max_change(w_old, w, b_old, b) <= model.tol {
+            break
+        }
+    }
+    FittedLinear {
+        coefficients: bml.array.Vector.from_f64(w.clone())
+        intercept: b
+        fit_intercept: model.fit_intercept
+    }
+}

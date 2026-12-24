@@ -1,0 +1,257 @@
+namespace bml.ml
+
+priv fn selection_index_matrix(n: u64) -> bml.array.Array fails { bml.core.Error } {
+    let xs: Vec<f64> = []
+    for i in 0..n {
+        xs.push(i.to_f64())
+        xs.push((i * 10).to_f64())
+    }
+    bml.array.Array.from_f64(n, 2, xs)?
+}
+
+priv fn selection_index_vector(n: u64) -> bml.array.Vector {
+    let ys: Vec<f64> = []
+    for i in 0..n {
+        ys.push((i * 100).to_f64())
+    }
+    bml.array.Vector.from_f64(ys)
+}
+
+priv fn selection_has_index(indices: [u64], value: u64) -> bool {
+    for x in indices {
+        if x == value {
+            return true
+        }
+    }
+    false
+}
+
+priv fn selection_verify_split(x: bml.array.Array, y: bml.array.Vector, split: Split, n_test: u64, n_train: u64) -> bool fails { bml.core.Error } {
+    if split.x_train.rows() != n_train || split.x_test.rows() != n_test {
+        return false
+    }
+    if split.y_train.len() != n_train || split.y_test.len() != n_test {
+        return false
+    }
+    if split.train_indices.len() != n_train || split.test_indices.len() != n_test {
+        return false
+    }
+    let n = x.rows()
+    for i in 0..n {
+        let in_train = selection_has_index(split.train_indices, i)
+        let in_test = selection_has_index(split.test_indices, i)
+        if in_train == in_test {
+            return false
+        }
+        if !in_train && !in_test {
+            return false
+        }
+    }
+    for i in 0..n_train {
+        let idx = split.train_indices[i]
+        if split.x_train.get(i, 0)? != x.get(idx, 0)? {
+            return false
+        }
+        if split.x_train.get(i, 1)? != x.get(idx, 1)? {
+            return false
+        }
+        if split.y_train.get(i)? != y.get(idx)? {
+            return false
+        }
+    }
+    for i in 0..n_test {
+        let idx = split.test_indices[i]
+        if split.x_test.get(i, 0)? != x.get(idx, 0)? {
+            return false
+        }
+        if split.x_test.get(i, 1)? != x.get(idx, 1)? {
+            return false
+        }
+        if split.y_test.get(i)? != y.get(idx)? {
+            return false
+        }
+    }
+    true
+}
+
+test "train_test_split default size and alignment" {
+    let x = selection_index_matrix(10)?
+    let y = selection_index_vector(10)
+    let split = train_test_split(x, y)?
+    assert split.x_train.shape() == (8, 2)
+    assert split.x_test.shape() == (2, 2)
+    assert split.y_train.len() == 8
+    assert split.y_test.len() == 2
+    assert split.train_indices.len() == 8
+    assert split.test_indices.len() == 2
+    assert selection_verify_split(x, y, split, 2, 8)?
+}
+
+test "train_test_split without shuffle is ordered" {
+    let x = selection_index_matrix(5)?
+    let y = selection_index_vector(5)
+    let split = train_test_split(x, y, 0.5, false)?
+    assert selection_verify_split(x, y, split, 3, 2)?
+    assert split.train_indices[0] == 0
+    assert split.train_indices[1] == 1
+    assert split.test_indices[0] == 2
+    assert split.test_indices[1] == 3
+    assert split.test_indices[2] == 4
+    let first_x = split.x_train.get(0, 0)?
+    assert first_x == 0.0
+}
+
+test "train_test_split clamps test count to one and n minus one" {
+    let x2 = selection_index_matrix(2)?
+    let y2 = selection_index_vector(2)
+    let tiny = train_test_split(x2, y2, 0.01)?
+    assert tiny.x_test.rows() == 1 && tiny.x_train.rows() == 1
+    assert selection_verify_split(x2, y2, tiny, 1, 1)?
+
+    let x5 = selection_index_matrix(5)?
+    let y5 = selection_index_vector(5)
+    let huge = train_test_split(x5, y5, 0.99)?
+    assert huge.x_test.rows() == 4 && huge.x_train.rows() == 1
+    assert selection_verify_split(x5, y5, huge, 4, 1)?
+}
+
+test "train_test_split shuffle is deterministic for a seed" {
+    let x = selection_index_matrix(20)?
+    let y = selection_index_vector(20)
+    let a = train_test_split(x, y, 0.25, true, 42)?
+    let b = train_test_split(x, y, 0.25, true, 42)?
+    assert selection_verify_split(x, y, a, 5, 15)?
+    for i in 0..15 {
+        assert a.train_indices[i] == b.train_indices[i]
+    }
+    for i in 0..5 {
+        assert a.test_indices[i] == b.test_indices[i]
+    }
+    let c = train_test_split(x, y, 0.25, true, 7)?
+    let differs = false
+    for i in 0..15 {
+        if a.train_indices[i] != c.train_indices[i] {
+            differs = true
+        }
+    }
+    assert differs
+    assert selection_verify_split(x, y, c, 5, 15)?
+}
+
+test "train_test_split preserves f32 dtype" {
+    let x = bml.array.Array.from_f32(4, 2, [0.0f32, 1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32])?
+    let y = bml.array.Vector.from_f32([10.0f32, 20.0f32, 30.0f32, 40.0f32])
+    let split = train_test_split(x, y, 0.5, false)?
+    assert split.x_train.dtype() == .F32
+    assert split.x_test.dtype() == .F32
+    assert split.y_train.dtype() == .F32
+    assert split.y_test.dtype() == .F32
+    assert split.x_train.rows() == 2
+    assert split.x_test.rows() == 2
+}
+
+test "train_test_split validation errors" {
+    let x = selection_index_matrix(4)?
+    let y = selection_index_vector(4)
+    let short_y = bml.array.Vector.from_f64([1.0, 2.0])
+    let shape = try {
+        let s = train_test_split(x, short_y)?
+        let _ = s.y_test.len()
+        false
+    } catch {
+        bml.core.Error.ShapeMismatch { rows: 4, cols: 2, len: 2 } => true,
+        _ => false,
+    }
+    assert shape
+    let zero_size = try {
+        let s = train_test_split(x, y, 0.0)?
+        let _ = s.y_test.len()
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: _ } => true,
+        _ => false,
+    }
+    assert zero_size
+    let one_size = try {
+        let s = train_test_split(x, y, 1.0)?
+        let _ = s.y_test.len()
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: _ } => true,
+        _ => false,
+    }
+    assert one_size
+    let neg_size = try {
+        let s = train_test_split(x, y, -0.2)?
+        let _ = s.y_test.len()
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: _ } => true,
+        _ => false,
+    }
+    assert neg_size
+    let nan_size = try {
+        let s = train_test_split(x, y, std.f64.NAN)?
+        let _ = s.y_test.len()
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: _ } => true,
+        _ => false,
+    }
+    assert nan_size
+    let inf_size = try {
+        let s = train_test_split(x, y, std.f64.INFINITY)?
+        let _ = s.y_test.len()
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: _ } => true,
+        _ => false,
+    }
+    assert inf_size
+
+    let x1 = selection_index_matrix(1)?
+    let y1 = selection_index_vector(1)
+    let too_small = try {
+        let s = train_test_split(x1, y1)?
+        let _ = s.y_test.len()
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: _ } => true,
+        _ => false,
+    }
+    assert too_small
+
+    let empty_x = bml.array.Array.from_f64(0, 2, [])?
+    let empty_y = bml.array.Vector.from_f64([])
+    let empty = try {
+        let s = train_test_split(empty_x, empty_y)?
+        let _ = s.y_test.len()
+        false
+    } catch {
+        bml.core.Error.EmptyInput => true,
+        _ => false,
+    }
+    assert empty
+
+    let bad_x = bml.array.Array.from_f64(2, 2, [1.0, 2.0, 3.0, std.f64.NAN])?
+    let non_finite_x = try {
+        let s = train_test_split(bad_x, selection_index_vector(2))?
+        let _ = s.y_test.len()
+        false
+    } catch {
+        bml.core.Error.NonFinite { index } if index == 3 => true,
+        _ => false,
+    }
+    assert non_finite_x
+
+    let bad_y = bml.array.Vector.from_f64([1.0, std.f64.NAN, 3.0, 4.0])
+    let non_finite_y = try {
+        let s = train_test_split(x, bad_y)?
+        let _ = s.y_test.len()
+        false
+    } catch {
+        bml.core.Error.NonFinite { index } if index == 1 => true,
+        _ => false,
+    }
+    assert non_finite_y
+}

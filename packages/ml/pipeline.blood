@@ -1,0 +1,227 @@
+namespace bml.ml
+
+/// Pipeline stage specification.
+pub enum Stage {
+    Scaler(StandardScaler)
+    Linear(LinearRegression)
+    Ridge(Ridge)
+    Logistic(LogisticRegression)
+}
+
+/// Fitted pipeline stage.
+pub enum FittedStage {
+    Scaler(FittedScaler)
+    Linear(FittedLinear)
+    Logistic(FittedLogistic)
+}
+
+/// Ordered pipeline of transformers followed by one estimator.
+pub struct Pipeline {
+    pub stages: Vec<Stage>
+}
+
+/// Fitted pipeline. `estimator` is 0 for linear/ridge and 1 for logistic.
+pub struct FittedPipeline {
+    priv stages: Vec<FittedStage>
+    priv estimator: u64
+}
+
+pub fn Pipeline.new(stages: Vec<Stage>) -> Pipeline {
+    Pipeline { stages: stages.clone() }
+}
+
+pub fn Pipeline.fit(pipe: Pipeline, x: bml.array.Array, y: bml.array.Vector) -> FittedPipeline fails { bml.core.Error } {
+    let n = pipe.stages.len()
+    if n == 0 {
+        fail bml.core.Error.InvalidConfig { code: 4 }
+    }
+    if x.rows() != y.len() {
+        fail bml.core.Error.ShapeMismatch { rows: x.rows(), cols: x.cols(), len: y.len() }
+    }
+    if x.rows() == 0 || x.cols() == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let cur = x.clone()
+    let fitted_stages: Vec<FittedStage> = []
+    for i in 0..(n - 1) {
+        match pipe.stages[i] {
+            Stage.Scaler(s) => {
+                let fs = s.fit(cur)?
+                let next = fs.transform(cur)?
+                cur = next
+                fitted_stages.push(FittedStage.Scaler(fs))
+            }
+            _ => fail bml.core.Error.InvalidConfig { code: 4 }
+        }
+    }
+    let code: u64 = 0
+    let last = n - 1
+    match pipe.stages[last] {
+        Stage.Linear(lr) => {
+            let fl = lr.fit(cur, y)?
+            fitted_stages.push(FittedStage.Linear(fl))
+            code = 0
+        }
+        Stage.Ridge(r) => {
+            let fl = r.fit(cur, y)?
+            fitted_stages.push(FittedStage.Linear(fl))
+            code = 0
+        }
+        Stage.Logistic(lg) => {
+            let fl = lg.fit(cur, y)?
+            fitted_stages.push(FittedStage.Logistic(fl))
+            code = 1
+        }
+        Stage.Scaler(_) => fail bml.core.Error.InvalidConfig { code: 4 }
+    }
+    FittedPipeline { stages: fitted_stages, estimator: code }
+}
+
+priv fn apply_scaler_stages(fp: FittedPipeline, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    let cur = x.clone()
+    for st in fp.stages {
+        match st {
+            FittedStage.Scaler(fs) => {
+                let next = fs.transform(cur)?
+                cur = next
+            }
+            _ => {}
+        }
+    }
+    cur
+}
+
+pub fn FittedPipeline.predict(fp: FittedPipeline, x: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
+    if fp.stages.len() == 0 {
+        fail bml.core.Error.InvalidConfig { code: 4 }
+    }
+    let scaled = apply_scaler_stages(fp, x)?
+    let last = fp.stages.len() - 1
+    if fp.estimator == 0 {
+        match fp.stages[last] {
+            FittedStage.Linear(fl) => fl.predict(scaled)?,
+            _ => fail bml.core.Error.InvalidConfig { code: 4 },
+        }
+    } else if fp.estimator == 1 {
+        match fp.stages[last] {
+            FittedStage.Logistic(fl) => fl.predict(scaled)?,
+            _ => fail bml.core.Error.InvalidConfig { code: 4 },
+        }
+    } else {
+        fail bml.core.Error.InvalidConfig { code: 4 }
+    }
+}
+
+pub fn FittedPipeline.decision_function(fp: FittedPipeline, x: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
+    if fp.estimator != 1 || fp.stages.len() == 0 {
+        fail bml.core.Error.InvalidConfig { code: 4 }
+    }
+    let scaled = apply_scaler_stages(fp, x)?
+    let last = fp.stages.len() - 1
+    match fp.stages[last] {
+        FittedStage.Logistic(fl) => fl.decision_function(scaled)?,
+        _ => fail bml.core.Error.InvalidConfig { code: 4 },
+    }
+}
+
+pub fn FittedPipeline.predict_proba(fp: FittedPipeline, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    if fp.estimator != 1 || fp.stages.len() == 0 {
+        fail bml.core.Error.InvalidConfig { code: 4 }
+    }
+    let scaled = apply_scaler_stages(fp, x)?
+    let last = fp.stages.len() - 1
+    match fp.stages[last] {
+        FittedStage.Logistic(fl) => fl.predict_proba(scaled)?,
+        _ => fail bml.core.Error.InvalidConfig { code: 4 },
+    }
+}
+
+pub fn FittedPipeline.score(fp: FittedPipeline, x: bml.array.Array, y: bml.array.Vector) -> f64 fails { bml.core.Error } {
+    let pred = fp.predict(x)?
+    if fp.estimator == 0 {
+        r2_score(y, pred)?
+    } else if fp.estimator == 1 {
+        accuracy_score(y, pred)?
+    } else {
+        fail bml.core.Error.InvalidConfig { code: 4 }
+    }
+}
+
+/// Coefficients of the final estimator (linear, ridge, or binary logistic).
+pub fn FittedPipeline.coefficients(fp: FittedPipeline) -> bml.array.Vector fails { bml.core.Error } {
+    if fp.stages.len() == 0 { fail bml.core.Error.InvalidConfig { code: 4 } }
+    let last = fp.stages.len() - 1
+    match fp.stages[last] {
+        FittedStage.Linear(fl) => fl.coefficients(),
+        FittedStage.Logistic(fl) => fl.coefficients(),
+        _ => fail bml.core.Error.InvalidConfig { code: 4 },
+    }
+}
+
+/// Intercept of the final estimator.
+pub fn FittedPipeline.intercept(fp: FittedPipeline) -> f64 fails { bml.core.Error } {
+    if fp.stages.len() == 0 { fail bml.core.Error.InvalidConfig { code: 4 } }
+    let last = fp.stages.len() - 1
+    match fp.stages[last] {
+        FittedStage.Linear(fl) => fl.intercept(),
+        FittedStage.Logistic(fl) => fl.intercept(),
+        _ => fail bml.core.Error.InvalidConfig { code: 4 },
+    }
+}
+
+/// Sorted class labels of a fitted logistic final estimator.
+pub fn FittedPipeline.classes(fp: FittedPipeline) -> bml.array.Vector fails { bml.core.Error } {
+    if fp.stages.len() == 0 { fail bml.core.Error.InvalidConfig { code: 4 } }
+    let last = fp.stages.len() - 1
+    match fp.stages[last] {
+        FittedStage.Logistic(fl) => fl.classes(),
+        _ => fail bml.core.Error.InvalidConfig { code: 4 },
+    }
+}
+
+/// Effective centering vector of the first fitted scaler stage.
+pub fn FittedPipeline.scaler_mean(fp: FittedPipeline) -> bml.array.Vector fails { bml.core.Error } {
+    for st in fp.stages {
+        match st {
+            FittedStage.Scaler(fs) => return fs.mean(),
+            _ => {}
+        }
+    }
+    fail bml.core.Error.InvalidConfig { code: 6 }
+}
+
+/// Effective divisor vector of the first fitted scaler stage.
+pub fn FittedPipeline.scaler_scale(fp: FittedPipeline) -> bml.array.Vector fails { bml.core.Error } {
+    for st in fp.stages {
+        match st {
+            FittedStage.Scaler(fs) => return fs.scale(),
+            _ => {}
+        }
+    }
+    fail bml.core.Error.InvalidConfig { code: 6 }
+}
+
+pub fn FittedPipeline.transform(fp: FittedPipeline, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    if fp.estimator == 0 || fp.estimator == 1 {
+        fail bml.core.Error.InvalidConfig { code: 5 }
+    }
+    let scalers: u64 = 0
+    let has_estimator = false
+    for st in fp.stages {
+        match st {
+            FittedStage.Scaler(_) => {
+                scalers += 1
+            }
+            _ => {
+                has_estimator = true
+            }
+        }
+    }
+    if has_estimator {
+        fail bml.core.Error.InvalidConfig { code: 5 }
+    }
+    if scalers == 0 {
+        fail bml.core.Error.InvalidConfig { code: 6 }
+    }
+    apply_scaler_stages(fp, x)?
+}

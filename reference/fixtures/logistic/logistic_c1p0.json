@@ -1,0 +1,372 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "logistic/logistic_c1p0",
+  "module": "logistic",
+  "upstream": {
+    "package": "scikit-learn",
+    "version": "1.10.0",
+    "function": "sklearn.linear_model.LogisticRegression"
+  },
+  "operation": "logistic_regression",
+  "inputs": {
+    "X": {
+      "dtype": "f64",
+      "shape": [
+        16,
+        2
+      ],
+      "data": [
+        [
+          -0.9257,
+          0.0104
+        ],
+        [
+          -0.9453,
+          1.2081
+        ],
+        [
+          1.5626,
+          -0.5722
+        ],
+        [
+          -1.709,
+          0.0384
+        ],
+        [
+          0.5461,
+          0.9924
+        ],
+        [
+          -0.1517,
+          -1.5581
+        ],
+        [
+          0.535,
+          -0.9987
+        ],
+        [
+          -1.7754,
+          -0.8877
+        ],
+        [
+          -0.2238,
+          -1.4684
+        ],
+        [
+          0.9349,
+          0.3733
+        ],
+        [
+          -1.2364,
+          -1.2529
+        ],
+        [
+          -0.0504,
+          -0.051
+        ],
+        [
+          0.8644,
+          -0.995
+        ],
+        [
+          1.1483,
+          0.2032
+        ],
+        [
+          -1.0092,
+          1.2128
+        ],
+        [
+          -0.5484,
+          0.9827
+        ]
+      ]
+    },
+    "y": {
+      "dtype": "i64",
+      "shape": [
+        16
+      ],
+      "data": [
+        1,
+        0,
+        1,
+        0,
+        1,
+        1,
+        1,
+        0,
+        1,
+        1,
+        1,
+        0,
+        1,
+        1,
+        0,
+        0
+      ]
+    }
+  },
+  "options": {
+    "C": 1.0,
+    "alpha": 1.0,
+    "fit_intercept": true,
+    "penalty": "l2",
+    "l1_ratio": 0.0,
+    "solver": "lbfgs",
+    "tol": 1e-10,
+    "max_iter": 1000
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "classes": {
+        "dtype": "i64",
+        "shape": [
+          2
+        ],
+        "data": [
+          0,
+          1
+        ]
+      },
+      "coef": {
+        "dtype": "f64",
+        "shape": [
+          1,
+          2
+        ],
+        "data": [
+          [
+            1.216128313794242,
+            -0.9346842451972339
+          ]
+        ]
+      },
+      "intercept": {
+        "dtype": "f64",
+        "shape": [
+          1
+        ],
+        "data": [
+          0.8432047469632643
+        ]
+      },
+      "decision_function": {
+        "dtype": "f64",
+        "shape": [
+          16
+        ],
+        "data": [
+          -0.2922859492661166,
+          -1.435593384689211,
+          3.278353175200004,
+          -1.2710504163266694,
+          0.579751774192565,
+          2.115049604202488,
+          2.427302550521661,
+          -0.4861902568854485,
+          1.943525575983731,
+          1.6312454787973736,
+          0.5106495905956778,
+          0.8295807764530935,
+          2.8244368853782547,
+          2.0497570510691148,
+          -1.5176969998930905,
+          -0.7422342280768198
+        ]
+      },
+      "predict_proba": {
+        "dtype": "f64",
+        "shape": [
+          16,
+          2
+        ],
+        "data": [
+          [
+            0.5725556788265174,
+            0.4274443211734827
+          ],
+          [
+            0.8077713341293783,
+            0.19222866587062173
+          ],
+          [
+            0.03632131466778887,
+            0.9636786853322111
+          ],
+          [
+            0.7809225088379138,
+            0.2190774911620862
+          ],
+          [
+            0.3589897124200241,
+            0.6410102875799759
+          ],
+          [
+            0.10764266153510804,
+            0.892357338464892
+          ],
+          [
+            0.08111429393861602,
+            0.918885706061384
+          ],
+          [
+            0.6192085444588988,
+            0.38079145554110116
+          ],
+          [
+            0.12526104598721977,
+            0.8747389540127802
+          ],
+          [
+            0.1636598145439364,
+            0.8363401854560636
+          ],
+          [
+            0.37504125868204763,
+            0.6249587413179524
+          ],
+          [
+            0.30373372008674826,
+            0.6962662799132517
+          ],
+          [
+            0.056017849034678546,
+            0.9439821509653215
+          ],
+          [
+            0.1140769322193046,
+            0.8859230677806954
+          ],
+          [
+            0.8201991017425065,
+            0.1798008982574934
+          ],
+          [
+            0.6774842270746748,
+            0.32251577292532513
+          ]
+        ]
+      },
+      "predict": {
+        "dtype": "i64",
+        "shape": [
+          16
+        ],
+        "data": [
+          0,
+          0,
+          1,
+          0,
+          1,
+          1,
+          1,
+          0,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          0,
+          0
+        ]
+      },
+      "score": 0.875
+    }
+  },
+  "comparators": {
+    "classes": {
+      "kind": "int_exact"
+    },
+    "coef": {
+      "kind": "close",
+      "rtol": 1e-06,
+      "atol": 1e-07
+    },
+    "intercept": {
+      "kind": "close",
+      "rtol": 1e-06,
+      "atol": 1e-07
+    },
+    "decision_function": {
+      "kind": "close",
+      "rtol": 1e-06,
+      "atol": 1e-07
+    },
+    "predict_proba": {
+      "kind": "close",
+      "rtol": 1e-06,
+      "atol": 1e-07
+    },
+    "predict": {
+      "kind": "int_exact"
+    },
+    "score": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-09
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-06,
+    "atol": 1e-07
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_logistic.py",
+    "recipe": "LogisticRegression(alpha=1.0 (=1/C for C=1.0), l1_ratio=0.0, fit_intercept=True, solver='lbfgs', tol=1e-10, max_iter=1000).fit(X, y) on deterministic overlapping 16x2 data (seed 5201); expected classes/coef/intercept/decision_function/predict_proba/predict/score from sklearn. Objective verified against SciPy.",
+    "notes": "Binary L2 logistic regression, positive class = classes[1] = 1, intercept unpenalized. Tolerance rtol=1e-6/atol=1e-7 covers optimizer-path differences; observed sklearn-vs-SciPy optimum difference is recorded in metadata.objective_check.",
+    "generated_on": "2026-12-23"
+  },
+  "metadata": {
+    "dataset_seed": 5201,
+    "dataset_recipe": "First RandomState seed in 5201..5299 with both classes >= 6 samples, cond(X) < 8, and no separating hyperplane: X=round(normal((16,2)),4); y=(1.4*X0 - 1.1*X1 + 0.35 + 0.6*normal(16) > 0)",
+    "class_counts": [
+      6,
+      10
+    ],
+    "design_condition_number": 1.0860312021061291,
+    "n_samples": 16,
+    "n_features": 2,
+    "positive_class": 1,
+    "classes_order": [
+      0,
+      1
+    ],
+    "decision_function_definition": "X @ coef[0] + intercept[0]",
+    "predict_proba_definition": "sigmoid(decision_function) for column 1, 1 - p for column 0",
+    "score_definition": "accuracy on the training data",
+    "sklearn_n_iter": [
+      9
+    ],
+    "sklearn_converged_without_warning": true,
+    "sklearn_1_10_api": {
+      "note": "scikit-learn 1.10.0 deprecated C in favor of alpha = 1/C with l1_ratio=0 for pure L2. The fixture was fit through alpha; the deprecated C= path was fit separately and compared.",
+      "legacy_C": 1.0,
+      "alpha": 1.0,
+      "legacy_C_future_warning": "'C' was deprecated in version 1.10 and will be removed in 1.14. Use alpha instead. Note that setting the new parameter alpha=1/C gives the same results as the old C. You can avoid this warning by setting alpha and leaving C to its default.",
+      "max_abs_diff_coef_alpha_vs_C_path": 0.0,
+      "max_abs_diff_intercept_alpha_vs_C_path": 0.0
+    },
+    "min_abs_decision_on_train": 0.2922859492661166,
+    "predict_proba_vs_expit_decision_max_abs_diff": 0.0,
+    "objective_check": {
+      "objective": "sum_i log(1 + exp(-y_i * (x_i . w + b))) + (1 / (2C)) * ||w||^2, y_i = +1 if class 1 else -1, intercept b unpenalized",
+      "reference_minimizer": "scipy.optimize.minimize(method='BFGS', jac=True, gtol=1e-12, maxiter=5000) started from zeros",
+      "scipy_success": false,
+      "scipy_message": "Desired error not necessarily achieved due to precision loss.",
+      "scipy_grad_inf_norm": 6.41668940204454e-11,
+      "finite_difference_gradient_max_abs_err": 2.047931602078279e-09,
+      "max_abs_diff_coef": 3.045968366421903e-09,
+      "max_abs_diff_intercept": 2.2220505435655014e-09,
+      "objective_at_sklearn": 6.387064139613707,
+      "objective_at_scipy": 6.387064139613706,
+      "objective_gap": 8.881784197001252e-16,
+      "grad_inf_norm_at_sklearn": 8.352983194015451e-09,
+      "matches_task_objective": true,
+      "sklearn_effective_scaling": "scikit-learn 1.10 minimizes (1/n) * sum loss + alpha/(2n) * ||w||^2 with l1_ratio=0, i.e. (1/n) * [sum loss + (alpha/2) * ||w||^2]. With alpha = 1/C (the 1.10 replacement for deprecated C) this is (1/n) times the Blood objective, so it has the same minimizer and C is used unchanged.",
+      "sklearn_alpha_used": 1.0
+    }
+  }
+}

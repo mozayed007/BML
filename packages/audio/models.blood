@@ -1,0 +1,373 @@
+namespace bml.audio
+
+// Local audio dataset/batching adapter (MFCC/mel feature extraction) and
+// pure-Blood AudioClassifier built on bml.torch with sealed "BMA1" persistence
+// via bml.torch.encode_param_map / decode_param_map and bml.core.seal / unseal.
+
+priv const AUDIO_MODEL_CODEC_VERSION: u32 = 1
+
+/// Configuration for extracting pooled MFCC feature vectors from `Waveform` samples.
+@derive(Copy)
+pub struct AudioFeatureConfig {
+    pub sample_rate: u64
+    pub n_fft: u64
+    pub hop_length: u64
+    pub win_length: u64
+    pub n_mels: u64
+    pub n_mfcc: u64
+    pub f_min: f64
+    pub f_max: f64
+}
+
+/// Extract a fixed-length `2 * n_mfcc` feature vector (temporal mean and temporal
+/// standard deviation of each MFCC coefficient across frames) from channel 0 of `wf`,
+/// resampling via `resample` first if `wf.sample_rate != cfg.sample_rate`.
+pub fn extract_mfcc_summary(wf: Waveform, cfg: AudioFeatureConfig) -> Vec<f64> fails { bml.core.Error } {
+    let work = if wf.sample_rate == cfg.sample_rate {
+        wf.clone()
+    } else {
+        resample(wf, cfg.sample_rate)?
+    }
+    let ch0 = work.channel_vector(0)?.to_f64_vec()
+    let coeffs = mfcc(
+        ch0,
+        cfg.sample_rate,
+        cfg.n_mfcc,
+        cfg.n_fft,
+        cfg.hop_length,
+        cfg.win_length,
+        cfg.n_mels,
+        cfg.f_min,
+        cfg.f_max,
+        .Some(80.0),
+        true,
+    )?
+    let n_frames = coeffs.cols()
+    let inv_t = 1.0 / n_frames.to_f64()
+    let feats: Vec<f64> = []
+    for k in 0..cfg.n_mfcc {
+        let sum: f64 = 0.0
+        for t in 0..n_frames {
+            sum += coeffs.get(k, t)?
+        }
+        let mu = sum * inv_t
+        let var_acc: f64 = 0.0
+        for t in 0..n_frames {
+            let d = coeffs.get(k, t)? - mu
+            var_acc += d * d
+        }
+        let std_val = (var_acc * inv_t).sqrt()
+        feats.push(mu)
+        feats.push(std_val)
+    }
+    feats
+}
+
+/// Materialized mini-batch of 2D `(N, feature_dim)` audio features and class targets.
+pub struct AudioBatch {
+    pub batch_size: u64
+    pub feature_dim: u64
+    pub num_classes: u64
+    pub features: bml.array.Array
+    pub labels: Vec<u64>
+    pub one_hot_targets: bml.array.Array
+    pub indices: Vec<u64>
+}
+
+/// Append `(features_id, targets_id)` leaves on `s`.
+pub fn AudioBatch.to_leaves(batch: AudioBatch, mut s: bml.torch.Session) -> (u64, u64) fails { bml.core.Error } {
+    let x_id = bml.torch.Session.leaf(mut s, batch.features.clone())?
+    let y_id = bml.torch.Session.leaf(mut s, batch.one_hot_targets.clone())?
+    (x_id, y_id)
+}
+
+/// In-memory labeled audio feature dataset.
+pub struct AudioDataset {
+    pub features: bml.array.Array
+    pub labels: Vec<u64>
+    pub feature_dim: u64
+    pub num_classes: u64
+}
+
+/// Build a validated `AudioDataset` from precomputed 2D `(N, D)` mel/MFCC features.
+pub fn AudioDataset.from_features(
+    features: bml.array.Array,
+    labels: Vec<u64>,
+    num_classes: u64,
+) -> AudioDataset fails { bml.core.Error } {
+    if features.is_empty() || labels.is_empty() {
+        fail bml.core.Error.EmptyInput
+    }
+    features.require_finite()?
+    if features.rows() != labels.len() {
+        fail bml.core.Error.DimensionMismatch { lhs: features.rows(), rhs: labels.len() }
+    }
+    if num_classes == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_MODEL_CONFIG }
+    }
+    for i in 0..labels.len() {
+        if labels[i] >= num_classes {
+            fail bml.core.Error.InvalidLabels
+        }
+    }
+    AudioDataset {
+        feature_dim: features.cols(),
+        features: features.clone(),
+        labels: labels.clone(),
+        num_classes,
+    }
+}
+
+/// Build an `AudioDataset` directly from labeled `Waveform` samples by extracting
+/// `2 * cfg.n_mfcc` pooled MFCC statistics per sample.
+pub fn AudioDataset.from_waveforms(
+    waveforms: Vec<Waveform>,
+    labels: Vec<u64>,
+    num_classes: u64,
+    cfg: AudioFeatureConfig,
+) -> AudioDataset fails { bml.core.Error } {
+    if waveforms.is_empty() {
+        fail bml.core.Error.EmptyInput
+    }
+    if waveforms.len() != labels.len() {
+        fail bml.core.Error.DimensionMismatch { lhs: waveforms.len(), rhs: labels.len() }
+    }
+    let feat_dim = 2 * cfg.n_mfcc
+    if feat_dim == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_MODEL_CONFIG }
+    }
+    let flat: Vec<f64> = []
+    for i in 0..waveforms.len() {
+        let row = extract_mfcc_summary(waveforms[i].clone(), cfg)?
+        for v in row {
+            flat.push(v)
+        }
+    }
+    let mat = bml.array.Array.from_f64(waveforms.len(), feat_dim, flat)?
+    AudioDataset.from_features(mat, labels, num_classes)?
+}
+
+/// Number of samples in the dataset.
+pub fn AudioDataset.len(ds: AudioDataset) -> u64 {
+    ds.labels.len()
+}
+
+/// Number of mini-batches for `batch_size` and `drop_last`.
+pub fn AudioDataset.num_batches(ds: AudioDataset, batch_size: u64, drop_last: bool) -> u64 fails { bml.core.Error } {
+    if batch_size == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_MODEL_CONFIG }
+    }
+    let n = ds.labels.len()
+    if drop_last {
+        n / batch_size
+    } else {
+        (n + batch_size - 1) / batch_size
+    }
+}
+
+/// Materialize an `AudioBatch` from explicit dataset `indices`.
+pub fn AudioDataset.batch_from_indices(ds: AudioDataset, indices: [u64]) -> AudioBatch fails { bml.core.Error } {
+    if indices.is_empty() {
+        fail bml.core.Error.EmptyInput
+    }
+    let bsz = indices.len()
+    let d = ds.feature_dim
+    let f_flat: Vec<f64> = []
+    let b_labels: Vec<u64> = []
+    let one_hot: Vec<f64> = []
+    let copied_indices: Vec<u64> = []
+    for k in 0..bsz {
+        let idx = indices[k]
+        if idx >= ds.labels.len() {
+            fail bml.core.Error.IndexOutOfBounds { index: idx, len: ds.labels.len() }
+        }
+        copied_indices.push(idx)
+        for j in 0..d {
+            f_flat.push(ds.features.get(idx, j)?)
+        }
+        let lbl = ds.labels[idx]
+        b_labels.push(lbl)
+        for cls in 0..ds.num_classes {
+            one_hot.push(if cls == lbl { 1.0 } else { 0.0 })
+        }
+    }
+    let f_arr = bml.array.Array.from_f64(bsz, d, f_flat)?
+    let t_arr = bml.array.Array.from_f64(bsz, ds.num_classes, one_hot)?
+    AudioBatch {
+        batch_size: bsz,
+        feature_dim: d,
+        num_classes: ds.num_classes,
+        features: f_arr,
+        labels: b_labels,
+        one_hot_targets: t_arr,
+        indices: copied_indices,
+    }
+}
+
+/// Materialize sequential mini-batch `batch_idx` of size `batch_size`.
+pub fn AudioDataset.batch_at(
+    ds: AudioDataset,
+    batch_size: u64,
+    batch_idx: u64,
+    drop_last: bool,
+) -> AudioBatch fails { bml.core.Error } {
+    let total = AudioDataset.num_batches(ds, batch_size, drop_last)?
+    if batch_idx >= total {
+        fail bml.core.Error.IndexOutOfBounds { index: batch_idx, len: total }
+    }
+    let start = batch_idx * batch_size
+    let end_raw = start + batch_size
+    let end = if end_raw < ds.labels.len() { end_raw } else { ds.labels.len() }
+    let idxs: Vec<u64> = []
+    for i in start..end {
+        idxs.push(i)
+    }
+    AudioDataset.batch_from_indices(ds, idxs)?
+}
+
+/// Pure-Blood audio feature classifier (`bml.torch.Mlp`: `Linear -> ReLU -> Linear`)
+/// over mel/MFCC representations, with sealed `"BMA1"` weight persistence.
+pub struct AudioClassifier {
+    pub mlp: bml.torch.Mlp
+    pub in_features: u64
+    pub hidden_dim: u64
+    pub num_classes: u64
+}
+
+/// Construct an `AudioClassifier` on `s` initialized from `SplitMix64(seed)`.
+pub fn AudioClassifier.new(
+    mut s: bml.torch.Session,
+    seed: u64,
+    in_features: u64,
+    hidden_dim: u64,
+    num_classes: u64,
+) -> AudioClassifier fails { bml.core.Error } {
+    if in_features == 0 || hidden_dim == 0 || num_classes == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_MODEL_CONFIG }
+    }
+    let mlp = bml.torch.Mlp.new(mut s, seed, in_features, hidden_dim, num_classes)?
+    AudioClassifier { mlp, in_features, hidden_dim, num_classes }
+}
+
+/// Canonical parameter names for `"BMA1"` / `ParamMap` serialization.
+pub fn AudioClassifier.param_names() -> Vec<str> {
+    ["fc1.weight", "fc1.bias", "fc2.weight", "fc2.bias"]
+}
+
+/// Tracked parameter IDs `[fc1.weight, fc1.bias, fc2.weight, fc2.bias]`.
+pub fn AudioClassifier.parameters(clf: AudioClassifier) -> Vec<u64> {
+    bml.torch.Mlp.parameters(clf.mlp)
+}
+
+/// Forward pass returning raw class logits `(N, num_classes)` for 2D `(N, in_features)` input `x_id`.
+pub fn AudioClassifier.forward(clf: AudioClassifier, mut s: bml.torch.Session, x_id: u64) -> u64 fails { bml.core.Error } {
+    bml.torch.Mlp.forward(clf.mlp, mut s, x_id)?
+}
+
+/// Predict argmax class labels without recording autograd tape edges.
+pub fn AudioClassifier.predict_classes(
+    clf: AudioClassifier,
+    mut s: bml.torch.Session,
+    x_id: u64,
+) -> Vec<u64> fails { bml.core.Error } {
+    let guard = bml.torch.no_grad_enter(mut s)
+    let logits_res = try AudioClassifier.forward(clf, mut s, x_id)
+    bml.torch.no_grad_exit(mut s, guard)
+    let logits_id = logits_res?
+    let logits = bml.torch.Session.tensor(s, logits_id)?
+    let preds: Vec<u64> = []
+    for r in 0..logits.rows() {
+        preds.push(logits.row(r)?.argmax()?)
+    }
+    preds
+}
+
+/// Run one Adam training step on `batch`, compacting transient tape nodes and
+/// returning the scalar cross-entropy loss.
+pub fn AudioClassifier.train_step(
+    clf: AudioClassifier,
+    mut s: bml.torch.Session,
+    batch: AudioBatch,
+    opt: bml.torch.Adam,
+    mut opt_state: bml.torch.AdamState,
+) -> f64 fails { bml.core.Error } {
+    bml.torch.Session.zero_grad(mut s)
+    let leaves = AudioBatch.to_leaves(batch, mut s)?
+    let logits_id = AudioClassifier.forward(clf, mut s, leaves.0)?
+    let loss_id = bml.torch.cross_entropy_logits(mut s, logits_id, leaves.1)?
+    let loss_val = bml.torch.Session.tensor(s, loss_id)?.get(0, 0)?
+    bml.torch.Session.backward(mut s, loss_id)?
+    bml.torch.Adam.step(opt, mut s, AudioClassifier.parameters(clf), mut opt_state)?
+    bml.torch.compact_tape(mut s)
+    loss_val
+}
+
+/// Export structured named `bml.torch.ParamMap` for `clf`.
+pub fn AudioClassifier.param_map(clf: AudioClassifier, s: bml.torch.Session) -> bml.torch.ParamMap fails { bml.core.Error } {
+    let names = AudioClassifier.param_names()
+    let ids = AudioClassifier.parameters(clf)
+    if names.len() != ids.len() {
+        fail bml.core.Error.DimensionMismatch { lhs: names.len(), rhs: ids.len() }
+    }
+    let entries: Vec<bml.torch.ParamEntry> = []
+    for i in 0..ids.len() {
+        let sh = bml.torch.Session.shape_nd(s, ids[i])?
+        let vals = bml.torch.Session.tensor_vec(s, ids[i])?
+        entries.push(bml.torch.ParamEntry {
+            name: names[i].clone(),
+            shape: sh,
+            values: vals,
+        })
+    }
+    bml.torch.ParamMap { entries }
+}
+
+/// Encode `AudioClassifier` architecture metadata and `bml.torch.encode_param_map`
+/// weights into a CRC-32 sealed `"BMA1"` envelope via `bml.core.seal`.
+pub fn AudioClassifier.encode(clf: AudioClassifier, s: bml.torch.Session) -> Vec<u8> fails { bml.core.Error } {
+    let pmap = AudioClassifier.param_map(clf, s)?
+    let param_bytes = bml.torch.encode_param_map(pmap)?
+    let payload: Vec<u8> = []
+    payload.push('B')
+    payload.push('M')
+    payload.push('A')
+    payload.push('1')
+    bml.core.push_u32_le(mut payload, AUDIO_MODEL_CODEC_VERSION)
+    bml.core.push_u64_le(mut payload, clf.in_features)
+    bml.core.push_u64_le(mut payload, clf.hidden_dim)
+    bml.core.push_u64_le(mut payload, clf.num_classes)
+    bml.core.push_u64_le(mut payload, param_bytes.len())
+    payload.push_bytes(param_bytes)
+
+    let sealed: Vec<u8> = []
+    bml.core.seal(payload, mut sealed)
+    sealed
+}
+
+/// Unseal and validate a `"BMA1"` checkpoint buffer via `bml.core.unseal` and
+/// `bml.torch.decode_param_map`, then atomically load weights into `clf`.
+pub fn AudioClassifier.load(clf: AudioClassifier, mut s: bml.torch.Session, bytes: [u8]) -> () fails { bml.core.Error } {
+    let payload = bml.core.unseal(bytes)?
+    // Header size: 4 ("BMA1") + 4 (version) + 3 * 8 (arch) + 8 (blob_len) = 40 bytes.
+    if payload.len() < 40 {
+        fail bml.core.Error.InvalidFormat
+    }
+    if payload[0] != 'B' || payload[1] != 'M' || payload[2] != 'A' || payload[3] != '1' {
+        fail bml.core.Error.InvalidFormat
+    }
+    if bml.core.read_u32_le(payload, 4) != AUDIO_MODEL_CODEC_VERSION {
+        fail bml.core.Error.InvalidFormat
+    }
+    let in_f = bml.core.read_u64_le(payload, 8)
+    let hid = bml.core.read_u64_le(payload, 16)
+    let ncls = bml.core.read_u64_le(payload, 24)
+    let blob_len = bml.core.read_u64_le(payload, 32)
+    if payload.len() - 40 != blob_len {
+        fail bml.core.Error.InvalidFormat
+    }
+    if in_f != clf.in_features || hid != clf.hidden_dim || ncls != clf.num_classes {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_MODEL_CONFIG }
+    }
+    let pmap = bml.torch.decode_param_map(payload[40..payload.len()])?
+    bml.torch.Session.load_param_map(mut s, AudioClassifier.param_names(), AudioClassifier.parameters(clf), pmap)?
+}

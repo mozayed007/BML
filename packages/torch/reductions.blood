@@ -1,0 +1,200 @@
+namespace bml.torch
+
+// Tape reductions and tensor-shape utilities. Every op here is differentiable:
+// sum/mean broadcast the upstream gradient back to the input shape, transpose
+// and reshape permute it, slices scatter it into a zero-filled buffer, and
+// get/set element route it to the single affected entry.
+
+/// Sum of every element, returned as a 1 x 1 tensor.
+pub fn sum_all(mut s: Session, a_id: u64) -> u64 fails { bml.core.Error } {
+    let x = s.tensor(a_id)?
+    let out = bml.array.Array.from_f64(1, 1, [x.sum()])?
+    out.require_finite()?
+    push_node(mut s, move out, Op.SumAll(a_id))
+}
+
+/// Mean of every element, returned as a 1 x 1 tensor.
+pub fn mean_all(mut s: Session, a_id: u64) -> u64 fails { bml.core.Error } {
+    let x = s.tensor(a_id)?
+    if x.len() == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let out = bml.array.Array.from_f64(1, 1, [x.mean()?])?
+    out.require_finite()?
+    push_node(mut s, move out, Op.MeanAll(a_id))
+}
+
+/// Column sums over rows: (rows x cols) -> (1 x cols).
+pub fn sum_axis0(mut s: Session, a_id: u64) -> u64 fails { bml.core.Error } {
+    let x = s.tensor(a_id)?
+    if x.rows() == 0 || x.cols() == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let sums = x.sum_axis0()
+    let out = bml.array.Array.from_f64(1, x.cols(), sums.to_f64_vec())?
+    out.require_finite()?
+    push_node(mut s, move out, Op.SumAxis0(a_id))
+}
+
+/// Column means over rows: (rows x cols) -> (1 x cols).
+pub fn mean_axis0(mut s: Session, a_id: u64) -> u64 fails { bml.core.Error } {
+    let x = s.tensor(a_id)?
+    if x.rows() == 0 || x.cols() == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let means = x.mean_axis0()?
+    let out = bml.array.Array.from_f64(1, x.cols(), means.to_f64_vec())?
+    out.require_finite()?
+    push_node(mut s, move out, Op.MeanAxis0(a_id))
+}
+
+/// Row sums over columns: (rows x cols) -> (rows x 1).
+pub fn sum_axis1(mut s: Session, a_id: u64) -> u64 fails { bml.core.Error } {
+    let x = s.tensor(a_id)?
+    if x.rows() == 0 || x.cols() == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let sums = x.sum_axis1()
+    let out = bml.array.Array.from_f64(x.rows(), 1, sums.to_f64_vec())?
+    out.require_finite()?
+    push_node(mut s, move out, Op.SumAxis1(a_id))
+}
+
+/// Row means over columns: (rows x cols) -> (rows x 1).
+pub fn mean_axis1(mut s: Session, a_id: u64) -> u64 fails { bml.core.Error } {
+    let x = s.tensor(a_id)?
+    if x.rows() == 0 || x.cols() == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let means = x.mean_axis1()?
+    let out = bml.array.Array.from_f64(x.rows(), 1, means.to_f64_vec())?
+    out.require_finite()?
+    push_node(mut s, move out, Op.MeanAxis1(a_id))
+}
+
+/// Transpose: (rows x cols) -> (cols x rows).
+pub fn transpose(mut s: Session, a_id: u64) -> u64 fails { bml.core.Error } {
+    let x = s.tensor(a_id)?
+    let out = x.transpose()
+    push_node(mut s, move out, Op.Transpose(a_id))
+}
+
+/// Reshape to (rows x cols) keeping row-major element order.
+/// Fails unless rows * cols equals the input element count.
+pub fn reshape(mut s: Session, a_id: u64, rows: u64, cols: u64) -> u64 fails { bml.core.Error } {
+    let x = s.tensor(a_id)?
+    let out = x.reshape(rows, cols)?
+    push_node(mut s, move out, Op.Reshape(a_id, rows, cols))
+}
+
+/// Rows [start, end) of the input: (rows x cols) -> ((end-start) x cols).
+pub fn slice_rows(mut s: Session, a_id: u64, start: u64, end: u64) -> u64 fails { bml.core.Error } {
+    let x = s.tensor(a_id)?
+    let out = x.slice_rows(start, end)?
+    push_node(mut s, move out, Op.SliceRows(a_id, start, end))
+}
+
+/// Columns [start, end) of the input: (rows x cols) -> (rows x (end-start)).
+pub fn slice_cols(mut s: Session, a_id: u64, start: u64, end: u64) -> u64 fails { bml.core.Error } {
+    let x = s.tensor(a_id)?
+    let out = x.slice_cols(start, end)?
+    push_node(mut s, move out, Op.SliceCols(a_id, start, end))
+}
+
+/// Single element x[row, col] as a 1 x 1 tensor.
+pub fn get_elem(mut s: Session, a_id: u64, row: u64, col: u64) -> u64 fails { bml.core.Error } {
+    let x = s.tensor(a_id)?
+    let v = x.get(row, col)?
+    let out = bml.array.Array.from_f64(1, 1, [v])?
+    push_node(mut s, move out, Op.GetElem(a_id, row, col))
+}
+
+/// Copy of `a` with element (row, col) replaced by the 1 x 1 scalar node
+/// `value_id`. Differentiable with respect to both `a` and the scalar node:
+/// gradient flows to the scalar node from that position only.
+pub fn set_elem(mut s: Session, a_id: u64, row: u64, col: u64, value_id: u64) -> u64 fails { bml.core.Error } {
+    let x = s.tensor(a_id)?
+    let scalar = s.tensor(value_id)?
+    if scalar.rows() != 1 || scalar.cols() != 1 {
+        fail bml.core.Error.ShapeMismatch { rows: 1, cols: 1, len: scalar.len() }
+    }
+    if row >= x.rows() {
+        fail bml.core.Error.IndexOutOfBounds { index: row, len: x.rows() }
+    }
+    if col >= x.cols() {
+        fail bml.core.Error.IndexOutOfBounds { index: col, len: x.cols() }
+    }
+    let xs = x.to_f64_vec()
+    xs[row * x.cols() + col] = scalar.get(0, 0)?
+    let out = bml.array.Array.from_f64(x.rows(), x.cols(), xs)?
+    push_node(mut s, move out, Op.SetElem(a_id, row, col, value_id))
+}
+
+/// Reshape to an arbitrary N-D `target_shape` keeping row-major element order.
+pub fn reshape_nd(mut s: Session, a_id: u64, target_shape: TensorShape) -> u64 fails { bml.core.Error } {
+    let x = s.tensor(a_id)?
+    let validated = TensorShape.new(target_shape.dims.clone())?
+    let storage = validated.as_2d_storage()
+    if validated.numel() != x.len() {
+        fail bml.core.Error.ShapeMismatch { rows: storage.0, cols: storage.1, len: x.len() }
+    }
+    let out = x.reshape(storage.0, storage.1)?
+    push_node_shaped(mut s, move out, move validated, Op.Reshape(a_id, storage.0, storage.1))
+}
+
+/// Reshape to 4D `(n, c, h, w)` keeping row-major element order.
+pub fn reshape_4d(mut s: Session, a_id: u64, n: u64, c: u64, h: u64, w: u64) -> u64 fails { bml.core.Error } {
+    let sh = TensorShape.d4(n, c, h, w)?
+    reshape_nd(mut s, a_id, sh)?
+}
+
+/// Reshape to 3D `(b, t, d)` keeping row-major element order.
+pub fn reshape_3d(mut s: Session, a_id: u64, b: u64, t: u64, d: u64) -> u64 fails { bml.core.Error } {
+    let sh = TensorShape.d3(b, t, d)?
+    reshape_nd(mut s, a_id, sh)?
+}
+
+/// Concatenate two 2D tensors vertically along axis 0:
+/// `(r1 x cols)` and `(r2 x cols)` -> `((r1 + r2) x cols)`.
+pub fn concat_rows(mut s: Session, a_id: u64, b_id: u64) -> u64 fails { bml.core.Error } {
+    let av = s.tensor(a_id)?
+    let bv = s.tensor(b_id)?
+    if av.cols() != bv.cols() {
+        fail bml.core.Error.DimensionMismatch { lhs: av.cols(), rhs: bv.cols() }
+    }
+    let xs = av.to_f64_vec()
+    let ys = bv.to_f64_vec()
+    for y in ys {
+        xs.push(y)
+    }
+    let out = bml.array.Array.from_f64(av.rows() + bv.rows(), av.cols(), xs)?
+    push_node(mut s, move out, Op.ConcatRows(a_id, b_id))
+}
+
+/// Concatenate two 2D tensors horizontally along axis 1:
+/// `(rows x c1)` and `(rows x c2)` -> `(rows x (c1 + c2))`.
+pub fn concat_cols(mut s: Session, a_id: u64, b_id: u64) -> u64 fails { bml.core.Error } {
+    let av = s.tensor(a_id)?
+    let bv = s.tensor(b_id)?
+    if av.rows() != bv.rows() {
+        fail bml.core.Error.DimensionMismatch { lhs: av.rows(), rhs: bv.rows() }
+    }
+    let rows = av.rows()
+    let c1 = av.cols()
+    let c2 = bv.cols()
+    let avv = av.to_f64_vec()
+    let bvv = bv.to_f64_vec()
+    let out_vec: Vec<f64> = []
+    for r in 0..rows {
+        let a_base = r * c1
+        for j in 0..c1 {
+            out_vec.push(avv[a_base + j])
+        }
+        let b_base = r * c2
+        for j in 0..c2 {
+            out_vec.push(bvv[b_base + j])
+        }
+    }
+    let out = bml.array.Array.from_f64(rows, c1 + c2, out_vec)?
+    push_node(mut s, move out, Op.ConcatCols(a_id, b_id))
+}

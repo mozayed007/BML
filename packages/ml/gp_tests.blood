@@ -1,0 +1,81 @@
+namespace bml.ml
+
+test "GaussianProcessRegressor exact interpolation, smooth uncertainty growth and prior reversion" {
+    // Smooth sin(x) training points on [-2, 2]
+    let x_train = bml.array.Array.from_f64(5, 1, [-2.0, -1.0, 0.0, 1.0, 2.0])?
+    let y_train = bml.array.Vector.from_f64([
+        (-2.0f64).sin(),
+        (-1.0f64).sin(),
+        0.0,
+        1.0f64.sin(),
+        2.0f64.sin(),
+    ])
+
+    let gp = (GaussianProcessRegressor { length_scale: 1.2, alpha: 1e-10, normalize_y: false }).fit(x_train, y_train)?
+    assert gp.log_marginal_likelihood().is_finite()
+    assert gp.score(x_train, y_train)? > 0.999999
+
+    // At training points: mean matches y_train to high precision and std is near 0
+    let (train_mean, train_std) = gp.predict(x_train)?
+    for i in 0..5 {
+        assert (train_mean.get(i)? - y_train.get(i)?).abs() < 1e-6
+        assert train_std.get(i)? >= 0.0 && train_std.get(i)? < 1e-4
+    }
+
+    // Between training points vs far out of distribution:
+    // query[0] = 0.5 (interpolated), query[1] = 2.5 (near edge), query[2] = 25.0 (far away -> prior N(0, 1))
+    let query = bml.array.Array.from_f64(3, 1, [0.5, 2.5, 25.0])?
+    let (q_mean, q_std) = gp.predict(query)?
+    assert (q_mean.get(0)? - 0.5f64.sin()).abs() < 0.05
+    assert q_std.get(0)? > train_std.get(2)?
+    assert q_std.get(1)? > q_std.get(0)?
+    assert q_std.get(2)? > q_std.get(1)?
+    assert q_mean.get(2)?.abs() < 1e-6
+    assert (q_std.get(2)? - 1.0).abs() < 1e-6
+}
+
+test "GaussianProcessRegressor normalize_y, noisy observations and error paths" {
+    // Shifted offset function around y ~ 100.0: far away reverts to training mean when normalize_y = true
+    let x = bml.array.Array.from_f64(4, 2, [
+        0.0, 0.0,
+        0.0, 1.0,
+        1.0, 0.0,
+        1.0, 1.0,
+    ])?
+    let y = bml.array.Vector.from_f64([100.0, 102.0, 102.0, 104.0])
+    let gp = (GaussianProcessRegressor { length_scale: 0.8, alpha: 1e-4, normalize_y: true }).fit(x, y)?
+    let far = bml.array.Array.from_f64(1, 2, [50.0, 50.0])?
+    let (far_mean, far_std) = gp.predict(far)?
+    assert (far_mean.get(0)? - 102.0).abs() < 1e-5
+    assert (far_std.get(0)? - 1.0).abs() < 1e-5
+
+    // Duplicate x with alpha == 0.0 triggers Singular
+    let dup_x = bml.array.Array.from_f64(2, 1, [1.0, 1.0])?
+    let dup_y = bml.array.Vector.from_f64([2.0, 2.0])
+    let sing = try {
+        let _ = (GaussianProcessRegressor { length_scale: 1.0, alpha: 0.0 }).fit(dup_x, dup_y)?
+        false
+    } catch {
+        bml.core.Error.Singular { pivot: _ } => true,
+        _ => false,
+    }
+    assert sing
+
+    let bad_ls = try {
+        let _ = (GaussianProcessRegressor { length_scale: 0.0 }).fit(x, y)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: _ } => true,
+        _ => false,
+    }
+    assert bad_ls
+
+    let bad_alpha = try {
+        let _ = (GaussianProcessRegressor { alpha: -1e-5 }).fit(x, y)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: _ } => true,
+        _ => false,
+    }
+    assert bad_alpha
+}

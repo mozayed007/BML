@@ -1,0 +1,76 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "array/matvec_f32",
+  "module": "array",
+  "upstream": {
+    "package": "numpy",
+    "version": "2.5.5",
+    "function": "numpy.matmul"
+  },
+  "operation": "matvec",
+  "inputs": {
+    "a": {
+      "dtype": "f32",
+      "shape": [
+        2,
+        3
+      ],
+      "data": [
+        [
+          1.0,
+          2.5,
+          -3.0
+        ],
+        [
+          4.5,
+          -1.5,
+          0.5
+        ]
+      ]
+    },
+    "x": {
+      "dtype": "f32",
+      "shape": [
+        3
+      ],
+      "data": [
+        0.30000001192092896,
+        -1.7000000476837158,
+        2.200000047683716
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "out": {
+        "dtype": "f32",
+        "shape": [
+          2
+        ],
+        "data": [
+          -10.550000190734863,
+          5.0
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "out": {
+      "kind": "close",
+      "rtol": 1e-05,
+      "atol": 1e-06
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-05,
+    "atol": 1e-06
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_array.py",
+    "recipe": "Hard-coded a [[1.0, 2.5, -3.0], [4.5, -1.5, 0.5]] (2,3) and x [0.3, -1.7, 2.2] (3,) as f32; numpy.matmul(a, x) -> (2,).",
+    "notes": "matrix-vector product, vector input is 1-D",
+    "generated_on": "2026-12-23"
+  }
+}

@@ -1,0 +1,671 @@
+namespace bml.frame
+
+priv fn reseal_payload_for_test(payload: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    bml.core.seal(payload, mut out)
+    out
+}
+
+test "numeric column scalar arithmetic masks promotion and errors" {
+    let f = Column.from_f64_masked("price", [10.0, 99.0, -4.0], [true, false, true])?
+    let fa = f.add_scalar(2.5)?
+    assert fa.name() == "price"
+    assert fa.dtype() == .F64
+    assert fa.get_f64(0)? == 12.5
+    assert fa.is_null(1)?
+    assert fa.get_f64(2)? == -1.5
+
+    let fs = col_sub_scalar(f, 3.0)?
+    assert fs.get_f64(0)? == 7.0
+    assert fs.is_null(1)?
+    assert fs.get_f64(2)? == -7.0
+
+    let fm = f.mul_scalar(-2.0)?
+    assert fm.get_f64(0)? == -20.0
+    assert fm.is_null(1)?
+    assert fm.get_f64(2)? == 8.0
+
+    let fd = col_div_scalar(f, 4.0)?
+    assert fd.get_f64(0)? == 2.5
+    assert fd.is_null(1)?
+    assert fd.get_f64(2)? == -1.0
+
+    // F32 stays F32
+    let f32c = Column.from_f32_masked("x32", [4.0f32, 0.0f32, 6.0f32], [true, false, true])?
+    let f32d = f32c.div_scalar(2.0)?
+    assert f32d.dtype() == .F32
+    assert f32d.get_f32(0)? == 2.0f32
+    assert f32d.is_null(1)?
+    assert f32d.get_f32(2)? == 3.0f32
+
+    // I64 promotes to F64 with f64 scalar, stays I64 with exact i64 scalar ops
+    let ic = Column.from_i64_masked("qty", [3, 0, -5], [true, false, true])?
+    let ic_f = ic.mul_scalar(0.5)?
+    assert ic_f.dtype() == .F64
+    assert ic_f.get_f64(0)? == 1.5
+    assert ic_f.is_null(1)?
+    assert ic_f.get_f64(2)? == -2.5
+
+    let ic_i = ic.add_i64(10)?.sub_i64(3)?.mul_i64(2)?
+    assert ic_i.dtype() == .I64
+    assert ic_i.name() == "qty"
+    assert ic_i.get_i64(0)? == 20
+    assert ic_i.is_null(1)?
+    assert ic_i.get_i64(2)? == 4
+
+    // Typed errors: divide by zero, non-numeric, non-finite scalar, overflow
+    let div0 = try { f.div_scalar(0.0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DIVIDE_BY_ZERO, _ => false }
+    assert div0
+    let div0_f32 = try { f32c.div_scalar(0.0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DIVIDE_BY_ZERO, _ => false }
+    assert div0_f32
+    let sc = Column.from_str("s", ["a", "b"])
+    let nonnum = try { sc.add_scalar(1.0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_NON_NUMERIC, _ => false }
+    assert nonnum
+    let bc = Column.from_bool("b", [true, false])
+    let nonnum_b = try { bc.mul_scalar(2.0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_NON_NUMERIC, _ => false }
+    assert nonnum_b
+    let nan_sc = try { f.add_scalar(std.f64.NAN)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_INVALID_CONFIG, _ => false }
+    assert nan_sc
+    let wrong_i64 = try { f.add_i64(1)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => false }
+    assert wrong_i64
+    let big = Column.from_i64("big", [std.i64.MAX])
+    let ovf = try { big.add_i64(1)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_VALUE_RANGE, _ => false }
+    assert ovf
+}
+
+test "numeric column-column arithmetic dataframe helpers and errors" {
+    let a = Column.from_f64_masked("a", [10.0, 20.0, 0.0, 40.0], [true, true, false, true])?
+    let b = Column.from_f64_masked("b", [2.0, 0.0, 0.0, -5.0], [true, false, true, true])?
+
+    // Notice row 1 has b null (physical 0.0) and row 2 has a null and b == 0.0:
+    // null propagation masks out rows 1 & 2 without false divide-by-zero!
+    let sum = a.add(b)?
+    assert sum.name() == "a_plus_b"
+    assert sum.dtype() == .F64
+    assert sum.get_f64(0)? == 12.0
+    assert sum.is_null(1)?
+    assert sum.is_null(2)?
+    assert sum.get_f64(3)? == 35.0
+
+    let diff = a.sub(b)?
+    assert diff.name() == "a_minus_b"
+    assert diff.get_f64(0)? == 8.0
+    assert diff.get_f64(3)? == 45.0
+
+    let prod = a.mul(b)?
+    assert prod.name() == "a_mul_b"
+    assert prod.get_f64(0)? == 20.0
+    assert prod.get_f64(3)? == -200.0
+
+    let quot = a.div(b)?
+    assert quot.name() == "a_div_b"
+    assert quot.get_f64(0)? == 5.0
+    assert quot.is_null(1)?
+    assert quot.is_null(2)?
+    assert quot.get_f64(3)? == -8.0
+
+    // Valid divide by zero fails ERR_DIVIDE_BY_ZERO
+    let b_zero = Column.from_f64("bz", [2.0, 0.0, 1.0, 1.0])
+    let dz = try { a.div(b_zero)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DIVIDE_BY_ZERO, _ => false }
+    assert dz
+
+    // I64 op I64 keeps I64 for add/sub/mul, promotes to F64 for div
+    let ia = Column.from_i64("x", [7, 10])
+    let ib = Column.from_i64("y", [2, 4])
+    assert ia.add(ib)?.dtype() == .I64
+    assert ia.add(ib)?.get_i64(0)? == 9
+    assert ia.sub(ib)?.get_i64(0)? == 5
+    assert ia.mul(ib)?.get_i64(1)? == 40
+    let idiv = ia.div(ib)?
+    assert idiv.dtype() == .F64
+    assert idiv.name() == "x_div_y"
+    assert idiv.get_f64(0)? == 3.5
+    assert idiv.get_f64(1)? == 2.5
+
+    // Mixed I64 * F64 promotes to F64; F32 + F32 stays F32
+    let mixed = ia.mul(Column.from_f64("rate", [1.5, 0.25]))?
+    assert mixed.dtype() == .F64
+    assert mixed.get_f64(0)? == 10.5
+    assert mixed.get_f64(1)? == 2.5
+    let f32a = Column.from_f32("p", [1.5f32, 3.0f32])
+    let f32b = Column.from_f32("q", [0.5f32, 2.0f32])
+    assert f32a.add(f32b)?.dtype() == .F32
+    assert f32a.div(f32b)?.get_f32(0)? == 3.0f32
+
+    // DataFrame helpers
+    let cols: Vec<Column> = []
+    cols.push(Column.from_f64("price", [10.0, 20.0]))
+    cols.push(Column.from_i64("qty", [3, 4]))
+    let df = DataFrame.new(cols)?
+    let df2 = df.mul_cols("price", "qty")?.add_scalar("price", 1.0)?.div_cols_as("price_mul_qty", "qty", "orig_price")?
+    assert df2.has_column("price_mul_qty")
+    assert df2.column("price_mul_qty")?.get_f64(0)? == 30.0
+    assert df2.column("price_mul_qty")?.get_f64(1)? == 80.0
+    assert df2.column("price")?.get_f64(0)? == 11.0
+    assert df2.column("orig_price")?.get_f64(0)? == 10.0
+    assert df2.column("orig_price")?.get_f64(1)? == 20.0
+    let df3 = df2.sub_cols("price", "orig_price")?.add_cols_as("price", "orig_price", "sum_p")?.sub_scalar_as("qty", 1.0, "qty_m1")?.mul_scalar_as("qty", 2.0, "qty_x2")?.div_scalar_as("qty", 2.0, "qty_half")?
+    assert df3.column("price_minus_orig_price")?.get_f64(0)? == 1.0
+    assert df3.column("sum_p")?.get_f64(0)? == 21.0
+    assert df3.column("qty_m1")?.get_f64(0)? == 2.0
+    assert df3.column("qty_x2")?.get_f64(0)? == 6.0
+    assert df3.column("qty_half")?.get_f64(1)? == 2.0
+
+    // Type mismatch & length mismatch
+    let strc = Column.from_str("s", ["u", "v"])
+    let tm1 = try { ia.add(strc)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_NON_NUMERIC, _ => false }
+    assert tm1
+    let tm2 = try { strc.sub(ia)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_NON_NUMERIC, _ => false }
+    assert tm2
+    let short = Column.from_i64("sh", [1])
+    let dm = try { ia.add(short)?; false } catch { bml.core.Error.DimensionMismatch { lhs, rhs } => lhs == 2 && rhs == 1, _ => false }
+    assert dm
+}
+
+test "rolling and expanding windows with skip-null min_periods" {
+    // [10.0, null, 20.0, 30.0, null]
+    let c = Column.from_f64_masked("x", [10.0, 0.0, 20.0, 30.0, 0.0], [true, false, true, true, false])?
+
+    // window = 3, min_periods = 2
+    // i=0: [10] -> count 1 < 2 -> null
+    // i=1: [10, null] -> count 1 < 2 -> null
+    // i=2: [10, null, 20] -> count 2 -> sum=30, mean=15, std=sqrt(50), min=10, max=20
+    // i=3: [null, 20, 30] -> count 2 -> sum=50, mean=25, std=sqrt(50), min=20, max=30
+    // i=4: [20, 30, null] -> count 2 -> sum=50, mean=25, std=sqrt(50), min=20, max=30
+    let rs = c.rolling_sum(3, 2)?
+    assert rs.is_null(0)?
+    assert rs.is_null(1)?
+    assert rs.get_f64(2)? == 30.0
+    assert rs.get_f64(3)? == 50.0
+    assert rs.get_f64(4)? == 50.0
+
+    let rm = c.rolling_mean(3, 2)?
+    assert rm.is_null(1)?
+    assert rm.get_f64(2)? == 15.0
+    assert rm.get_f64(3)? == 25.0
+    assert rm.get_f64(4)? == 25.0
+
+    let rstd = c.rolling_std(3, 1)?
+    // Even with min_periods = 1, ddof=1 requires count >= 2!
+    assert rstd.is_null(0)?
+    assert rstd.is_null(1)?
+    assert (rstd.get_f64(2)? - 7.0710678118654755).abs() < 1e-12
+    assert (rstd.get_f64(3)? - 7.0710678118654755).abs() < 1e-12
+    assert (rstd.get_f64(4)? - 7.0710678118654755).abs() < 1e-12
+
+    let rmin = rolling_min(c, 2, 1)?
+    // i=0: [10] -> 10; i=1: [10, null] -> 10; i=2: [null, 20] -> 20; i=3: [20, 30] -> 20; i=4: [30, null] -> 30
+    assert rmin.get_f64(0)? == 10.0
+    assert rmin.get_f64(1)? == 10.0
+    assert rmin.get_f64(2)? == 20.0
+    assert rmin.get_f64(3)? == 20.0
+    assert rmin.get_f64(4)? == 30.0
+
+    let rmax = rolling_max(c, 2, 1)?
+    assert rmax.get_f64(0)? == 10.0
+    assert rmax.get_f64(1)? == 10.0
+    assert rmax.get_f64(3)? == 30.0
+    assert rmax.get_f64(4)? == 30.0
+
+    // Expanding on I64 input
+    let ic = Column.from_i64_masked("v", [2, 0, 4, 6], [true, false, true, true])?
+    let es = ic.expanding_sum()?
+    assert es.dtype() == .F64
+    assert es.get_f64(0)? == 2.0
+    assert es.get_f64(1)? == 2.0
+    assert es.get_f64(2)? == 6.0
+    assert es.get_f64(3)? == 12.0
+
+    let em = expanding_mean(ic, 2)?
+    assert em.is_null(0)?
+    assert em.is_null(1)?
+    assert em.get_f64(2)? == 3.0
+    assert em.get_f64(3)? == 4.0
+
+    let estd = ic.expanding_std()?
+    assert estd.is_null(0)?
+    assert estd.is_null(1)?
+    assert (estd.get_f64(2)? - 2.0f64.sqrt()).abs() < 1e-12
+    assert (estd.get_f64(3)? - 2.0).abs() < 1e-12
+
+    // Parameter & type errors
+    let bad_w0 = try { rolling_sum(c, 0, 1)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_INVALID_CONFIG, _ => false }
+    assert bad_w0
+    let bad_mp = try { rolling_sum(c, 2, 3)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_INVALID_CONFIG, _ => false }
+    assert bad_mp
+    let bad_mp0 = try { expanding_sum(c, 0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_INVALID_CONFIG, _ => false }
+    assert bad_mp0
+    let bad_str = try { rolling_mean(Column.from_str("s", ["a"]), 1, 1)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_NON_NUMERIC, _ => false }
+    assert bad_str
+    let bad_nan = try { rolling_mean(Column.from_f64("n", [1.0, std.f64.NAN]), 2, 1)?; false } catch { bml.core.Error.NonFinite { index } => index == 1, _ => false }
+    assert bad_nan
+}
+
+test "ewm_mean alpha and halflife with nulls" {
+    // [null, 1.0, null, 3.0], alpha = 0.5
+    let c = Column.from_f64_masked("e", [0.0, 1.0, 0.0, 3.0], [false, true, false, true])?
+
+    // adjust = true, ignore_na = false (pandas default):
+    // i=0: valid_seen=0 -> null
+    // i=1: 1.0
+    // i=2: carried forward 1.0
+    // i=3: (0.25 * 1.0 + 1.0 * 3.0) / 1.25 = 2.6
+    let e1 = c.ewm_mean(0.5)?
+    assert e1.is_null(0)?
+    assert e1.get_f64(1)? == 1.0
+    assert e1.get_f64(2)? == 1.0
+    assert (e1.get_f64(3)? - 2.6).abs() < 1e-12
+
+    // halflife = 1.0 => alpha = 1 - exp(-ln(2)/1) = 0.5!
+    let e_hl = c.ewm_mean_halflife(1.0)?
+    assert e_hl.is_null(0)?
+    assert (e_hl.get_f64(1)? - 1.0).abs() < 1e-12
+    assert (e_hl.get_f64(3)? - 2.6).abs() < 1e-12
+
+    // EwmDecay enum dispatch + ignore_na = true:
+    // At i=3 with ignore_na=true: (0.5 * 1.0 + 1.0 * 3.0) / 1.5 = 3.5 / 1.5 = 7/3
+    let e_ign = c.ewm_mean_with(.Alpha(0.5), true, true, 2)?
+    assert e_ign.is_null(0)?
+    assert e_ign.is_null(1)?
+    assert e_ign.is_null(2)?
+    assert (e_ign.get_f64(3)? - (7.0 / 3.0)).abs() < 1e-12
+
+    // adjust = false, ignore_na = false:
+    // At i=3 after 1 null gap: old_wt = 0.5^2 = 0.25, alpha = 0.5 => (0.25*1 + 0.5*3)/0.75 = 1.75/0.75 = 7/3
+    let e_noadj = ewm_mean(c, 0.5, false, false, 1)?
+    assert (e_noadj.get_f64(3)? - (7.0 / 3.0)).abs() < 1e-12
+
+    // Invalid alpha / halflife
+    let bad_a0 = try { ewm_mean(c, 0.0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_INVALID_CONFIG, _ => false }
+    assert bad_a0
+    let bad_a2 = try { ewm_mean(c, 1.5)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_INVALID_CONFIG, _ => false }
+    assert bad_a2
+    let bad_hl = try { ewm_mean_halflife(c, -1.0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_INVALID_CONFIG, _ => false }
+    assert bad_hl
+}
+
+test "pivot_table melt and get_dummies" {
+    let cols: Vec<Column> = []
+    cols.push(Column.from_str_masked("region", ["east", "west", "east", "east", "west", ""], [true, true, true, true, true, false])?)
+    cols.push(Column.from_str_masked("prod", ["b", "a", "a", "a", "", "a"], [true, true, true, true, false, true])?)
+    cols.push(Column.from_f64_masked("sales", [5.0, 10.0, 2.0, 4.0, 99.0, 88.0], [true, true, true, true, true, true])?)
+    let df = DataFrame.new(cols)?
+
+    // Sorted index: ["east", "west"]; sorted prod: ["a", "b"]
+    // east,a: 2 + 4 = 6 (mean 3, count 2); east,b: 5; west,a: 10; west,b: absent -> null!
+    let p_sum = df.pivot_table("region", "prod", "sales", .Sum)?
+    assert p_sum.schema_string() == "DataFrame(rows=2, cols=3)[region: Str, a: F64, b: F64]"
+    assert p_sum.column("region")?.get_str(0)? == "east"
+    assert p_sum.column("region")?.get_str(1)? == "west"
+    assert p_sum.column("a")?.get_f64(0)? == 6.0
+    assert p_sum.column("a")?.get_f64(1)? == 10.0
+    assert p_sum.column("b")?.get_f64(0)? == 5.0
+    assert p_sum.column("b")?.is_null(1)?
+
+    let p_mean = pivot_table(df, "region", "prod", "sales", .Mean)?
+    assert p_mean.column("a")?.get_f64(0)? == 3.0
+    assert p_mean.column("b")?.is_null(1)?
+
+    let p_cnt = pivot_table(df, "region", "prod", "sales", .Count)?
+    assert p_cnt.schema_string() == "DataFrame(rows=2, cols=3)[region: Str, a: I64, b: I64]"
+    assert p_cnt.column("a")?.get_i64(0)? == 2
+    assert p_cnt.column("b")?.is_null(1)?
+
+    // I64 pivot columns
+    let picols: Vec<Column> = []
+    picols.push(Column.from_i64("uid", [2, 1, 1]))
+    picols.push(Column.from_i64("year", [2025, 2024, 2025]))
+    picols.push(Column.from_i64("val", [7, 3, 4]))
+    let pidf = DataFrame.new(picols)?
+    let pi = pidf.pivot_table("uid", "year", "val", .Sum)?
+    assert pi.schema_string() == "DataFrame(rows=2, cols=3)[uid: I64, 2024: F64, 2025: F64]"
+    assert pi.column("uid")?.get_i64(0)? == 1
+    assert pi.column("2024")?.get_f64(0)? == 3.0
+    assert pi.column("2024")?.is_null(1)?
+    assert pi.column("2025")?.get_f64(1)? == 7.0
+
+    // melt: mixed numeric I64 + F64 promotes to F64 and preserves nulls
+    let mcols: Vec<Column> = []
+    mcols.push(Column.from_str("id", ["r0", "r1"]))
+    mcols.push(Column.from_i64_masked("q1", [10, 0], [true, false])?)
+    mcols.push(Column.from_f64("q2", [2.5, 3.5]))
+    let mdf = DataFrame.new(mcols)?
+    let melted = mdf.melt(["id"], ["q1", "q2"], "quarter", "amount")?
+    assert melted.schema_string() == "DataFrame(rows=4, cols=3)[id: Str, quarter: Str, amount: F64]"
+    assert melted.column("id")?.get_str(0)? == "r0"
+    assert melted.column("id")?.get_str(1)? == "r1"
+    assert melted.column("id")?.get_str(2)? == "r0"
+    assert melted.column("quarter")?.get_str(0)? == "q1"
+    assert melted.column("quarter")?.get_str(2)? == "q2"
+    assert melted.column("amount")?.get_f64(0)? == 10.0
+    assert melted.column("amount")?.is_null(1)?
+    assert melted.column("amount")?.get_f64(2)? == 2.5
+    assert melted.column("amount")?.get_f64(3)? == 3.5
+
+    // melt incompatible Str + F64 fails ERR_DTYPE
+    let bad_melt = try { mdf.melt([], ["id", "q2"])?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => false }
+    assert bad_melt
+
+    // get_dummies on Str and I64 with nulls and to_array integration
+    let dcols: Vec<Column> = []
+    dcols.push(Column.from_f64("num", [1.5, 2.5, 3.5, 4.5]))
+    dcols.push(Column.from_str_masked("color", ["red", "blue", "", "red"], [true, true, false, true])?)
+    dcols.push(Column.from_i64("tier", [2, 1, 2, 1]))
+    let ddf = DataFrame.new(dcols)?
+    let dum = ddf.get_dummies(["color", "tier"])?
+    assert dum.schema_string() == "DataFrame(rows=4, cols=5)[num: F64, color_blue: I64, color_red: I64, tier_1: I64, tier_2: I64]"
+    assert dum.column("color_blue")?.get_i64(0)? == 0
+    assert dum.column("color_blue")?.get_i64(1)? == 1
+    assert dum.column("color_blue")?.get_i64(2)? == 0
+    assert dum.column("color_red")?.get_i64(0)? == 1
+    assert dum.column("color_red")?.get_i64(2)? == 0
+    assert dum.column("color_red")?.get_i64(3)? == 1
+    assert dum.column("tier_1")?.get_i64(1)? == 1
+    assert dum.column("tier_2")?.get_i64(0)? == 1
+
+    // Directly convertible to bml.array.Array!
+    let arr = dum.to_array(["num", "color_blue", "color_red", "tier_1"])?
+    assert arr.rows() == 4
+    assert arr.cols() == 4
+    assert arr.get(0, 2)? == 1.0
+
+    // drop_first = true
+    let dum_df = get_dummies(ddf, ["color"], "=", true)?
+    assert dum_df.has_column("color=red")
+    assert !dum_df.has_column("color=blue")
+
+    let bad_dum = try { ddf.get_dummies(["num"])?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => false }
+    assert bad_dum
+}
+
+test "strings categorical_codes and parse_iso_date validation" {
+    let s = Column.from_str_masked("word", ["Hello World", "", "café", "BLooD"], [true, false, true, true])?
+
+    let low = s.str_lower()?
+    assert low.get_str(0)? == "hello world"
+    assert low.is_null(1)?
+    assert low.get_str(2)? == "café"
+    assert low.get_str(3)? == "blood"
+
+    let up = s.str_upper()?
+    assert up.get_str(0)? == "HELLO WORLD"
+    assert up.is_null(1)?
+    assert up.get_str(2)? == "CAFé"
+    assert up.get_str(3)? == "BLOOD"
+
+    let has_o = s.str_contains("o")?
+    assert has_o.dtype() == .Bool
+    assert has_o.get_bool(0)?
+    assert has_o.is_null(1)?
+    assert !has_o.get_bool(2)?
+    assert has_o.get_bool(3)?
+
+    let lens = s.str_len()?
+    assert lens.dtype() == .I64
+    assert lens.get_i64(0)? == 11
+    assert lens.is_null(1)?
+    // "café" is 5 UTF-8 bytes but 4 Unicode characters!
+    assert lens.get_i64(2)? == 4
+    assert lens.get_i64(3)? == 5
+
+    // categorical_codes: sorted unique non-null categories, -1 for null
+    let cat_s = Column.from_str_masked("cat", ["pear", "apple", "", "banana", "apple"], [true, true, false, true, true])?
+    let codes = cat_s.categorical_codes()?
+    assert codes.dtype() == .I64
+    assert codes.null_count() == 0
+    assert codes.get_i64(0)? == 2
+    assert codes.get_i64(1)? == 0
+    assert codes.get_i64(2)? == -1
+    assert codes.get_i64(3)? == 1
+    assert codes.get_i64(4)? == 0
+
+    let cat_i = Column.from_i64_masked("ic", [50, -10, 0, 20], [true, true, false, true])?
+    let icodes = categorical_codes(cat_i)?
+    assert icodes.get_i64(0)? == 2
+    assert icodes.get_i64(1)? == 0
+    assert icodes.get_i64(2)? == -1
+    assert icodes.get_i64(3)? == 1
+
+    let bad_cat = try { categorical_codes(Column.from_f64("f", [1.0]))?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => false }
+    assert bad_cat
+    let bad_str_op = try { str_lower(Column.from_i64("i", [1]))?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => false }
+    assert bad_str_op
+
+    // ISO YYYY-MM-DD date parsing with leap year rules & nulls
+    let dcols: Vec<Column> = []
+    dcols.push(Column.from_str_masked("dt", ["2024-02-29", "", "2000-02-29", "2026-12-31"], [true, false, true, true])?)
+    let ddf = DataFrame.new(dcols)?
+    let parsed = ddf.parse_iso_date("dt")?
+    assert parsed.schema_string() == "DataFrame(rows=4, cols=4)[dt: Str, dt_year: I64, dt_month: I64, dt_day: I64]"
+    assert parsed.column("dt_year")?.get_i64(0)? == 2024
+    assert parsed.column("dt_month")?.get_i64(0)? == 2
+    assert parsed.column("dt_day")?.get_i64(0)? == 29
+    assert parsed.column("dt_year")?.is_null(1)?
+    assert parsed.column("dt_month")?.is_null(1)?
+    assert parsed.column("dt_day")?.is_null(1)?
+    assert parsed.column("dt_year")?.get_i64(2)? == 2000
+    assert parsed.column("dt_day")?.get_i64(2)? == 29
+    assert parsed.column("dt_month")?.get_i64(3)? == 12
+    assert parsed.column("dt_day")?.get_i64(3)? == 31
+
+    // Invalid dates: non-leap 2023-02-29, century non-leap 1900-02-29, month 13, Apr 31, bad delimiter, short string
+    let bad_dates = ["2023-02-29", "1900-02-29", "2100-02-29", "2024-13-01", "2024-00-10", "2024-04-31", "2024-01-00", "2024/01/01", "2024-1-01", "0000-01-01", ""]
+    for bd in bad_dates {
+        let c = Column.from_str("d", [bd.clone()])
+        let failed = try { c.parse_iso_date()?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DATE_FORMAT, _ => false }
+        assert failed
+    }
+
+    // DataFrame-level string & categorical method helpers
+    let scols: Vec<Column> = []
+    scols.push(Column.from_str_masked("city", ["Cairo", "Alex", ""], [true, true, false])?)
+    let sdf = DataFrame.new(scols)?
+    let sdf2 = sdf.str_lower("city")?.str_contains("city", "ai", "has_ai")?.str_len("city", "city_len")?.categorical_codes("city", "city_code")?
+    assert sdf2.column("city")?.get_str(0)? == "cairo"
+    assert sdf2.column("has_ai")?.get_bool(0)?
+    assert !sdf2.column("has_ai")?.get_bool(1)?
+    assert sdf2.column("has_ai")?.is_null(2)?
+    assert sdf2.column("city_len")?.get_i64(0)? == 5
+    assert sdf2.column("city_len")?.is_null(2)?
+    assert sdf2.column("city_code")?.get_i64(0)? == 1
+    assert sdf2.column("city_code")?.get_i64(1)? == 0
+    assert sdf2.column("city_code")?.get_i64(2)? == -1
+    let sdf3 = sdf2.str_upper("city")?
+    assert sdf3.column("city")?.get_str(1)? == "ALEX"
+}
+
+test "wave2 edge cases empty frames large ewm gaps and reshape errors" {
+    // Empty numeric column through arithmetic and windows
+    let e = Column.empty("x", .F64)
+    assert e.add_scalar(5.0)?.len() == 0
+    assert e.add(Column.empty("y", .F64))?.len() == 0
+    assert e.rolling_sum(3, 1)?.len() == 0
+    assert e.expanding_mean()?.len() == 0
+    assert e.ewm_mean(0.3)?.len() == 0
+
+    // All-null window stays all-null
+    let an = Column.nulls("n", .F64, 4)
+    assert an.rolling_mean(2, 1)?.null_count() == 4
+    assert an.expanding_sum()?.null_count() == 4
+    assert an.ewm_mean_with(.Halflife(2.0))?.null_count() == 4
+
+    // Large null gap (> 16 consecutive nulls) in ewm_mean exercises exp/ln branch without underflow NaN
+    let vals: Vec<f64> = [10.0]
+    let mask: Vec<bool> = [true]
+    for _ in 0..25 {
+        vals.push(0.0)
+        mask.push(false)
+    }
+    vals.push(20.0)
+    mask.push(true)
+    let gap_col = Column.from_f64_masked("g", vals, mask)?
+    let gap_ewm = gap_col.ewm_mean(0.5)?
+    assert gap_ewm.get_f64(0)? == 10.0
+    assert gap_ewm.get_f64(25)? == 10.0
+    // After 25 nulls + 1 step, 0.5^26 = 1/67108864
+    let expected = (20.0 + (10.0 / 67108864.0)) / (1.0 + (1.0 / 67108864.0))
+    assert (gap_ewm.get_f64(26)? - expected).abs() < 1e-12
+
+    // pivot_table: distinguish present all-null group (Sum = 0.0, Count = 0, Mean = null)
+    // vs absent (index, col) pair (null in all aggs)
+    let pcols: Vec<Column> = []
+    pcols.push(Column.from_str("idx", ["r1", "r2"]))
+    pcols.push(Column.from_str("key", ["c1", "c2"]))
+    pcols.push(Column.from_f64_masked("val", [0.0, 5.0], [false, true])?)
+    let pdf = DataFrame.new(pcols)?
+    let ps = pdf.pivot_table("idx", "key", "val", .Sum)?
+    // (r1, c1) was present with a null value => Sum = 0.0 (valid); (r1, c2) was absent => null!
+    assert !ps.column("c1")?.is_null(0)?
+    assert ps.column("c1")?.get_f64(0)? == 0.0
+    assert ps.column("c2")?.is_null(0)?
+    assert ps.column("c1")?.is_null(1)?
+    assert ps.column("c2")?.get_f64(1)? == 5.0
+
+    let same_key = try { pdf.pivot_table("idx", "idx", "val", .Sum)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DUPLICATE_COLUMN, _ => false }
+    assert same_key
+    let bad_piv_key = try { pdf.pivot_table("val", "key", "val", .Count)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_KEY_TYPE, _ => false }
+    assert bad_piv_key
+
+    // melt on Str columns + empty value_vars + collision errors
+    let m_str = pdf.melt(["val"], ["idx", "key"])?
+    assert m_str.schema_string() == "DataFrame(rows=4, cols=3)[val: F64, variable: Str, value: Str]"
+    assert m_str.column("value")?.get_str(0)? == "r1"
+    assert m_str.column("value")?.get_str(2)? == "c1"
+    assert m_str.column("val")?.is_null(0)?
+    let empty_vv: Vec<str> = []
+    let m_empty = pdf.melt(["idx"], empty_vv)?
+    assert m_empty.nrows() == 0 && m_empty.ncols() == 3
+    let overlap = try { pdf.melt(["idx"], ["idx", "key"])?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DUPLICATE_COLUMN, _ => false }
+    assert overlap
+    let collide_var = try { pdf.melt(["idx"], ["key"], "idx", "v")?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DUPLICATE_COLUMN, _ => false }
+    assert collide_var
+
+    // Codec malformed tag / mask byte / duplicate column name detection
+    let c1: Vec<Column> = []
+    c1.push(Column.from_bool("b", [true]))
+    c1.push(Column.from_bool("c", [false]))
+    let bdf = DataFrame.new(c1)?
+    let raw = bml.core.unseal(bdf.to_bytes())?
+    // Corrupt bool validity mask byte from 1 to 9 and reseal
+    // Header 24 + name_len(8) + "b"(1) + tag(1) + col_len(8) = offset 42
+    let bad_mask_payload = raw.clone()
+    bad_mask_payload[42] = 9u8
+    let mask_err = try { DataFrame.from_bytes(reseal_payload_for_test(bad_mask_payload))?; false } catch { bml.core.Error.InvalidFormat => true, _ => false }
+    assert mask_err
+
+    // Corrupt dtype tag at offset 33 to 99 and reseal
+    let bad_tag_payload = raw.clone()
+    bad_tag_payload[33] = 99u8
+    let tag_err = try { DataFrame.from_bytes(reseal_payload_for_test(bad_tag_payload))?; false } catch { bml.core.Error.InvalidFormat => true, _ => false }
+    assert tag_err
+
+    // Rename second column byte 'c' -> 'b' in raw payload to forge duplicate column names
+    // Col 0 ends at 42 + 1 (mask) + 1 (val) = 44; Col 1 name_len(8) at 44..52, char 'c' at 52
+    let dup_col_payload = raw.clone()
+    dup_col_payload[52] = 'b'
+    let dup_err = try { DataFrame.from_bytes(reseal_payload_for_test(dup_col_payload))?; false } catch { bml.core.Error.InvalidFormat => true, _ => false }
+    assert dup_err
+}
+
+test "sealed dataframe binary codec roundtrip corruption and truncation" {
+    let cols: Vec<Column> = []
+    cols.push(Column.from_f64_masked("f64", [-0.0, std.f64.NAN, 0.0, 3.141592653589793], [true, true, false, true])?)
+    cols.push(Column.from_f32_masked("f32", [1.25f32, 0.0f32, -8.5f32, 0.0f32], [true, false, true, true])?)
+    cols.push(Column.from_i64_masked("i64", [std.i64.MIN, std.i64.MAX, 0, -42], [true, true, false, true])?)
+    cols.push(Column.from_bool_masked("bool", [true, false, true, false], [true, true, false, true])?)
+    cols.push(Column.from_str_masked("str", ["", "ignored", "hello\nworld", "café"], [true, false, true, true])?)
+    let df = DataFrame.new(cols)?
+
+    let bytes = df.to_bytes()
+    let back = DataFrame.from_bytes(bytes)?
+    assert back.schema_string() == df.schema_string()
+    assert std.f64.to_bits(back.column("f64")?.get_f64(0)?) == std.f64.to_bits(-0.0)
+    assert back.column("f64")?.get_f64(1)?.is_nan()
+    assert back.column("f64")?.is_null(2)?
+    assert back.column("f64")?.get_f64(3)? == 3.141592653589793
+    assert back.column("f32")?.get_f32(0)? == 1.25f32
+    assert back.column("f32")?.is_null(1)?
+    assert back.column("f32")?.get_f32(2)? == -8.5f32
+    assert back.column("i64")?.get_i64(0)? == std.i64.MIN
+    assert back.column("i64")?.get_i64(1)? == std.i64.MAX
+    assert back.column("i64")?.is_null(2)?
+    assert back.column("i64")?.get_i64(3)? == -42
+    assert back.column("bool")?.get_bool(0)?
+    assert !back.column("bool")?.get_bool(1)?
+    assert back.column("bool")?.is_null(2)?
+    assert back.column("str")?.get_str(0)? == ""
+    assert !back.column("str")?.is_null(0)?
+    assert back.column("str")?.is_null(1)?
+    assert back.column("str")?.get_str(2)? == "hello\nworld"
+    assert back.column("str")?.get_str(3)? == "café"
+
+    // Empty 0x0, 0-row K-col, and N-row 0-col round-trips
+    let e0 = decode_dataframe(encode_dataframe(DataFrame.empty()))?
+    assert e0.nrows() == 0 && e0.ncols() == 0
+    let h0 = decode_dataframe(encode_dataframe(df.head(0)))?
+    assert h0.schema_string() == df.head(0).schema_string()
+    let no_names: Vec<str> = []
+    let r3c0 = df.select(no_names)?
+    let b_r3c0 = DataFrame.from_bytes(r3c0.to_bytes())?
+    assert b_r3c0.nrows() == 4 && b_r3c0.ncols() == 0
+
+    // Bit-flip corruption -> ChecksumMismatch
+    let flipped = bytes.clone()
+    flipped[bytes.len() - 1] ^= 0x01
+    let csum_err = try { DataFrame.from_bytes(flipped)?; false } catch { bml.core.Error.ChecksumMismatch => true, _ => false }
+    assert csum_err
+
+    // Truncation at envelope and payload levels -> InvalidFormat
+    let trunc1 = bytes.slice(0, 10)
+    let t1_err = try { DataFrame.from_bytes(trunc1)?; false } catch { bml.core.Error.InvalidFormat => true, _ => false }
+    assert t1_err
+    let trunc2 = bytes.slice(0, bytes.len() - 3)
+    let t2_err = try { DataFrame.from_bytes(trunc2)?; false } catch { bml.core.Error.InvalidFormat => true, _ => false }
+    assert t2_err
+
+    // Resealed malformed inner payloads -> InvalidFormat
+    let raw_payload = bml.core.unseal(bytes)?
+    let bad_magic = raw_payload.clone()
+    bad_magic[3] = 'X'
+    let bm_err = try { DataFrame.from_bytes(reseal_payload_for_test(bad_magic))?; false } catch { bml.core.Error.InvalidFormat => true, _ => false }
+    assert bm_err
+
+    let trailing = raw_payload.clone()
+    trailing.push(0u8)
+    let tr_err = try { DataFrame.from_bytes(reseal_payload_for_test(trailing))?; false } catch { bml.core.Error.InvalidFormat => true, _ => false }
+    assert tr_err
+
+    let short_payload = raw_payload.slice(0, raw_payload.len() - 5)
+    let sp_err = try { DataFrame.from_bytes(reseal_payload_for_test(short_payload))?; false } catch { bml.core.Error.InvalidFormat => true, _ => false }
+    assert sp_err
+}
+
+test "tsv from_tsv and to_tsv roundtrip and quoting" {
+    let cols: Vec<Column> = []
+    cols.push(Column.from_i64("id", [1, 2, 3]))
+    cols.push(Column.from_str_masked("note", ["has,comma", "has\ttab", ""], [true, true, false])?)
+    cols.push(Column.from_str("empty_ok", ["", "plain", "q\"uote"]))
+    cols.push(Column.from_f64_masked("score", [1.5, 0.0, -2.25], [true, false, true])?)
+    let df = DataFrame.new(cols)?
+
+    let tsv = df.to_tsv()
+    // Note: "has,comma" is unquoted in TSV, while "has\ttab" and "" (present Str) are quoted!
+    assert tsv == "id\tnote\tempty_ok\tscore\n1\thas,comma\t\"\"\t1.5\n2\t\"has\ttab\"\tplain\t\n3\t\t\"q\"\"uote\"\t-2.25"
+    assert to_tsv(df) == tsv
+
+    let back = DataFrame.from_tsv(tsv)?
+    assert back.schema_string() == df.schema_string()
+    assert back.column("note")?.get_str(0)? == "has,comma"
+    assert back.column("note")?.get_str(1)? == "has\ttab"
+    assert back.column("note")?.is_null(2)?
+    assert back.column("empty_ok")?.get_str(0)? == ""
+    assert !back.column("empty_ok")?.is_null(0)?
+    assert back.column("empty_ok")?.get_str(2)? == "q\"uote"
+    assert back.column("score")?.is_null(1)?
+    assert back.column("score")?.get_f64(2)? == -2.25
+
+    let no_hdr = from_tsv("10\ttrue\n20\tfalse", false)?
+    assert no_hdr.schema_string() == "DataFrame(rows=2, cols=2)[c0: I64, c1: Bool]"
+    assert no_hdr.column("c0")?.get_i64(1)? == 20
+    assert !no_hdr.column("c1")?.get_bool(1)?
+}

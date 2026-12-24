@@ -1,0 +1,242 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "sci/dist_poisson_and_binomial",
+  "module": "sci",
+  "upstream": {
+    "package": "scipy",
+    "version": "1.18.1",
+    "function": "scipy.stats.poisson"
+  },
+  "operation": "dist_poisson_binom",
+  "inputs": {
+    "k": {
+      "dtype": "i64",
+      "shape": [
+        5
+      ],
+      "data": [
+        0,
+        1,
+        3,
+        5,
+        8
+      ]
+    },
+    "cdf_x": {
+      "dtype": "f64",
+      "shape": [
+        5
+      ],
+      "data": [
+        0.0,
+        1.7,
+        4.0,
+        6.5,
+        10.0
+      ]
+    },
+    "p": {
+      "dtype": "f64",
+      "shape": [
+        5
+      ],
+      "data": [
+        0.05,
+        0.25,
+        0.5,
+        0.75,
+        0.95
+      ]
+    }
+  },
+  "options": {
+    "poisson_mu": 4.2,
+    "binom_n": 12,
+    "binom_p": 0.35
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "poisson_pmf": {
+        "dtype": "f64",
+        "shape": [
+          5
+        ],
+        "data": [
+          0.014995576820477703,
+          0.06298142264600638,
+          0.1851653825792587,
+          0.1633158674349063,
+          0.03601114876939682
+        ]
+      },
+      "poisson_logpmf": {
+        "dtype": "f64",
+        "shape": [
+          5
+        ],
+        "data": [
+          -4.2,
+          -2.7649154747106772,
+          -1.6865058933600872,
+          -1.812069116335432,
+          -3.323926700430669
+        ]
+      },
+      "poisson_cdf": {
+        "dtype": "f64",
+        "shape": [
+          5
+        ],
+        "data": [
+          0.014995576820477707,
+          0.07797699946648406,
+          0.5898270213105775,
+          0.8674639959499184,
+          0.9959311969598293
+        ]
+      },
+      "poisson_ppf": {
+        "dtype": "f64",
+        "shape": [
+          5
+        ],
+        "data": [
+          1.0,
+          3.0,
+          4.0,
+          5.0,
+          8.0
+        ]
+      },
+      "poisson_mean": 4.2,
+      "poisson_var": 4.2,
+      "binom_pmf": {
+        "dtype": "f64",
+        "shape": [
+          5
+        ],
+        "data": [
+          0.005688009063105735,
+          0.03675328933083693,
+          0.19536511784340338,
+          0.20391956679039275,
+          0.019897704656663812
+        ]
+      },
+      "binom_logpmf": {
+        "dtype": "f64",
+        "shape": [
+          5
+        ],
+        "data": [
+          -5.169394993109451,
+          -3.303527551727676,
+          -1.6328850719757604,
+          -1.5900296433261438,
+          -3.917150897790551
+        ]
+      },
+      "binom_cdf": {
+        "dtype": "f64",
+        "shape": [
+          5
+        ],
+        "data": [
+          0.0056880090631057124,
+          0.04244129839394264,
+          0.5833450504889477,
+          0.9153679348784332,
+          0.999921312436741
+        ]
+      },
+      "binom_ppf": {
+        "dtype": "f64",
+        "shape": [
+          5
+        ],
+        "data": [
+          2.0,
+          3.0,
+          4.0,
+          5.0,
+          7.0
+        ]
+      },
+      "binom_mean": 4.199999999999999,
+      "binom_var": 2.7299999999999995
+    }
+  },
+  "comparators": {
+    "poisson_pmf": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "poisson_logpmf": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "poisson_cdf": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "poisson_ppf": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "poisson_mean": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "poisson_var": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "binom_pmf": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "binom_logpmf": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "binom_cdf": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "binom_ppf": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "binom_mean": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "binom_var": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-10,
+    "atol": 1e-12
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_numeric_core.py",
+    "recipe": "PoissonDist(mu=4.2) and BinomialDist(n=12, p=0.35) pmf, logpmf, cdf, ppf, mean, var.",
+    "notes": "discrete Poisson and Binomial distributions",
+    "generated_on": "2026-12-23"
+  }
+}

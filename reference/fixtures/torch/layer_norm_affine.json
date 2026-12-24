@@ -1,0 +1,104 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "torch/layer_norm_affine",
+  "module": "torch",
+  "upstream": {
+    "package": "torch",
+    "version": "2.16.0+cpu",
+    "function": "torch.nn.functional.layer_norm"
+  },
+  "operation": "layer_norm_affine",
+  "inputs": {
+    "a": {
+      "dtype": "f64",
+      "shape": [
+        2,
+        3
+      ],
+      "data": [
+        [
+          1.0,
+          2.0,
+          3.0
+        ],
+        [
+          4.0,
+          5.0,
+          7.0
+        ]
+      ]
+    },
+    "gamma": {
+      "dtype": "f64",
+      "shape": [
+        1,
+        3
+      ],
+      "data": [
+        [
+          1.5,
+          0.5,
+          2.0
+        ]
+      ]
+    },
+    "beta": {
+      "dtype": "f64",
+      "shape": [
+        1,
+        3
+      ],
+      "data": [
+        [
+          0.25,
+          -0.5,
+          0.0
+        ]
+      ]
+    }
+  },
+  "options": {
+    "eps": 1e-05
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "out": {
+        "dtype": "f64",
+        "shape": [
+          2,
+          3
+        ],
+        "data": [
+          [
+            -1.5871035288625852,
+            -0.5,
+            2.4494713718167804
+          ],
+          [
+            -1.3535622971754455,
+            -0.633630191431287,
+            2.672603828625743
+          ]
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "out": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-10,
+    "atol": 1e-12
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_torch.py",
+    "recipe": "F.layer_norm with affine gamma/beta.",
+    "notes": "PyTorch CPU f64 oracle; Blood explicit Session/Tape f64 semantics.",
+    "generated_on": "2026-12-23"
+  }
+}

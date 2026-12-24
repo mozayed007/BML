@@ -1,0 +1,151 @@
+namespace bml.ml
+
+/// One cross-validation fold with training and test row indices.
+pub struct Fold {
+    pub train_indices: Vec<u64>
+    pub test_indices: Vec<u64>
+}
+
+/// K-fold cross-validation splitter. Shuffling uses `bml.core.SplitMix64`
+/// with an explicit seeded Fisher-Yates pass (deterministic within Blood).
+@derive(Copy)
+pub struct KFold {
+    pub n_splits: u64 = 5
+    pub shuffle: bool = false
+    pub seed: u64 = 0
+}
+
+/// Stratified K-fold splitter. Classes are visited in ascending label order
+/// and their members are assigned round-robin across folds (with per-class
+/// seeded shuffling when `shuffle` is true). Classes with fewer members than
+/// `n_splits` are spread over distinct folds as evenly as possible.
+@derive(Copy)
+pub struct StratifiedKFold {
+    pub n_splits: u64 = 5
+    pub shuffle: bool = false
+    pub seed: u64 = 0
+}
+
+// ===========================================================================
+// KFold
+
+pub fn KFold.split(model: KFold, n_samples: u64) -> Vec<Fold> fails { bml.core.Error } {
+    if n_samples == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    if model.n_splits < 2 {
+        fail bml.core.Error.InvalidConfig { code: 1 }
+    }
+    if model.n_splits > n_samples {
+        fail bml.core.Error.InvalidConfig { code: 2 }
+    }
+    let order: Vec<u64> = []
+    for i in 0..n_samples {
+        order.push(i)
+    }
+    if model.shuffle {
+        let rng = bml.core.SplitMix64.new(model.seed)
+        let i = n_samples
+        while i > 1 {
+            i -= 1
+            let j = rng.next_u64() % (i + 1)
+            let tmp = order[i]
+            order[i] = order[j]
+            order[j] = tmp
+        }
+    }
+    let base = n_samples / model.n_splits
+    let extra = n_samples % model.n_splits
+    let folds: Vec<Fold> = []
+    let current: u64 = 0
+    for f in 0..model.n_splits {
+        let size = if f < extra { base + 1 } else { base }
+        let start = current
+        let stop = current + size
+        let train: Vec<u64> = []
+        let test_idx: Vec<u64> = []
+        for k in 0..n_samples {
+            if k >= start && k < stop {
+                test_idx.push(order[k])
+            } else {
+                train.push(order[k])
+            }
+        }
+        folds.push(Fold { train_indices: train, test_indices: test_idx })
+        current = stop
+    }
+    folds
+}
+
+// ===========================================================================
+// StratifiedKFold
+
+pub fn StratifiedKFold.split(model: StratifiedKFold, y: bml.array.Vector) -> Vec<Fold> fails { bml.core.Error } {
+    let n = y.len()
+    if n == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    if model.n_splits < 2 {
+        fail bml.core.Error.InvalidConfig { code: 1 }
+    }
+    if model.n_splits > n {
+        fail bml.core.Error.InvalidConfig { code: 2 }
+    }
+    check_vector_finite(y)?
+    let yv: Vec<f64> = []
+    for i in 0..n {
+        yv.push(y.get(i)?)
+    }
+    let classes = s4_sorted_unique(yv)
+    let nc = classes.len()
+    let members: Vec<Vec<u64>> = []
+    for _ in 0..nc {
+        members.push([])
+    }
+    for i in 0..n {
+        let idx: u64 = 0
+        for c in 0..nc {
+            if classes[c] == yv[i] {
+                idx = c
+            }
+        }
+        members[idx].push(i)
+    }
+    let fold_of: Vec<u64> = []
+    for _ in 0..n {
+        fold_of.push(0)
+    }
+    let rng = bml.core.SplitMix64.new(model.seed)
+    let cursor: u64 = 0
+    for c in 0..nc {
+        let list = members[c].clone()
+        if model.shuffle {
+            let i = list.len()
+            while i > 1 {
+                i -= 1
+                let j = rng.next_u64() % (i + 1)
+                let tmp = list[i]
+                list[i] = list[j]
+                list[j] = tmp
+            }
+        }
+        for t in 0..list.len() {
+            fold_of[list[t]] = cursor % model.n_splits
+            cursor += 1
+        }
+    }
+    let folds: Vec<Fold> = []
+    for f in 0..model.n_splits {
+        let train: Vec<u64> = []
+        let test_idx: Vec<u64> = []
+        for i in 0..n {
+            if fold_of[i] == f {
+                test_idx.push(i)
+            } else {
+                train.push(i)
+            }
+        }
+        folds.push(Fold { train_indices: train, test_indices: test_idx })
+    }
+    folds
+}

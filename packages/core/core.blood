@@ -1,0 +1,169 @@
+namespace bml.core
+
+/// Typed failures shared by the Blood ML stack.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    ShapeMismatch { rows: u64, cols: u64, len: u64 }
+    DimensionMismatch { lhs: u64, rhs: u64 }
+    BroadcastMismatch { lhs_rows: u64, lhs_cols: u64, rhs_rows: u64, rhs_cols: u64 }
+    InvalidShape { rows: u64, cols: u64 }
+    InvalidConfig { code: u64 }
+    IndexOutOfBounds { index: u64, len: u64 }
+    NonFinite { index: u64 }
+    Singular { pivot: u64 }
+    NoConvergence { iterations: u64 }
+    InvalidLabels
+    UnsupportedMulticlass
+    EmptyInput
+    InvalidFormat
+    ChecksumMismatch
+}
+
+/// Version of the sealed byte envelope written by `seal`.
+pub const ENVELOPE_VERSION: u32 = 1
+
+/// SplitMix64 generator. State is explicit and owned; no global RNG exists.
+@derive(Copy, Eq)
+pub struct SplitMix64 {
+    state: u64
+}
+
+pub fn SplitMix64.new(seed: u64) -> SplitMix64 {
+    SplitMix64 { state: seed }
+}
+
+pub fn SplitMix64.next_u64(mut rng: SplitMix64) -> u64 {
+    rng.state = rng.state.wrapping_add(0x9E3779B97F4A7C15)
+    let z = rng.state
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB)
+    z ^ (z >> 31)
+}
+
+/// Uniform draw in [0, 1) using the top 53 bits.
+pub fn SplitMix64.next_f64(mut rng: SplitMix64) -> f64 {
+    let bits = rng.next_u64() >> 11
+    bits.to_f64() * (1.0 / 9007199254740992.0)
+}
+
+/// Uniform draw in [0, 1) as f32 using the top 24 bits.
+pub fn SplitMix64.next_f32(mut rng: SplitMix64) -> f32 {
+    let bits = rng.next_u64() >> 40
+    bits.to_f32() * (1.0 / 16777216.0)
+}
+
+/// Standard CRC-32 (IEEE 802.3), used only for accidental-corruption detection.
+pub fn crc32(bytes: [u8]) -> u32 {
+    let crc: u32 = 0xFFFFFFFF
+    for b in bytes {
+        crc ^= b.to_u32()
+        for _ in 0..8 {
+            let mask = (0u32.wrapping_sub(crc & 1)) & 0xEDB88320
+            crc = (crc >> 1) ^ mask
+        }
+    }
+    crc ^ 0xFFFFFFFF
+}
+
+/// Write a little-endian u32 into `out`.
+pub fn push_u32_le(mut out: Vec<u8>, value: u32) {
+    out.push((value & 0xFF).to_u8())
+    out.push(((value >> 8) & 0xFF).to_u8())
+    out.push(((value >> 16) & 0xFF).to_u8())
+    out.push(((value >> 24) & 0xFF).to_u8())
+}
+
+/// Write a little-endian u64 into `out`.
+pub fn push_u64_le(mut out: Vec<u8>, value: u64) {
+    let i: u64 = 0
+    while i < 8 {
+        out.push(((value >> (i * 8)) & 0xFF).to_u8())
+        i += 1
+    }
+}
+
+pub fn read_u32_le(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32()
+        | (bytes[at + 1].to_u32() << 8)
+        | (bytes[at + 2].to_u32() << 16)
+        | (bytes[at + 3].to_u32() << 24)
+}
+
+pub fn read_u64_le(bytes: [u8], at: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..8 {
+        v |= bytes[at + i].to_u64() << (i * 8)
+    }
+    v
+}
+
+/// Envelope layout: "BML1" | version u32 | payload length u64 | CRC-32 u32 | payload.
+pub fn seal(payload: [u8], mut out: Vec<u8>) {
+    out.push('B')
+    out.push('M')
+    out.push('L')
+    out.push('1')
+    push_u32_le(mut out, ENVELOPE_VERSION)
+    push_u64_le(mut out, payload.len())
+    push_u32_le(mut out, crc32(payload))
+    out.push_bytes(payload)
+}
+
+/// Validate and unwrap a sealed envelope.
+pub fn unseal(bytes: [u8]) -> Vec<u8> fails { Error } {
+    if bytes.len() < 20 {
+        fail Error.InvalidFormat
+    }
+    if bytes[0] != 'B' || bytes[1] != 'M' || bytes[2] != 'L' || bytes[3] != '1' {
+        fail Error.InvalidFormat
+    }
+    let version = read_u32_le(bytes, 4)
+    if version != ENVELOPE_VERSION {
+        fail Error.InvalidFormat
+    }
+    let payload_len = read_u64_le(bytes, 8)
+    if payload_len != bytes.len() - 20 {
+        fail Error.InvalidFormat
+    }
+    let expected = read_u32_le(bytes, 16)
+    let payload = bytes[20..bytes.len()].to_vec()
+    if crc32(payload) != expected {
+        fail Error.ChecksumMismatch
+    }
+    payload
+}
+
+test "crc32 matches the standard check value" {
+    assert crc32(std.bytes.of_str("123456789")) == 0xCBF43926
+}
+
+test "envelope round trips and detects corruption" {
+    let payload = std.bytes.of_str("blood-ml")
+    let sealed = []
+    seal(payload, mut sealed)
+    let opened = unseal(sealed)?
+    assert opened.len() == payload.len()
+    assert opened[0] == 'b'
+    let corrupted = sealed.clone()
+    corrupted[sealed.len() - 1] ^= 1
+    let bad = try { unseal(corrupted)?; false } catch { Error.ChecksumMismatch {} => true, _ => false }
+    assert bad
+}
+
+test "splitmix64 is deterministic and bounded" {
+    let a = SplitMix64.new(42)
+    let b = SplitMix64.new(42)
+    let first = a.next_u64()
+    assert first == b.next_u64()
+    let draw = a.next_f64()
+    assert draw >= 0.0 && draw < 1.0
+}
+
+test "little-endian helpers" {
+    let bytes = []
+    push_u32_le(mut bytes, 0x78563412)
+    assert read_u32_le(bytes, 0) == 0x78563412
+    let wide = []
+    push_u64_le(mut wide, 0x0807060504030201)
+    assert read_u64_le(wide, 0) == 0x0807060504030201
+}

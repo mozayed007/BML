@@ -1,0 +1,150 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "ml/knn_regressor",
+  "module": "ml",
+  "upstream": {
+    "package": "scikit-learn",
+    "version": "1.10.0",
+    "function": "sklearn.neighbors.KNeighborsRegressor"
+  },
+  "operation": "knn_regressor",
+  "inputs": {
+    "X": {
+      "dtype": "f64",
+      "shape": [
+        8,
+        2
+      ],
+      "data": [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          1.0
+        ],
+        [
+          1.0,
+          0.0
+        ],
+        [
+          1.0,
+          1.0
+        ],
+        [
+          5.0,
+          5.0
+        ],
+        [
+          5.0,
+          6.0
+        ],
+        [
+          6.0,
+          5.0
+        ],
+        [
+          6.0,
+          6.0
+        ]
+      ]
+    },
+    "y": {
+      "dtype": "f64",
+      "shape": [
+        8
+      ],
+      "data": [
+        1.0,
+        1.2,
+        0.8,
+        1.4,
+        10.0,
+        10.5,
+        9.5,
+        11.0
+      ]
+    },
+    "X_eval": {
+      "dtype": "f64",
+      "shape": [
+        4,
+        2
+      ],
+      "data": [
+        [
+          0.2,
+          0.1
+        ],
+        [
+          1.2,
+          0.9
+        ],
+        [
+          4.8,
+          5.1
+        ],
+        [
+          6.2,
+          5.8
+        ]
+      ]
+    },
+    "y_eval": {
+      "dtype": "f64",
+      "shape": [
+        4
+      ],
+      "data": [
+        1.0,
+        1.3,
+        10.2,
+        10.8
+      ]
+    }
+  },
+  "options": {
+    "k": 2
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "predict": {
+        "dtype": "f64",
+        "shape": [
+          4
+        ],
+        "data": [
+          0.9,
+          1.1,
+          10.25,
+          10.25
+        ]
+      },
+      "score": 0.9959496848170227
+    }
+  },
+  "comparators": {
+    "predict": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-11
+    },
+    "score": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-11
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-09,
+    "atol": 1e-11
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_ml_wave2.py",
+    "recipe": "KNeighborsRegressor(n_neighbors=2, weights='uniform') fit on 8x2 data; eval 4x2.",
+    "notes": "Stage 4 wave-2 sklearn oracle; Blood-native API semantics documented in bml.ml.",
+    "generated_on": "2026-12-23"
+  }
+}

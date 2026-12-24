@@ -1,0 +1,101 @@
+namespace bml.linalg
+
+priv fn lu_t_max_diff(a: bml.array.Array, b: bml.array.Array) -> f64 fails { bml.core.Error } {
+    let av = a.to_f64_vec()
+    let bv = b.to_f64_vec()
+    if av.len() != bv.len() {
+        fail bml.core.Error.DimensionMismatch { lhs: av.len(), rhs: bv.len() }
+    }
+    let worst: f64 = 0.0
+    for i in 0..av.len() {
+        let d = (av[i] - bv[i]).abs()
+        if d > worst {
+            worst = d
+        }
+    }
+    worst
+}
+
+priv fn lu_t_random(rows: u64, cols: u64, seed: u64) -> bml.array.Array fails { bml.core.Error } {
+    let rng = bml.core.SplitMix64.new(seed)
+    let vals: Vec<f64> = []
+    for _ in 0..(rows * cols) {
+        vals.push(4.0 * rng.next_f64() - 2.0)
+    }
+    bml.array.Array.from_f64(rows, cols, vals)?
+}
+
+priv fn lu_t_check_factors(a: bml.array.Array, p_perm: [u64], l: bml.array.Array, u: bml.array.Array, tol: f64) fails { bml.core.Error } {
+    let m = a.rows()
+    let n = a.cols()
+    let k = if m < n { m } else { n }
+    assert p_perm.len() == m
+    assert l.shape() == (m, k)
+    assert u.shape() == (k, n)
+    for i in 0..m {
+        for j in 0..k {
+            if j == i {
+                assert l.get(i, j)? == 1.0
+            } else if j > i {
+                assert l.get(i, j)? == 0.0
+            } else {
+                assert l.get(i, j)?.abs() <= 1.0 + 1e-15
+            }
+        }
+    }
+    for i in 0..k {
+        for j in 0..n {
+            if i > j {
+                assert u.get(i, j)? == 0.0
+            }
+        }
+    }
+    let p_mat = perm_matrix(p_perm)?
+    let pa = p_mat.matmul(a)?
+    let prod = l.matmul(u)?
+    assert lu_t_max_diff(pa, prod)? <= tol
+}
+
+test "lu partial-pivoting reconstructs P A = L U on pivoting, singular, and rectangular matrices" {
+    // Requires immediate row swap (zero top-left entry)
+    let a = bml.array.Array.from_f64(3, 3, [0.0, 2.0, 3.0, 4.0, 5.0, 6.0, 2.0, 1.0, 0.0])?
+    let (p_perm, l, u) = lu(a)?
+    assert p_perm[0] == 1
+    lu_t_check_factors(a, p_perm, l, u, 1e-12)?
+
+    // Rank-deficient singular 3x3
+    let sing = bml.array.Array.from_f64(3, 3, [1.0, 2.0, 3.0, 2.0, 4.0, 6.0, 3.0, 5.0, 7.0])?
+    let (ps, ls, us) = lu(sing)?
+    lu_t_check_factors(sing, ps, ls, us, 1e-12)?
+
+    // Tall 4x2 and wide 2x4
+    let tall = lu_t_random(4, 2, 710)?
+    let (pt, lt, ut) = lu(tall)?
+    lu_t_check_factors(tall, pt, lt, ut, 1e-12)?
+
+    let wide = lu_t_random(2, 4, 711)?
+    let (pw, lw, uw) = lu(wide)?
+    lu_t_check_factors(wide, pw, lw, uw, 1e-12)?
+}
+
+test "lu random square matrices reconstruct P A = L U accurately" {
+    for s in 0..4 {
+        let n: u64 = 3 + s
+        let a = lu_t_random(n, n, 800 + s * 29)?
+        let (p_perm, l, u) = lu(a)?
+        lu_t_check_factors(a, p_perm, l, u, 1e-11)?
+    }
+}
+
+test "lu and perm_matrix report typed errors" {
+    let empty = bml.array.Array.from_f64(0, 3, [])?
+    let bad_empty = try { lu(empty)?; false } catch { bml.core.Error.EmptyInput => true, _ => false }
+    assert bad_empty
+
+    let nan_m = bml.array.Array.from_f64(2, 2, [1.0, std.f64.NAN, 0.0, 1.0])?
+    let bad_nan = try { lu(nan_m)?; false } catch { bml.core.Error.NonFinite { index: 1 } => true, _ => false }
+    assert bad_nan
+
+    let bad_perm = try { perm_matrix([0u64, 0])?; false } catch { bml.core.Error.InvalidConfig { code: 4 } => true, _ => false }
+    assert bad_perm
+}

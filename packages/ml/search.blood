@@ -1,0 +1,330 @@
+namespace bml.ml
+
+/// Evaluate a `Pipeline` across `KFold` splits, refitting all pipeline stages
+/// inside each training fold and scoring on the corresponding held-out fold.
+pub fn cross_val_score(pipe: Pipeline, x: bml.array.Array, y: bml.array.Vector, cv: KFold) -> bml.array.Vector fails { bml.core.Error } {
+    validate_targets(x, y)?
+    let folds = cv.split(x.rows())?
+    let scores: Vec<f64> = []
+    for f in 0..folds.len() {
+        let fold = folds[f].clone()
+        let x_tr = gather_rows(x, fold.train_indices)?
+        let y_tr = gather_values(y, fold.train_indices)?
+        let x_te = gather_rows(x, fold.test_indices)?
+        let y_te = gather_values(y, fold.test_indices)?
+        let fitted = pipe.fit(x_tr, y_tr)?
+        scores.push(fitted.score(x_te, y_te)?)
+    }
+    bml.array.Vector.from_f64(scores)
+}
+
+/// Evaluate a `Pipeline` across `StratifiedKFold` splits.
+pub fn cross_val_score_stratified(pipe: Pipeline, x: bml.array.Array, y: bml.array.Vector, cv: StratifiedKFold) -> bml.array.Vector fails { bml.core.Error } {
+    validate_targets(x, y)?
+    let folds = cv.split(y)?
+    let scores: Vec<f64> = []
+    for f in 0..folds.len() {
+        let fold = folds[f].clone()
+        let x_tr = gather_rows(x, fold.train_indices)?
+        let y_tr = gather_values(y, fold.train_indices)?
+        let x_te = gather_rows(x, fold.test_indices)?
+        let y_te = gather_values(y, fold.test_indices)?
+        let fitted = pipe.fit(x_tr, y_tr)?
+        scores.push(fitted.score(x_te, y_te)?)
+    }
+    bml.array.Vector.from_f64(scores)
+}
+
+/// Closed-enum hyperparameter grid specification for `GridSearchCV`.
+pub enum SearchSpace {
+    RidgeAlpha {
+        alphas: Vec<f64>
+        fit_intercept: bool
+    }
+    LogisticC {
+        cs: Vec<f64>
+        fit_intercept: bool
+        max_iter: u64
+        tol: f64
+    }
+    LassoAlpha {
+        alphas: Vec<f64>
+        fit_intercept: bool
+        max_iter: u64
+        tol: f64
+    }
+}
+
+/// Winning hyperparameter configuration selected by `GridSearchCV`.
+@derive(Copy, Show)
+pub enum BestParam {
+    RidgeAlpha { alpha: f64 }
+    LogisticC { C: f64 }
+    LassoAlpha { alpha: f64 }
+}
+
+/// Refitted estimator produced by `GridSearchCV` on the full dataset.
+pub enum FittedGridEstimator {
+    Linear(FittedLinear)
+    Logistic(FittedLogistic)
+}
+
+/// Exhaustive grid search with K-fold cross-validation and full-data refit.
+/// When `standardize` is true, `StandardScaler` is fitted per training fold
+/// during CV and on the full training matrix for the refitted winner.
+pub struct GridSearchCV {
+    pub space: SearchSpace
+    pub cv: KFold
+    pub standardize: bool
+}
+
+/// Fitted `GridSearchCV` holding best parameters, CV scores, and refitted model.
+pub struct FittedGridSearchCV {
+    priv best_param_v: BestParam
+    priv best_index_v: u64
+    priv best_score_v: f64
+    priv cv_scores_v: Vec<f64>
+    priv scaler_opt: Option<FittedScaler>
+    priv estimator_v: FittedGridEstimator
+}
+
+pub fn GridSearchCV.ridge(alphas: Vec<f64>, cv: KFold) -> GridSearchCV {
+    GridSearchCV {
+        space: .RidgeAlpha { alphas: alphas.clone(), fit_intercept: true }
+        cv
+        standardize: false
+    }
+}
+
+pub fn GridSearchCV.logistic(cs: Vec<f64>, cv: KFold) -> GridSearchCV {
+    GridSearchCV {
+        space: .LogisticC { cs: cs.clone(), fit_intercept: true, max_iter: 100, tol: 1e-9 }
+        cv
+        standardize: false
+    }
+}
+
+pub fn GridSearchCV.lasso(alphas: Vec<f64>, cv: KFold) -> GridSearchCV {
+    GridSearchCV {
+        space: .LassoAlpha { alphas: alphas.clone(), fit_intercept: true, max_iter: 1000, tol: 1e-4 }
+        cv
+        standardize: false
+    }
+}
+
+priv fn gs_prepare_fold(
+    x: bml.array.Array,
+    y: bml.array.Vector,
+    fold: Fold,
+    standardize: bool
+) -> (bml.array.Array, bml.array.Vector, bml.array.Array, bml.array.Vector) fails { bml.core.Error } {
+    let x_tr_raw = gather_rows(x, fold.train_indices)?
+    let y_tr = gather_values(y, fold.train_indices)?
+    let x_te_raw = gather_rows(x, fold.test_indices)?
+    let y_te = gather_values(y, fold.test_indices)?
+    if standardize {
+        let fs = (StandardScaler {}).fit(x_tr_raw)?
+        let x_tr = fs.transform(x_tr_raw)?
+        let x_te = fs.transform(x_te_raw)?
+        (x_tr, y_tr, x_te, y_te)
+    } else {
+        (x_tr_raw, y_tr, x_te_raw, y_te)
+    }
+}
+
+pub fn GridSearchCV.fit(gs: GridSearchCV, x: bml.array.Array, y: bml.array.Vector) -> FittedGridSearchCV fails { bml.core.Error } {
+    validate_targets(x, y)?
+    let folds = gs.cv.split(x.rows())?
+    let n_folds = folds.len().to_f64()
+
+    let full_scaler: Option<FittedScaler> = if gs.standardize {
+        .Some((StandardScaler {}).fit(x)?)
+    } else {
+        .None
+    }
+    let x_full = match full_scaler {
+        .Some(fs) => fs.transform(x)?,
+        .None => x.clone(),
+    }
+
+    match gs.space {
+        .RidgeAlpha { alphas, fit_intercept } => {
+            if alphas.len() == 0 {
+                fail bml.core.Error.InvalidConfig { code: 80 }
+            }
+            let cv_scores: Vec<f64> = []
+            let best_idx: u64 = 0
+            let best_score: f64 = 0.0
+            for idx in 0..alphas.len() {
+                let a = alphas[idx]
+                let sum_sc: f64 = 0.0
+                for f in 0..folds.len() {
+                    let (x_tr, y_tr, x_te, y_te) = gs_prepare_fold(x, y, folds[f].clone(), gs.standardize)?
+                    let fit = (Ridge { alpha: a, fit_intercept }).fit(x_tr, y_tr)?
+                    sum_sc += fit.score(x_te, y_te)?
+                }
+                let mean_sc = sum_sc / n_folds
+                cv_scores.push(mean_sc)
+                if idx == 0 || mean_sc > best_score {
+                    best_idx = idx
+                    best_score = mean_sc
+                }
+            }
+            let best_a = alphas[best_idx]
+            let refit = (Ridge { alpha: best_a, fit_intercept }).fit(x_full, y)?
+            FittedGridSearchCV {
+                best_param_v: .RidgeAlpha { alpha: best_a }
+                best_index_v: best_idx
+                best_score_v: best_score
+                cv_scores_v: cv_scores
+                scaler_opt: full_scaler
+                estimator_v: .Linear(refit)
+            }
+        }
+        .LogisticC { cs, fit_intercept, max_iter, tol } => {
+            if cs.len() == 0 {
+                fail bml.core.Error.InvalidConfig { code: 80 }
+            }
+            let cv_scores: Vec<f64> = []
+            let best_idx: u64 = 0
+            let best_score: f64 = 0.0
+            for idx in 0..cs.len() {
+                let c_val = cs[idx]
+                let sum_sc: f64 = 0.0
+                for f in 0..folds.len() {
+                    let (x_tr, y_tr, x_te, y_te) = gs_prepare_fold(x, y, folds[f].clone(), gs.standardize)?
+                    let fit = (LogisticRegression { C: c_val, fit_intercept, max_iter, tol }).fit(x_tr, y_tr)?
+                    sum_sc += fit.score(x_te, y_te)?
+                }
+                let mean_sc = sum_sc / n_folds
+                cv_scores.push(mean_sc)
+                if idx == 0 || mean_sc > best_score {
+                    best_idx = idx
+                    best_score = mean_sc
+                }
+            }
+            let best_c = cs[best_idx]
+            let refit = (LogisticRegression { C: best_c, fit_intercept, max_iter, tol }).fit(x_full, y)?
+            FittedGridSearchCV {
+                best_param_v: .LogisticC { C: best_c }
+                best_index_v: best_idx
+                best_score_v: best_score
+                cv_scores_v: cv_scores
+                scaler_opt: full_scaler
+                estimator_v: .Logistic(refit)
+            }
+        }
+        .LassoAlpha { alphas, fit_intercept, max_iter, tol } => {
+            if alphas.len() == 0 {
+                fail bml.core.Error.InvalidConfig { code: 80 }
+            }
+            let cv_scores: Vec<f64> = []
+            let best_idx: u64 = 0
+            let best_score: f64 = 0.0
+            for idx in 0..alphas.len() {
+                let a = alphas[idx]
+                let sum_sc: f64 = 0.0
+                for f in 0..folds.len() {
+                    let (x_tr, y_tr, x_te, y_te) = gs_prepare_fold(x, y, folds[f].clone(), gs.standardize)?
+                    let fit = (Lasso { alpha: a, fit_intercept, max_iter, tol }).fit(x_tr, y_tr)?
+                    sum_sc += fit.score(x_te, y_te)?
+                }
+                let mean_sc = sum_sc / n_folds
+                cv_scores.push(mean_sc)
+                if idx == 0 || mean_sc > best_score {
+                    best_idx = idx
+                    best_score = mean_sc
+                }
+            }
+            let best_a = alphas[best_idx]
+            let refit = (Lasso { alpha: best_a, fit_intercept, max_iter, tol }).fit(x_full, y)?
+            FittedGridSearchCV {
+                best_param_v: .LassoAlpha { alpha: best_a }
+                best_index_v: best_idx
+                best_score_v: best_score
+                cv_scores_v: cv_scores
+                scaler_opt: full_scaler
+                estimator_v: .Linear(refit)
+            }
+        }
+    }
+}
+
+pub fn FittedGridSearchCV.best_param(f: FittedGridSearchCV) -> BestParam {
+    f.best_param_v
+}
+
+pub fn FittedGridSearchCV.best_param_value(f: FittedGridSearchCV) -> f64 {
+    match f.best_param_v {
+        .RidgeAlpha { alpha } => alpha,
+        .LogisticC { C: c_val } => c_val,
+        .LassoAlpha { alpha } => alpha,
+    }
+}
+
+pub fn FittedGridSearchCV.best_index(f: FittedGridSearchCV) -> u64 {
+    f.best_index_v
+}
+
+pub fn FittedGridSearchCV.best_score(f: FittedGridSearchCV) -> f64 {
+    f.best_score_v
+}
+
+pub fn FittedGridSearchCV.cv_scores(f: FittedGridSearchCV) -> bml.array.Vector {
+    bml.array.Vector.from_f64(f.cv_scores_v.clone())
+}
+
+pub fn FittedGridSearchCV.best_linear(f: FittedGridSearchCV) -> FittedLinear fails { bml.core.Error } {
+    match f.estimator_v {
+        .Linear(fl) => FittedLinear {
+            coefficients: fl.coefficients.clone()
+            intercept: fl.intercept
+            fit_intercept: fl.fit_intercept
+        },
+        .Logistic(_) => fail bml.core.Error.InvalidConfig { code: 81 },
+    }
+}
+
+pub fn FittedGridSearchCV.best_logistic(f: FittedGridSearchCV) -> FittedLogistic fails { bml.core.Error } {
+    match f.estimator_v {
+        .Logistic(fg) => FittedLogistic {
+            coefficients: fg.coefficients.clone()
+            intercept: fg.intercept
+            classes: fg.classes.clone()
+            fit_intercept: fg.fit_intercept
+            C: fg.C
+        },
+        .Linear(_) => fail bml.core.Error.InvalidConfig { code: 81 },
+    }
+}
+
+priv fn gs_transform_query(f: FittedGridSearchCV, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    match f.scaler_opt {
+        .Some(fs) => fs.transform(x)?,
+        .None => x.clone(),
+    }
+}
+
+pub fn FittedGridSearchCV.predict(f: FittedGridSearchCV, x: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
+    let x_in = gs_transform_query(f, x)?
+    match f.estimator_v {
+        .Linear(fl) => fl.predict(x_in)?,
+        .Logistic(fg) => fg.predict(x_in)?,
+    }
+}
+
+pub fn FittedGridSearchCV.predict_proba(f: FittedGridSearchCV, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    let x_in = gs_transform_query(f, x)?
+    match f.estimator_v {
+        .Logistic(fg) => fg.predict_proba(x_in)?,
+        .Linear(_) => fail bml.core.Error.InvalidConfig { code: 81 },
+    }
+}
+
+pub fn FittedGridSearchCV.score(f: FittedGridSearchCV, x: bml.array.Array, y: bml.array.Vector) -> f64 fails { bml.core.Error } {
+    let x_in = gs_transform_query(f, x)?
+    match f.estimator_v {
+        .Linear(fl) => fl.score(x_in, y)?,
+        .Logistic(fg) => fg.score(x_in, y)?,
+    }
+}

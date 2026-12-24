@@ -1,0 +1,138 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "sci/signal_lfilter_iir",
+  "module": "sci",
+  "upstream": {
+    "package": "scipy",
+    "version": "1.18.1",
+    "function": "scipy.signal.lfilter"
+  },
+  "operation": "signal_lfilter",
+  "inputs": {
+    "b_iir": {
+      "dtype": "f64",
+      "shape": [
+        3
+      ],
+      "data": [
+        0.4,
+        0.8,
+        0.4
+      ]
+    },
+    "a_iir": {
+      "dtype": "f64",
+      "shape": [
+        3
+      ],
+      "data": [
+        2.0,
+        -1.2,
+        0.5
+      ]
+    },
+    "b_fir": {
+      "dtype": "f64",
+      "shape": [
+        4
+      ],
+      "data": [
+        0.25,
+        -0.5,
+        0.75,
+        0.125
+      ]
+    },
+    "a_fir": {
+      "dtype": "f64",
+      "shape": [
+        1
+      ],
+      "data": [
+        1.0
+      ]
+    },
+    "x": {
+      "dtype": "f64",
+      "shape": [
+        10
+      ],
+      "data": [
+        1.0,
+        0.0,
+        -0.5,
+        2.0,
+        1.5,
+        -1.0,
+        0.5,
+        0.25,
+        -0.75,
+        1.25
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "y_iir": {
+        "dtype": "f64",
+        "shape": [
+          10
+        ],
+        "data": [
+          0.2,
+          0.52,
+          0.362,
+          0.2872,
+          1.08182,
+          1.3772920000000002,
+          0.5559202000000001,
+          0.039229119999999965,
+          -0.06544257800000006,
+          -0.04907282680000008
+        ]
+      },
+      "y_fir": {
+        "dtype": "f64",
+        "shape": [
+          10
+        ],
+        "data": [
+          0.25,
+          -0.5,
+          0.625,
+          0.875,
+          -1.0,
+          0.4375,
+          2.0,
+          -0.75,
+          -0.0625,
+          0.9375
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "y_iir": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "y_fir": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-10,
+    "atol": 1e-12
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_numeric_core.py",
+    "recipe": "scipy.signal.lfilter on 2nd-order IIR (a[0]=2.0) and 4-tap FIR filter.",
+    "notes": "Direct-Form II Transposed digital filtering",
+    "generated_on": "2026-12-23"
+  }
+}

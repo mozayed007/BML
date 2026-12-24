@@ -1,0 +1,150 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "statsmodels/exp_smoothing_ses_and_holt",
+  "module": "statsmodels",
+  "upstream": {
+    "package": "statsmodels",
+    "version": "0.15.0",
+    "function": "statsmodels.tsa.holtwinters.Holt"
+  },
+  "operation": "exp_smoothing",
+  "inputs": {
+    "y": {
+      "dtype": "f64",
+      "shape": [
+        12
+      ],
+      "data": [
+        1.2,
+        1.8,
+        2.5,
+        2.1,
+        2.9,
+        3.4,
+        3.1,
+        3.9,
+        4.2,
+        4.0,
+        4.8,
+        5.1
+      ]
+    }
+  },
+  "options": {
+    "ses_alpha": 0.35,
+    "holt_alpha": 0.4,
+    "holt_beta": 0.2,
+    "steps": 3
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "ses_fitted": {
+        "dtype": "f64",
+        "shape": [
+          12
+        ],
+        "data": [
+          1.2,
+          1.2,
+          1.4100000000000001,
+          1.7915,
+          1.8994750000000002,
+          2.24965875,
+          2.6522781875000003,
+          2.808980821875,
+          3.1908375342187503,
+          3.544044397242188,
+          3.703628858207422,
+          4.087358757834824
+        ]
+      },
+      "ses_sse": 8.812161545418718,
+      "ses_forecast": {
+        "dtype": "f64",
+        "shape": [
+          3
+        ],
+        "data": [
+          4.441783192592636,
+          4.441783192592636,
+          4.441783192592636
+        ]
+      },
+      "holt_fitted": {
+        "dtype": "f64",
+        "shape": [
+          12
+        ],
+        "data": [
+          1.2,
+          1.8,
+          2.4000000000000004,
+          3.0480000000000005,
+          3.2009600000000002,
+          3.5886592,
+          4.006185984,
+          4.06420717568,
+          4.4058833166336,
+          4.714418335875073,
+          4.7623858805499495,
+          5.114175536910881
+        ]
+      },
+      "holt_sse": 2.4374075160187654,
+      "holt_forecast": {
+        "dtype": "f64",
+        "shape": [
+          3
+        ],
+        "data": [
+          5.444115287774569,
+          5.779725253402608,
+          6.115335219030648
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "ses_fitted": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "ses_sse": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "ses_forecast": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "holt_fitted": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "holt_sse": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "holt_forecast": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-08,
+    "atol": 1e-10
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_statsmodels.py",
+    "recipe": "SimpleExpSmoothing(alpha=0.35) and Holt(alpha=0.4, beta=0.2) fitted values, SSE, and 3-step forecasts.",
+    "notes": "Wave 2 statsmodels 0.15.0 parity oracle for bml.statsmodels.",
+    "generated_on": "2026-12-23"
+  }
+}

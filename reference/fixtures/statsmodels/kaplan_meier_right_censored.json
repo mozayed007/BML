@@ -1,0 +1,192 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "statsmodels/kaplan_meier_right_censored",
+  "module": "statsmodels",
+  "upstream": {
+    "package": "statsmodels",
+    "version": "0.15.0",
+    "function": "statsmodels.duration.survfunc.SurvfuncRight"
+  },
+  "operation": "kaplan_meier",
+  "inputs": {
+    "durations": {
+      "dtype": "f64",
+      "shape": [
+        8
+      ],
+      "data": [
+        1.0,
+        2.0,
+        2.0,
+        4.0,
+        5.0,
+        6.0,
+        8.0,
+        9.0
+      ]
+    },
+    "events": {
+      "dtype": "f64",
+      "shape": [
+        8
+      ],
+      "data": [
+        1.0,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0
+      ]
+    },
+    "queries": {
+      "dtype": "f64",
+      "shape": [
+        6
+      ],
+      "data": [
+        0.5,
+        1.0,
+        2.5,
+        4.0,
+        6.0,
+        8.5
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "event_times": {
+        "dtype": "f64",
+        "shape": [
+          5
+        ],
+        "data": [
+          1.0,
+          2.0,
+          4.0,
+          5.0,
+          8.0
+        ]
+      },
+      "event_survival": {
+        "dtype": "f64",
+        "shape": [
+          5
+        ],
+        "data": [
+          0.875,
+          0.75,
+          0.6000000000000001,
+          0.45000000000000007,
+          0.22500000000000006
+        ]
+      },
+      "event_bse": {
+        "dtype": "f64",
+        "shape": [
+          5
+        ],
+        "data": [
+          0.11692679333668568,
+          0.15309310892394862,
+          0.18165902124584954,
+          0.18824850597016704,
+          0.18485636315799361
+        ]
+      },
+      "event_at_risk": {
+        "dtype": "f64",
+        "shape": [
+          5
+        ],
+        "data": [
+          8.0,
+          7.0,
+          5.0,
+          4.0,
+          2.0
+        ]
+      },
+      "event_counts": {
+        "dtype": "f64",
+        "shape": [
+          5
+        ],
+        "data": [
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "step_curve": {
+        "dtype": "f64",
+        "shape": [
+          6
+        ],
+        "data": [
+          1.0,
+          0.875,
+          0.75,
+          0.6000000000000001,
+          0.45000000000000007,
+          0.22500000000000006
+        ]
+      },
+      "median_survival": 5.0
+    }
+  },
+  "comparators": {
+    "event_times": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "event_survival": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "event_bse": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "event_at_risk": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "event_counts": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "step_curve": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    },
+    "median_survival": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-10
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-08,
+    "atol": 1e-10
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_statsmodels.py",
+    "recipe": "SurvfuncRight(durations, events) Kaplan-Meier survival probabilities, Greenwood SE, risk sets, step evaluation, and median.",
+    "notes": "Wave 2 statsmodels 0.15.0 parity oracle for bml.statsmodels.",
+    "generated_on": "2026-12-23"
+  }
+}

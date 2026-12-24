@@ -1,0 +1,1239 @@
+namespace bml.statsmodels
+
+// Time-series models, decomposition, autocorrelation, and unit-root tests:
+// - AutoReg / AR(p) via OLS with optional constant/trend, AIC/BIC lag order
+//   selection on a common effective sample, and recursive multi-step forecasts
+//   with Wold/MA(infinity) prediction intervals.
+// - SimpleExpSmoothing and Holt linear trend exponential smoothing fitted by
+//   deterministic grid + coordinate golden-section search, plus multi-step forecasts.
+// - seasonal_decompose: classical centered moving-average seasonal decomposition
+//   (additive and multiplicative), with documented odd and even 2xM period filters.
+// - acf, pacf (Durbin-Levinson on biased sample ACF), ljung_box, and adfuller
+//   (Augmented Dickey-Fuller unit-root test via OLS + t-statistic).
+
+/// Invalid lag or horizon configuration.
+pub const ERR_BAD_LAG: u64 = 40
+/// Invalid deterministic trend specification for a time-series model/test.
+pub const ERR_BAD_TREND: u64 = 41
+/// Invalid smoothing parameter (must lie in [0, 1]).
+pub const ERR_BAD_SMOOTHING: u64 = 42
+/// Invalid seasonal period (must satisfy period >= 2 and len >= 2 * period).
+pub const ERR_BAD_PERIOD: u64 = 43
+
+/// Deterministic trend specification for `AutoReg` and `adfuller`.
+@derive(Copy, Eq, Show)
+pub enum ArTrend {
+    None
+    Constant
+    Trend
+    ConstantTrend
+}
+
+/// Information criterion used for lag selection.
+@derive(Copy, Eq, Show)
+pub enum IcKind {
+    Aic
+    Bic
+}
+
+/// Classical seasonal decomposition mode.
+@derive(Copy, Eq, Show)
+pub enum DecomposeMode {
+    Additive
+    Multiplicative
+}
+
+// ---------------------------------------------------------------------------
+// 1. AutoReg / AR(p)
+
+priv fn ar_det_cols(trend: ArTrend) -> u64 {
+    match trend {
+        .None => 0
+        .Constant => 1
+        .Trend => 1
+        .ConstantTrend => 2
+    }
+}
+
+priv fn ar_push_det_row(mut out: Vec<f64>, trend: ArTrend, time_idx_1based: f64) {
+    match trend {
+        .None => {}
+        .Constant => { out.push(1.0) }
+        .Trend => { out.push(time_idx_1based) }
+        .ConstantTrend => {
+            out.push(1.0)
+            out.push(time_idx_1based)
+        }
+    }
+}
+
+/// Autoregressive model AR(p) fitted by conditional ordinary least squares
+/// on the effective sample `t = lags .. n - 1`.
+///
+/// Parameter vector ordering: deterministic terms first (`[]` for `None`,
+/// `[const]` for `Constant`, `[trend]` for `Trend`, `[const, trend]` for
+/// `ConstantTrend`, where `trend = t + 1` is 1-based), followed by the `p`
+/// autoregressive coefficients `[phi_1, ..., phi_p]` multiplying
+/// `[y_{t-1}, ..., y_{t-p}]`.
+@derive(Copy)
+pub struct AutoReg {
+    pub lags: u64 = 1
+    pub trend: ArTrend = .Constant
+}
+
+/// Fitted AR(p) results.
+pub struct AutoRegResults {
+    priv params: bml.array.Vector
+    priv bse: bml.array.Vector
+    priv tvalues: bml.array.Vector
+    priv pvalues: bml.array.Vector
+    priv fitted: bml.array.Vector
+    priv residuals: bml.array.Vector
+    priv history: bml.array.Vector
+    priv lags: u64
+    priv trend: ArTrend
+    priv nobs_orig: u64
+    priv nobs: u64
+    priv df_resid: u64
+    priv sigma2: f64
+    priv ssr: f64
+    priv loglik: f64
+    priv aic: f64
+    priv bic: f64
+}
+
+pub fn AutoRegResults.params(r: AutoRegResults) -> bml.array.Vector { r.params.clone() }
+pub fn AutoRegResults.bse(r: AutoRegResults) -> bml.array.Vector { r.bse.clone() }
+pub fn AutoRegResults.tvalues(r: AutoRegResults) -> bml.array.Vector { r.tvalues.clone() }
+pub fn AutoRegResults.pvalues(r: AutoRegResults) -> bml.array.Vector { r.pvalues.clone() }
+pub fn AutoRegResults.fitted(r: AutoRegResults) -> bml.array.Vector { r.fitted.clone() }
+pub fn AutoRegResults.residuals(r: AutoRegResults) -> bml.array.Vector { r.residuals.clone() }
+pub fn AutoRegResults.lags(r: AutoRegResults) -> u64 { r.lags }
+pub fn AutoRegResults.trend(r: AutoRegResults) -> ArTrend { r.trend }
+pub fn AutoRegResults.nobs(r: AutoRegResults) -> u64 { r.nobs }
+pub fn AutoRegResults.df_resid(r: AutoRegResults) -> u64 { r.df_resid }
+pub fn AutoRegResults.sigma2(r: AutoRegResults) -> f64 { r.sigma2 }
+pub fn AutoRegResults.ssr(r: AutoRegResults) -> f64 { r.ssr }
+pub fn AutoRegResults.loglik(r: AutoRegResults) -> f64 { r.loglik }
+pub fn AutoRegResults.aic(r: AutoRegResults) -> f64 { r.aic }
+pub fn AutoRegResults.bic(r: AutoRegResults) -> f64 { r.bic }
+
+/// Multi-step AR(p) forecast with standard errors and `(1 - alpha)` intervals.
+pub struct ArForecast {
+    priv mean: bml.array.Vector
+    priv se: bml.array.Vector
+    priv lower: bml.array.Vector
+    priv upper: bml.array.Vector
+}
+
+pub fn ArForecast.mean(f: ArForecast) -> bml.array.Vector { f.mean.clone() }
+pub fn ArForecast.se(f: ArForecast) -> bml.array.Vector { f.se.clone() }
+pub fn ArForecast.lower(f: ArForecast) -> bml.array.Vector { f.lower.clone() }
+pub fn ArForecast.upper(f: ArForecast) -> bml.array.Vector { f.upper.clone() }
+
+/// Lag selection diagnostics across `p = 0 ..= maxlag` (or `1 ..= maxlag` when `trend == .None`).
+pub struct ArOrderSelection {
+    priv selected_lag: u64
+    priv candidate_lags: Vec<u64>
+    priv aic_scores: bml.array.Vector
+    priv bic_scores: bml.array.Vector
+}
+
+pub fn ArOrderSelection.selected_lag(s: ArOrderSelection) -> u64 { s.selected_lag }
+pub fn ArOrderSelection.candidate_lags(s: ArOrderSelection) -> Vec<u64> { s.candidate_lags.clone() }
+pub fn ArOrderSelection.aic_scores(s: ArOrderSelection) -> bml.array.Vector { s.aic_scores.clone() }
+pub fn ArOrderSelection.bic_scores(s: ArOrderSelection) -> bml.array.Vector { s.bic_scores.clone() }
+
+priv fn ar_fit_window(yv: [f64], start_t: u64, lags: u64, trend: ArTrend) -> OlsResults fails { bml.core.Error } {
+    let n = yv.len()
+    let k_det = ar_det_cols(trend)
+    let k = k_det + lags
+    if k == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_LAG }
+    }
+    if n <= start_t || (n - start_t) <= k {
+        fail bml.core.Error.InvalidShape { rows: if n > start_t { n - start_t } else { 0 }, cols: k }
+    }
+    let n_eff = n - start_t
+    let y_eff_vals: Vec<f64> = []
+    for t in start_t..n {
+        y_eff_vals.push(yv[t])
+    }
+    let y_eff = bml.array.Vector.from_f64(y_eff_vals.clone())
+    let has_const = trend == .Constant || trend == .ConstantTrend
+
+    // Pure intercept-only case (lags == 0, trend == .Constant): k == 1.
+    if has_const && k == 1 {
+        let design = bml.array.Array.filled(.F64, n_eff, 1, 1.0)?
+        let mean_y = y_eff.mean()?
+        let centered: f64 = 0.0
+        let uncentered: f64 = 0.0
+        for i in 0..n_eff {
+            let d = y_eff_vals[i] - mean_y
+            centered += d * d
+            uncentered += y_eff_vals[i] * y_eff_vals[i]
+        }
+        return fit_linear_core(design.clone(), y_eff.clone(), design, y_eff, true, centered, uncentered, 0.0, "AR", DEFAULT_ALPHA)?
+    }
+
+    if has_const {
+        // Pass non-constant columns into Ols { add_intercept: true } so intercept sits at index 0.
+        let p_nonconst = k - 1
+        let x_vals: Vec<f64> = []
+        for t in start_t..n {
+            if trend == .ConstantTrend {
+                x_vals.push((t + 1).to_f64())
+            }
+            for l in 1..=lags {
+                x_vals.push(yv[t - l])
+            }
+        }
+        let x_mat = bml.array.Array.from_f64(n_eff, p_nonconst, x_vals)?
+        return Ols { add_intercept: true }.fit(x_mat, y_eff)?
+    }
+
+    let x_vals: Vec<f64> = []
+    for t in start_t..n {
+        ar_push_det_row(mut x_vals, trend, (t + 1).to_f64())
+        for l in 1..=lags {
+            x_vals.push(yv[t - l])
+        }
+    }
+    let x_mat = bml.array.Array.from_f64(n_eff, k, x_vals)?
+    Ols { add_intercept: false }.fit(x_mat, y_eff)?
+}
+
+/// Fit an AR(p) model by conditional OLS on `t = lags .. y.len() - 1`.
+pub fn AutoReg.fit(model: AutoReg, y: bml.array.Vector) -> AutoRegResults fails { bml.core.Error } {
+    if y.len() == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    y.require_finite()?
+    let yv = y.to_f64_vec()
+    let ols = ar_fit_window(yv.clone(), model.lags, model.lags, model.trend)?
+    let sigma2 = if ols.ssr() > 0.0 { ols.ssr() / ols.df_resid().to_f64() } else { 0.0 }
+    AutoRegResults {
+        params: ols.params()
+        bse: ols.bse()
+        tvalues: ols.tvalues()
+        pvalues: ols.pvalues()
+        fitted: ols.fitted()
+        residuals: ols.residuals()
+        history: bml.array.Vector.from_f64(yv)
+        lags: model.lags
+        trend: model.trend
+        nobs_orig: y.len()
+        nobs: ols.nobs()
+        df_resid: ols.df_resid()
+        sigma2
+        ssr: ols.ssr()
+        loglik: ols.loglik()
+        aic: ols.aic()
+        bic: ols.bic()
+    }
+}
+
+/// Select the AR lag order up to `maxlag` by AIC or BIC evaluated on the
+/// common effective sample `t = maxlag .. y.len() - 1`.
+/// When `trend != .None`, candidate orders are `0 ..= maxlag`; when
+/// `trend == .None`, candidate orders are `1 ..= maxlag`.
+pub fn ar_select_order(y: bml.array.Vector, maxlag: u64, criterion: IcKind, trend: ArTrend) -> ArOrderSelection fails { bml.core.Error } {
+    if y.len() == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    y.require_finite()?
+    let min_lag: u64 = if trend == .None { 1 } else { 0 }
+    if maxlag < min_lag {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_LAG }
+    }
+    let k_max = ar_det_cols(trend) + maxlag
+    if y.len() <= maxlag || (y.len() - maxlag) <= k_max {
+        fail bml.core.Error.InvalidShape { rows: y.len(), cols: maxlag + k_max }
+    }
+    let yv = y.to_f64_vec()
+    let cands: Vec<u64> = []
+    let aics: Vec<f64> = []
+    let bics: Vec<f64> = []
+    let best_lag: u64 = min_lag
+    let best_score: f64 = std.f64.INFINITY
+
+    for p in min_lag..=maxlag {
+        let fit_p = ar_fit_window(yv.clone(), maxlag, p, trend)?
+        let a = fit_p.aic()
+        let b = fit_p.bic()
+        let score = match criterion {
+            .Aic => a
+            .Bic => b
+        }
+        cands.push(p)
+        aics.push(a)
+        bics.push(b)
+        if score < best_score {
+            best_score = score
+            best_lag = p
+        }
+    }
+
+    ArOrderSelection {
+        selected_lag: best_lag
+        candidate_lags: cands
+        aic_scores: bml.array.Vector.from_f64(aics)
+        bic_scores: bml.array.Vector.from_f64(bics)
+    }
+}
+
+/// Select the optimal lag order up to `maxlag` by `criterion` and refit
+/// `AutoReg` at the chosen lag on the full available sample `t = best_lag .. n - 1`.
+pub fn AutoReg.fit_select(y: bml.array.Vector, maxlag: u64, criterion: IcKind, trend: ArTrend) -> AutoRegResults fails { bml.core.Error } {
+    let sel = ar_select_order(y.clone(), maxlag, criterion, trend)?
+    AutoReg { lags: sel.selected_lag(), trend }.fit(y)?
+}
+
+/// Multi-step recursive point forecasts and `(1 - alpha)` Wold/MA(infinity)
+/// prediction intervals for `steps` future periods (`steps >= 1`).
+pub fn AutoRegResults.forecast_with_intervals(r: AutoRegResults, steps: u64, alpha: f64) -> ArForecast fails { bml.core.Error } {
+    if steps == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_LAG }
+    }
+    if !std.f64.is_finite(alpha) || alpha <= 0.0 || alpha >= 1.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_ALPHA }
+    }
+    let zcrit = bml.sci.normal_ppf(1.0 - 0.5 * alpha)?
+    let k_det = ar_det_cols(r.trend)
+    let p = r.lags
+    let params = r.params.to_f64_vec()
+    let phi: Vec<f64> = []
+    for l in 0..p {
+        phi.push(params[k_det + l])
+    }
+
+    let series = r.history.to_f64_vec()
+    let n0 = r.nobs_orig
+    let means: Vec<f64> = []
+    for h in 0..steps {
+        let t_idx = n0 + h
+        let det_row: Vec<f64> = []
+        ar_push_det_row(mut det_row, r.trend, (t_idx + 1).to_f64())
+        let pred: f64 = 0.0
+        for j in 0..k_det {
+            pred += det_row[j] * params[j]
+        }
+        for l in 1..=p {
+            pred += phi[l - 1] * series[t_idx - l]
+        }
+        series.push(pred)
+        means.push(pred)
+    }
+
+    // Wold MA(infinity) impulse-response weights psi_0 = 1, psi_j = sum_{l=1..min(p,j)} phi_l * psi_{j-l}.
+    let psi: Vec<f64> = [1.0f64]
+    for j in 1..steps {
+        let acc: f64 = 0.0
+        let lim = if p < j { p } else { j }
+        for l in 1..=lim {
+            acc += phi[l - 1] * psi[j - l]
+        }
+        psi.push(acc)
+    }
+
+    let cum_psi_sq: f64 = 0.0
+    let ses: Vec<f64> = []
+    let lowers: Vec<f64> = []
+    let uppers: Vec<f64> = []
+    for h in 0..steps {
+        cum_psi_sq += psi[h] * psi[h]
+        let v = r.sigma2 * cum_psi_sq
+        let se = if v > 0.0 { v.sqrt() } else { 0.0 }
+        ses.push(se)
+        lowers.push(means[h] - zcrit * se)
+        uppers.push(means[h] + zcrit * se)
+    }
+
+    ArForecast {
+        mean: bml.array.Vector.from_f64(means)
+        se: bml.array.Vector.from_f64(ses)
+        lower: bml.array.Vector.from_f64(lowers)
+        upper: bml.array.Vector.from_f64(uppers)
+    }
+}
+
+/// Multi-step recursive point forecasts for `steps` future periods.
+pub fn AutoRegResults.forecast(r: AutoRegResults, steps: u64) -> bml.array.Vector fails { bml.core.Error } {
+    r.forecast_with_intervals(steps, DEFAULT_ALPHA)?.mean()
+}
+
+// ---------------------------------------------------------------------------
+// 2. SimpleExpSmoothing and Holt (linear trend)
+
+/// Simple exponential smoothing (`l_0 = y_0`, `y_hat_t = l_t`,
+/// `l_{t+1} = alpha * y_t + (1 - alpha) * l_t`) fitted by deterministic
+/// 101-point grid search on `[0, 1]` followed by golden-section refinement.
+@derive(Copy)
+pub struct SimpleExpSmoothing {}
+
+/// Fitted SimpleExpSmoothing results.
+pub struct SimpleExpSmoothingResults {
+    priv alpha: f64
+    priv level: f64
+    priv fitted: bml.array.Vector
+    priv residuals: bml.array.Vector
+    priv sse: f64
+    priv nobs: u64
+}
+
+pub fn SimpleExpSmoothingResults.alpha(r: SimpleExpSmoothingResults) -> f64 { r.alpha }
+pub fn SimpleExpSmoothingResults.level(r: SimpleExpSmoothingResults) -> f64 { r.level }
+pub fn SimpleExpSmoothingResults.fitted(r: SimpleExpSmoothingResults) -> bml.array.Vector { r.fitted.clone() }
+pub fn SimpleExpSmoothingResults.residuals(r: SimpleExpSmoothingResults) -> bml.array.Vector { r.residuals.clone() }
+pub fn SimpleExpSmoothingResults.sse(r: SimpleExpSmoothingResults) -> f64 { r.sse }
+pub fn SimpleExpSmoothingResults.nobs(r: SimpleExpSmoothingResults) -> u64 { r.nobs }
+
+/// Multi-step forecast (`steps >= 1`): constant at the final smoothed level `l_n`.
+pub fn SimpleExpSmoothingResults.forecast(r: SimpleExpSmoothingResults, steps: u64) -> bml.array.Vector fails { bml.core.Error } {
+    if steps == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_LAG }
+    }
+    bml.array.Vector.filled(.F64, steps, r.level)
+}
+
+priv fn ses_eval(yv: [f64], alpha: f64) -> (f64, f64, Vec<f64>, Vec<f64>) {
+    let n = yv.len()
+    let level: f64 = yv[0]
+    let sse: f64 = 0.0
+    let fit_v: Vec<f64> = []
+    let res_v: Vec<f64> = []
+    for i in 0..n {
+        let yhat = level
+        let e = yv[i] - yhat
+        fit_v.push(yhat)
+        res_v.push(e)
+        sse += e * e
+        level = alpha * yv[i] + (1.0 - alpha) * level
+    }
+    (sse, level, fit_v, res_v)
+}
+
+priv fn ses_sse_only(yv: [f64], alpha: f64) -> f64 {
+    let n = yv.len()
+    let level: f64 = yv[0]
+    let sse: f64 = 0.0
+    for i in 0..n {
+        let e = yv[i] - level
+        sse += e * e
+        level = alpha * yv[i] + (1.0 - alpha) * level
+    }
+    sse
+}
+
+priv fn ses_golden_1d(yv: [f64], lo_in: f64, hi_in: f64) -> (f64, f64) {
+    let inv_phi: f64 = 0.38196601125010515
+    let lo: f64 = lo_in
+    let hi: f64 = hi_in
+    let c: f64 = lo + inv_phi * (hi - lo)
+    let d: f64 = hi - inv_phi * (hi - lo)
+    let fc: f64 = ses_sse_only(yv, c)
+    let fd: f64 = ses_sse_only(yv, d)
+    let step: u64 = 0
+    while step < 60 && (hi - lo) > 1.0e-11 {
+        if fc < fd {
+            hi = d
+            d = c
+            fd = fc
+            c = lo + inv_phi * (hi - lo)
+            fc = ses_sse_only(yv, c)
+        } else {
+            lo = c
+            c = d
+            fc = fd
+            d = hi - inv_phi * (hi - lo)
+            fd = ses_sse_only(yv, d)
+        }
+        step += 1
+    }
+    let mid = 0.5 * (lo + hi)
+    let fmid = ses_sse_only(yv, mid)
+    let flo = ses_sse_only(yv, lo_in)
+    let fhi = ses_sse_only(yv, hi_in)
+    let best_a: f64 = mid
+    let best_f: f64 = fmid
+    if flo < best_f {
+        best_a = lo_in
+        best_f = flo
+    }
+    if fhi < best_f {
+        best_a = hi_in
+        best_f = fhi
+    }
+    (best_a, best_f)
+}
+
+/// Fit `SimpleExpSmoothing` with fixed `alpha in [0, 1]`. Requires `y.len() >= 2`.
+pub fn SimpleExpSmoothing.fit_fixed(model: SimpleExpSmoothing, y: bml.array.Vector, alpha: f64) -> SimpleExpSmoothingResults fails { bml.core.Error } {
+    let _ = model
+    if y.len() == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    y.require_finite()?
+    if y.len() < 2 {
+        fail bml.core.Error.InvalidShape { rows: y.len(), cols: 1 }
+    }
+    if !std.f64.is_finite(alpha) || alpha < 0.0 || alpha > 1.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_SMOOTHING }
+    }
+    let yv = y.to_f64_vec()
+    let (sse, level, fit_v, res_v) = ses_eval(yv, alpha)
+    SimpleExpSmoothingResults {
+        alpha
+        level
+        fitted: bml.array.Vector.from_f64(fit_v)
+        residuals: bml.array.Vector.from_f64(res_v)
+        sse
+        nobs: y.len()
+    }
+}
+
+/// Fit `SimpleExpSmoothing` by deterministic grid + golden-section search over `alpha in [0, 1]`.
+pub fn SimpleExpSmoothing.fit(model: SimpleExpSmoothing, y: bml.array.Vector) -> SimpleExpSmoothingResults fails { bml.core.Error } {
+    let _ = model
+    if y.len() == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    y.require_finite()?
+    if y.len() < 2 {
+        fail bml.core.Error.InvalidShape { rows: y.len(), cols: 1 }
+    }
+    let yv = y.to_f64_vec()
+    let best_a: f64 = 0.5
+    let best_sse: f64 = std.f64.INFINITY
+    for g in 0..=100u64 {
+        let a = g.to_f64() * 0.01
+        let s = ses_sse_only(yv, a)
+        if s < best_sse {
+            best_sse = s
+            best_a = a
+        }
+    }
+    let lo = if best_a > 0.02 { best_a - 0.02 } else { 0.0 }
+    let hi = if best_a < 0.98 { best_a + 0.02 } else { 1.0 }
+    let (opt_a, _) = ses_golden_1d(yv, lo, hi)
+    SimpleExpSmoothing.fit_fixed(SimpleExpSmoothing {}, y, opt_a)?
+}
+
+/// Holt's two-parameter linear-trend exponential smoothing.
+///
+/// Pre-sample heuristic initialization (`y.len() >= 2`):
+/// `b_0 = y_1 - y_0`, `l_0 = y_0 - b_0`, so at `t = 0`:
+/// `y_hat_0 = l_0 + b_0 = y_0`, `l_1 = y_0`, `b_1 = y_1 - y_0`.
+/// For `t = 0 .. n - 1`:
+///   `y_hat_t = l_t + b_t`
+///   `l_{t+1} = alpha * y_t + (1 - alpha) * (l_t + b_t)`
+///   `b_{t+1} = beta * (l_{t+1} - l_t) + (1 - beta) * b_t`
+/// Forecast `m` steps ahead (`m = 1 .. steps`): `l_n + m * b_n`.
+@derive(Copy)
+pub struct Holt {}
+
+/// Fitted Holt linear-trend exponential smoothing results.
+pub struct HoltResults {
+    priv alpha: f64
+    priv beta: f64
+    priv level: f64
+    priv trend: f64
+    priv fitted: bml.array.Vector
+    priv residuals: bml.array.Vector
+    priv sse: f64
+    priv nobs: u64
+}
+
+pub fn HoltResults.alpha(r: HoltResults) -> f64 { r.alpha }
+pub fn HoltResults.beta(r: HoltResults) -> f64 { r.beta }
+pub fn HoltResults.level(r: HoltResults) -> f64 { r.level }
+pub fn HoltResults.trend(r: HoltResults) -> f64 { r.trend }
+pub fn HoltResults.fitted(r: HoltResults) -> bml.array.Vector { r.fitted.clone() }
+pub fn HoltResults.residuals(r: HoltResults) -> bml.array.Vector { r.residuals.clone() }
+pub fn HoltResults.sse(r: HoltResults) -> f64 { r.sse }
+pub fn HoltResults.nobs(r: HoltResults) -> u64 { r.nobs }
+
+/// Multi-step linear forecast `l_n + m * b_n` for `m = 1 .. steps`.
+pub fn HoltResults.forecast(r: HoltResults, steps: u64) -> bml.array.Vector fails { bml.core.Error } {
+    if steps == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_LAG }
+    }
+    let out: Vec<f64> = []
+    for h in 0..steps {
+        let m = (h + 1).to_f64()
+        out.push(r.level + m * r.trend)
+    }
+    bml.array.Vector.from_f64(out)
+}
+
+priv fn holt_eval(yv: [f64], alpha: f64, beta: f64) -> (f64, f64, f64, Vec<f64>, Vec<f64>) {
+    let n = yv.len()
+    let trend: f64 = yv[1] - yv[0]
+    let level: f64 = yv[0] - trend
+    let sse: f64 = 0.0
+    let fit_v: Vec<f64> = []
+    let res_v: Vec<f64> = []
+    for i in 0..n {
+        let yhat = level + trend
+        let e = yv[i] - yhat
+        fit_v.push(yhat)
+        res_v.push(e)
+        sse += e * e
+        let next_level = alpha * yv[i] + (1.0 - alpha) * yhat
+        let next_trend = beta * (next_level - level) + (1.0 - beta) * trend
+        level = next_level
+        trend = next_trend
+    }
+    (sse, level, trend, fit_v, res_v)
+}
+
+priv fn holt_sse_only(yv: [f64], alpha: f64, beta: f64) -> f64 {
+    let n = yv.len()
+    let trend: f64 = yv[1] - yv[0]
+    let level: f64 = yv[0] - trend
+    let sse: f64 = 0.0
+    for i in 0..n {
+        let yhat = level + trend
+        let e = yv[i] - yhat
+        sse += e * e
+        let next_level = alpha * yv[i] + (1.0 - alpha) * yhat
+        let next_trend = beta * (next_level - level) + (1.0 - beta) * trend
+        level = next_level
+        trend = next_trend
+    }
+    sse
+}
+
+priv fn holt_golden_alpha(yv: [f64], beta: f64, lo_in: f64, hi_in: f64) -> f64 {
+    let inv_phi: f64 = 0.38196601125010515
+    let lo: f64 = lo_in
+    let hi: f64 = hi_in
+    let c: f64 = lo + inv_phi * (hi - lo)
+    let d: f64 = hi - inv_phi * (hi - lo)
+    let fc: f64 = holt_sse_only(yv, c, beta)
+    let fd: f64 = holt_sse_only(yv, d, beta)
+    let step: u64 = 0
+    while step < 50 && (hi - lo) > 1.0e-10 {
+        if fc < fd {
+            hi = d
+            d = c
+            fd = fc
+            c = lo + inv_phi * (hi - lo)
+            fc = holt_sse_only(yv, c, beta)
+        } else {
+            lo = c
+            c = d
+            fc = fd
+            d = hi - inv_phi * (hi - lo)
+            fd = holt_sse_only(yv, d, beta)
+        }
+        step += 1
+    }
+    let best_a: f64 = 0.5 * (lo + hi)
+    let best_f: f64 = holt_sse_only(yv, best_a, beta)
+    let flo = holt_sse_only(yv, lo_in, beta)
+    let fhi = holt_sse_only(yv, hi_in, beta)
+    if flo < best_f {
+        best_a = lo_in
+        best_f = flo
+    }
+    if fhi < best_f {
+        best_a = hi_in
+    }
+    best_a
+}
+
+priv fn holt_golden_beta(yv: [f64], alpha: f64, lo_in: f64, hi_in: f64) -> f64 {
+    let inv_phi: f64 = 0.38196601125010515
+    let lo: f64 = lo_in
+    let hi: f64 = hi_in
+    let c: f64 = lo + inv_phi * (hi - lo)
+    let d: f64 = hi - inv_phi * (hi - lo)
+    let fc: f64 = holt_sse_only(yv, alpha, c)
+    let fd: f64 = holt_sse_only(yv, alpha, d)
+    let step: u64 = 0
+    while step < 50 && (hi - lo) > 1.0e-10 {
+        if fc < fd {
+            hi = d
+            d = c
+            fd = fc
+            c = lo + inv_phi * (hi - lo)
+            fc = holt_sse_only(yv, alpha, c)
+        } else {
+            lo = c
+            c = d
+            fc = fd
+            d = hi - inv_phi * (hi - lo)
+            fd = holt_sse_only(yv, alpha, d)
+        }
+        step += 1
+    }
+    let best_b: f64 = 0.5 * (lo + hi)
+    let best_f: f64 = holt_sse_only(yv, alpha, best_b)
+    let flo = holt_sse_only(yv, alpha, lo_in)
+    let fhi = holt_sse_only(yv, alpha, hi_in)
+    if flo < best_f {
+        best_b = lo_in
+        best_f = flo
+    }
+    if fhi < best_f {
+        best_b = hi_in
+    }
+    best_b
+}
+
+/// Fit `Holt` with caller-supplied `alpha, beta in [0, 1]`. Requires `y.len() >= 2`.
+pub fn Holt.fit_fixed(model: Holt, y: bml.array.Vector, alpha: f64, beta: f64) -> HoltResults fails { bml.core.Error } {
+    let _ = model
+    if y.len() == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    y.require_finite()?
+    if y.len() < 2 {
+        fail bml.core.Error.InvalidShape { rows: y.len(), cols: 1 }
+    }
+    if !std.f64.is_finite(alpha) || alpha < 0.0 || alpha > 1.0 || !std.f64.is_finite(beta) || beta < 0.0 || beta > 1.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_SMOOTHING }
+    }
+    let yv = y.to_f64_vec()
+    let (sse, level, trend, fit_v, res_v) = holt_eval(yv, alpha, beta)
+    HoltResults {
+        alpha
+        beta
+        level
+        trend
+        fitted: bml.array.Vector.from_f64(fit_v)
+        residuals: bml.array.Vector.from_f64(res_v)
+        sse
+        nobs: y.len()
+    }
+}
+
+/// Fit `Holt` by deterministic 21x21 grid search over `[0, 1]^2` followed by
+/// cyclic coordinate golden-section refinement.
+pub fn Holt.fit(model: Holt, y: bml.array.Vector) -> HoltResults fails { bml.core.Error } {
+    let _ = model
+    if y.len() == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    y.require_finite()?
+    if y.len() < 2 {
+        fail bml.core.Error.InvalidShape { rows: y.len(), cols: 1 }
+    }
+    let yv = y.to_f64_vec()
+    let best_a: f64 = 0.5
+    let best_b: f64 = 0.1
+    let best_sse: f64 = std.f64.INFINITY
+    for ga in 0..=20u64 {
+        let a = ga.to_f64() * 0.05
+        for gb in 0..=20u64 {
+            let b = gb.to_f64() * 0.05
+            let s = holt_sse_only(yv, a, b)
+            if s < best_sse {
+                best_sse = s
+                best_a = a
+                best_b = b
+            }
+        }
+    }
+    // Coordinate golden-section refinement sweeps on [0, 1]^2.
+    let sweep: u64 = 0
+    let radius: f64 = 0.1
+    while sweep < 20 {
+        let prev_a = best_a
+        let prev_b = best_b
+        let alo = if best_a > radius { best_a - radius } else { 0.0 }
+        let ahi = if best_a + radius < 1.0 { best_a + radius } else { 1.0 }
+        best_a = holt_golden_alpha(yv, best_b, alo, ahi)
+        let blo = if best_b > radius { best_b - radius } else { 0.0 }
+        let bhi = if best_b + radius < 1.0 { best_b + radius } else { 1.0 }
+        best_b = holt_golden_beta(yv, best_a, blo, bhi)
+        if (best_a - prev_a).abs() < 1.0e-10 && (best_b - prev_b).abs() < 1.0e-10 {
+            sweep = 20
+        } else {
+            sweep += 1
+        }
+    }
+    Holt.fit_fixed(Holt {}, y, best_a, best_b)?
+}
+
+// ---------------------------------------------------------------------------
+// 3. Classical seasonal decomposition
+
+/// Classical seasonal decomposition output (`observed`, `trend`, `seasonal`, `resid`).
+///
+/// Documented centered moving-average (`trend`) period handling:
+/// - Odd `period = 2k + 1`: symmetric unweighted `period`-point average over
+///   `[t - k, t + k]` for `t in k .. n - k`; boundary indices `0 .. k` and
+///   `n - k .. n` carry `NaN` in `trend` and `resid`.
+/// - Even `period = 2k`: `2 x period` centered moving average giving weight
+///   `1 / (2 * period)` to `y_{t-k}` and `y_{t+k}` and weight `1 / period` to
+///   `y_{t-k+1} .. y_{t+k-1}` for `t in k .. n - k`; boundary indices `0 .. k`
+///   and `n - k .. n` carry `NaN` in `trend` and `resid`.
+/// - Seasonal figures average the detrended values (`y - trend` for `Additive`,
+///   `y / trend` for `Multiplicative`) by phase `t % period`, normalize over one
+///   cycle to mean `0` (`Additive`) or mean `1` (`Multiplicative`), and tile
+///   across `0 .. n`.
+pub struct SeasonalDecomposeResult {
+    priv observed: bml.array.Vector
+    priv trend: bml.array.Vector
+    priv seasonal: bml.array.Vector
+    priv resid: bml.array.Vector
+    priv period: u64
+    priv mode: DecomposeMode
+}
+
+pub fn SeasonalDecomposeResult.observed(r: SeasonalDecomposeResult) -> bml.array.Vector { r.observed.clone() }
+pub fn SeasonalDecomposeResult.trend(r: SeasonalDecomposeResult) -> bml.array.Vector { r.trend.clone() }
+pub fn SeasonalDecomposeResult.seasonal(r: SeasonalDecomposeResult) -> bml.array.Vector { r.seasonal.clone() }
+pub fn SeasonalDecomposeResult.resid(r: SeasonalDecomposeResult) -> bml.array.Vector { r.resid.clone() }
+pub fn SeasonalDecomposeResult.period(r: SeasonalDecomposeResult) -> u64 { r.period }
+pub fn SeasonalDecomposeResult.mode(r: SeasonalDecomposeResult) -> DecomposeMode { r.mode }
+
+/// Perform classical additive or multiplicative seasonal decomposition.
+/// Requires `period >= 2`, `y.len() >= 2 * period`, and (for `Multiplicative`) `y_t > 0`.
+pub fn seasonal_decompose(y: bml.array.Vector, period: u64, mode: DecomposeMode) -> SeasonalDecomposeResult fails { bml.core.Error } {
+    let n = y.len()
+    if n == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    y.require_finite()?
+    if period < 2 || n < 2 * period {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_PERIOD }
+    }
+    let yv = y.to_f64_vec()
+    if mode == .Multiplicative {
+        for i in 0..n {
+            if yv[i] <= 0.0 {
+                fail bml.core.Error.InvalidConfig { code: ERR_BAD_RESPONSE }
+            }
+        }
+    }
+
+    let half = period / 2
+    let is_even = period % 2 == 0
+    let pf = period.to_f64()
+    let trend_v: Vec<f64> = []
+    for t in 0..n {
+        if t < half || t + half >= n {
+            trend_v.push(std.f64.NAN)
+        } else if !is_even {
+            let acc: f64 = 0.0
+            for j in (t - half)..=(t + half) {
+                acc += yv[j]
+            }
+            trend_v.push(acc / pf)
+        } else {
+            let acc: f64 = 0.5 * (yv[t - half] + yv[t + half])
+            for j in (t - half + 1)..(t + half) {
+                acc += yv[j]
+            }
+            trend_v.push(acc / pf)
+        }
+    }
+
+    let phase_sum: Vec<f64> = []
+    let phase_cnt: Vec<u64> = []
+    for _ in 0..period {
+        phase_sum.push(0.0)
+        phase_cnt.push(0)
+    }
+    for t in 0..n {
+        if std.f64.is_finite(trend_v[t]) {
+            let phase = t % period
+            let detrended = match mode {
+                .Additive => yv[t] - trend_v[t]
+                .Multiplicative => yv[t] / trend_v[t]
+            }
+            phase_sum[phase] += detrended
+            phase_cnt[phase] += 1
+        }
+    }
+
+    let fig: Vec<f64> = []
+    let fig_mean: f64 = 0.0
+    for s in 0..period {
+        let avg = phase_sum[s] / phase_cnt[s].to_f64()
+        fig.push(avg)
+        fig_mean += avg
+    }
+    fig_mean /= pf
+    if mode == .Multiplicative && (!std.f64.is_finite(fig_mean) || fig_mean <= 0.0) {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_RESPONSE }
+    }
+    for s in 0..period {
+        fig[s] = match mode {
+            .Additive => fig[s] - fig_mean
+            .Multiplicative => fig[s] / fig_mean
+        }
+    }
+
+    let seas_v: Vec<f64> = []
+    let res_v: Vec<f64> = []
+    for t in 0..n {
+        let st = fig[t % period]
+        seas_v.push(st)
+        if !std.f64.is_finite(trend_v[t]) {
+            res_v.push(std.f64.NAN)
+        } else {
+            let rt = match mode {
+                .Additive => yv[t] - trend_v[t] - st
+                .Multiplicative => yv[t] / (trend_v[t] * st)
+            }
+            res_v.push(rt)
+        }
+    }
+
+    SeasonalDecomposeResult {
+        observed: bml.array.Vector.from_f64(yv)
+        trend: bml.array.Vector.from_f64(trend_v)
+        seasonal: bml.array.Vector.from_f64(seas_v)
+        resid: bml.array.Vector.from_f64(res_v)
+        period
+        mode
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. ACF, PACF, Ljung-Box, and Augmented Dickey-Fuller (ADF)
+
+/// Sample autocorrelation function `rho_0 .. rho_nlags` (length `nlags + 1`)
+/// using the standard `1 / n` autocovariance denominator (positive semidefinite).
+/// For a constant series (`variance == 0`), `rho_0 == 1.0` and `rho_k == NaN` (`k >= 1`).
+pub fn acf(y: bml.array.Vector, nlags: u64) -> bml.array.Vector fails { bml.core.Error } {
+    let n = y.len()
+    if n == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    y.require_finite()?
+    if n < 2 {
+        fail bml.core.Error.InvalidShape { rows: n, cols: 1 }
+    }
+    if nlags >= n {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_LAG }
+    }
+    let yv = y.to_f64_vec()
+    let mean = y.mean()?
+    let centered: Vec<f64> = []
+    let c0: f64 = 0.0
+    for i in 0..n {
+        let d = yv[i] - mean
+        centered.push(d)
+        c0 += d * d
+    }
+    let out: Vec<f64> = [1.0f64]
+    if c0 == 0.0 {
+        for _ in 1..=nlags {
+            out.push(std.f64.NAN)
+        }
+        return bml.array.Vector.from_f64(out)
+    }
+    for k in 1..=nlags {
+        let ck: f64 = 0.0
+        for t in k..n {
+            ck += centered[t] * centered[t - k]
+        }
+        out.push(ck / c0)
+    }
+    bml.array.Vector.from_f64(out)
+}
+
+/// Sample partial autocorrelation function `alpha_0 .. alpha_nlags`
+/// (length `nlags + 1`, `alpha_0 == 1.0`) via Durbin-Levinson recursion on the
+/// biased sample ACF (`ywm` Yule-Walker convention).
+pub fn pacf(y: bml.array.Vector, nlags: u64) -> bml.array.Vector fails { bml.core.Error } {
+    let r_vec = acf(y, nlags)?
+    let rho = r_vec.to_f64_vec()
+    if nlags == 0 {
+        return bml.array.Vector.from_f64([1.0f64])
+    }
+    if std.f64.is_nan(rho[1]) {
+        let nan_out: Vec<f64> = [1.0f64]
+        for _ in 1..=nlags { nan_out.push(std.f64.NAN) }
+        return bml.array.Vector.from_f64(nan_out)
+    }
+    let out: Vec<f64> = [1.0f64, rho[1]]
+    let phi: Vec<f64> = []
+    for _ in 0..=nlags { phi.push(0.0) }
+    phi[1] = rho[1]
+    let v: f64 = 1.0 - rho[1] * rho[1]
+
+    for k in 2..=nlags {
+        if v <= 1.0e-15 {
+            out.push(0.0)
+        } else {
+            let num: f64 = rho[k]
+            for j in 1..k {
+                num -= phi[j] * rho[k - j]
+            }
+            let phikk_raw = num / v
+            let phikk = if phikk_raw > 1.0 { 1.0 } else if phikk_raw < -1.0 { -1.0 } else { phikk_raw }
+            let prev_phi = phi.clone()
+            for j in 1..k {
+                phi[j] = prev_phi[j] - phikk * prev_phi[k - j]
+            }
+            phi[k] = phikk
+            v = v * (1.0 - phikk * phikk)
+            out.push(phikk)
+        }
+    }
+    bml.array.Vector.from_f64(out)
+}
+
+/// Ljung-Box portmanteau white-noise test results across lag horizons `1 ..= lags`.
+pub struct LjungBoxResult {
+    priv statistics: bml.array.Vector
+    priv pvalues: bml.array.Vector
+    priv lags: u64
+}
+
+pub fn LjungBoxResult.statistics(r: LjungBoxResult) -> bml.array.Vector { r.statistics.clone() }
+pub fn LjungBoxResult.pvalues(r: LjungBoxResult) -> bml.array.Vector { r.pvalues.clone() }
+pub fn LjungBoxResult.lags(r: LjungBoxResult) -> u64 { r.lags }
+pub fn LjungBoxResult.statistic(r: LjungBoxResult) -> f64 { r.statistics.get(r.lags - 1) ?? std.f64.NAN }
+pub fn LjungBoxResult.pvalue(r: LjungBoxResult) -> f64 { r.pvalues.get(r.lags - 1) ?? std.f64.NAN }
+
+/// Ljung-Box test `Q(m) = n * (n + 2) * sum_{k=1..m} rho_k^2 / (n - k)` for
+/// `m = 1 ..= lags` with `chi-square(m - model_df)` upper-tail p-values.
+pub fn ljung_box_df(y: bml.array.Vector, lags: u64, model_df: u64) -> LjungBoxResult fails { bml.core.Error } {
+    if lags == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_LAG }
+    }
+    let rho_vec = acf(y.clone(), lags)?
+    let rho = rho_vec.to_f64_vec()
+    let n = y.len()
+    let nf = n.to_f64()
+    let scale = nf * (nf + 2.0)
+    let acc: f64 = 0.0
+    let stats: Vec<f64> = []
+    let pvals: Vec<f64> = []
+    for k in 1..=lags {
+        if std.f64.is_nan(rho[k]) {
+            stats.push(std.f64.NAN)
+            pvals.push(std.f64.NAN)
+        } else {
+            acc += (rho[k] * rho[k]) / (n - k).to_f64()
+            let q = scale * acc
+            stats.push(q)
+            if k <= model_df {
+                pvals.push(std.f64.NAN)
+            } else {
+                pvals.push(chi2_sf(q, (k - model_df).to_f64()))
+            }
+        }
+    }
+    LjungBoxResult {
+        statistics: bml.array.Vector.from_f64(stats)
+        pvalues: bml.array.Vector.from_f64(pvals)
+        lags
+    }
+}
+
+/// Ljung-Box portmanteau white-noise test (`model_df = 0`) for `m = 1 ..= lags`.
+pub fn ljung_box(y: bml.array.Vector, lags: u64) -> LjungBoxResult fails { bml.core.Error } {
+    ljung_box_df(y, lags, 0)?
+}
+
+/// Augmented Dickey-Fuller unit-root test result.
+///
+/// Null hypothesis: unit root (`gamma = 0` in
+/// `Delta y_t = gamma y_{t-1} + sum_{j=1..p} delta_j Delta y_{t-j} + trend + e_t`);
+/// alternative: stationarity (`gamma < 0`, left-tailed test).
+pub struct AdfResult {
+    priv statistic: f64
+    priv pvalue: f64
+    priv used_lag: u64
+    priv nobs: u64
+    priv crit_1pct: f64
+    priv crit_5pct: f64
+    priv crit_10pct: f64
+    priv ic_best: f64
+}
+
+pub fn AdfResult.statistic(r: AdfResult) -> f64 { r.statistic }
+pub fn AdfResult.pvalue(r: AdfResult) -> f64 { r.pvalue }
+pub fn AdfResult.used_lag(r: AdfResult) -> u64 { r.used_lag }
+pub fn AdfResult.nobs(r: AdfResult) -> u64 { r.nobs }
+pub fn AdfResult.crit_1pct(r: AdfResult) -> f64 { r.crit_1pct }
+pub fn AdfResult.crit_5pct(r: AdfResult) -> f64 { r.crit_5pct }
+pub fn AdfResult.crit_10pct(r: AdfResult) -> f64 { r.crit_10pct }
+pub fn AdfResult.ic_best(r: AdfResult) -> f64 { r.ic_best }
+
+/// MacKinnon (2010) finite-sample response-surface critical values (1%, 5%, 10%).
+priv fn adf_critical_values(trend: ArTrend, nobs: u64) -> (f64, f64, f64) {
+    let inv_t = 1.0 / nobs.to_f64()
+    let inv_t2 = inv_t * inv_t
+    match trend {
+        .None => (
+            -2.56574 - 2.2358 * inv_t - 3.627 * inv_t2,
+            -1.94100 - 0.2686 * inv_t - 3.365 * inv_t2,
+            -1.61682 + 0.2656 * inv_t - 2.714 * inv_t2,
+        )
+        .ConstantTrend => (
+            -3.95877 - 9.0531 * inv_t - 28.428 * inv_t2,
+            -3.41049 - 4.3904 * inv_t - 9.036 * inv_t2,
+            -3.12705 - 2.5856 * inv_t - 3.925 * inv_t2,
+        )
+        _ => (
+            -3.43035 - 6.5393 * inv_t - 16.786 * inv_t2,
+            -2.86154 - 2.8903 * inv_t - 4.234 * inv_t2,
+            -2.56677 - 1.5384 * inv_t - 2.809 * inv_t2,
+        )
+    }
+}
+
+/// Strictly monotone probit-space p-value approximation anchored at the
+/// MacKinnon finite-sample 1%/5%/10% critical values and upper Dickey-Fuller quantiles.
+priv fn adf_approx_pvalue(stat: f64, trend: ArTrend, c1: f64, c5: f64, c10: f64) -> f64 {
+    if std.f64.is_nan(stat) {
+        return std.f64.NAN
+    }
+    if stat == std.f64.NEG_INFINITY {
+        return 0.0
+    }
+    if stat == std.f64.INFINITY {
+        return 1.0
+    }
+    let (q50, q90, q99): (f64, f64, f64) = match trend {
+        .None => (-0.50f64, 0.89f64, 2.01f64)
+        .ConstantTrend => (-2.18f64, -1.25f64, -0.33f64)
+        _ => (-1.57f64, -0.44f64, 0.60f64)
+    }
+    let knots_x: Vec<f64> = [c1, c5, c10, q50, q90, q99]
+    let knots_z: Vec<f64> = [-2.3263478740408408, -1.6448536269514722, -1.2815515655446004, 0.0, 1.2815515655446004, 2.3263478740408408]
+    let z: f64 = if stat <= knots_x[0] {
+        let slope = (knots_z[1] - knots_z[0]) / (knots_x[1] - knots_x[0])
+        knots_z[0] + slope * (stat - knots_x[0])
+    } else if stat >= knots_x[5] {
+        let slope = (knots_z[5] - knots_z[4]) / (knots_x[5] - knots_x[4])
+        knots_z[5] + slope * (stat - knots_x[5])
+    } else {
+        let seg: u64 = 0
+        for s in 0..5u64 {
+            if stat >= knots_x[s] && stat <= knots_x[s + 1] {
+                seg = s
+            }
+        }
+        let frac = (stat - knots_x[seg]) / (knots_x[seg + 1] - knots_x[seg])
+        knots_z[seg] + frac * (knots_z[seg + 1] - knots_z[seg])
+    }
+    bml.sci.normal_cdf(z)
+}
+
+/// Fit one ADF OLS regression on effective sample `t_diff = start_diff .. n - 2`
+/// (where `dy[t_diff] = y[t_diff + 1] - y[t_diff]`, `start_diff >= lags`).
+/// Returns `(gamma_tstat, nobs_eff, aic, bic)`.
+priv fn adf_ols_at_lag(yv: [f64], start_diff: u64, lags: u64, trend: ArTrend) -> (f64, u64, f64, f64) fails { bml.core.Error } {
+    if trend == .Trend {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_TREND }
+    }
+    let n = yv.len()
+    if n < 3 {
+        fail bml.core.Error.InvalidShape { rows: n, cols: 1 }
+    }
+    let n_diff = n - 1
+    let dy: Vec<f64> = []
+    for i in 0..n_diff {
+        dy.push(yv[i + 1] - yv[i])
+    }
+    let k_det = ar_det_cols(trend)
+    let k_total = 1 + lags + k_det
+    if n_diff <= start_diff || (n_diff - start_diff) <= k_total {
+        fail bml.core.Error.InvalidShape { rows: if n_diff > start_diff { n_diff - start_diff } else { 0 }, cols: k_total }
+    }
+    let n_eff = n_diff - start_diff
+    let y_dep: Vec<f64> = []
+    for td in start_diff..n_diff {
+        y_dep.push(dy[td])
+    }
+    let y_vec = bml.array.Vector.from_f64(y_dep)
+
+    let has_const = trend == .Constant || trend == .ConstantTrend
+    if has_const {
+        // Ols { add_intercept: true } puts constant at index 0, so y_{t-1} is at index 1.
+        let p_cols = 1 + lags + (if trend == .ConstantTrend { 1 } else { 0 })
+        let x_vals: Vec<f64> = []
+        for td in start_diff..n_diff {
+            x_vals.push(yv[td])
+            for j in 1..=lags {
+                x_vals.push(dy[td - j])
+            }
+            if trend == .ConstantTrend {
+                x_vals.push((td + 1).to_f64())
+            }
+        }
+        let fit = Ols { add_intercept: true }.fit(bml.array.Array.from_f64(n_eff, p_cols, x_vals)?, y_vec)?
+        return (fit.tvalues().get(1)?, n_eff, fit.aic(), fit.bic())
+    }
+
+    // trend == .None: y_{t-1} is at index 0.
+    let p_cols = 1 + lags
+    let x_vals: Vec<f64> = []
+    for td in start_diff..n_diff {
+        x_vals.push(yv[td])
+        for j in 1..=lags {
+            x_vals.push(dy[td - j])
+        }
+    }
+    let fit = Ols { add_intercept: false }.fit(bml.array.Array.from_f64(n_eff, p_cols, x_vals)?, y_vec)?
+    (fit.tvalues().get(0)?, n_eff, fit.aic(), fit.bic())
+}
+
+/// Augmented Dickey-Fuller unit-root test at fixed augmentation lag `lags`.
+/// Supported `trend`: `.None` ("n"), `.Constant` ("c"), `.ConstantTrend` ("ct").
+pub fn adfuller(y: bml.array.Vector, lags: u64, trend: ArTrend) -> AdfResult fails { bml.core.Error } {
+    if y.len() == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    y.require_finite()?
+    let yv = y.to_f64_vec()
+    let (tstat, n_eff, aic, _) = adf_ols_at_lag(yv, lags, lags, trend)?
+    let (c1, c5, c10) = adf_critical_values(trend, n_eff)
+    let pval = adf_approx_pvalue(tstat, trend, c1, c5, c10)
+    AdfResult {
+        statistic: tstat
+        pvalue: pval
+        used_lag: lags
+        nobs: n_eff
+        crit_1pct: c1
+        crit_5pct: c5
+        crit_10pct: c10
+        ic_best: aic
+    }
+}
+
+/// Augmented Dickey-Fuller unit-root test with automatic lag selection over
+/// `0 ..= maxlag` by AIC or BIC on the common sample `t_diff = maxlag .. n - 2`.
+pub fn adfuller_autolag(y: bml.array.Vector, maxlag: u64, criterion: IcKind, trend: ArTrend) -> AdfResult fails { bml.core.Error } {
+    if y.len() == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    y.require_finite()?
+    let yv = y.to_f64_vec()
+    let best_lag: u64 = 0
+    let best_ic: f64 = std.f64.INFINITY
+    for p in 0..=maxlag {
+        let (_, _, aic, bic) = adf_ols_at_lag(yv.clone(), maxlag, p, trend)?
+        let score = match criterion {
+            .Aic => aic
+            .Bic => bic
+        }
+        if score < best_ic {
+            best_ic = score
+            best_lag = p
+        }
+    }
+    let (tstat, n_eff, _, _) = adf_ols_at_lag(yv, best_lag, best_lag, trend)?
+    let (c1, c5, c10) = adf_critical_values(trend, n_eff)
+    let pval = adf_approx_pvalue(tstat, trend, c1, c5, c10)
+    AdfResult {
+        statistic: tstat
+        pvalue: pval
+        used_lag: best_lag
+        nobs: n_eff
+        crit_1pct: c1
+        crit_5pct: c5
+        crit_10pct: c10
+        ic_best: best_ic
+    }
+}

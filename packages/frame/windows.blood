@@ -1,0 +1,331 @@
+namespace bml.frame
+
+// Rolling, expanding, and exponentially weighted moving (EWM) window statistics
+// over numeric columns (`F64`, `F32`, `I64`), returning `F64` columns.
+//
+// Null semantics (matching pandas):
+// 1. Skip-null counting: within each window `[start..=i]` (rolling) or `[0..=i]`
+//    (expanding), missing cells (`is_null(k)`) are skipped and only valid entries
+//    are counted toward `count`.
+// 2. `min_periods` threshold: if `count < min_periods` (or `count == 0`), output
+//    row `i` is null. Notice that a null input cell at row `i` does NOT force output
+//    row `i` to be null if earlier non-null cells in `[start..=i]` satisfy
+//    `count >= min_periods`.
+// 3. Sample standard deviation (`rolling_std`, `expanding_std`) uses `ddof = 1`, so
+//    it additionally requires `count >= 2`; rows with `count < 2` emit null even when
+//    `min_periods == 1`.
+// 4. `ewm_mean` / `ewm_mean_halflife`: before `min_periods` valid observations have
+//    been seen (`valid_seen < min_periods`), output rows are null. Once at least
+//    `min_periods` valid observations have been seen, null input rows carry forward
+//    the current exponentially weighted mean. When `ignore_na = false` (default),
+//    intervening null positions still age prior weights by `(1 - alpha)` per step;
+//    when `ignore_na = true`, decay advances only on valid observations.
+// 5. Non-numeric columns fail `InvalidConfig { code: ERR_NON_NUMERIC }`. Valid
+//    non-finite values (`NaN`, `Inf`) fail `NonFinite { index: row }`. Invalid
+//    parameters (`window == 0`, `min_periods == 0`, `min_periods > window`,
+//    `alpha <= 0` or `alpha > 1`, `halflife <= 0`, or non-finite `alpha`/`halflife`)
+//    fail `InvalidConfig { code: ERR_INVALID_CONFIG }`.
+
+@derive(Copy, Eq)
+priv enum WinStat {
+    Sum
+    Mean
+    Std
+    Min
+    Max
+}
+
+priv fn validate_rolling_params(window: u64, min_periods: u64) -> () fails { bml.core.Error } {
+    if window == 0 || min_periods == 0 || min_periods > window {
+        fail bml.core.Error.InvalidConfig { code: ERR_INVALID_CONFIG }
+    }
+}
+
+priv fn validate_expanding_params(min_periods: u64) -> () fails { bml.core.Error } {
+    if min_periods == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_INVALID_CONFIG }
+    }
+}
+
+priv fn window_compute(c: Column, window_opt: Option<u64>, min_periods: u64, stat: WinStat, out_name: str) -> Column fails { bml.core.Error } {
+    let parts = col_f64_complete(c)?
+    let vals = parts.0
+    let mask = parts.1
+    let n = c.len
+    let out: Vec<f64> = []
+    let out_valid: Vec<bool> = []
+    for i in 0..n {
+        let start: u64 = match window_opt {
+            .Some(w) => if i + 1 >= w { i + 1 - w } else { 0 }
+            .None => 0
+        }
+        let count: u64 = 0
+        let sum: f64 = 0.0
+        let lo: f64 = 0.0
+        let hi: f64 = 0.0
+        for k in start..(i + 1) {
+            if mask[k] {
+                let x = vals[k]
+                if count == 0 {
+                    lo = x
+                    hi = x
+                } else {
+                    if x < lo { lo = x }
+                    if x > hi { hi = x }
+                }
+                sum += x
+                count += 1
+            }
+        }
+        if count < min_periods || count == 0 {
+            out.push(0.0)
+            out_valid.push(false)
+        } else {
+            match stat {
+                .Sum => {
+                    out.push(sum)
+                    out_valid.push(true)
+                }
+                .Mean => {
+                    out.push(sum / count.to_f64())
+                    out_valid.push(true)
+                }
+                .Min => {
+                    out.push(lo)
+                    out_valid.push(true)
+                }
+                .Max => {
+                    out.push(hi)
+                    out_valid.push(true)
+                }
+                .Std => {
+                    if count < 2 {
+                        out.push(0.0)
+                        out_valid.push(false)
+                    } else {
+                        let mean = sum / count.to_f64()
+                        let ss: f64 = 0.0
+                        for k in start..(i + 1) {
+                            if mask[k] {
+                                let d = vals[k] - mean
+                                ss += d * d
+                            }
+                        }
+                        out.push((ss / (count - 1).to_f64()).sqrt())
+                        out_valid.push(true)
+                    }
+                }
+            }
+        }
+    }
+    Column.from_f64_masked(out_name, out, out_valid)?
+}
+
+/// Rolling window sum over up to `window` rows ending at each index.
+pub fn rolling_sum(c: Column, window: u64, min_periods: u64) -> Column fails { bml.core.Error } {
+    validate_rolling_params(window, min_periods)?
+    window_compute(c, .Some(window), min_periods, .Sum, c.name())?
+}
+
+/// Rolling window mean over up to `window` rows ending at each index.
+pub fn rolling_mean(c: Column, window: u64, min_periods: u64) -> Column fails { bml.core.Error } {
+    validate_rolling_params(window, min_periods)?
+    window_compute(c, .Some(window), min_periods, .Mean, c.name())?
+}
+
+/// Rolling window sample standard deviation (`ddof = 1`) over up to `window` rows.
+pub fn rolling_std(c: Column, window: u64, min_periods: u64) -> Column fails { bml.core.Error } {
+    validate_rolling_params(window, min_periods)?
+    window_compute(c, .Some(window), min_periods, .Std, c.name())?
+}
+
+/// Rolling window minimum over up to `window` rows ending at each index.
+pub fn rolling_min(c: Column, window: u64, min_periods: u64) -> Column fails { bml.core.Error } {
+    validate_rolling_params(window, min_periods)?
+    window_compute(c, .Some(window), min_periods, .Min, c.name())?
+}
+
+/// Rolling window maximum over up to `window` rows ending at each index.
+pub fn rolling_max(c: Column, window: u64, min_periods: u64) -> Column fails { bml.core.Error } {
+    validate_rolling_params(window, min_periods)?
+    window_compute(c, .Some(window), min_periods, .Max, c.name())?
+}
+
+/// Expanding prefix sum from row 0 through each row (`min_periods` defaults to 1).
+pub fn expanding_sum(c: Column, min_periods: u64 = 1) -> Column fails { bml.core.Error } {
+    validate_expanding_params(min_periods)?
+    window_compute(c, .None, min_periods, .Sum, c.name())?
+}
+
+/// Expanding prefix mean from row 0 through each row (`min_periods` defaults to 1).
+pub fn expanding_mean(c: Column, min_periods: u64 = 1) -> Column fails { bml.core.Error } {
+    validate_expanding_params(min_periods)?
+    window_compute(c, .None, min_periods, .Mean, c.name())?
+}
+
+/// Expanding prefix sample standard deviation (`ddof = 1`; `min_periods` defaults to 1).
+pub fn expanding_std(c: Column, min_periods: u64 = 1) -> Column fails { bml.core.Error } {
+    validate_expanding_params(min_periods)?
+    window_compute(c, .None, min_periods, .Std, c.name())?
+}
+
+/// Decay power `r^(gaps + 1)` with exact product for small gaps and `exp/ln` for large gaps.
+priv fn ewm_decay_pow(r: f64, gaps: u64) -> f64 {
+    if gaps == 0 { return r }
+    if r == 0.0 { return 0.0 }
+    if gaps <= 16 {
+        let p = r
+        for _ in 0..gaps { p *= r }
+        return p
+    }
+    ((gaps + 1).to_f64() * r.ln()).exp()
+}
+
+/// Parameterization for exponentially weighted moving averages: direct smoothing
+/// factor `Alpha(alpha)` in `(0, 1]` or decay `Halflife(halflife)` with `halflife > 0`
+/// (`alpha = 1 - exp(-ln(2) / halflife)`).
+@derive(Copy)
+pub enum EwmDecay {
+    Alpha(f64)
+    Halflife(f64)
+}
+
+priv fn resolve_ewm_alpha(spec: EwmDecay) -> f64 fails { bml.core.Error } {
+    match spec {
+        .Alpha(a) => {
+            if !std.f64.is_finite(a) || a <= 0.0 || a > 1.0 {
+                fail bml.core.Error.InvalidConfig { code: ERR_INVALID_CONFIG }
+            }
+            a
+        }
+        .Halflife(hl) => {
+            if !std.f64.is_finite(hl) || hl <= 0.0 {
+                fail bml.core.Error.InvalidConfig { code: ERR_INVALID_CONFIG }
+            }
+            let ln2 = 0.693147180559945309417232121458176568
+            let a = 1.0 - (-ln2 / hl).exp()
+            if !std.f64.is_finite(a) || a <= 0.0 || a > 1.0 {
+                fail bml.core.Error.InvalidConfig { code: ERR_INVALID_CONFIG }
+            }
+            a
+        }
+    }
+}
+
+priv fn ewm_mean_impl(c: Column, alpha: f64, adjust: bool, ignore_na: bool, min_periods: u64, out_name: str) -> Column fails { bml.core.Error } {
+    if !std.f64.is_finite(alpha) || alpha <= 0.0 || alpha > 1.0 || min_periods == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_INVALID_CONFIG }
+    }
+    let parts = col_f64_complete(c)?
+    let vals = parts.0
+    let mask = parts.1
+    let n = c.len
+    let r = 1.0 - alpha
+    let out: Vec<f64> = []
+    let out_valid: Vec<bool> = []
+    let valid_seen: u64 = 0
+    let avg: f64 = 0.0
+    let w: f64 = 0.0
+    let gaps: u64 = 0
+    for i in 0..n {
+        if mask[i] {
+            let x = vals[i]
+            if valid_seen == 0 {
+                avg = x
+                w = 1.0
+                gaps = 0
+            } else if adjust {
+                let g: u64 = if ignore_na { 0 } else { gaps }
+                let decay = ewm_decay_pow(r, g)
+                let w_old = decay * w
+                let w_new = 1.0 + w_old
+                avg = (x + w_old * avg) / w_new
+                w = w_new
+                gaps = 0
+            } else {
+                let g: u64 = if ignore_na { 0 } else { gaps }
+                let old_wt = ewm_decay_pow(r, g)
+                avg = (old_wt * avg + alpha * x) / (old_wt + alpha)
+                gaps = 0
+            }
+            valid_seen += 1
+        } else {
+            if valid_seen > 0 && !ignore_na {
+                gaps += 1
+            }
+        }
+        if valid_seen >= min_periods {
+            out.push(avg)
+            out_valid.push(true)
+        } else {
+            out.push(0.0)
+            out_valid.push(false)
+        }
+    }
+    Column.from_f64_masked(out_name, out, out_valid)?
+}
+
+/// Exponentially weighted moving mean parameterized by `alpha` in `(0, 1]`.
+/// Defaults match pandas: `adjust = true`, `ignore_na = false`, `min_periods = 1`.
+pub fn ewm_mean(c: Column, alpha: f64, adjust: bool = true, ignore_na: bool = false, min_periods: u64 = 1) -> Column fails { bml.core.Error } {
+    ewm_mean_impl(c, alpha, adjust, ignore_na, min_periods, c.name())?
+}
+
+/// Exponentially weighted moving mean parameterized by `halflife > 0`
+/// (`alpha = 1 - exp(-ln(2) / halflife)`).
+pub fn ewm_mean_halflife(c: Column, halflife: f64, adjust: bool = true, ignore_na: bool = false, min_periods: u64 = 1) -> Column fails { bml.core.Error } {
+    let alpha = resolve_ewm_alpha(.Halflife(halflife))?
+    ewm_mean_impl(c, alpha, adjust, ignore_na, min_periods, c.name())?
+}
+
+/// Exponentially weighted moving mean accepting `EwmDecay.Alpha(a)` or `EwmDecay.Halflife(hl)`.
+pub fn ewm_mean_with(c: Column, decay: EwmDecay, adjust: bool = true, ignore_na: bool = false, min_periods: u64 = 1) -> Column fails { bml.core.Error } {
+    let alpha = resolve_ewm_alpha(decay)?
+    ewm_mean_impl(c, alpha, adjust, ignore_na, min_periods, c.name())?
+}
+
+// --- Column method aliases ---
+
+pub fn Column.rolling_sum(c: Column, window: u64, min_periods: u64) -> Column fails { bml.core.Error } {
+    bml.frame.rolling_sum(c, window, min_periods)?
+}
+
+pub fn Column.rolling_mean(c: Column, window: u64, min_periods: u64) -> Column fails { bml.core.Error } {
+    bml.frame.rolling_mean(c, window, min_periods)?
+}
+
+pub fn Column.rolling_std(c: Column, window: u64, min_periods: u64) -> Column fails { bml.core.Error } {
+    bml.frame.rolling_std(c, window, min_periods)?
+}
+
+pub fn Column.rolling_min(c: Column, window: u64, min_periods: u64) -> Column fails { bml.core.Error } {
+    bml.frame.rolling_min(c, window, min_periods)?
+}
+
+pub fn Column.rolling_max(c: Column, window: u64, min_periods: u64) -> Column fails { bml.core.Error } {
+    bml.frame.rolling_max(c, window, min_periods)?
+}
+
+pub fn Column.expanding_sum(c: Column, min_periods: u64 = 1) -> Column fails { bml.core.Error } {
+    bml.frame.expanding_sum(c, min_periods)?
+}
+
+pub fn Column.expanding_mean(c: Column, min_periods: u64 = 1) -> Column fails { bml.core.Error } {
+    bml.frame.expanding_mean(c, min_periods)?
+}
+
+pub fn Column.expanding_std(c: Column, min_periods: u64 = 1) -> Column fails { bml.core.Error } {
+    bml.frame.expanding_std(c, min_periods)?
+}
+
+pub fn Column.ewm_mean(c: Column, alpha: f64, adjust: bool = true, ignore_na: bool = false, min_periods: u64 = 1) -> Column fails { bml.core.Error } {
+    bml.frame.ewm_mean(c, alpha, adjust, ignore_na, min_periods)?
+}
+
+pub fn Column.ewm_mean_halflife(c: Column, halflife: f64, adjust: bool = true, ignore_na: bool = false, min_periods: u64 = 1) -> Column fails { bml.core.Error } {
+    bml.frame.ewm_mean_halflife(c, halflife, adjust, ignore_na, min_periods)?
+}
+
+pub fn Column.ewm_mean_with(c: Column, decay: EwmDecay, adjust: bool = true, ignore_na: bool = false, min_periods: u64 = 1) -> Column fails { bml.core.Error } {
+    bml.frame.ewm_mean_with(c, decay, adjust, ignore_na, min_periods)?
+}

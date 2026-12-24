@@ -1,0 +1,180 @@
+namespace bml.ml
+
+/// Ordinary least squares linear regression.
+@derive(Copy)
+pub struct LinearRegression {
+    pub fit_intercept: bool = true
+}
+
+/// L2-regularized linear regression (ridge).
+@derive(Copy)
+pub struct Ridge {
+    pub alpha: f64 = 1.0
+    pub fit_intercept: bool = true
+}
+
+/// Fitted linear model with f64 coefficients.
+pub struct FittedLinear {
+    priv coefficients: bml.array.Vector
+    priv intercept: f64
+    priv fit_intercept: bool
+}
+
+/// Solve a symmetric positive definite system with Cholesky factorization.
+/// `rel_tol == 0.0` accepts any positive pivot; larger values reject
+/// near-singular pivots relative to the original diagonal entry.
+priv fn solve_cholesky(a: [f64], b: [f64], n: u64, rel_tol: f64) -> Vec<f64> fails { bml.core.Error } {
+    let l: Vec<f64> = []
+    for _ in 0..(n * n) {
+        l.push(0.0)
+    }
+    for i in 0..n {
+        for j in 0..(i + 1) {
+            let sum = a[i * n + j]
+            for k in 0..j {
+                sum -= l[i * n + k] * l[j * n + k]
+            }
+            if i == j {
+                let diag = a[i * n + i]
+                if !sum.is_finite() || sum <= 0.0 {
+                    fail bml.core.Error.Singular { pivot: i }
+                }
+                if rel_tol > 0.0 && sum <= rel_tol * diag.abs() {
+                    fail bml.core.Error.Singular { pivot: i }
+                }
+                l[i * n + j] = sum.sqrt()
+            } else {
+                l[i * n + j] = sum / l[j * n + j]
+            }
+        }
+    }
+    // Forward substitution: L z = b.
+    let z: Vec<f64> = []
+    for i in 0..n {
+        let sum = b[i]
+        for k in 0..i {
+            sum -= l[i * n + k] * z[k]
+        }
+        z.push(sum / l[i * n + i])
+    }
+    // Back substitution: L^T w = z.
+    let w: Vec<f64> = []
+    for _ in 0..n {
+        w.push(0.0)
+    }
+    for rev in 0..n {
+        let i = n - 1 - rev
+        let sum = z[i]
+        for k in (i + 1)..n {
+            sum -= l[k * n + i] * w[k]
+        }
+        let value = sum / l[i * n + i]
+        if !value.is_finite() {
+            fail bml.core.Error.Singular { pivot: i }
+        }
+        w[i] = value
+    }
+    w
+}
+
+priv fn fit_linear_core(x: bml.array.Array, y: bml.array.Vector, fit_intercept: bool, alpha: f64) -> FittedLinear fails { bml.core.Error } {
+    if !alpha.is_finite() || alpha < 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 1 }
+    }
+    validate_targets(x, y)?
+    let n = x.rows()
+    let p = x.cols()
+    let denom = n.to_f64()
+    let xbar: Vec<f64> = []
+    let ybar: f64 = if fit_intercept { y.sum() / denom } else { 0.0 }
+    for j in 0..p {
+        if fit_intercept {
+            let sum: f64 = 0.0
+            for i in 0..n {
+                sum += x.get(i, j)?
+            }
+            xbar.push(sum / denom)
+        } else {
+            xbar.push(0.0)
+        }
+    }
+    let gram: Vec<f64> = []
+    for _ in 0..(p * p) {
+        gram.push(0.0)
+    }
+    let rhs: Vec<f64> = []
+    for _ in 0..p {
+        rhs.push(0.0)
+    }
+    for i in 0..n {
+        let row: Vec<f64> = []
+        for j in 0..p {
+            row.push(x.get(i, j)? - xbar[j])
+        }
+        let yi = y.get(i)?
+        let yc = if fit_intercept { yi - ybar } else { yi }
+        for j in 0..p {
+            let rj = row[j]
+            rhs[j] += rj * yc
+            for k in 0..p {
+                gram[j * p + k] += rj * row[k]
+            }
+        }
+    }
+    for j in 0..p {
+        gram[j * p + j] += alpha
+    }
+    let w = solve_cholesky(gram, rhs, p, 1e-14)?
+    let intercept: f64 = if fit_intercept {
+        let dot: f64 = 0.0
+        for j in 0..p {
+            dot += xbar[j] * w[j]
+        }
+        ybar - dot
+    } else {
+        0.0
+    }
+    FittedLinear {
+        coefficients: bml.array.Vector.from_f64(w)
+        intercept
+        fit_intercept
+    }
+}
+
+pub fn LinearRegression.fit(model: LinearRegression, x: bml.array.Array, y: bml.array.Vector) -> FittedLinear fails { bml.core.Error } {
+    fit_linear_core(x, y, model.fit_intercept, 0.0)?
+}
+
+pub fn Ridge.fit(model: Ridge, x: bml.array.Array, y: bml.array.Vector) -> FittedLinear fails { bml.core.Error } {
+    if !model.alpha.is_finite() || model.alpha < 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 1 }
+    }
+    fit_linear_core(x, y, model.fit_intercept, model.alpha)?
+}
+
+pub fn FittedLinear.coefficients(f: FittedLinear) -> bml.array.Vector {
+    f.coefficients.clone()
+}
+
+pub fn FittedLinear.intercept(f: FittedLinear) -> f64 {
+    f.intercept
+}
+
+pub fn FittedLinear.predict(f: FittedLinear, x: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
+    let p = f.coefficients.len()
+    check_xy_cols(x, p)?
+    let out: Vec<f64> = []
+    for i in 0..x.rows() {
+        let acc: f64 = f.intercept
+        for j in 0..p {
+            acc += x.get(i, j)? * f.coefficients.get(j)?
+        }
+        out.push(acc)
+    }
+    bml.array.Vector.from_f64(out)
+}
+
+pub fn FittedLinear.score(f: FittedLinear, x: bml.array.Array, y: bml.array.Vector) -> f64 fails { bml.core.Error } {
+    let pred = f.predict(x)?
+    r2_score(y, pred)?
+}

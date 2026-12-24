@@ -1,0 +1,454 @@
+namespace bml.torch
+
+// Recurrent cells and unrolled sequence modules (Elman RNN with tanh/relu,
+// GRU, and LSTM). Every step composes directly on the Session tape so
+// reverse-mode `Session.backward` computes exact gradients through time.
+
+/// Nonlinearity for Elman RNN cells and layers.
+@derive(Copy, Eq)
+pub enum RnnNonlinearity {
+    Tanh
+    Relu
+}
+
+priv fn glorot_param(mut s: Session, mut rng: bml.core.SplitMix64, rows: u64, cols: u64) -> u64 fails { bml.core.Error } {
+    let limit = (6.0 / (rows.to_f64() + cols.to_f64())).sqrt()
+    let count = rows * cols
+    let values: Vec<f64> = []
+    for _ in 0..count {
+        let u = rng.next_f64()
+        values.push((2.0 * u - 1.0) * limit)
+    }
+    let w = bml.array.Array.from_f64(rows, cols, values)?
+    Session.param(mut s, w)?
+}
+
+priv fn uniform_hidden_param(mut s: Session, mut rng: bml.core.SplitMix64, rows: u64, cols: u64, hidden: u64) -> u64 fails { bml.core.Error } {
+    let limit = (1.0 / hidden.to_f64()).sqrt()
+    let count = rows * cols
+    let values: Vec<f64> = []
+    for _ in 0..count {
+        let u = rng.next_f64()
+        values.push((2.0 * u - 1.0) * limit)
+    }
+    let w = bml.array.Array.from_f64(rows, cols, values)?
+    Session.param(mut s, w)?
+}
+
+priv fn stack_time_steps(mut s: Session, steps: Vec<u64>, batch: u64, hidden: u64) -> u64 fails { bml.core.Error } {
+    let seq_len = steps.len()
+    if seq_len == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let acc = steps[0]
+    for t in 1..seq_len {
+        acc = concat_cols(mut s, acc, steps[t])?
+    }
+    reshape_3d(mut s, acc, batch, seq_len, hidden)?
+}
+
+/// One Elman RNN step: `h' = act(x @ Wx + h @ Wh + b)` where `act` is `tanh` or `relu`.
+@derive(Copy, Eq)
+pub struct RnnCell {
+    pub weight_input: u64
+    pub weight_hidden: u64
+    pub bias: u64
+    pub input_features: u64
+    pub hidden_features: u64
+    pub nonlinearity: RnnNonlinearity = .Tanh
+}
+
+/// Create an RNN cell with a chosen nonlinearity (`.Tanh` or `.Relu`).
+pub fn RnnCell.with_nonlinearity(
+    mut s: Session,
+    seed: u64,
+    input_features: u64,
+    hidden_features: u64,
+    nonlinearity: RnnNonlinearity,
+) -> RnnCell fails { bml.core.Error } {
+    if input_features == 0 || hidden_features == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_ZERO_DIM }
+    }
+    let rng = bml.core.SplitMix64.new(seed)
+    let seed_x = rng.next_u64()
+    let seed_h = rng.next_u64()
+    let rng_x = bml.core.SplitMix64.new(seed_x)
+    let wx_id = glorot_param(mut s, mut rng_x, input_features, hidden_features)?
+    let rng_h = bml.core.SplitMix64.new(seed_h)
+    let wh_id = glorot_param(mut s, mut rng_h, hidden_features, hidden_features)?
+    let bias = bml.array.Array.zeros(.F64, 1, hidden_features)?
+    let bias_id = Session.param(mut s, bias)?
+    RnnCell {
+        weight_input: wx_id,
+        weight_hidden: wh_id,
+        bias: bias_id,
+        input_features,
+        hidden_features,
+        nonlinearity,
+    }
+}
+
+/// Create a default `tanh` RNN cell. Two child seeds are derived in order from
+/// `SplitMix64(seed)` for `Wx` then `Wh`.
+pub fn RnnCell.new(mut s: Session, seed: u64, input_features: u64, hidden_features: u64) -> RnnCell fails { bml.core.Error } {
+    RnnCell.with_nonlinearity(mut s, seed, input_features, hidden_features, .Tanh)?
+}
+
+/// Parameter IDs `[Wx, Wh, b]`.
+pub fn RnnCell.parameters(cell: RnnCell) -> Vec<u64> {
+    let out: Vec<u64> = []
+    out.push(cell.weight_input)
+    out.push(cell.weight_hidden)
+    out.push(cell.bias)
+    out
+}
+
+/// One RNN step from input `x_id` `(batch x input)` and previous hidden `h_id`
+/// `(batch x hidden)`; returns the new hidden node `(batch x hidden)`.
+pub fn RnnCell.forward(cell: RnnCell, mut s: Session, x_id: u64, h_id: u64) -> u64 fails { bml.core.Error } {
+    let x = s.tensor(x_id)?
+    let h = s.tensor(h_id)?
+    if x.cols() != cell.input_features {
+        fail bml.core.Error.DimensionMismatch { lhs: x.cols(), rhs: cell.input_features }
+    }
+    if h.cols() != cell.hidden_features {
+        fail bml.core.Error.DimensionMismatch { lhs: h.cols(), rhs: cell.hidden_features }
+    }
+    if x.rows() != h.rows() {
+        fail bml.core.Error.ShapeMismatch { rows: x.rows(), cols: x.cols(), len: h.len() }
+    }
+    let a = matmul(mut s, x_id, cell.weight_input)?
+    let b = matmul(mut s, h_id, cell.weight_hidden)?
+    let c = add(mut s, a, b)?
+    let d = add(mut s, c, cell.bias)?
+    match cell.nonlinearity {
+        .Tanh => tanh(mut s, d)?,
+        .Relu => relu(mut s, d)?,
+    }
+}
+
+/// Multi-step Elman RNN layer over 3D `(batch, seq_len, input_features)` tensors.
+@derive(Copy, Eq)
+pub struct Rnn {
+    pub cell: RnnCell
+}
+
+pub fn Rnn.new(
+    mut s: Session,
+    seed: u64,
+    input_features: u64,
+    hidden_features: u64,
+    nonlinearity: RnnNonlinearity,
+) -> Rnn fails { bml.core.Error } {
+    let cell = RnnCell.with_nonlinearity(mut s, seed, input_features, hidden_features, nonlinearity)?
+    Rnn { cell }
+}
+
+pub fn Rnn.parameters(rnn: Rnn) -> Vec<u64> {
+    RnnCell.parameters(rnn.cell)
+}
+
+/// Unroll `Rnn` over a 3D input `(batch, seq_len, input_features)` and optional
+/// initial hidden state `(batch x hidden_features)` (zeros if `.None`).
+/// Returns `(output_seq_3d_id, h_last_2d_id)`.
+pub fn Rnn.forward(rnn: Rnn, mut s: Session, x_id: u64, h0_id: Option<u64>) -> (u64, u64) fails { bml.core.Error } {
+    let btd = s.shape_3d(x_id)?
+    let batch = btd.0
+    let seq_len = btd.1
+    let d_in = btd.2
+    if d_in != rnn.cell.input_features {
+        fail bml.core.Error.DimensionMismatch { lhs: d_in, rhs: rnn.cell.input_features }
+    }
+    let h_cur = match h0_id {
+        .Some(hid) => {
+            let hv = s.tensor(hid)?
+            if hv.rows() != batch || hv.cols() != rnn.cell.hidden_features {
+                fail bml.core.Error.ShapeMismatch { rows: batch, cols: rnn.cell.hidden_features, len: hv.len() }
+            }
+            hid
+        }
+        .None => Session.leaf(mut s, bml.array.Array.zeros(.F64, batch, rnn.cell.hidden_features)?)?,
+    }
+    let steps: Vec<u64> = []
+    for t in 0..seq_len {
+        let xt = slice_cols(mut s, x_id, t * d_in, (t + 1) * d_in)?
+        h_cur = RnnCell.forward(rnn.cell, mut s, xt, h_cur)?
+        steps.push(h_cur)
+    }
+    let seq_out = stack_time_steps(mut s, steps, batch, rnn.cell.hidden_features)?
+    (seq_out, h_cur)
+}
+
+/// Gated Recurrent Unit (GRU) cell:
+/// `r = sigmoid(x @ W_ir + b_ir + h @ W_hr + b_hr)`
+/// `z = sigmoid(x @ W_iz + b_iz + h @ W_hz + b_hz)`
+/// `n = tanh(x @ W_in + b_in + r * (h @ W_hn + b_hn))`
+/// `h' = (1 - z) * n + z * h = n + z * (h - n)`
+/// Gates `(r, z, n)` are packed column-wise into `(input x 3*hidden)` and `(hidden x 3*hidden)`.
+@derive(Copy, Eq)
+pub struct GruCell {
+    pub weight_ih: u64
+    pub weight_hh: u64
+    pub bias_ih: u64
+    pub bias_hh: u64
+    pub input_features: u64
+    pub hidden_features: u64
+}
+
+pub fn GruCell.new(mut s: Session, seed: u64, input_features: u64, hidden_features: u64) -> GruCell fails { bml.core.Error } {
+    if input_features == 0 || hidden_features == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_ZERO_DIM }
+    }
+    let rng = bml.core.SplitMix64.new(seed)
+    let s1 = rng.next_u64()
+    let s2 = rng.next_u64()
+    let gate_cols = 3 * hidden_features
+    let rng1 = bml.core.SplitMix64.new(s1)
+    let w_ih = uniform_hidden_param(mut s, mut rng1, input_features, gate_cols, hidden_features)?
+    let rng2 = bml.core.SplitMix64.new(s2)
+    let w_hh = uniform_hidden_param(mut s, mut rng2, hidden_features, gate_cols, hidden_features)?
+    let b_ih = Session.param(mut s, bml.array.Array.zeros(.F64, 1, gate_cols)?)?
+    let b_hh = Session.param(mut s, bml.array.Array.zeros(.F64, 1, gate_cols)?)?
+    GruCell { weight_ih: w_ih, weight_hh: w_hh, bias_ih: b_ih, bias_hh: b_hh, input_features, hidden_features }
+}
+
+/// Parameter IDs `[weight_ih, weight_hh, bias_ih, bias_hh]`.
+pub fn GruCell.parameters(cell: GruCell) -> Vec<u64> {
+    let out: Vec<u64> = []
+    out.push(cell.weight_ih)
+    out.push(cell.weight_hh)
+    out.push(cell.bias_ih)
+    out.push(cell.bias_hh)
+    out
+}
+
+/// One GRU step from `x_id` `(batch x input)` and `h_id` `(batch x hidden)`.
+pub fn GruCell.forward(cell: GruCell, mut s: Session, x_id: u64, h_id: u64) -> u64 fails { bml.core.Error } {
+    let x = s.tensor(x_id)?
+    let h = s.tensor(h_id)?
+    let hid = cell.hidden_features
+    if x.cols() != cell.input_features {
+        fail bml.core.Error.DimensionMismatch { lhs: x.cols(), rhs: cell.input_features }
+    }
+    if h.cols() != hid {
+        fail bml.core.Error.DimensionMismatch { lhs: h.cols(), rhs: hid }
+    }
+    if x.rows() != h.rows() {
+        fail bml.core.Error.ShapeMismatch { rows: x.rows(), cols: x.cols(), len: h.len() }
+    }
+    let xw = matmul(mut s, x_id, cell.weight_ih)?
+    let gi = add(mut s, xw, cell.bias_ih)?
+    let hw = matmul(mut s, h_id, cell.weight_hh)?
+    let gh = add(mut s, hw, cell.bias_hh)?
+    let i_r = slice_cols(mut s, gi, 0, hid)?
+    let i_z = slice_cols(mut s, gi, hid, 2 * hid)?
+    let i_n = slice_cols(mut s, gi, 2 * hid, 3 * hid)?
+    let h_r = slice_cols(mut s, gh, 0, hid)?
+    let h_z = slice_cols(mut s, gh, hid, 2 * hid)?
+    let h_n = slice_cols(mut s, gh, 2 * hid, 3 * hid)?
+
+    let pre_r = add(mut s, i_r, h_r)?
+    let r_gate = sigmoid(mut s, pre_r)?
+    let pre_z = add(mut s, i_z, h_z)?
+    let z_gate = sigmoid(mut s, pre_z)?
+    let reset_hn = mul(mut s, r_gate, h_n)?
+    let pre_n = add(mut s, i_n, reset_hn)?
+    let n_gate = tanh(mut s, pre_n)?
+    let diff = sub(mut s, h_id, n_gate)?
+    let weighted = mul(mut s, z_gate, diff)?
+    add(mut s, n_gate, weighted)?
+}
+
+/// Multi-step GRU layer over 3D `(batch, seq_len, input_features)` sequences.
+@derive(Copy, Eq)
+pub struct Gru {
+    pub cell: GruCell
+}
+
+pub fn Gru.new(mut s: Session, seed: u64, input_features: u64, hidden_features: u64) -> Gru fails { bml.core.Error } {
+    let cell = GruCell.new(mut s, seed, input_features, hidden_features)?
+    Gru { cell }
+}
+
+pub fn Gru.parameters(gru: Gru) -> Vec<u64> {
+    GruCell.parameters(gru.cell)
+}
+
+/// Unroll `Gru` over a 3D input `(batch, seq_len, input_features)` and optional
+/// initial hidden state `(batch x hidden_features)` (zeros if `.None`).
+/// Returns `(output_seq_3d_id, h_last_2d_id)`.
+pub fn Gru.forward(gru: Gru, mut s: Session, x_id: u64, h0_id: Option<u64>) -> (u64, u64) fails { bml.core.Error } {
+    let btd = s.shape_3d(x_id)?
+    let batch = btd.0
+    let seq_len = btd.1
+    let d_in = btd.2
+    if d_in != gru.cell.input_features {
+        fail bml.core.Error.DimensionMismatch { lhs: d_in, rhs: gru.cell.input_features }
+    }
+    let h_cur = match h0_id {
+        .Some(hid) => {
+            let hv = s.tensor(hid)?
+            if hv.rows() != batch || hv.cols() != gru.cell.hidden_features {
+                fail bml.core.Error.ShapeMismatch { rows: batch, cols: gru.cell.hidden_features, len: hv.len() }
+            }
+            hid
+        }
+        .None => Session.leaf(mut s, bml.array.Array.zeros(.F64, batch, gru.cell.hidden_features)?)?,
+    }
+    let steps: Vec<u64> = []
+    for t in 0..seq_len {
+        let xt = slice_cols(mut s, x_id, t * d_in, (t + 1) * d_in)?
+        h_cur = GruCell.forward(gru.cell, mut s, xt, h_cur)?
+        steps.push(h_cur)
+    }
+    let seq_out = stack_time_steps(mut s, steps, batch, gru.cell.hidden_features)?
+    (seq_out, h_cur)
+}
+
+/// Long Short-Term Memory (LSTM) cell:
+/// `gates = x @ W_ih + b_ih + h @ W_hh + b_hh`
+/// `i = sigmoid(gates[0..H])`, `f = sigmoid(gates[H..2H])`,
+/// `g = tanh(gates[2H..3H])`, `o = sigmoid(gates[3H..4H])`
+/// `c' = f * c + i * g`, `h' = o * tanh(c')`.
+@derive(Copy, Eq)
+pub struct LstmCell {
+    pub weight_ih: u64
+    pub weight_hh: u64
+    pub bias_ih: u64
+    pub bias_hh: u64
+    pub input_features: u64
+    pub hidden_features: u64
+}
+
+pub fn LstmCell.new(mut s: Session, seed: u64, input_features: u64, hidden_features: u64) -> LstmCell fails { bml.core.Error } {
+    if input_features == 0 || hidden_features == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_ZERO_DIM }
+    }
+    let rng = bml.core.SplitMix64.new(seed)
+    let s1 = rng.next_u64()
+    let s2 = rng.next_u64()
+    let gate_cols = 4 * hidden_features
+    let rng1 = bml.core.SplitMix64.new(s1)
+    let w_ih = uniform_hidden_param(mut s, mut rng1, input_features, gate_cols, hidden_features)?
+    let rng2 = bml.core.SplitMix64.new(s2)
+    let w_hh = uniform_hidden_param(mut s, mut rng2, hidden_features, gate_cols, hidden_features)?
+    let b_ih = Session.param(mut s, bml.array.Array.zeros(.F64, 1, gate_cols)?)?
+    let b_hh = Session.param(mut s, bml.array.Array.zeros(.F64, 1, gate_cols)?)?
+    LstmCell { weight_ih: w_ih, weight_hh: w_hh, bias_ih: b_ih, bias_hh: b_hh, input_features, hidden_features }
+}
+
+/// Parameter IDs `[weight_ih, weight_hh, bias_ih, bias_hh]`.
+pub fn LstmCell.parameters(cell: LstmCell) -> Vec<u64> {
+    let out: Vec<u64> = []
+    out.push(cell.weight_ih)
+    out.push(cell.weight_hh)
+    out.push(cell.bias_ih)
+    out.push(cell.bias_hh)
+    out
+}
+
+/// One LSTM step from `x_id` `(batch x input)`, `h_id` `(batch x hidden)`, and
+/// `c_id` `(batch x hidden)`. Returns `(h_next_id, c_next_id)`.
+pub fn LstmCell.forward(cell: LstmCell, mut s: Session, x_id: u64, h_id: u64, c_id: u64) -> (u64, u64) fails { bml.core.Error } {
+    let x = s.tensor(x_id)?
+    let h = s.tensor(h_id)?
+    let c = s.tensor(c_id)?
+    let hid = cell.hidden_features
+    if x.cols() != cell.input_features {
+        fail bml.core.Error.DimensionMismatch { lhs: x.cols(), rhs: cell.input_features }
+    }
+    if h.cols() != hid {
+        fail bml.core.Error.DimensionMismatch { lhs: h.cols(), rhs: hid }
+    }
+    if c.cols() != hid {
+        fail bml.core.Error.DimensionMismatch { lhs: c.cols(), rhs: hid }
+    }
+    if x.rows() != h.rows() || x.rows() != c.rows() {
+        fail bml.core.Error.ShapeMismatch { rows: x.rows(), cols: hid, len: c.len() }
+    }
+    let xw = matmul(mut s, x_id, cell.weight_ih)?
+    let gi = add(mut s, xw, cell.bias_ih)?
+    let hw = matmul(mut s, h_id, cell.weight_hh)?
+    let gh = add(mut s, hw, cell.bias_hh)?
+    let gates = add(mut s, gi, gh)?
+
+    let s_i = slice_cols(mut s, gates, 0, hid)?
+    let i_gate = sigmoid(mut s, s_i)?
+    let s_f = slice_cols(mut s, gates, hid, 2 * hid)?
+    let f_gate = sigmoid(mut s, s_f)?
+    let s_g = slice_cols(mut s, gates, 2 * hid, 3 * hid)?
+    let g_gate = tanh(mut s, s_g)?
+    let s_o = slice_cols(mut s, gates, 3 * hid, 4 * hid)?
+    let o_gate = sigmoid(mut s, s_o)?
+
+    let fc = mul(mut s, f_gate, c_id)?
+    let ig = mul(mut s, i_gate, g_gate)?
+    let c_next = add(mut s, fc, ig)?
+    let tc = tanh(mut s, c_next)?
+    let h_next = mul(mut s, o_gate, tc)?
+    (h_next, c_next)
+}
+
+/// Multi-step LSTM layer over 3D `(batch, seq_len, input_features)` sequences.
+@derive(Copy, Eq)
+pub struct Lstm {
+    pub cell: LstmCell
+}
+
+pub fn Lstm.new(mut s: Session, seed: u64, input_features: u64, hidden_features: u64) -> Lstm fails { bml.core.Error } {
+    let cell = LstmCell.new(mut s, seed, input_features, hidden_features)?
+    Lstm { cell }
+}
+
+pub fn Lstm.parameters(lstm: Lstm) -> Vec<u64> {
+    LstmCell.parameters(lstm.cell)
+}
+
+/// Unroll `Lstm` over a 3D input `(batch, seq_len, input_features)` and optional
+/// initial `(h0_id, c0_id)` pair (each `(batch x hidden_features)`, zeros if `.None`).
+/// Returns `(output_seq_3d_id, h_last_2d_id, c_last_2d_id)`.
+pub fn Lstm.forward(
+    lstm: Lstm,
+    mut s: Session,
+    x_id: u64,
+    state0: Option<(u64, u64)>,
+) -> (u64, u64, u64) fails { bml.core.Error } {
+    let btd = s.shape_3d(x_id)?
+    let batch = btd.0
+    let seq_len = btd.1
+    let d_in = btd.2
+    let hid = lstm.cell.hidden_features
+    if d_in != lstm.cell.input_features {
+        fail bml.core.Error.DimensionMismatch { lhs: d_in, rhs: lstm.cell.input_features }
+    }
+    let init_pair = match state0 {
+        .Some(pair) => {
+            let hv = s.tensor(pair.0)?
+            let cv = s.tensor(pair.1)?
+            if hv.rows() != batch || hv.cols() != hid {
+                fail bml.core.Error.ShapeMismatch { rows: batch, cols: hid, len: hv.len() }
+            }
+            if cv.rows() != batch || cv.cols() != hid {
+                fail bml.core.Error.ShapeMismatch { rows: batch, cols: hid, len: cv.len() }
+            }
+            pair
+        }
+        .None => {
+            let h0 = Session.leaf(mut s, bml.array.Array.zeros(.F64, batch, hid)?)?
+            let c0 = Session.leaf(mut s, bml.array.Array.zeros(.F64, batch, hid)?)?
+            (h0, c0)
+        }
+    }
+    let h_cur = init_pair.0
+    let c_cur = init_pair.1
+    let steps: Vec<u64> = []
+    for t in 0..seq_len {
+        let xt = slice_cols(mut s, x_id, t * d_in, (t + 1) * d_in)?
+        let step_out = LstmCell.forward(lstm.cell, mut s, xt, h_cur, c_cur)?
+        h_cur = step_out.0
+        c_cur = step_out.1
+        steps.push(h_cur)
+    }
+    let seq_out = stack_time_steps(mut s, steps, batch, hid)?
+    (seq_out, h_cur, c_cur)
+}

@@ -1,0 +1,311 @@
+namespace bml.ml
+
+priv fn s4c_test_reseal(payload: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    bml.core.seal(payload, mut out)
+    out
+}
+
+test "stage4 codec: FittedKMeans round trip and corruption detection" {
+    let x = bml.array.Array.from_f64(6, 2, [
+        0.0, 0.0,
+        0.2, 0.1,
+        0.1, 0.2,
+        5.0, 5.0,
+        5.1, 4.9,
+        5.2, 5.1,
+    ])?
+    let fit = (KMeans { n_clusters: 2, seed: 3, n_init: 2, max_iter: 50, tol: 1e-6 }).fit(x)?
+    let bytes = fit.to_bytes()
+    assert bytes.len() > 20
+    let fit2 = FittedKMeans.from_bytes(bytes)?
+    assert fit2.n_iter() == fit.n_iter()
+    assert std.f64.to_bits(fit2.inertia()) == std.f64.to_bits(fit.inertia())
+    let c1 = fit.centers()?
+    let c2 = fit2.centers()?
+    assert c1.shape() == c2.shape()
+    for i in 0..c1.rows() {
+        for j in 0..c1.cols() {
+            assert std.f64.to_bits(c1.get(i, j)?) == std.f64.to_bits(c2.get(i, j)?)
+        }
+    }
+    let l1 = fit.labels()
+    let l2 = fit2.labels()
+    assert l1.len() == l2.len()
+    for i in 0..l1.len() {
+        assert l1.get(i)? == l2.get(i)?
+    }
+    let query = bml.array.Array.from_f64(2, 2, [0.05, 0.05, 5.0, 5.1])?
+    let p1 = fit.predict(query)?
+    let p2 = fit2.predict(query)?
+    for i in 0..2 {
+        assert p1.get(i)? == p2.get(i)?
+    }
+
+    let corrupted = bytes.clone()
+    corrupted[bytes.len() - 1] ^= 1
+    let checksum = try {
+        let m = FittedKMeans.from_bytes(corrupted)?
+        let _ = m.inertia()
+        false
+    } catch {
+        bml.core.Error.ChecksumMismatch => true,
+        _ => false,
+    }
+    assert checksum
+
+    let truncated = bytes.slice(0, bytes.len() - 3)
+    let bad_trunc = try {
+        let m = FittedKMeans.from_bytes(truncated)?
+        let _ = m.inertia()
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true,
+        _ => false,
+    }
+    assert bad_trunc
+
+    let payload = bml.core.unseal(bytes)?
+    let wrong_tag = payload.clone()
+    wrong_tag[8] = 9
+    let bad_tag = try {
+        let m = FittedKMeans.from_bytes(s4c_test_reseal(wrong_tag))?
+        let _ = m.inertia()
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true,
+        _ => false,
+    }
+    assert bad_tag
+    let wrong_version = payload.clone()
+    wrong_version[4] = 2
+    let bad_version = try {
+        let m = FittedKMeans.from_bytes(s4c_test_reseal(wrong_version))?
+        let _ = m.inertia()
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true,
+        _ => false,
+    }
+    assert bad_version
+    let bad_magic = payload.clone()
+    bad_magic[0] = 0x43
+    let magic = try {
+        let m = FittedKMeans.from_bytes(s4c_test_reseal(bad_magic))?
+        let _ = m.inertia()
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true,
+        _ => false,
+    }
+    assert magic
+    let trailing = payload.clone()
+    trailing.push(0)
+    let bad_trailing = try {
+        let m = FittedKMeans.from_bytes(s4c_test_reseal(trailing))?
+        let _ = m.inertia()
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true,
+        _ => false,
+    }
+    assert bad_trailing
+}
+
+test "stage4 codec: FittedPCA round trip and cross-tag rejection" {
+    let x = bml.array.Array.from_f64(6, 3, [
+        1.0, 2.0, 3.0,
+        2.0, 1.0, 0.0,
+        3.0, 5.0, 2.0,
+        4.0, 3.0, 7.0,
+        0.0, 4.0, 1.0,
+        2.0, 2.0, 5.0,
+    ])?
+    let fit = (PCA { n_components: 2 }).fit(x)?
+    let bytes = fit.to_bytes()
+    let fit2 = FittedPCA.from_bytes(bytes)?
+    assert fit2.n_components() == fit.n_components()
+    for name in 0..1 {
+        let v1 = if name == 0 { fit.mean() } else { fit.explained_variance() }
+        let v2 = if name == 0 { fit2.mean() } else { fit2.explained_variance() }
+        assert v1.len() == v2.len()
+        for i in 0..v1.len() {
+            assert std.f64.to_bits(v1.get(i)?) == std.f64.to_bits(v2.get(i)?)
+        }
+    }
+    let r1 = fit.explained_variance_ratio()
+    let r2 = fit2.explained_variance_ratio()
+    for i in 0..r1.len() {
+        assert std.f64.to_bits(r1.get(i)?) == std.f64.to_bits(r2.get(i)?)
+    }
+    let c1 = fit.components()?
+    let c2 = fit2.components()?
+    assert c1.shape() == c2.shape()
+    for i in 0..c1.rows() {
+        for j in 0..c1.cols() {
+            assert std.f64.to_bits(c1.get(i, j)?) == std.f64.to_bits(c2.get(i, j)?)
+        }
+    }
+    let z1 = fit.transform(x)?
+    let z2 = fit2.transform(x)?
+    for i in 0..6 {
+        for j in 0..2 {
+            assert std.f64.to_bits(z1.get(i, j)?) == std.f64.to_bits(z2.get(i, j)?)
+        }
+    }
+    let inv1 = fit.inverse_transform(z1)?
+    let inv2 = fit2.inverse_transform(z2)?
+    for i in 0..6 {
+        for j in 0..3 {
+            assert std.f64.to_bits(inv1.get(i, j)?) == std.f64.to_bits(inv2.get(i, j)?)
+        }
+    }
+    assert std.f64.to_bits(fit.score(x)?) == std.f64.to_bits(fit2.score(x)?)
+
+    let corrupted = bytes.clone()
+    corrupted[bytes.len() - 1] ^= 1
+    let checksum = try {
+        let m = FittedPCA.from_bytes(corrupted)?
+        let _ = m.mean()
+        false
+    } catch {
+        bml.core.Error.ChecksumMismatch => true,
+        _ => false,
+    }
+    assert checksum
+    let payload = bml.core.unseal(bytes)?
+    let wrong_tag = payload.clone()
+    wrong_tag[8] = 8
+    let bad_tag = try {
+        let m = FittedPCA.from_bytes(s4c_test_reseal(wrong_tag))?
+        let _ = m.mean()
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true,
+        _ => false,
+    }
+    assert bad_tag
+    let trailing = payload.clone()
+    trailing.push(0)
+    let bad_trailing = try {
+        let m = FittedPCA.from_bytes(s4c_test_reseal(trailing))?
+        let _ = m.mean()
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true,
+        _ => false,
+    }
+    assert bad_trailing
+
+    // A KMeans payload has the same envelope/header but a different model tag.
+    let kx = bml.array.Array.from_f64(4, 1, [0.0, 0.1, 2.0, 2.1])?
+    let km = (KMeans { n_clusters: 2, seed: 1 }).fit(kx)?
+    let cross = km.to_bytes()
+    let cross_err = try {
+        let m = FittedPCA.from_bytes(cross)?
+        let _ = m.mean()
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true,
+        _ => false,
+    }
+    assert cross_err
+}
+
+test "stage4 codec: FittedGaussianNB round trip and corruption detection" {
+    let x = bml.array.Array.from_f64(4, 2, [0.0, 0.0, 0.0, 2.0, 4.0, 0.0, 4.0, 2.0])?
+    let y = bml.array.Vector.from_f64([0.0, 0.0, 1.0, 1.0])
+    let fit = (GaussianNB { var_smoothing: 0.25 }).fit(x, y)?
+    let bytes = fit.to_bytes()
+    let fit2 = FittedGaussianNB.from_bytes(bytes)?
+    let c1 = fit.classes()
+    let c2 = fit2.classes()
+    for i in 0..c1.len() {
+        assert std.f64.to_bits(c1.get(i)?) == std.f64.to_bits(c2.get(i)?)
+    }
+    let p1 = fit.class_prior()
+    let p2 = fit2.class_prior()
+    for i in 0..p1.len() {
+        assert std.f64.to_bits(p1.get(i)?) == std.f64.to_bits(p2.get(i)?)
+    }
+    let t1 = fit.theta()?
+    let t2 = fit2.theta()?
+    let v1 = fit.var()?
+    let v2 = fit2.var()?
+    assert t1.shape() == t2.shape() && v1.shape() == v2.shape()
+    for i in 0..t1.rows() {
+        for j in 0..t1.cols() {
+            assert std.f64.to_bits(t1.get(i, j)?) == std.f64.to_bits(t2.get(i, j)?)
+            assert std.f64.to_bits(v1.get(i, j)?) == std.f64.to_bits(v2.get(i, j)?)
+        }
+    }
+    let query = bml.array.Array.from_f64(2, 2, [0.5, 1.0, 3.5, 1.0])?
+    let pr1 = fit.predict_proba(query)?
+    let pr2 = fit2.predict_proba(query)?
+    for i in 0..2 {
+        for j in 0..2 {
+            assert std.f64.to_bits(pr1.get(i, j)?) == std.f64.to_bits(pr2.get(i, j)?)
+        }
+    }
+    let pred1 = fit.predict(query)?
+    let pred2 = fit2.predict(query)?
+    for i in 0..2 {
+        assert pred1.get(i)? == pred2.get(i)?
+    }
+
+    let corrupted = bytes.clone()
+    corrupted[bytes.len() - 1] ^= 1
+    let checksum = try {
+        let m = FittedGaussianNB.from_bytes(corrupted)?
+        let _ = m.classes()
+        false
+    } catch {
+        bml.core.Error.ChecksumMismatch => true,
+        _ => false,
+    }
+    assert checksum
+    let payload = bml.core.unseal(bytes)?
+    let wrong_version = payload.clone()
+    wrong_version[4] = 3
+    let bad_version = try {
+        let m = FittedGaussianNB.from_bytes(s4c_test_reseal(wrong_version))?
+        let _ = m.classes()
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true,
+        _ => false,
+    }
+    assert bad_version
+    let wrong_tag = payload.clone()
+    wrong_tag[8] = 4
+    let bad_tag = try {
+        let m = FittedGaussianNB.from_bytes(s4c_test_reseal(wrong_tag))?
+        let _ = m.classes()
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true,
+        _ => false,
+    }
+    assert bad_tag
+    let trailing = payload.clone()
+    trailing.push(0)
+    let bad_trailing = try {
+        let m = FittedGaussianNB.from_bytes(s4c_test_reseal(trailing))?
+        let _ = m.classes()
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true,
+        _ => false,
+    }
+    assert bad_trailing
+    let truncated = bytes.slice(0, 15)
+    let bad_short = try {
+        let m = FittedGaussianNB.from_bytes(truncated)?
+        let _ = m.classes()
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true,
+        _ => false,
+    }
+    assert bad_short
+}

@@ -1,0 +1,79 @@
+namespace bml.sci
+
+test "convolve_mode and correlate support Full, Same, and Valid" {
+    let a = bml.array.Vector.from_f64([1.0, 2.0, 3.0, 4.0])
+    let b = bml.array.Vector.from_f64([1.0, 0.5, -1.0])
+
+    let c_full = convolve_mode(a, b, .Full)?
+    assert c_full.to_f64_vec() == convolve(a, b)?.to_f64_vec()
+    assert c_full.len() == 6
+
+    let c_same = convolve_mode(a, b, .Same)?
+    assert c_same.len() == 4
+    assert c_same.to_f64_vec() == [2.5, 3.0, 3.5, -1.0]
+
+    let c_valid = convolve_mode(a, b, .Valid)?
+    assert c_valid.len() == 2
+    assert c_valid.to_f64_vec() == [3.0, 3.5]
+
+    // Cross-correlation matching numpy.correlate([1, 2, 3], [0, 1, 0.5])
+    let x = bml.array.Vector.from_f64([1.0, 2.0, 3.0])
+    let y = bml.array.Vector.from_f64([0.0, 1.0, 0.5])
+    assert correlate(x, y, .Full)?.to_f64_vec() == [0.5, 2.0, 3.5, 3.0, 0.0]
+    assert correlate(x, y, .Same)?.to_f64_vec() == [2.0, 3.5, 3.0]
+    assert correlate(x, y, .Valid)?.to_f64_vec() == [3.5]
+}
+
+test "window functions hann, hamming, and blackman satisfy symmetry and endpoint values" {
+    let w_hann = hann(5)
+    assert w_hann.get(0)?.abs() < 1e-15 && w_hann.get(4)?.abs() < 1e-15
+    assert (w_hann.get(2)? - 1.0).abs() < 1e-15
+    assert (w_hann.get(1)? - 0.5).abs() < 1e-14 && (w_hann.get(3)? - 0.5).abs() < 1e-14
+
+    let w_ham = hamming(5)
+    assert (w_ham.get(0)? - 0.08).abs() < 1e-14 && (w_ham.get(4)? - 0.08).abs() < 1e-14
+    assert (w_ham.get(2)? - 1.0).abs() < 1e-14
+
+    let w_blk = blackman(5)
+    assert w_blk.get(0)?.abs() < 1e-14 && w_blk.get(4)?.abs() < 1e-14
+    assert (w_blk.get(2)? - 1.0).abs() < 1e-14
+    assert hann(1).to_f64_vec() == [1.0]
+}
+
+test "lfilter computes exact FIR moving average and IIR geometric impulse response" {
+    // FIR 2-tap [0.5, 0.5]
+    let x = bml.array.Vector.from_f64([2.0, 4.0, 6.0, 8.0])
+    let y_fir = lfilter(bml.array.Vector.from_f64([0.5, 0.5]), bml.array.Vector.from_f64([1.0]), x)?
+    assert y_fir.to_f64_vec() == [1.0, 3.0, 5.0, 7.0]
+
+    // First-order IIR with non-unit a[0]: 2*y[n] - 1*y[n-1] = 2*x[n] -> y[n] = 0.5*y[n-1] + x[n]
+    let imp = bml.array.Vector.from_f64([1.0, 0.0, 0.0, 0.0, 0.0])
+    let y_iir = lfilter(bml.array.Vector.from_f64([2.0]), bml.array.Vector.from_f64([2.0, -1.0]), imp)?
+    assert (y_iir.get(0)? - 1.0).abs() < 1e-15
+    assert (y_iir.get(1)? - 0.5).abs() < 1e-15
+    assert (y_iir.get(2)? - 0.25).abs() < 1e-15
+    assert (y_iir.get(4)? - 0.0625).abs() < 1e-15
+}
+
+test "periodogram and welch localize sinusoidal frequency peak and conserve power" {
+    // fs = 64 Hz, N = 64, pure tone at 12 Hz with amplitude A = 2.0 -> mean AC power = A^2 / 2 = 2.0
+    let fs: f64 = 64.0
+    let samples: Vec<f64> = []
+    for n in 0..64 {
+        let t = n.to_f64() / fs
+        samples.push(2.0 * (TAU * 12.0 * t).cos() + 1.5)
+    }
+    let sig = bml.array.Vector.from_f64(samples)
+    let (freqs, psd) = periodogram(sig, fs)?
+    assert freqs.len() == 33 && psd.len() == 33
+    let peak_bin = psd.argmax()?
+    assert (freqs.get(peak_bin)? - 12.0).abs() < 1e-12
+    // Integrated power sum(psd) * df == A^2 / 2 == 2.0 (mean offset 1.5 removed by detrending!)
+    let df = fs / 64.0
+    assert (psd.sum() * df - 2.0).abs() < 1e-11
+
+    let (w_freqs, w_psd) = welch(sig, fs, 32, 16)?
+    assert w_freqs.len() == 17 && w_psd.len() == 17
+    let w_peak = w_psd.argmax()?
+    assert (w_freqs.get(w_peak)? - 12.0).abs() < 1e-12
+}

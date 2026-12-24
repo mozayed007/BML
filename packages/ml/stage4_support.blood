@@ -1,0 +1,49 @@
+namespace bml.ml
+
+// Shared helpers for the Stage 4 breadth modules.
+
+/// Validate a prediction design matrix: non-empty, finite, and `p` columns.
+priv fn s4_check_predict_x(x: bml.array.Array, p: u64) -> () fails { bml.core.Error } {
+    if x.rows() == 0 || x.cols() == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    if x.cols() != p {
+        fail bml.core.Error.DimensionMismatch { lhs: x.cols(), rhs: p }
+    }
+    check_array_finite(x)?
+}
+
+/// Sorted unique finite f64 values (ascending).
+priv fn s4_sorted_unique(values: [f64]) -> Vec<f64> {
+    let sorted: Vec<f64> = []
+    for v in values {
+        sorted.push(v)
+    }
+    sorted.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let out: Vec<f64> = []
+    for v in sorted {
+        if out.len() == 0 || out[out.len() - 1] != v {
+            out.push(v)
+        }
+    }
+    out
+}
+
+/// Index of `label` in sorted `classes`, if present.
+priv fn s4_class_index(classes: [f64], label: f64) -> Option<u64> {
+    for c in 0..classes.len() {
+        if classes[c] == label {
+            return .Some(c)
+        }
+    }
+    .None
+}
+
+/// Convert a validated Vector of class labels to Vec<f64>.
+priv fn s4_vector_values(v: bml.array.Vector) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 0..v.len() {
+        out.push(v.get(i) ?? 0.0)
+    }
+    out
+}

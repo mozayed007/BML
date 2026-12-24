@@ -1,0 +1,635 @@
+namespace bml.frame
+
+/// Column storage dtypes supported by bml.frame.
+@derive(Copy, Eq, Show)
+pub enum DType {
+    F64
+    F32
+    I64
+    Bool
+    Str
+}
+
+// Error codes carried in bml.core.Error.InvalidConfig by bml.frame semantic
+// failures. Bounds failures use IndexOutOfBounds, length disagreements use
+// DimensionMismatch, and valid non-finite values rejected by numeric
+// conversions use NonFinite { index }.
+
+/// A getter or conversion read a null cell.
+pub const ERR_MISSING: u64 = 1
+/// A getter or operation saw a column with the wrong dtype.
+pub const ERR_DTYPE: u64 = 2
+/// A frame, selection, or schema would contain duplicate column names.
+pub const ERR_DUPLICATE_COLUMN: u64 = 3
+/// A named column does not exist in the frame.
+pub const ERR_COLUMN_NOT_FOUND: u64 = 4
+/// A stack or column concatenation disagrees on column names or dtypes.
+pub const ERR_SCHEMA_MISMATCH: u64 = 5
+/// A general invalid argument, including a bad constant fill value.
+pub const ERR_INVALID_CONFIG: u64 = 6
+/// CSV quoting is malformed (unclosed quote, stray quote, or text after a closing quote).
+pub const ERR_CSV_SYNTAX: u64 = 7
+/// CSV delimiter is not allowed.
+pub const ERR_CSV_DELIMITER: u64 = 8
+/// CSV header has an empty column name.
+pub const ERR_CSV_HEADER: u64 = 9
+/// CSV record width differs from the header or first row.
+pub const ERR_CSV_WIDTH: u64 = 10
+/// A join or groupby key is not I64 or Str, or the two join key dtypes differ.
+pub const ERR_KEY_TYPE: u64 = 11
+/// An operation requires a numeric column but received another dtype.
+pub const ERR_NON_NUMERIC: u64 = 12
+/// A constant value cannot be represented in the target numeric dtype.
+pub const ERR_VALUE_RANGE: u64 = 13
+/// Division by zero in numeric column or scalar arithmetic.
+pub const ERR_DIVIDE_BY_ZERO: u64 = 14
+/// Invalid or out-of-range ISO YYYY-MM-DD date string.
+pub const ERR_DATE_FORMAT: u64 = 15
+
+/// Physical column storage. Null slots hold the canonical placeholder
+/// (0, false, or "") and are always masked out by `valid`.
+priv enum ColumnData {
+    F64(Vec<f64>)
+    F32(Vec<f32>)
+    I64(Vec<i64>)
+    Bool(Vec<bool>)
+    Str(Vec<str>)
+}
+
+/// A named typed column with a validity mask (true = valid, false = missing).
+/// Missing values live only in the mask; physical slots never use NaN as a
+/// missing sentinel.
+pub struct Column {
+    priv name: str
+    priv len: u64
+    priv data: ColumnData
+    priv valid: Vec<bool>
+}
+
+/// Column of `len` null cells with the requested dtype.
+pub fn Column.nulls(name: str, dtype: DType, len: u64) -> Column {
+    let valid: Vec<bool> = []
+    for _ in 0..len { valid.push(false) }
+    let data = match dtype {
+        .F64 => {
+            let xs: Vec<f64> = []
+            for _ in 0..len { xs.push(0.0) }
+            ColumnData.F64(move xs)
+        }
+        .F32 => {
+            let xs: Vec<f32> = []
+            for _ in 0..len { xs.push(0.0f32) }
+            ColumnData.F32(move xs)
+        }
+        .I64 => {
+            let xs: Vec<i64> = []
+            for _ in 0..len { xs.push(0) }
+            ColumnData.I64(move xs)
+        }
+        .Bool => {
+            let xs: Vec<bool> = []
+            for _ in 0..len { xs.push(false) }
+            ColumnData.Bool(move xs)
+        }
+        .Str => {
+            let xs: Vec<str> = []
+            for _ in 0..len { xs.push("") }
+            ColumnData.Str(move xs)
+        }
+    }
+    Column { name: name.clone(), len, data: move data, valid: move valid }
+}
+
+/// Zero-row column with the requested dtype.
+pub fn Column.empty(name: str, dtype: DType) -> Column {
+    Column.nulls(name, dtype, 0)
+}
+
+/// Column from f64 values; every row is valid.
+pub fn Column.from_f64(name: str, values: [f64]) -> Column {
+    let data: Vec<f64> = []
+    let valid: Vec<bool> = []
+    for x in values { data.push(x) }
+    for _ in 0..values.len() { valid.push(true) }
+    Column { name: name.clone(), len: values.len(), data: ColumnData.F64(move data), valid: move valid }
+}
+
+/// Column from f32 values; every row is valid.
+pub fn Column.from_f32(name: str, values: [f32]) -> Column {
+    let data: Vec<f32> = []
+    let valid: Vec<bool> = []
+    for x in values { data.push(x) }
+    for _ in 0..values.len() { valid.push(true) }
+    Column { name: name.clone(), len: values.len(), data: ColumnData.F32(move data), valid: move valid }
+}
+
+/// Column from i64 values; every row is valid.
+pub fn Column.from_i64(name: str, values: [i64]) -> Column {
+    let data: Vec<i64> = []
+    let valid: Vec<bool> = []
+    for x in values { data.push(x) }
+    for _ in 0..values.len() { valid.push(true) }
+    Column { name: name.clone(), len: values.len(), data: ColumnData.I64(move data), valid: move valid }
+}
+
+/// Column from bool values; every row is valid.
+pub fn Column.from_bool(name: str, values: [bool]) -> Column {
+    let data: Vec<bool> = []
+    let valid: Vec<bool> = []
+    for x in values { data.push(x) }
+    for _ in 0..values.len() { valid.push(true) }
+    Column { name: name.clone(), len: values.len(), data: ColumnData.Bool(move data), valid: move valid }
+}
+
+/// Column from string values; every row is valid. Input views are cloned.
+pub fn Column.from_str(name: str, values: [str]) -> Column {
+    let data: Vec<str> = []
+    let valid: Vec<bool> = []
+    for x in values { data.push(x.clone()) }
+    for _ in 0..values.len() { valid.push(true) }
+    Column { name: name.clone(), len: values.len(), data: ColumnData.Str(move data), valid: move valid }
+}
+
+/// f64 column with an explicit validity mask. Null slots are normalized to 0.0.
+pub fn Column.from_f64_masked(name: str, values: [f64], valid: [bool]) -> Column fails { bml.core.Error } {
+    if values.len() != valid.len() {
+        fail bml.core.Error.DimensionMismatch { lhs: values.len(), rhs: valid.len() }
+    }
+    let data: Vec<f64> = []
+    let mask: Vec<bool> = []
+    for i in 0..values.len() {
+        let ok = valid[i]
+        mask.push(ok)
+        if ok { data.push(values[i]) } else { data.push(0.0) }
+    }
+    Column { name: name.clone(), len: values.len(), data: ColumnData.F64(move data), valid: move mask }
+}
+
+/// f32 column with an explicit validity mask. Null slots are normalized to 0.0.
+pub fn Column.from_f32_masked(name: str, values: [f32], valid: [bool]) -> Column fails { bml.core.Error } {
+    if values.len() != valid.len() {
+        fail bml.core.Error.DimensionMismatch { lhs: values.len(), rhs: valid.len() }
+    }
+    let data: Vec<f32> = []
+    let mask: Vec<bool> = []
+    for i in 0..values.len() {
+        let ok = valid[i]
+        mask.push(ok)
+        if ok { data.push(values[i]) } else { data.push(0.0f32) }
+    }
+    Column { name: name.clone(), len: values.len(), data: ColumnData.F32(move data), valid: move mask }
+}
+
+/// i64 column with an explicit validity mask. Null slots are normalized to 0.
+pub fn Column.from_i64_masked(name: str, values: [i64], valid: [bool]) -> Column fails { bml.core.Error } {
+    if values.len() != valid.len() {
+        fail bml.core.Error.DimensionMismatch { lhs: values.len(), rhs: valid.len() }
+    }
+    let data: Vec<i64> = []
+    let mask: Vec<bool> = []
+    for i in 0..values.len() {
+        let ok = valid[i]
+        mask.push(ok)
+        if ok { data.push(values[i]) } else { data.push(0) }
+    }
+    Column { name: name.clone(), len: values.len(), data: ColumnData.I64(move data), valid: move mask }
+}
+
+/// Bool column with an explicit validity mask. Null slots are normalized to false.
+pub fn Column.from_bool_masked(name: str, values: [bool], valid: [bool]) -> Column fails { bml.core.Error } {
+    if values.len() != valid.len() {
+        fail bml.core.Error.DimensionMismatch { lhs: values.len(), rhs: valid.len() }
+    }
+    let data: Vec<bool> = []
+    let mask: Vec<bool> = []
+    for i in 0..values.len() {
+        let ok = valid[i]
+        mask.push(ok)
+        if ok { data.push(values[i]) } else { data.push(false) }
+    }
+    Column { name: name.clone(), len: values.len(), data: ColumnData.Bool(move data), valid: move mask }
+}
+
+/// Str column with an explicit validity mask. Null slots are normalized to "".
+pub fn Column.from_str_masked(name: str, values: [str], valid: [bool]) -> Column fails { bml.core.Error } {
+    if values.len() != valid.len() {
+        fail bml.core.Error.DimensionMismatch { lhs: values.len(), rhs: valid.len() }
+    }
+    let data: Vec<str> = []
+    let mask: Vec<bool> = []
+    for i in 0..values.len() {
+        let ok = valid[i]
+        mask.push(ok)
+        if ok { data.push(values[i].clone()) } else { data.push("") }
+    }
+    Column { name: name.clone(), len: values.len(), data: ColumnData.Str(move data), valid: move mask }
+}
+
+/// Column name.
+pub fn Column.name(c: Column) -> str { c.name.clone() }
+
+/// Return a copy of `c` with its column name replaced by `new_name`.
+pub fn Column.rename(c: Column, new_name: str) -> Column {
+    let copy = c.clone()
+    copy.name = new_name.clone()
+    copy
+}
+
+/// Number of rows, including null rows.
+pub fn Column.len(c: Column) -> u64 { c.len }
+
+/// True when the column has zero rows.
+pub fn Column.is_empty(c: Column) -> bool { c.len == 0 }
+
+/// Storage dtype.
+pub fn Column.dtype(c: Column) -> DType {
+    match c.data {
+        .F64(_) => .F64
+        .F32(_) => .F32
+        .I64(_) => .I64
+        .Bool(_) => .Bool
+        .Str(_) => .Str
+    }
+}
+
+/// True for F64, F32, and I64 columns.
+pub fn Column.is_numeric(c: Column) -> bool {
+    match c.dtype() {
+        .F64 => true
+        .F32 => true
+        .I64 => true
+        .Bool => false
+        .Str => false
+    }
+}
+
+/// Number of null rows.
+pub fn Column.null_count(c: Column) -> u64 {
+    let n: u64 = 0
+    for ok in c.valid {
+        if !ok { n += 1 }
+    }
+    n
+}
+
+/// Copy of the validity mask (true = valid, false = missing).
+pub fn Column.valid_mask(c: Column) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for ok in c.valid { out.push(ok) }
+    out
+}
+
+/// True when `row` holds a missing value. Fails IndexOutOfBounds when out of range.
+pub fn Column.is_null(c: Column, row: u64) -> bool fails { bml.core.Error } {
+    if row >= c.len { fail bml.core.Error.IndexOutOfBounds { index: row, len: c.len } }
+    !c.valid[row]
+}
+
+priv fn column_check_row(c: Column, row: u64) -> () fails { bml.core.Error } {
+    if row >= c.len { fail bml.core.Error.IndexOutOfBounds { index: row, len: c.len } }
+    if !c.valid[row] { fail bml.core.Error.InvalidConfig { code: ERR_MISSING } }
+}
+
+/// Read an F64 cell. Fails IndexOutOfBounds, ERR_MISSING on null, or ERR_DTYPE on another dtype.
+pub fn Column.get_f64(c: Column, row: u64) -> f64 fails { bml.core.Error } {
+    column_check_row(c, row)?
+    match c.data {
+        .F64(xs) => xs[row]
+        _ => fail bml.core.Error.InvalidConfig { code: ERR_DTYPE },
+    }
+}
+
+/// Read an F32 cell. Fails IndexOutOfBounds, ERR_MISSING on null, or ERR_DTYPE on another dtype.
+pub fn Column.get_f32(c: Column, row: u64) -> f32 fails { bml.core.Error } {
+    column_check_row(c, row)?
+    match c.data {
+        .F32(xs) => xs[row]
+        _ => fail bml.core.Error.InvalidConfig { code: ERR_DTYPE },
+    }
+}
+
+/// Read an I64 cell. Fails IndexOutOfBounds, ERR_MISSING on null, or ERR_DTYPE on another dtype.
+pub fn Column.get_i64(c: Column, row: u64) -> i64 fails { bml.core.Error } {
+    column_check_row(c, row)?
+    match c.data {
+        .I64(xs) => xs[row]
+        _ => fail bml.core.Error.InvalidConfig { code: ERR_DTYPE },
+    }
+}
+
+/// Read a Bool cell. Fails IndexOutOfBounds, ERR_MISSING on null, or ERR_DTYPE on another dtype.
+pub fn Column.get_bool(c: Column, row: u64) -> bool fails { bml.core.Error } {
+    column_check_row(c, row)?
+    match c.data {
+        .Bool(xs) => xs[row]
+        _ => fail bml.core.Error.InvalidConfig { code: ERR_DTYPE },
+    }
+}
+
+/// Read a Str cell as an owned string. Fails IndexOutOfBounds, ERR_MISSING on null, or ERR_DTYPE on another dtype.
+pub fn Column.get_str(c: Column, row: u64) -> str fails { bml.core.Error } {
+    column_check_row(c, row)?
+    match c.data {
+        .Str(xs) => xs[row].clone()
+        _ => fail bml.core.Error.InvalidConfig { code: ERR_DTYPE },
+    }
+}
+
+/// Read any numeric cell (F64, F32, or I64) as f64. Fails IndexOutOfBounds,
+/// ERR_MISSING on null, or ERR_DTYPE on Bool/Str.
+pub fn Column.get_number(c: Column, row: u64) -> f64 fails { bml.core.Error } {
+    column_check_row(c, row)?
+    match c.data {
+        .F64(xs) => xs[row]
+        .F32(xs) => xs[row].to_f64()
+        .I64(xs) => xs[row].to_f64()
+        _ => fail bml.core.Error.InvalidConfig { code: ERR_DTYPE },
+    }
+}
+
+/// Set an F64 cell and mark it valid. Fails IndexOutOfBounds or ERR_DTYPE.
+pub fn Column.set_f64(mut c: Column, row: u64, value: f64) -> () fails { bml.core.Error } {
+    if row >= c.len { fail bml.core.Error.IndexOutOfBounds { index: row, len: c.len } }
+    let next = match c.data {
+        .F64(xs) => {
+            let ys: Vec<f64> = []
+            for i in 0..xs.len() { ys.push(if i == row { value } else { xs[i] }) }
+            ColumnData.F64(move ys)
+        }
+        _ => fail bml.core.Error.InvalidConfig { code: ERR_DTYPE },
+    }
+    c.data = move next
+    c.valid[row] = true
+}
+
+/// Set an F32 cell and mark it valid. Fails IndexOutOfBounds or ERR_DTYPE.
+pub fn Column.set_f32(mut c: Column, row: u64, value: f32) -> () fails { bml.core.Error } {
+    if row >= c.len { fail bml.core.Error.IndexOutOfBounds { index: row, len: c.len } }
+    let next = match c.data {
+        .F32(xs) => {
+            let ys: Vec<f32> = []
+            for i in 0..xs.len() { ys.push(if i == row { value } else { xs[i] }) }
+            ColumnData.F32(move ys)
+        }
+        _ => fail bml.core.Error.InvalidConfig { code: ERR_DTYPE },
+    }
+    c.data = move next
+    c.valid[row] = true
+}
+
+/// Set an I64 cell and mark it valid. Fails IndexOutOfBounds or ERR_DTYPE.
+pub fn Column.set_i64(mut c: Column, row: u64, value: i64) -> () fails { bml.core.Error } {
+    if row >= c.len { fail bml.core.Error.IndexOutOfBounds { index: row, len: c.len } }
+    let next = match c.data {
+        .I64(xs) => {
+            let ys: Vec<i64> = []
+            for i in 0..xs.len() { ys.push(if i == row { value } else { xs[i] }) }
+            ColumnData.I64(move ys)
+        }
+        _ => fail bml.core.Error.InvalidConfig { code: ERR_DTYPE },
+    }
+    c.data = move next
+    c.valid[row] = true
+}
+
+/// Set a Bool cell and mark it valid. Fails IndexOutOfBounds or ERR_DTYPE.
+pub fn Column.set_bool(mut c: Column, row: u64, value: bool) -> () fails { bml.core.Error } {
+    if row >= c.len { fail bml.core.Error.IndexOutOfBounds { index: row, len: c.len } }
+    let next = match c.data {
+        .Bool(xs) => {
+            let ys: Vec<bool> = []
+            for i in 0..xs.len() { ys.push(if i == row { value } else { xs[i] }) }
+            ColumnData.Bool(move ys)
+        }
+        _ => fail bml.core.Error.InvalidConfig { code: ERR_DTYPE },
+    }
+    c.data = move next
+    c.valid[row] = true
+}
+
+/// Set a Str cell and mark it valid. Fails IndexOutOfBounds or ERR_DTYPE.
+pub fn Column.set_str(mut c: Column, row: u64, value: str) -> () fails { bml.core.Error } {
+    if row >= c.len { fail bml.core.Error.IndexOutOfBounds { index: row, len: c.len } }
+    let next = match c.data {
+        .Str(xs) => {
+            let ys: Vec<str> = []
+            for i in 0..xs.len() {
+                if i == row { ys.push(value.clone()) } else { ys.push(xs[i].clone()) }
+            }
+            ColumnData.Str(move ys)
+        }
+        _ => fail bml.core.Error.InvalidConfig { code: ERR_DTYPE },
+    }
+    c.data = move next
+    c.valid[row] = true
+}
+
+/// Mark a cell null and reset its physical slot to the canonical placeholder.
+/// Fails IndexOutOfBounds.
+pub fn Column.set_null(mut c: Column, row: u64) -> () fails { bml.core.Error } {
+    if row >= c.len { fail bml.core.Error.IndexOutOfBounds { index: row, len: c.len } }
+    let next = match c.data {
+        .F64(xs) => {
+            let ys: Vec<f64> = []
+            for i in 0..xs.len() { ys.push(if i == row { 0.0 } else { xs[i] }) }
+            ColumnData.F64(move ys)
+        }
+        .F32(xs) => {
+            let ys: Vec<f32> = []
+            for i in 0..xs.len() { ys.push(if i == row { 0.0f32 } else { xs[i] }) }
+            ColumnData.F32(move ys)
+        }
+        .I64(xs) => {
+            let ys: Vec<i64> = []
+            for i in 0..xs.len() { ys.push(if i == row { 0 } else { xs[i] }) }
+            ColumnData.I64(move ys)
+        }
+        .Bool(xs) => {
+            let ys: Vec<bool> = []
+            for i in 0..xs.len() { ys.push(if i == row { false } else { xs[i] }) }
+            ColumnData.Bool(move ys)
+        }
+        .Str(xs) => {
+            let ys: Vec<str> = []
+            for i in 0..xs.len() {
+                if i == row { ys.push("") } else { ys.push(xs[i].clone()) }
+            }
+            ColumnData.Str(move ys)
+        }
+    }
+    c.data = move next
+    c.valid[row] = false
+}
+
+/// Gather rows by index, with an explicit validity mask. A null output row ignores
+/// its index entry and stores the canonical placeholder. Used by join, take, and
+/// select-like row operations.
+priv fn col_gather_named(c: Column, name: str, indices: [u64], valid: [bool]) -> Column fails { bml.core.Error } {
+    if indices.len() != valid.len() {
+        fail bml.core.Error.DimensionMismatch { lhs: indices.len(), rhs: valid.len() }
+    }
+    let n = indices.len()
+    let mask: Vec<bool> = []
+    for i in 0..n {
+        if valid[i] {
+            let idx = indices[i]
+            if idx >= c.len { fail bml.core.Error.IndexOutOfBounds { index: idx, len: c.len } }
+            mask.push(c.valid[idx])
+        } else {
+            mask.push(false)
+        }
+    }
+    let data = match c.data {
+        .F64(xs) => {
+            let out: Vec<f64> = []
+            for i in 0..n {
+                if mask[i] { out.push(xs[indices[i]]) } else { out.push(0.0) }
+            }
+            ColumnData.F64(move out)
+        }
+        .F32(xs) => {
+            let out: Vec<f32> = []
+            for i in 0..n {
+                if mask[i] { out.push(xs[indices[i]]) } else { out.push(0.0f32) }
+            }
+            ColumnData.F32(move out)
+        }
+        .I64(xs) => {
+            let out: Vec<i64> = []
+            for i in 0..n {
+                if mask[i] { out.push(xs[indices[i]]) } else { out.push(0) }
+            }
+            ColumnData.I64(move out)
+        }
+        .Bool(xs) => {
+            let out: Vec<bool> = []
+            for i in 0..n {
+                if mask[i] { out.push(xs[indices[i]]) } else { out.push(false) }
+            }
+            ColumnData.Bool(move out)
+        }
+        .Str(xs) => {
+            let out: Vec<str> = []
+            for i in 0..n {
+                if mask[i] { out.push(xs[indices[i]].clone()) } else { out.push("") }
+            }
+            ColumnData.Str(move out)
+        }
+    }
+    Column { name: name.clone(), len: n, data: move data, valid: move mask }
+}
+
+/// Gather rows of a column by index. Out-of-bounds indices fail IndexOutOfBounds.
+pub fn Column.take(c: Column, indices: [u64]) -> Column fails { bml.core.Error } {
+    let valid: Vec<bool> = []
+    for _ in 0..indices.len() { valid.push(true) }
+    col_gather_named(c, c.name, indices, valid)?
+}
+
+/// Slice rows [start, end). Fails IndexOutOfBounds when start > end or end > len.
+pub fn Column.slice(c: Column, start: u64, end: u64) -> Column fails { bml.core.Error } {
+    if start > end || end > c.len {
+        fail bml.core.Error.IndexOutOfBounds { index: end, len: c.len }
+    }
+    let indices: Vec<u64> = []
+    let valid: Vec<bool> = []
+    for i in start..end {
+        indices.push(i)
+        valid.push(true)
+    }
+    col_gather_named(c, c.name, indices, valid)?
+}
+
+/// Concatenate two same-dtype columns (names are taken from `a`). Nullability is preserved.
+priv fn col_concat(a: Column, b: Column) -> Column fails { bml.core.Error } {
+    if a.dtype() != b.dtype() {
+        fail bml.core.Error.InvalidConfig { code: ERR_SCHEMA_MISMATCH }
+    }
+    let n = a.len
+    let m = b.len
+    let mask: Vec<bool> = []
+    for i in 0..n { mask.push(a.valid[i]) }
+    for i in 0..m { mask.push(b.valid[i]) }
+    let data = match (a.data, b.data) {
+        (.F64(xs), .F64(ys)) => {
+            let out: Vec<f64> = []
+            for i in 0..n { out.push(xs[i]) }
+            for i in 0..m { out.push(ys[i]) }
+            ColumnData.F64(move out)
+        }
+        (.F32(xs), .F32(ys)) => {
+            let out: Vec<f32> = []
+            for i in 0..n { out.push(xs[i]) }
+            for i in 0..m { out.push(ys[i]) }
+            ColumnData.F32(move out)
+        }
+        (.I64(xs), .I64(ys)) => {
+            let out: Vec<i64> = []
+            for i in 0..n { out.push(xs[i]) }
+            for i in 0..m { out.push(ys[i]) }
+            ColumnData.I64(move out)
+        }
+        (.Bool(xs), .Bool(ys)) => {
+            let out: Vec<bool> = []
+            for i in 0..n { out.push(xs[i]) }
+            for i in 0..m { out.push(ys[i]) }
+            ColumnData.Bool(move out)
+        }
+        (.Str(xs), .Str(ys)) => {
+            let out: Vec<str> = []
+            for i in 0..n { out.push(xs[i].clone()) }
+            for i in 0..m { out.push(ys[i].clone()) }
+            ColumnData.Str(move out)
+        }
+        _ => fail bml.core.Error.InvalidConfig { code: ERR_SCHEMA_MISMATCH },
+    }
+    Column { name: a.name.clone(), len: n + m, data: move data, valid: move mask }
+}
+
+/// Short debug label for a dtype.
+priv fn dtype_label(d: DType) -> str {
+    match d {
+        .F64 => "F64"
+        .F32 => "F32"
+        .I64 => "I64"
+        .Bool => "Bool"
+        .Str => "Str"
+    }
+}
+
+/// True when `target` appears in `xs` (string equality).
+priv fn str_list_contains(xs: [str], target: str) -> bool {
+    for x in xs {
+        if x == target { return true }
+    }
+    false
+}
+
+/// Canonical text of cell `row`: empty for null or out-of-range cells, shortest
+/// round-trip formatting for floats, decimal for I64, true/false for Bool, raw
+/// text for Str. Never fails; used by CSV export after bounds checks.
+priv fn col_cell_text(c: Column, row: u64) -> str {
+    if row >= c.len { return "" }
+    if !c.valid[row] { return "" }
+    match c.data {
+        .F64(xs) => {
+            let s = ""
+            std.text.push_f64_shortest(mut s, xs[row])
+            s
+        }
+        .F32(xs) => {
+            let s = ""
+            std.text.push_f32_shortest(mut s, xs[row])
+            s
+        }
+        .I64(xs) => {
+            let s = ""
+            std.text.push_i64(mut s, xs[row])
+            s
+        }
+        .Bool(xs) => {
+            if xs[row] { "true" } else { "false" }
+        }
+        .Str(xs) => xs[row].clone(),
+    }
+}

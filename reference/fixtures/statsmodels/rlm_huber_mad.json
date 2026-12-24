@@ -1,0 +1,222 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "statsmodels/rlm_huber_mad",
+  "module": "statsmodels",
+  "upstream": {
+    "package": "statsmodels",
+    "version": "0.15.0",
+    "function": "statsmodels.api.RLM"
+  },
+  "operation": "rlm_huber",
+  "inputs": {
+    "X": {
+      "dtype": "f64",
+      "shape": [
+        8,
+        1
+      ],
+      "data": [
+        [
+          1.0
+        ],
+        [
+          2.0
+        ],
+        [
+          3.0
+        ],
+        [
+          4.0
+        ],
+        [
+          5.0
+        ],
+        [
+          6.0
+        ],
+        [
+          7.0
+        ],
+        [
+          8.0
+        ]
+      ]
+    },
+    "y": {
+      "dtype": "f64",
+      "shape": [
+        8
+      ],
+      "data": [
+        2.1,
+        3.9,
+        6.2,
+        8.0,
+        9.8,
+        12.1,
+        25.0,
+        16.0
+      ]
+    }
+  },
+  "options": {
+    "add_intercept": true,
+    "huber_t": 1.345,
+    "max_iter": 100,
+    "tol": 1e-12
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "params": {
+        "dtype": "f64",
+        "shape": [
+          2
+        ],
+        "data": [
+          0.01017299909273195,
+          2.009956750226817
+        ]
+      },
+      "bse": {
+        "dtype": "f64",
+        "shape": [
+          2
+        ],
+        "data": [
+          0.18178168624210297,
+          0.035998137998154996
+        ]
+      },
+      "zvalues": {
+        "dtype": "f64",
+        "shape": [
+          2
+        ],
+        "data": [
+          0.055962728166044216,
+          55.8350198649117
+        ]
+      },
+      "pvalues": {
+        "dtype": "f64",
+        "shape": [
+          2
+        ],
+        "data": [
+          0.9553714992210293,
+          0.0
+        ]
+      },
+      "fitted": {
+        "dtype": "f64",
+        "shape": [
+          8
+        ],
+        "data": [
+          2.020129749319549,
+          4.030086499546366,
+          6.040043249773183,
+          8.05,
+          10.059956750226817,
+          12.069913500453634,
+          14.07987025068045,
+          16.089827000907267
+        ]
+      },
+      "residuals": {
+        "dtype": "f64",
+        "shape": [
+          8
+        ],
+        "data": [
+          0.07987025068045117,
+          -0.13008649954636597,
+          0.15995675022681688,
+          -0.05000000000000071,
+          -0.2599567502268165,
+          0.030086499546365886,
+          10.92012974931955,
+          -0.08982700090726681
+        ]
+      },
+      "weights": {
+        "dtype": "f64",
+        "shape": [
+          8
+        ],
+        "data": [
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          0.8434662830050808,
+          1.0,
+          0.020078951339342312,
+          1.0
+        ]
+      },
+      "scale": 0.16302212182594433,
+      "nobs": 8,
+      "df_resid": 6
+    }
+  },
+  "comparators": {
+    "params": {
+      "kind": "close",
+      "rtol": 1e-07,
+      "atol": 1e-08
+    },
+    "bse": {
+      "kind": "close",
+      "rtol": 1e-07,
+      "atol": 1e-08
+    },
+    "zvalues": {
+      "kind": "close",
+      "rtol": 1e-07,
+      "atol": 1e-08
+    },
+    "pvalues": {
+      "kind": "close",
+      "rtol": 1e-07,
+      "atol": 1e-08
+    },
+    "fitted": {
+      "kind": "close",
+      "rtol": 1e-07,
+      "atol": 1e-08
+    },
+    "residuals": {
+      "kind": "close",
+      "rtol": 1e-07,
+      "atol": 1e-08
+    },
+    "weights": {
+      "kind": "close",
+      "rtol": 1e-07,
+      "atol": 1e-08
+    },
+    "scale": {
+      "kind": "close",
+      "rtol": 1e-07,
+      "atol": 1e-08
+    },
+    "nobs": {
+      "kind": "int_exact"
+    },
+    "df_resid": {
+      "kind": "int_exact"
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-07,
+    "atol": 1e-08
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_statsmodels.py",
+    "recipe": "sm.RLM(y, add_constant(X), M=HuberT(1.345)).fit(tol=1e-12, scale_est=MAD(center=0.0), cov='H1') with outlier at index 6.",
+    "notes": "Wave 2 statsmodels 0.15.0 parity oracle for bml.statsmodels.",
+    "generated_on": "2026-12-23"
+  }
+}

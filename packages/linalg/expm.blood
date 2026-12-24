@@ -1,0 +1,98 @@
+namespace bml.linalg
+
+/// Linear combination `c0 * I + c2 * A2 + c4 * A4 + c6 * A6` for `n x n` matrices.
+priv fn expm_priv_poly4(
+    n: u64,
+    c0: f64,
+    c2: f64,
+    a2: bml.array.Array,
+    c4: f64,
+    a4: bml.array.Array,
+    c6: f64,
+    a6: bml.array.Array,
+) -> bml.array.Array fails { bml.core.Error } {
+    let v2 = a2.to_f64_vec()
+    let v4 = a4.to_f64_vec()
+    let v6 = a6.to_f64_vec()
+    let out: Vec<f64> = []
+    for i in 0..n {
+        for j in 0..n {
+            let idx = i * n + j
+            let base = if i == j { c0 } else { 0.0 }
+            out.push(base + c2 * v2[idx] + c4 * v4[idx] + c6 * v6[idx])
+        }
+    }
+    bml.array.Array.from_f64(n, n, out)?
+}
+
+/// Matrix exponential `exp(A)` of a square matrix `a` via Higham (2005) scaling and squaring
+/// with the `[13/13]` diagonal Pade approximant evaluated in Paterson-Stockmeyer form.
+pub fn expm(a: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    let n = a.rows()
+    let acols = a.cols()
+    if acols != n {
+        fail bml.core.Error.InvalidShape { rows: n, cols: acols }
+    }
+    if n == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let av = a.to_f64_vec()
+    check_finite(av)?
+
+    let norm1 = matrix_1_norm(a)?
+    if norm1 == 0.0 {
+        return bml.array.Array.identity(n)
+    }
+
+    // Higham (2005) theta_13 threshold for [13/13] Pade in IEEE-754 double precision
+    let theta_13 = 5.371920351148152
+    let squarings: u64 = 0
+    let scaled_norm = norm1
+    let scale_factor: f64 = 1.0
+    while scaled_norm > theta_13 {
+        scaled_norm *= 0.5
+        scale_factor *= 0.5
+        squarings += 1
+    }
+
+    let as_vals: Vec<f64> = []
+    for i in 0..(n * n) {
+        as_vals.push(av[i] * scale_factor)
+    }
+    let a_s = bml.array.Array.from_f64(n, n, as_vals)?
+
+    // [13/13] Pade coefficients: c_0 = 1, c_k = c_{k-1} * (14 - k) / (k * (27 - k))
+    let c: Vec<f64> = [1.0]
+    for k in 1..=13 {
+        let num = (14 - k).to_f64()
+        let den = (k * (27 - k)).to_f64()
+        c.push(c[k - 1] * num / den)
+    }
+
+    let zero_mat = bml.array.Array.zeros(.F64, n, n)?
+    let a2 = a_s.matmul(a_s)?
+    let a4 = a2.matmul(a2)?
+    let a6 = a2.matmul(a4)?
+
+    // U = A_s * (c1*I + c3*A2 + c5*A4 + c7*A6 + A6 * (c9*A2 + c11*A4 + c13*A6))
+    let u_hi = expm_priv_poly4(n, 0.0, c[9], a2, c[11], a4, c[13], a6)?
+    let u_lo = expm_priv_poly4(n, c[1], c[3], a2, c[5], a4, c[7], a6)?
+    let u_inner = u_lo.add(a6.matmul(u_hi)?)?
+    let u = a_s.matmul(u_inner)?
+
+    // V = c0*I + c2*A2 + c4*A4 + c6*A6 + A6 * (c8*A2 + c10*A4 + c12*A6)
+    let _ = zero_mat
+    let v_hi = expm_priv_poly4(n, 0.0, c[8], a2, c[10], a4, c[12], a6)?
+    let v_lo = expm_priv_poly4(n, c[0], c[2], a2, c[4], a4, c[6], a6)?
+    let v = v_lo.add(a6.matmul(v_hi)?)?
+
+    // Solve (V - U) R = (V + U)
+    let p_num = v.add(u)?
+    let q_den = v.sub(u)?
+    let r = solve_matrix(q_den, p_num)?
+
+    for _ in 0..squarings {
+        r = r.matmul(r)?
+    }
+    r
+}

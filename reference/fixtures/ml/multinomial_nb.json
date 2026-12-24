@@ -1,0 +1,252 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "ml/multinomial_nb",
+  "module": "ml",
+  "upstream": {
+    "package": "scikit-learn",
+    "version": "1.10.0",
+    "function": "sklearn.naive_bayes.MultinomialNB"
+  },
+  "operation": "multinomial_nb",
+  "inputs": {
+    "X": {
+      "dtype": "f64",
+      "shape": [
+        6,
+        3
+      ],
+      "data": [
+        [
+          2.0,
+          1.0,
+          0.0
+        ],
+        [
+          3.0,
+          0.0,
+          1.0
+        ],
+        [
+          1.0,
+          1.0,
+          0.0
+        ],
+        [
+          0.0,
+          2.0,
+          3.0
+        ],
+        [
+          1.0,
+          1.0,
+          4.0
+        ],
+        [
+          0.0,
+          3.0,
+          2.0
+        ]
+      ]
+    },
+    "y": {
+      "dtype": "i64",
+      "shape": [
+        6
+      ],
+      "data": [
+        0,
+        0,
+        0,
+        1,
+        1,
+        1
+      ]
+    },
+    "X_eval": {
+      "dtype": "f64",
+      "shape": [
+        6,
+        3
+      ],
+      "data": [
+        [
+          2.0,
+          1.0,
+          0.0
+        ],
+        [
+          3.0,
+          0.0,
+          1.0
+        ],
+        [
+          1.0,
+          1.0,
+          0.0
+        ],
+        [
+          0.0,
+          2.0,
+          3.0
+        ],
+        [
+          1.0,
+          1.0,
+          4.0
+        ],
+        [
+          0.0,
+          3.0,
+          2.0
+        ]
+      ]
+    },
+    "y_eval": {
+      "dtype": "i64",
+      "shape": [
+        6
+      ],
+      "data": [
+        0,
+        0,
+        0,
+        1,
+        1,
+        1
+      ]
+    }
+  },
+  "options": {
+    "alpha": 1.0
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "classes": {
+        "dtype": "i64",
+        "shape": [
+          2
+        ],
+        "data": [
+          0,
+          1
+        ]
+      },
+      "feature_log_prob": {
+        "dtype": "f64",
+        "shape": [
+          2,
+          3
+        ],
+        "data": [
+          [
+            -0.5389965007326871,
+            -1.3862943611198906,
+            -1.791759469228055
+          ],
+          [
+            -2.251291798606495,
+            -0.998528830111127,
+            -0.6418538861723944
+          ]
+        ]
+      },
+      "class_log_prior": {
+        "dtype": "f64",
+        "shape": [
+          2
+        ],
+        "data": [
+          -0.6931471805599452,
+          -0.6931471805599452
+        ]
+      },
+      "predict_proba": {
+        "dtype": "f64",
+        "shape": [
+          6,
+          2
+        ],
+        "data": [
+          [
+            0.954210306655802,
+            0.045789693344197815
+          ],
+          [
+            0.9817823780923954,
+            0.018217621907604075
+          ],
+          [
+            0.7899343544857769,
+            0.21006564551422327
+          ],
+          [
+            0.01441099740025175,
+            0.9855890025997484
+          ],
+          [
+            0.03643561549112859,
+            0.9635643845088718
+          ],
+          [
+            0.030380353070125415,
+            0.969619646929875
+          ]
+        ]
+      },
+      "predict": {
+        "dtype": "i64",
+        "shape": [
+          6
+        ],
+        "data": [
+          0,
+          0,
+          0,
+          1,
+          1,
+          1
+        ]
+      },
+      "score": 1.0
+    }
+  },
+  "comparators": {
+    "classes": {
+      "kind": "int_exact"
+    },
+    "feature_log_prob": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-11
+    },
+    "class_log_prior": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-11
+    },
+    "predict_proba": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-11
+    },
+    "predict": {
+      "kind": "int_exact"
+    },
+    "score": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-11
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-09,
+    "atol": 1e-11
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_ml_wave2.py",
+    "recipe": "MultinomialNB(alpha=1.0) on 6x3 nonnegative count data; eval on training X.",
+    "notes": "Stage 4 wave-2 sklearn oracle; Blood-native API semantics documented in bml.ml.",
+    "generated_on": "2026-12-23"
+  }
+}

@@ -1,0 +1,230 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "ml/cross_val_and_grid_search_cv",
+  "module": "ml",
+  "upstream": {
+    "package": "scikit-learn",
+    "version": "1.10.0",
+    "function": "sklearn.model_selection.GridSearchCV"
+  },
+  "operation": "cross_val_and_grid_search",
+  "inputs": {
+    "X": {
+      "dtype": "f64",
+      "shape": [
+        15,
+        3
+      ],
+      "data": [
+        [
+          -0.7403,
+          -2.3529,
+          0.7588
+        ],
+        [
+          -0.3923,
+          0.5737,
+          -0.3171
+        ],
+        [
+          0.6168,
+          1.9885,
+          -0.1635
+        ],
+        [
+          0.0487,
+          1.4173,
+          -0.7707
+        ],
+        [
+          0.4884,
+          1.8394,
+          -0.4414
+        ],
+        [
+          0.0807,
+          0.0212,
+          0.0618
+        ],
+        [
+          -0.8419,
+          0.7603,
+          2.7464
+        ],
+        [
+          0.1895,
+          0.8107,
+          -0.4503
+        ],
+        [
+          -0.8843,
+          -0.689,
+          1.0977
+        ],
+        [
+          -1.719,
+          0.032,
+          0.3352
+        ],
+        [
+          -0.1384,
+          -0.4592,
+          -0.2764
+        ],
+        [
+          0.1158,
+          -0.6866,
+          -0.8433
+        ],
+        [
+          -0.4026,
+          0.456,
+          2.2009
+        ],
+        [
+          -0.2658,
+          1.629,
+          0.5171
+        ],
+        [
+          0.3501,
+          1.2064,
+          -0.6593
+        ]
+      ]
+    },
+    "y": {
+      "dtype": "f64",
+      "shape": [
+        15
+      ],
+      "data": [
+        3.103966,
+        -1.816714,
+        -0.989957,
+        -1.80013,
+        -1.668353,
+        0.320234,
+        0.14841,
+        -0.478335,
+        0.187768,
+        -3.046727,
+        0.404093,
+        0.968788,
+        0.55984,
+        -2.591258,
+        -1.067588
+      ]
+    }
+  },
+  "options": {
+    "n_splits": 3,
+    "pipe_alpha": 0.5,
+    "alphas": [
+      0.01,
+      0.1,
+      1.0,
+      5.0
+    ]
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "pipe_cv_scores": {
+        "dtype": "f64",
+        "shape": [
+          3
+        ],
+        "data": [
+          0.9629069380090935,
+          0.9248980605288984,
+          0.9188285516186223
+        ]
+      },
+      "grid_cv_scores": {
+        "dtype": "f64",
+        "shape": [
+          4
+        ],
+        "data": [
+          0.915833963881823,
+          0.9302140032219294,
+          0.8803226776059644,
+          0.4183967263364375
+        ]
+      },
+      "best_index": 1,
+      "best_alpha": 0.1,
+      "best_score": 0.9302140032219294,
+      "predict": {
+        "dtype": "f64",
+        "shape": [
+          15
+        ],
+        "data": [
+          2.8139115001337283,
+          -1.5358633498602232,
+          -1.254490600428217,
+          -2.1710875166724106,
+          -1.55024514638091,
+          0.5993212608770682,
+          -0.22294865185983193,
+          -0.7268322931031604,
+          0.3930048921006175,
+          -3.08816491975058,
+          0.5328991141244286,
+          0.937725979751119,
+          0.7113773364276494,
+          -2.0826823608712064,
+          -1.1218882444880722
+        ]
+      },
+      "score": 0.9710821308911999
+    }
+  },
+  "comparators": {
+    "pipe_cv_scores": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-09
+    },
+    "grid_cv_scores": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-09
+    },
+    "best_index": {
+      "kind": "int_exact"
+    },
+    "best_alpha": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-09
+    },
+    "best_score": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-09
+    },
+    "predict": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-09
+    },
+    "score": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-09
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-08,
+    "atol": 1e-09
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_ml_wave3.py",
+    "recipe": "cross_val_score(Pipeline(StandardScaler, Ridge(0.5)), KFold(3)) and GridSearchCV(Ridge alphas=[0.01,0.1,1.0,5.0], standardize=True).",
+    "notes": "Wave 3 deterministic scikit-learn 1.10.0 oracle for bml.ml.",
+    "generated_on": "2026-12-23"
+  }
+}

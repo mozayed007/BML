@@ -1,0 +1,131 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "ml/kfold_3_no_shuffle",
+  "module": "ml",
+  "upstream": {
+    "package": "scikit-learn",
+    "version": "1.10.0",
+    "function": "sklearn.model_selection.KFold"
+  },
+  "operation": "kfold",
+  "inputs": {
+    "n_samples": 10
+  },
+  "options": {
+    "n_splits": 3,
+    "shuffle": false
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "fold0_train": {
+        "dtype": "i64",
+        "shape": [
+          6
+        ],
+        "data": [
+          4,
+          5,
+          6,
+          7,
+          8,
+          9
+        ]
+      },
+      "fold0_test": {
+        "dtype": "i64",
+        "shape": [
+          4
+        ],
+        "data": [
+          0,
+          1,
+          2,
+          3
+        ]
+      },
+      "fold1_train": {
+        "dtype": "i64",
+        "shape": [
+          7
+        ],
+        "data": [
+          0,
+          1,
+          2,
+          3,
+          7,
+          8,
+          9
+        ]
+      },
+      "fold1_test": {
+        "dtype": "i64",
+        "shape": [
+          3
+        ],
+        "data": [
+          4,
+          5,
+          6
+        ]
+      },
+      "fold2_train": {
+        "dtype": "i64",
+        "shape": [
+          7
+        ],
+        "data": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6
+        ]
+      },
+      "fold2_test": {
+        "dtype": "i64",
+        "shape": [
+          3
+        ],
+        "data": [
+          7,
+          8,
+          9
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "fold0_train": {
+      "kind": "int_exact"
+    },
+    "fold0_test": {
+      "kind": "int_exact"
+    },
+    "fold1_train": {
+      "kind": "int_exact"
+    },
+    "fold1_test": {
+      "kind": "int_exact"
+    },
+    "fold2_train": {
+      "kind": "int_exact"
+    },
+    "fold2_test": {
+      "kind": "int_exact"
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-09,
+    "atol": 1e-11
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_ml_wave2.py",
+    "recipe": "KFold(n_splits=3, shuffle=False).split(np.arange(10)); contiguous index folds.",
+    "notes": "Stage 4 wave-2 sklearn oracle; Blood-native API semantics documented in bml.ml.",
+    "generated_on": "2026-12-23"
+  }
+}

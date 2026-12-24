@@ -1,0 +1,137 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "linalg/expm_small_and_scaled",
+  "module": "linalg",
+  "upstream": {
+    "package": "scipy",
+    "version": "1.18.1",
+    "function": "scipy.linalg.expm"
+  },
+  "operation": "expm",
+  "inputs": {
+    "a_small": {
+      "dtype": "f64",
+      "shape": [
+        3,
+        3
+      ],
+      "data": [
+        [
+          0.0,
+          -0.8,
+          0.2
+        ],
+        [
+          0.8,
+          -0.3,
+          -0.4
+        ],
+        [
+          -0.2,
+          0.4,
+          -0.5
+        ]
+      ]
+    },
+    "a_large": {
+      "dtype": "f64",
+      "shape": [
+        3,
+        3
+      ],
+      "data": [
+        [
+          -2.0,
+          6.0,
+          -1.5
+        ],
+        [
+          -6.0,
+          -1.0,
+          4.0
+        ],
+        [
+          1.0,
+          -3.5,
+          -2.5
+        ]
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "expm_small": {
+        "dtype": "f64",
+        "shape": [
+          3,
+          3
+        ],
+        "data": [
+          [
+            0.7128156411157982,
+            -0.5720880529033466,
+            0.2504698505956225
+          ],
+          [
+            0.6293935661672324,
+            0.44455870259215036,
+            -0.17143299992390187
+          ],
+          [
+            -0.02124779754007949,
+            0.2860440264516733,
+            0.5450851207378282
+          ]
+        ]
+      },
+      "expm_large": {
+        "dtype": "f64",
+        "shape": [
+          3,
+          3
+        ],
+        "data": [
+          [
+            0.12053086595472298,
+            0.13748665323662682,
+            -0.05219639847591234
+          ],
+          [
+            -0.14346865052615027,
+            0.1520949528902733,
+            0.08939431039054416
+          ],
+          [
+            0.01086960982584785,
+            -0.08719301752601123,
+            0.09407823272725727
+          ]
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "expm_small": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    },
+    "expm_large": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-09,
+    "atol": 1e-10
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_numeric_core.py",
+    "recipe": "scipy.linalg.expm on small-norm (||A||_1 < theta_13) and large-norm (||A||_1 > theta_13) 3x3 matrices.",
+    "notes": "Higham [13/13] Pade scaling-and-squaring matrix exponential",
+    "generated_on": "2026-12-23"
+  }
+}

@@ -1,0 +1,365 @@
+namespace bml.ml
+
+/// K-means clustering with k-means++ initialization and Lloyd iterations.
+///
+/// Initialization uses `bml.core.SplitMix64` seeded with `seed` (run `r` of
+/// `n_init` uses `seed.wrapping_add(r)`). It is deterministic within Blood,
+/// not bit-for-bit scikit-learn RNG parity. Convergence stops when the
+/// maximum squared Euclidean center shift is <= `tol`, or after `max_iter`
+/// Lloyd passes. Empty clusters are repaired by moving the point farthest
+/// from its assigned center into the empty cluster (ties: lower sample
+/// index). `n_iter` is the iteration count of the best run.
+@derive(Copy)
+pub struct KMeans {
+    pub n_clusters: u64 = 8
+    pub max_iter: u64 = 100
+    pub tol: f64 = 1e-4
+    pub seed: u64 = 0
+    pub n_init: u64 = 1
+}
+
+/// Fitted k-means model.
+pub struct FittedKMeans {
+    priv centers: Vec<f64>
+    priv labels: Vec<u64>
+    priv n_features: u64
+    priv k: u64
+    priv inertia: f64
+    priv n_iter: u64
+    priv seed: u64
+    priv n_init: u64
+    priv max_iter: u64
+    priv tol: f64
+}
+
+priv fn km_sq_dist(x: bml.array.Array, row: u64, centers: [f64], c: u64, p: u64) -> f64 fails { bml.core.Error } {
+    let acc: f64 = 0.0
+    let base = c * p
+    for j in 0..p {
+        let diff = x.get(row, j)? - centers[base + j]
+        acc += diff * diff
+    }
+    acc
+}
+
+/// Nearest center index (lowest index on ties) and squared distance.
+priv fn km_assign_row(x: bml.array.Array, row: u64, centers: [f64], k: u64, p: u64) -> (u64, f64) fails { bml.core.Error } {
+    let best: u64 = 0
+    let best_d = km_sq_dist(x, row, centers, 0, p)?
+    for c in 1..k {
+        let d = km_sq_dist(x, row, centers, c, p)?
+        if d < best_d {
+            best = c
+            best_d = d
+        }
+    }
+    (best, best_d)
+}
+
+priv fn km_assign_all(x: bml.array.Array, centers: [f64], n: u64, k: u64, p: u64) -> (Vec<u64>, f64) fails { bml.core.Error } {
+    let labels: Vec<u64> = []
+    let inertia: f64 = 0.0
+    for i in 0..n {
+        let (c, d) = km_assign_row(x, i, centers, k, p)?
+        labels.push(c)
+        inertia += d
+    }
+    (labels, inertia)
+}
+
+/// Repair empty clusters by farthest-point reassignment.
+priv fn km_fix_empty(x: bml.array.Array, labels: [u64], centers: [f64], n: u64, k: u64, p: u64) -> Vec<u64> fails { bml.core.Error } {
+    let counts: Vec<u64> = []
+    for _ in 0..k {
+        counts.push(0)
+    }
+    let out: Vec<u64> = []
+    for i in 0..n {
+        out.push(labels[i])
+        counts[labels[i]] += 1
+    }
+    for e in 0..k {
+        if counts[e] == 0 {
+            let best_i: u64 = 0
+            let best_d: f64 = -1.0
+            let found = false
+            for i in 0..n {
+                let owner = out[i]
+                if counts[owner] > 1 {
+                    let d = km_sq_dist(x, i, centers, owner, p)?
+                    if !found || d > best_d {
+                        found = true
+                        best_d = d
+                        best_i = i
+                    }
+                }
+            }
+            if found {
+                let owner = out[best_i]
+                counts[owner] -= 1
+                counts[e] += 1
+                out[best_i] = e
+            }
+        }
+    }
+    out
+}
+
+priv fn km_centers_from_labels(x: bml.array.Array, labels: [u64], k: u64, p: u64) -> Vec<f64> fails { bml.core.Error } {
+    let sums: Vec<f64> = []
+    let counts: Vec<u64> = []
+    for _ in 0..(k * p) {
+        sums.push(0.0)
+    }
+    for _ in 0..k {
+        counts.push(0)
+    }
+    for i in 0..labels.len() {
+        let c = labels[i]
+        counts[c] += 1
+        for j in 0..p {
+            sums[c * p + j] += x.get(i, j)?
+        }
+    }
+    let centers: Vec<f64> = []
+    for c in 0..k {
+        let denom = counts[c].to_f64()
+        for j in 0..p {
+            if counts[c] > 0 {
+                centers.push(sums[c * p + j] / denom)
+            } else {
+                centers.push(0.0)
+            }
+        }
+    }
+    centers
+}
+
+priv fn km_max_center_shift(old: [f64], fresh: [f64], k: u64, p: u64) -> f64 {
+    let worst: f64 = 0.0
+    for c in 0..k {
+        let acc: f64 = 0.0
+        for j in 0..p {
+            let diff = fresh[c * p + j] - old[c * p + j]
+            acc += diff * diff
+        }
+        if acc > worst {
+            worst = acc
+        }
+    }
+    worst
+}
+
+/// Minimum squared distance from sample `row` to the first `nc` centers.
+priv fn km_min_dist(x: bml.array.Array, row: u64, centers: [f64], nc: u64, p: u64) -> f64 fails { bml.core.Error } {
+    let best = km_sq_dist(x, row, centers, 0, p)?
+    for c in 1..nc {
+        let d = km_sq_dist(x, row, centers, c, p)?
+        if d < best {
+            best = d
+        }
+    }
+    best
+}
+
+/// k-means++ initialization returning k * p center coordinates.
+priv fn km_init_plusplus(x: bml.array.Array, n: u64, p: u64, k: u64, seed: u64) -> Vec<f64> fails { bml.core.Error } {
+    let rng = bml.core.SplitMix64.new(seed)
+    let chosen: Vec<bool> = []
+    for _ in 0..n {
+        chosen.push(false)
+    }
+    let draw = (rng.next_f64() * n.to_f64()).floor().to_u64()
+    let first_idx = if draw >= n { n - 1 } else { draw }
+    chosen[first_idx] = true
+    let centers: Vec<f64> = []
+    for j in 0..p {
+        centers.push(x.get(first_idx, j)?)
+    }
+    let c: u64 = 1
+    while c < k {
+        let dists: Vec<f64> = []
+        let total: f64 = 0.0
+        for i in 0..n {
+            let d = km_min_dist(x, i, centers, c, p)?
+            dists.push(d)
+            total += d
+        }
+        let next_idx: u64 = 0
+        if total > 0.0 && total.is_finite() {
+            let r = rng.next_f64() * total
+            let cum: f64 = 0.0
+            let picked = false
+            for i in 0..n {
+                cum += dists[i]
+                if !picked && cum > r {
+                    next_idx = i
+                    picked = true
+                }
+            }
+            if !picked {
+                for i in 0..n {
+                    if dists[i] > 0.0 {
+                        next_idx = i
+                    }
+                }
+            }
+        } else {
+            let picked = false
+            for i in 0..n {
+                if !picked && !chosen[i] {
+                    next_idx = i
+                    picked = true
+                }
+            }
+        }
+        chosen[next_idx] = true
+        for j in 0..p {
+            centers.push(x.get(next_idx, j)?)
+        }
+        c += 1
+    }
+    centers
+}
+
+/// One Lloyd run from a seeded k-means++ initialization.
+priv fn km_run(x: bml.array.Array, n: u64, p: u64, k: u64, max_iter: u64, tol: f64, seed: u64) -> (Vec<f64>, Vec<u64>, f64, u64) fails { bml.core.Error } {
+    let centers = km_init_plusplus(x, n, p, k, seed)?
+    let (initial_labels, _) = km_assign_all(x, centers, n, k, p)?
+    let labels: Vec<u64> = initial_labels
+    let n_iter: u64 = 0
+    let done = false
+    for iter in 0..max_iter {
+        if !done {
+            let fixed = km_fix_empty(x, labels, centers, n, k, p)?
+            labels = fixed
+            let fresh = km_centers_from_labels(x, labels, k, p)?
+            let shift = km_max_center_shift(centers, fresh, k, p)
+            centers = fresh
+            let (next_labels, _) = km_assign_all(x, centers, n, k, p)?
+            labels = next_labels
+            n_iter = iter + 1
+            if shift <= tol {
+                done = true
+            }
+        }
+    }
+    // Best-effort final empty-cluster cleanup (bounded by k passes).
+    let cleanup: u64 = 0
+    let clean_done = false
+    while cleanup < k && !clean_done {
+        let counts: Vec<u64> = []
+        for _ in 0..k {
+            counts.push(0)
+        }
+        for i in 0..n {
+            counts[labels[i]] += 1
+        }
+        let has_empty = false
+        for c in 0..k {
+            if counts[c] == 0 {
+                has_empty = true
+            }
+        }
+        if !has_empty {
+            clean_done = true
+        } else {
+            let fixed = km_fix_empty(x, labels, centers, n, k, p)?
+            labels = fixed
+            let fresh = km_centers_from_labels(x, labels, k, p)?
+            centers = fresh
+            let (next_labels, _) = km_assign_all(x, centers, n, k, p)?
+            labels = next_labels
+            cleanup += 1
+        }
+    }
+    let (final_labels, inertia) = km_assign_all(x, centers, n, k, p)?
+    (centers, final_labels, inertia, n_iter)
+}
+
+pub fn KMeans.fit(model: KMeans, x: bml.array.Array) -> FittedKMeans fails { bml.core.Error } {
+    validate_design_matrix(x)?
+    let n = x.rows()
+    let p = x.cols()
+    if model.n_clusters == 0 {
+        fail bml.core.Error.InvalidConfig { code: 1 }
+    }
+    if model.n_clusters > n {
+        fail bml.core.Error.InvalidConfig { code: 2 }
+    }
+    if model.max_iter == 0 {
+        fail bml.core.Error.InvalidConfig { code: 3 }
+    }
+    if !model.tol.is_finite() || model.tol < 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 4 }
+    }
+    if model.n_init == 0 {
+        fail bml.core.Error.InvalidConfig { code: 5 }
+    }
+    let k = model.n_clusters
+    let best_centers: Vec<f64> = []
+    let best_labels: Vec<u64> = []
+    let best_inertia: f64 = 0.0
+    let best_iters: u64 = 0
+    for r in 0..model.n_init {
+        let run_seed = model.seed.wrapping_add(r)
+        let (centers, labels, inertia, iters) = km_run(x, n, p, k, model.max_iter, model.tol, run_seed)?
+        if r == 0 || inertia < best_inertia {
+            best_centers = centers
+            best_labels = labels
+            best_inertia = inertia
+            best_iters = iters
+        }
+    }
+    FittedKMeans {
+        centers: best_centers
+        labels: best_labels
+        n_features: p
+        k
+        inertia: best_inertia
+        n_iter: best_iters
+        seed: model.seed
+        n_init: model.n_init
+        max_iter: model.max_iter
+        tol: model.tol
+    }
+}
+
+pub fn FittedKMeans.predict(f: FittedKMeans, x: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
+    s4_check_predict_x(x, f.n_features)?
+    let out: Vec<f64> = []
+    for i in 0..x.rows() {
+        let (c, _) = km_assign_row(x, i, f.centers, f.k, f.n_features)?
+        out.push(c.to_f64())
+    }
+    bml.array.Vector.from_f64(out)
+}
+
+pub fn KMeans.fit_predict(model: KMeans, x: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
+    let fitted = model.fit(x)?
+    fitted.labels()
+}
+
+pub fn FittedKMeans.centers(f: FittedKMeans) -> bml.array.Array fails { bml.core.Error } {
+    bml.array.Array.from_f64(f.k, f.n_features, f.centers.clone())?
+}
+
+pub fn FittedKMeans.labels(f: FittedKMeans) -> bml.array.Vector {
+    let out: Vec<f64> = []
+    for i in 0..f.labels.len() {
+        out.push(f.labels[i].to_f64())
+    }
+    bml.array.Vector.from_f64(out)
+}
+
+pub fn FittedKMeans.inertia(f: FittedKMeans) -> f64 {
+    f.inertia
+}
+
+pub fn FittedKMeans.n_iter(f: FittedKMeans) -> u64 {
+    f.n_iter
+}
+
+pub fn FittedKMeans.n_clusters(f: FittedKMeans) -> u64 {
+    f.k
+}

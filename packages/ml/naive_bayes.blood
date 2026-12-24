@@ -1,0 +1,504 @@
+namespace bml.ml
+
+/// Gaussian naive Bayes. Class-conditional variances use the population
+/// variance per class plus `var_smoothing * max_j Var(X_j)` (scikit-learn
+/// epsilon convention). All scoring is done in log space with logsumexp.
+@derive(Copy)
+pub struct GaussianNB {
+    pub var_smoothing: f64 = 1e-9
+}
+
+/// Multinomial naive Bayes with Laplace (add-alpha) smoothing.
+@derive(Copy)
+pub struct MultinomialNB {
+    pub alpha: f64 = 1.0
+}
+
+/// Bernoulli naive Bayes with Laplace (add-alpha) smoothing and
+/// binarization at `x > 0.0`.
+@derive(Copy)
+pub struct BernoulliNB {
+    pub alpha: f64 = 1.0
+}
+
+/// Fitted Gaussian naive Bayes model.
+pub struct FittedGaussianNB {
+    priv classes: Vec<f64>
+    priv theta: Vec<f64>
+    priv var: Vec<f64>
+    priv class_prior: Vec<f64>
+    priv epsilon: f64
+    priv n_features: u64
+}
+
+/// Fitted multinomial naive Bayes model.
+pub struct FittedMultinomialNB {
+    priv classes: Vec<f64>
+    priv feature_log_prob: Vec<f64>
+    priv class_log_prior: Vec<f64>
+    priv n_features: u64
+}
+
+/// Fitted Bernoulli naive Bayes model.
+pub struct FittedBernoulliNB {
+    priv classes: Vec<f64>
+    priv class_count: Vec<f64>
+    priv feature_count: Vec<f64>
+    priv feature_log_prob: Vec<f64>
+    priv neg_log_prob: Vec<f64>
+    priv class_log_prior: Vec<f64>
+    priv n_features: u64
+    priv alpha: f64
+}
+
+priv fn nb_check_nonnegative(x: bml.array.Array) -> () fails { bml.core.Error } {
+    for i in 0..x.rows() {
+        for j in 0..x.cols() {
+            if (x.get(i, j)?) < 0.0 {
+                fail bml.core.Error.InvalidConfig { code: 3 }
+            }
+        }
+    }
+}
+
+priv fn nb_check_alpha(alpha: f64) -> () fails { bml.core.Error } {
+    if !alpha.is_finite() || alpha <= 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 2 }
+    }
+}
+
+priv fn nb_argmax(values: [f64]) -> u64 {
+    let best: u64 = 0
+    for i in 1..values.len() {
+        if values[i] > values[best] {
+            best = i
+        }
+    }
+    best
+}
+
+/// Numerically stable softmax of log probabilities using bml.sci.logsumexp.
+priv fn nb_normalize_log_probs(logp: [f64]) -> Vec<f64> {
+    let v = bml.array.Vector.from_f64(logp)
+    let lse = bml.sci.logsumexp(v)
+    let out: Vec<f64> = []
+    for i in 0..logp.len() {
+        out.push((logp[i] - lse).exp())
+    }
+    out
+}
+
+priv fn nb_class_assignments(classes: [f64], yv: [f64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..yv.len() {
+        let idx: u64 = 0
+        for c in 0..classes.len() {
+            if classes[c] == yv[i] {
+                idx = c
+            }
+        }
+        out.push(idx)
+    }
+    out
+}
+
+priv fn nb_class_counts(class_idx: [u64], nc: u64) -> Vec<u64> {
+    let counts: Vec<u64> = []
+    for _ in 0..nc {
+        counts.push(0)
+    }
+    for i in 0..class_idx.len() {
+        counts[class_idx[i]] += 1
+    }
+    counts
+}
+
+// ---------------------------------------------------------------------------
+// GaussianNB
+
+pub fn GaussianNB.fit(model: GaussianNB, x: bml.array.Array, y: bml.array.Vector) -> FittedGaussianNB fails { bml.core.Error } {
+    if !model.var_smoothing.is_finite() || model.var_smoothing < 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 1 }
+    }
+    validate_targets(x, y)?
+    let n = x.rows()
+    let p = x.cols()
+    let yv: Vec<f64> = []
+    for i in 0..n {
+        yv.push(y.get(i)?)
+    }
+    let classes = s4_sorted_unique(yv)
+    let nc = classes.len()
+    let class_idx = nb_class_assignments(classes, yv)
+    let counts = nb_class_counts(class_idx, nc)
+    let nf = n.to_f64()
+
+    let class_prior: Vec<f64> = []
+    for c in 0..nc {
+        class_prior.push(counts[c].to_f64() / nf)
+    }
+
+    // sklearn-style epsilon: var_smoothing * max feature population variance.
+    let max_var: f64 = 0.0
+    for j in 0..p {
+        let sum: f64 = 0.0
+        for i in 0..n {
+            sum += x.get(i, j)?
+        }
+        let mean = sum / nf
+        let sq: f64 = 0.0
+        for i in 0..n {
+            let d = x.get(i, j)? - mean
+            sq += d * d
+        }
+        let v = sq / nf
+        if v > max_var {
+            max_var = v
+        }
+    }
+    let epsilon = model.var_smoothing * max_var
+
+    let theta: Vec<f64> = []
+    for c in 0..nc {
+        let cnt = counts[c].to_f64()
+        for j in 0..p {
+            let sum: f64 = 0.0
+            for i in 0..n {
+                if class_idx[i] == c {
+                    sum += x.get(i, j)?
+                }
+            }
+            theta.push(sum / cnt)
+        }
+    }
+    let var: Vec<f64> = []
+    for c in 0..nc {
+        let cnt = counts[c].to_f64()
+        for j in 0..p {
+            let mean = theta[c * p + j]
+            let sq: f64 = 0.0
+            for i in 0..n {
+                if class_idx[i] == c {
+                    let d = x.get(i, j)? - mean
+                    sq += d * d
+                }
+            }
+            let v = sq / cnt + epsilon
+            if v > 0.0 {
+                var.push(v)
+            } else {
+                var.push(1e-12)
+            }
+        }
+    }
+    FittedGaussianNB {
+        classes
+        theta
+        var
+        class_prior
+        epsilon
+        n_features: p
+    }
+}
+
+priv fn gnb_joint_log(f: FittedGaussianNB, x: bml.array.Array, row: u64) -> Vec<f64> fails { bml.core.Error } {
+    let nc = f.classes.len()
+    let p = f.n_features
+    let log2pi = 1.8378770664093453
+    let logp: Vec<f64> = []
+    for c in 0..nc {
+        let acc = f.class_prior[c].ln()
+        for j in 0..p {
+            let v = f.var[c * p + j]
+            let d = x.get(row, j)? - f.theta[c * p + j]
+            acc -= 0.5 * (log2pi + v.ln()) + 0.5 * d * d / v
+        }
+        logp.push(acc)
+    }
+    logp
+}
+
+pub fn FittedGaussianNB.predict_proba(f: FittedGaussianNB, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    s4_check_predict_x(x, f.n_features)?
+    let rows = x.rows()
+    let nc = f.classes.len()
+    let out: Vec<f64> = []
+    for i in 0..rows {
+        let logp = gnb_joint_log(f, x, i)?
+        let probs = nb_normalize_log_probs(logp)
+        for c in 0..nc {
+            out.push(probs[c])
+        }
+    }
+    bml.array.Array.from_f64(rows, nc, out)?
+}
+
+pub fn FittedGaussianNB.predict(f: FittedGaussianNB, x: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
+    s4_check_predict_x(x, f.n_features)?
+    let out: Vec<f64> = []
+    for i in 0..x.rows() {
+        let logp = gnb_joint_log(f, x, i)?
+        let best = nb_argmax(logp)
+        out.push(f.classes[best])
+    }
+    bml.array.Vector.from_f64(out)
+}
+
+pub fn FittedGaussianNB.score(f: FittedGaussianNB, x: bml.array.Array, y: bml.array.Vector) -> f64 fails { bml.core.Error } {
+    let pred = f.predict(x)?
+    accuracy_score(y, pred)?
+}
+
+pub fn FittedGaussianNB.classes(f: FittedGaussianNB) -> bml.array.Vector {
+    bml.array.Vector.from_f64(f.classes.clone())
+}
+
+pub fn FittedGaussianNB.theta(f: FittedGaussianNB) -> bml.array.Array fails { bml.core.Error } {
+    let nc = f.classes.len()
+    bml.array.Array.from_f64(nc, f.n_features, f.theta.clone())?
+}
+
+pub fn FittedGaussianNB.var(f: FittedGaussianNB) -> bml.array.Array fails { bml.core.Error } {
+    let nc = f.classes.len()
+    bml.array.Array.from_f64(nc, f.n_features, f.var.clone())?
+}
+
+pub fn FittedGaussianNB.class_prior(f: FittedGaussianNB) -> bml.array.Vector {
+    bml.array.Vector.from_f64(f.class_prior.clone())
+}
+
+// ---------------------------------------------------------------------------
+// MultinomialNB
+
+pub fn MultinomialNB.fit(model: MultinomialNB, x: bml.array.Array, y: bml.array.Vector) -> FittedMultinomialNB fails { bml.core.Error } {
+    nb_check_alpha(model.alpha)?
+    validate_targets(x, y)?
+    nb_check_nonnegative(x)?
+    let n = x.rows()
+    let p = x.cols()
+    let yv: Vec<f64> = []
+    for i in 0..n {
+        yv.push(y.get(i)?)
+    }
+    let classes = s4_sorted_unique(yv)
+    let nc = classes.len()
+    let class_idx = nb_class_assignments(classes, yv)
+    let counts = nb_class_counts(class_idx, nc)
+    let nf = n.to_f64()
+
+    let class_log_prior: Vec<f64> = []
+    for c in 0..nc {
+        class_log_prior.push((counts[c].to_f64() / nf).ln())
+    }
+    let feature_sum: Vec<f64> = []
+    for _ in 0..(nc * p) {
+        feature_sum.push(0.0)
+    }
+    for i in 0..n {
+        let c = class_idx[i]
+        for j in 0..p {
+            feature_sum[c * p + j] += x.get(i, j)?
+        }
+    }
+    let feature_log_prob: Vec<f64> = []
+    for c in 0..nc {
+        let total: f64 = 0.0
+        for j in 0..p {
+            total += feature_sum[c * p + j]
+        }
+        let denom = total + model.alpha * p.to_f64()
+        for j in 0..p {
+            feature_log_prob.push(((feature_sum[c * p + j] + model.alpha) / denom).ln())
+        }
+    }
+    FittedMultinomialNB {
+        classes
+        feature_log_prob
+        class_log_prior
+        n_features: p
+    }
+}
+
+priv fn mnb_joint_log(f: FittedMultinomialNB, x: bml.array.Array, row: u64) -> Vec<f64> fails { bml.core.Error } {
+    let nc = f.classes.len()
+    let p = f.n_features
+    let logp: Vec<f64> = []
+    for c in 0..nc {
+        let acc = f.class_log_prior[c]
+        for j in 0..p {
+            acc += x.get(row, j)? * f.feature_log_prob[c * p + j]
+        }
+        logp.push(acc)
+    }
+    logp
+}
+
+pub fn FittedMultinomialNB.predict_proba(f: FittedMultinomialNB, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    s4_check_predict_x(x, f.n_features)?
+    nb_check_nonnegative(x)?
+    let rows = x.rows()
+    let nc = f.classes.len()
+    let out: Vec<f64> = []
+    for i in 0..rows {
+        let logp = mnb_joint_log(f, x, i)?
+        let probs = nb_normalize_log_probs(logp)
+        for c in 0..nc {
+            out.push(probs[c])
+        }
+    }
+    bml.array.Array.from_f64(rows, nc, out)?
+}
+
+pub fn FittedMultinomialNB.predict(f: FittedMultinomialNB, x: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
+    s4_check_predict_x(x, f.n_features)?
+    nb_check_nonnegative(x)?
+    let out: Vec<f64> = []
+    for i in 0..x.rows() {
+        let logp = mnb_joint_log(f, x, i)?
+        let best = nb_argmax(logp)
+        out.push(f.classes[best])
+    }
+    bml.array.Vector.from_f64(out)
+}
+
+pub fn FittedMultinomialNB.score(f: FittedMultinomialNB, x: bml.array.Array, y: bml.array.Vector) -> f64 fails { bml.core.Error } {
+    let pred = f.predict(x)?
+    accuracy_score(y, pred)?
+}
+
+pub fn FittedMultinomialNB.classes(f: FittedMultinomialNB) -> bml.array.Vector {
+    bml.array.Vector.from_f64(f.classes.clone())
+}
+
+pub fn FittedMultinomialNB.feature_log_prob(f: FittedMultinomialNB) -> bml.array.Array fails { bml.core.Error } {
+    let nc = f.classes.len()
+    bml.array.Array.from_f64(nc, f.n_features, f.feature_log_prob.clone())?
+}
+
+pub fn FittedMultinomialNB.class_log_prior(f: FittedMultinomialNB) -> bml.array.Vector {
+    bml.array.Vector.from_f64(f.class_log_prior.clone())
+}
+
+// ---------------------------------------------------------------------------
+// BernoulliNB
+
+pub fn BernoulliNB.fit(model: BernoulliNB, x: bml.array.Array, y: bml.array.Vector) -> FittedBernoulliNB fails { bml.core.Error } {
+    nb_check_alpha(model.alpha)?
+    validate_targets(x, y)?
+    nb_check_nonnegative(x)?
+    let n = x.rows()
+    let p = x.cols()
+    let yv: Vec<f64> = []
+    for i in 0..n {
+        yv.push(y.get(i)?)
+    }
+    let classes = s4_sorted_unique(yv)
+    let nc = classes.len()
+    let class_idx = nb_class_assignments(classes, yv)
+    let counts = nb_class_counts(class_idx, nc)
+    let nf = n.to_f64()
+
+    let class_log_prior: Vec<f64> = []
+    let class_count: Vec<f64> = []
+    for c in 0..nc {
+        class_log_prior.push((counts[c].to_f64() / nf).ln())
+        class_count.push(counts[c].to_f64())
+    }
+    let feature_count: Vec<f64> = []
+    for _ in 0..(nc * p) {
+        feature_count.push(0.0)
+    }
+    for i in 0..n {
+        let c = class_idx[i]
+        for j in 0..p {
+            if (x.get(i, j)?) > 0.0 {
+                feature_count[c * p + j] += 1.0
+            }
+        }
+    }
+    let feature_log_prob: Vec<f64> = []
+    let neg_log_prob: Vec<f64> = []
+    for c in 0..nc {
+        let denom = class_count[c] + 2.0 * model.alpha
+        for j in 0..p {
+            let fc = feature_count[c * p + j]
+            feature_log_prob.push(((fc + model.alpha) / denom).ln())
+            neg_log_prob.push(((class_count[c] - fc + model.alpha) / denom).ln())
+        }
+    }
+    FittedBernoulliNB {
+        classes
+        class_count
+        feature_count
+        feature_log_prob
+        neg_log_prob
+        class_log_prior
+        n_features: p
+        alpha: model.alpha
+    }
+}
+
+priv fn bnb_joint_log(f: FittedBernoulliNB, x: bml.array.Array, row: u64) -> Vec<f64> fails { bml.core.Error } {
+    let nc = f.classes.len()
+    let p = f.n_features
+    let logp: Vec<f64> = []
+    for c in 0..nc {
+        let acc = f.class_log_prior[c]
+        for j in 0..p {
+            let idx = c * p + j
+            if (x.get(row, j)?) > 0.0 {
+                acc += f.feature_log_prob[idx]
+            } else {
+                acc += f.neg_log_prob[idx]
+            }
+        }
+        logp.push(acc)
+    }
+    logp
+}
+
+pub fn FittedBernoulliNB.predict_proba(f: FittedBernoulliNB, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    s4_check_predict_x(x, f.n_features)?
+    nb_check_nonnegative(x)?
+    let rows = x.rows()
+    let nc = f.classes.len()
+    let out: Vec<f64> = []
+    for i in 0..rows {
+        let logp = bnb_joint_log(f, x, i)?
+        let probs = nb_normalize_log_probs(logp)
+        for c in 0..nc {
+            out.push(probs[c])
+        }
+    }
+    bml.array.Array.from_f64(rows, nc, out)?
+}
+
+pub fn FittedBernoulliNB.predict(f: FittedBernoulliNB, x: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
+    s4_check_predict_x(x, f.n_features)?
+    nb_check_nonnegative(x)?
+    let out: Vec<f64> = []
+    for i in 0..x.rows() {
+        let logp = bnb_joint_log(f, x, i)?
+        let best = nb_argmax(logp)
+        out.push(f.classes[best])
+    }
+    bml.array.Vector.from_f64(out)
+}
+
+pub fn FittedBernoulliNB.score(f: FittedBernoulliNB, x: bml.array.Array, y: bml.array.Vector) -> f64 fails { bml.core.Error } {
+    let pred = f.predict(x)?
+    accuracy_score(y, pred)?
+}
+
+pub fn FittedBernoulliNB.classes(f: FittedBernoulliNB) -> bml.array.Vector {
+    bml.array.Vector.from_f64(f.classes.clone())
+}
+
+pub fn FittedBernoulliNB.feature_log_prob(f: FittedBernoulliNB) -> bml.array.Array fails { bml.core.Error } {
+    let nc = f.classes.len()
+    bml.array.Array.from_f64(nc, f.n_features, f.feature_log_prob.clone())?
+}
+
+pub fn FittedBernoulliNB.class_log_prior(f: FittedBernoulliNB) -> bml.array.Vector {
+    bml.array.Vector.from_f64(f.class_log_prior.clone())
+}

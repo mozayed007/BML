@@ -1,0 +1,97 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "ml/log_loss_and_mae",
+  "module": "ml",
+  "upstream": {
+    "package": "scikit-learn",
+    "version": "1.10.0",
+    "function": "sklearn.metrics.log_loss"
+  },
+  "operation": "log_loss_and_mae",
+  "inputs": {
+    "y_bin": {
+      "dtype": "i64",
+      "shape": [
+        6
+      ],
+      "data": [
+        0,
+        1,
+        1,
+        0,
+        1,
+        0
+      ]
+    },
+    "y_prob": {
+      "dtype": "f64",
+      "shape": [
+        6
+      ],
+      "data": [
+        0.12,
+        0.85,
+        0.65,
+        0.3,
+        0.92,
+        0.08
+      ]
+    },
+    "y_reg": {
+      "dtype": "f64",
+      "shape": [
+        5
+      ],
+      "data": [
+        2.5,
+        -0.5,
+        2.0,
+        7.0,
+        -3.25
+      ]
+    },
+    "y_pred": {
+      "dtype": "f64",
+      "shape": [
+        5
+      ],
+      "data": [
+        3.0,
+        0.0,
+        2.0,
+        8.5,
+        -2.75
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "log_loss": 0.20742889648615814,
+      "mae": 0.6
+    }
+  },
+  "comparators": {
+    "log_loss": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    },
+    "mae": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-09,
+    "atol": 1e-10
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_ml_wave3.py",
+    "recipe": "sklearn.metrics.log_loss(y_bin, y_prob) and mean_absolute_error(y_reg, y_pred).",
+    "notes": "Wave 3 deterministic scikit-learn 1.10.0 oracle for bml.ml.",
+    "generated_on": "2026-12-23"
+  }
+}

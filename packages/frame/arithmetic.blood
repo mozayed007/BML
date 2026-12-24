@@ -1,0 +1,542 @@
+namespace bml.frame
+
+// Numeric column and DataFrame arithmetic with validity-mask missing propagation.
+//
+// Naming rules:
+// 1. Column-scalar operations (`col_add_scalar`, `Column.add_scalar`, `col_add_i64`,
+//    etc.) preserve the input column's name (`c.name()`).
+// 2. Column-column operations (`col_add`, `Column.add`, `col_sub`, `col_mul`,
+//    `col_div`) produce deterministic compound names:
+//    - add: `<lhs>_plus_<rhs>`
+//    - sub: `<lhs>_minus_<rhs>`
+//    - mul: `<lhs>_mul_<rhs>`
+//    - div: `<lhs>_div_<rhs>`
+//    Explicit-name variants (`col_*_named`) and `Column.rename(new_name)` override
+//    the default output name.
+// 3. DataFrame scalar helpers (`df_add_scalar` / `df.add_scalar`, etc.) replace the
+//    named column in place keeping its name; `*_as` variants write to `out_name`
+//    (replacing if `out_name` exists, appending otherwise).
+// 4. DataFrame column-column helpers (`df_add_cols` / `df.add_cols`, etc.) insert or
+//    replace the default compound name (`<lhs>_plus_<rhs>`, etc.); `*_as` variants
+//    write to `out_name`.
+//
+// Dtype & error rules:
+// - Non-numeric operands (`Bool` or `Str`) fail `InvalidConfig { code: ERR_NON_NUMERIC }`.
+// - Unequal column lengths fail `DimensionMismatch { lhs, rhs }`.
+// - Non-finite scalar arguments fail `InvalidConfig { code: ERR_INVALID_CONFIG }`;
+//   f64 scalars overflowing `F32` fail `InvalidConfig { code: ERR_VALUE_RANGE }`.
+// - `I64` op `I64` preserves `I64` for `add`, `sub`, `mul` (checked overflow fails
+//   `InvalidConfig { code: ERR_VALUE_RANGE }`) and promotes to `F64` for `div`.
+// - `F32` op `F32` (and `F32` op scalar) preserves `F32`.
+// - `F64` op `F64`, mixed numeric column pairs, and `I64` with `f64` scalars
+//   promote to `F64`. Exact `I64` scalar operations (`col_add_i64`, `col_sub_i64`,
+//   `col_mul_i64`) require an `I64` column (`ERR_DTYPE` otherwise) and preserve `I64`.
+// - Missing values propagate via the validity mask: `out.valid[i] = c.valid[i]` for
+//   scalar ops and `a.valid[i] && b.valid[i]` for column-column ops. Null rows store
+//   canonical placeholders and never trigger divide-by-zero on null slots.
+// - Division by zero (scalar `0.0` or a valid zero divisor cell when both operands at
+//   row `i` are valid) fails `InvalidConfig { code: ERR_DIVIDE_BY_ZERO }`.
+
+@derive(Copy, Eq)
+priv enum ArithOp {
+    Add
+    Sub
+    Mul
+    Div
+}
+
+priv fn arith_op_infix(op: ArithOp) -> str {
+    match op {
+        .Add => "_plus_"
+        .Sub => "_minus_"
+        .Mul => "_mul_"
+        .Div => "_div_"
+    }
+}
+
+priv fn arith_default_name(lhs: str, rhs: str, op: ArithOp) -> str {
+    let out = lhs.clone()
+    out.push(arith_op_infix(op))
+    out.push(rhs)
+    out
+}
+
+priv fn arith_apply_f64(a: f64, b: f64, op: ArithOp) -> f64 fails { bml.core.Error } {
+    match op {
+        .Add => a + b
+        .Sub => a - b
+        .Mul => a * b
+        .Div => {
+            if b == 0.0 {
+                fail bml.core.Error.InvalidConfig { code: ERR_DIVIDE_BY_ZERO }
+            }
+            a / b
+        }
+    }
+}
+
+priv fn arith_apply_f32(a: f32, b: f32, op: ArithOp) -> f32 fails { bml.core.Error } {
+    match op {
+        .Add => a + b
+        .Sub => a - b
+        .Mul => a * b
+        .Div => {
+            if b == 0.0f32 {
+                fail bml.core.Error.InvalidConfig { code: ERR_DIVIDE_BY_ZERO }
+            }
+            a / b
+        }
+    }
+}
+
+priv fn arith_apply_i64(a: i64, b: i64, op: ArithOp) -> i64 fails { bml.core.Error } {
+    match op {
+        .Add => {
+            let v = try { std.i64.checked_add(a, b)? } catch { std.Overflow {} => fail bml.core.Error.InvalidConfig { code: ERR_VALUE_RANGE } }
+            v
+        }
+        .Sub => {
+            let v = try { std.i64.checked_sub(a, b)? } catch { std.Overflow {} => fail bml.core.Error.InvalidConfig { code: ERR_VALUE_RANGE } }
+            v
+        }
+        .Mul => {
+            let v = try { std.i64.checked_mul(a, b)? } catch { std.Overflow {} => fail bml.core.Error.InvalidConfig { code: ERR_VALUE_RANGE } }
+            v
+        }
+        .Div => fail bml.core.Error.InvalidConfig { code: ERR_INVALID_CONFIG },
+    }
+}
+
+priv fn col_scalar_op(c: Column, value: f64, op: ArithOp, out_name: str) -> Column fails { bml.core.Error } {
+    if !c.is_numeric() {
+        fail bml.core.Error.InvalidConfig { code: ERR_NON_NUMERIC }
+    }
+    if !std.f64.is_finite(value) {
+        fail bml.core.Error.InvalidConfig { code: ERR_INVALID_CONFIG }
+    }
+    if op == .Div && value == 0.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_DIVIDE_BY_ZERO }
+    }
+    match c.data {
+        .F64(xs) => {
+            let out: Vec<f64> = []
+            let mask: Vec<bool> = []
+            for i in 0..c.len {
+                let ok = c.valid[i]
+                mask.push(ok)
+                if ok {
+                    out.push(arith_apply_f64(xs[i], value, op)?)
+                } else {
+                    out.push(0.0)
+                }
+            }
+            Column.from_f64_masked(out_name, out, mask)?
+        }
+        .F32(xs) => {
+            let vf = value.to_f32()
+            if !std.f64.is_finite(vf.to_f64()) {
+                fail bml.core.Error.InvalidConfig { code: ERR_VALUE_RANGE }
+            }
+            if op == .Div && vf == 0.0f32 {
+                fail bml.core.Error.InvalidConfig { code: ERR_DIVIDE_BY_ZERO }
+            }
+            let out: Vec<f32> = []
+            let mask: Vec<bool> = []
+            for i in 0..c.len {
+                let ok = c.valid[i]
+                mask.push(ok)
+                if ok {
+                    out.push(arith_apply_f32(xs[i], vf, op)?)
+                } else {
+                    out.push(0.0f32)
+                }
+            }
+            Column.from_f32_masked(out_name, out, mask)?
+        }
+        .I64(xs) => {
+            let out: Vec<f64> = []
+            let mask: Vec<bool> = []
+            for i in 0..c.len {
+                let ok = c.valid[i]
+                mask.push(ok)
+                if ok {
+                    out.push(arith_apply_f64(xs[i].to_f64(), value, op)?)
+                } else {
+                    out.push(0.0)
+                }
+            }
+            Column.from_f64_masked(out_name, out, mask)?
+        }
+        _ => fail bml.core.Error.InvalidConfig { code: ERR_NON_NUMERIC },
+    }
+}
+
+priv fn col_i64_scalar_op(c: Column, value: i64, op: ArithOp, out_name: str) -> Column fails { bml.core.Error } {
+    match c.data {
+        .I64(xs) => {
+            let out: Vec<i64> = []
+            let mask: Vec<bool> = []
+            for i in 0..c.len {
+                let ok = c.valid[i]
+                mask.push(ok)
+                if ok {
+                    out.push(arith_apply_i64(xs[i], value, op)?)
+                } else {
+                    out.push(0)
+                }
+            }
+            Column.from_i64_masked(out_name, out, mask)?
+        }
+        _ => fail bml.core.Error.InvalidConfig { code: ERR_DTYPE },
+    }
+}
+
+priv fn col_binary_op(a: Column, b: Column, op: ArithOp, out_name: str) -> Column fails { bml.core.Error } {
+    if !a.is_numeric() || !b.is_numeric() {
+        fail bml.core.Error.InvalidConfig { code: ERR_NON_NUMERIC }
+    }
+    if a.len != b.len {
+        fail bml.core.Error.DimensionMismatch { lhs: a.len, rhs: b.len }
+    }
+    let n = a.len
+    if a.dtype() == .I64 && b.dtype() == .I64 && op != .Div {
+        let out: Vec<i64> = []
+        let mask: Vec<bool> = []
+        for i in 0..n {
+            let ok = a.valid[i] && b.valid[i]
+            mask.push(ok)
+            if ok {
+                let av = a.get_i64(i)?
+                let bv = b.get_i64(i)?
+                out.push(arith_apply_i64(av, bv, op)?)
+            } else {
+                out.push(0)
+            }
+        }
+        return Column.from_i64_masked(out_name, out, mask)?
+    }
+    if a.dtype() == .F32 && b.dtype() == .F32 {
+        let out: Vec<f32> = []
+        let mask: Vec<bool> = []
+        for i in 0..n {
+            let ok = a.valid[i] && b.valid[i]
+            mask.push(ok)
+            if ok {
+                let av = a.get_f32(i)?
+                let bv = b.get_f32(i)?
+                out.push(arith_apply_f32(av, bv, op)?)
+            } else {
+                out.push(0.0f32)
+            }
+        }
+        return Column.from_f32_masked(out_name, out, mask)?
+    }
+    let out: Vec<f64> = []
+    let mask: Vec<bool> = []
+    for i in 0..n {
+        let ok = a.valid[i] && b.valid[i]
+        mask.push(ok)
+        if ok {
+            let av = a.get_number(i)?
+            let bv = b.get_number(i)?
+            out.push(arith_apply_f64(av, bv, op)?)
+        } else {
+            out.push(0.0)
+        }
+    }
+    Column.from_f64_masked(out_name, out, mask)?
+}
+
+// --- Column-scalar public functions & methods ---
+
+/// Add `value` to every valid cell of `c`, preserving `c.name()` and null mask.
+/// `I64` promotes to `F64`; `F32` stays `F32`; `F64` stays `F64`.
+pub fn col_add_scalar(c: Column, value: f64) -> Column fails { bml.core.Error } {
+    col_scalar_op(c, value, .Add, c.name())?
+}
+
+/// Subtract `value` from every valid cell of `c`, preserving `c.name()` and null mask.
+pub fn col_sub_scalar(c: Column, value: f64) -> Column fails { bml.core.Error } {
+    col_scalar_op(c, value, .Sub, c.name())?
+}
+
+/// Multiply every valid cell of `c` by `value`, preserving `c.name()` and null mask.
+pub fn col_mul_scalar(c: Column, value: f64) -> Column fails { bml.core.Error } {
+    col_scalar_op(c, value, .Mul, c.name())?
+}
+
+/// Divide every valid cell of `c` by `value`, preserving `c.name()` and null mask.
+/// Fails `InvalidConfig { code: ERR_DIVIDE_BY_ZERO }` when `value == 0.0`.
+pub fn col_div_scalar(c: Column, value: f64) -> Column fails { bml.core.Error } {
+    col_scalar_op(c, value, .Div, c.name())?
+}
+
+/// Exact I64 scalar addition preserving `I64` dtype and `c.name()`.
+/// Fails `ERR_DTYPE` if `c` is not `I64` or `ERR_VALUE_RANGE` on signed overflow.
+pub fn col_add_i64(c: Column, value: i64) -> Column fails { bml.core.Error } {
+    col_i64_scalar_op(c, value, .Add, c.name())?
+}
+
+/// Exact I64 scalar subtraction preserving `I64` dtype and `c.name()`.
+pub fn col_sub_i64(c: Column, value: i64) -> Column fails { bml.core.Error } {
+    col_i64_scalar_op(c, value, .Sub, c.name())?
+}
+
+/// Exact I64 scalar multiplication preserving `I64` dtype and `c.name()`.
+pub fn col_mul_i64(c: Column, value: i64) -> Column fails { bml.core.Error } {
+    col_i64_scalar_op(c, value, .Mul, c.name())?
+}
+
+pub fn Column.add_scalar(c: Column, value: f64) -> Column fails { bml.core.Error } {
+    col_add_scalar(c, value)?
+}
+
+pub fn Column.sub_scalar(c: Column, value: f64) -> Column fails { bml.core.Error } {
+    col_sub_scalar(c, value)?
+}
+
+pub fn Column.mul_scalar(c: Column, value: f64) -> Column fails { bml.core.Error } {
+    col_mul_scalar(c, value)?
+}
+
+pub fn Column.div_scalar(c: Column, value: f64) -> Column fails { bml.core.Error } {
+    col_div_scalar(c, value)?
+}
+
+pub fn Column.add_i64(c: Column, value: i64) -> Column fails { bml.core.Error } {
+    col_add_i64(c, value)?
+}
+
+pub fn Column.sub_i64(c: Column, value: i64) -> Column fails { bml.core.Error } {
+    col_sub_i64(c, value)?
+}
+
+pub fn Column.mul_i64(c: Column, value: i64) -> Column fails { bml.core.Error } {
+    col_mul_i64(c, value)?
+}
+
+// --- Column-column public functions & methods ---
+
+/// Elementwise `a + b` named `<a.name>_plus_<b.name>` with null mask intersection.
+pub fn col_add(a: Column, b: Column) -> Column fails { bml.core.Error } {
+    let nm = arith_default_name(a.name(), b.name(), .Add)
+    col_binary_op(a, b, .Add, nm)?
+}
+
+/// Elementwise `a - b` named `<a.name>_minus_<b.name>` with null mask intersection.
+pub fn col_sub(a: Column, b: Column) -> Column fails { bml.core.Error } {
+    let nm = arith_default_name(a.name(), b.name(), .Sub)
+    col_binary_op(a, b, .Sub, nm)?
+}
+
+/// Elementwise `a * b` named `<a.name>_mul_<b.name>` with null mask intersection.
+pub fn col_mul(a: Column, b: Column) -> Column fails { bml.core.Error } {
+    let nm = arith_default_name(a.name(), b.name(), .Mul)
+    col_binary_op(a, b, .Mul, nm)?
+}
+
+/// Elementwise `a / b` named `<a.name>_div_<b.name>` with null mask intersection.
+/// `I64 / I64` promotes to `F64`; valid zero divisors fail `ERR_DIVIDE_BY_ZERO`.
+pub fn col_div(a: Column, b: Column) -> Column fails { bml.core.Error } {
+    let nm = arith_default_name(a.name(), b.name(), .Div)
+    col_binary_op(a, b, .Div, nm)?
+}
+
+/// Elementwise `a + b` with explicit output column name `out_name`.
+pub fn col_add_named(a: Column, b: Column, out_name: str) -> Column fails { bml.core.Error } {
+    col_binary_op(a, b, .Add, out_name)?
+}
+
+/// Elementwise `a - b` with explicit output column name `out_name`.
+pub fn col_sub_named(a: Column, b: Column, out_name: str) -> Column fails { bml.core.Error } {
+    col_binary_op(a, b, .Sub, out_name)?
+}
+
+/// Elementwise `a * b` with explicit output column name `out_name`.
+pub fn col_mul_named(a: Column, b: Column, out_name: str) -> Column fails { bml.core.Error } {
+    col_binary_op(a, b, .Mul, out_name)?
+}
+
+/// Elementwise `a / b` with explicit output column name `out_name`.
+pub fn col_div_named(a: Column, b: Column, out_name: str) -> Column fails { bml.core.Error } {
+    col_binary_op(a, b, .Div, out_name)?
+}
+
+pub fn Column.add(a: Column, b: Column) -> Column fails { bml.core.Error } {
+    col_add(a, b)?
+}
+
+pub fn Column.sub(a: Column, b: Column) -> Column fails { bml.core.Error } {
+    col_sub(a, b)?
+}
+
+pub fn Column.mul(a: Column, b: Column) -> Column fails { bml.core.Error } {
+    col_mul(a, b)?
+}
+
+pub fn Column.div(a: Column, b: Column) -> Column fails { bml.core.Error } {
+    col_div(a, b)?
+}
+
+// --- DataFrame-level numeric arithmetic helpers ---
+
+priv fn df_scalar_arith_impl(df: DataFrame, name: str, value: f64, op: ArithOp, out_name: str) -> DataFrame fails { bml.core.Error } {
+    let c = df.column(name)?
+    let res = col_scalar_op(c, value, op, out_name)?
+    df.with_column(res)?
+}
+
+priv fn df_cols_arith_impl(df: DataFrame, lhs: str, rhs: str, op: ArithOp, out_name: str) -> DataFrame fails { bml.core.Error } {
+    let a = df.column(lhs)?
+    let b = df.column(rhs)?
+    let res = col_binary_op(a, b, op, out_name)?
+    df.with_column(res)?
+}
+
+/// Replace column `name` in `df` with `col + value`.
+pub fn df_add_scalar(df: DataFrame, name: str, value: f64) -> DataFrame fails { bml.core.Error } {
+    df_scalar_arith_impl(df, name, value, .Add, name)?
+}
+
+/// Replace column `name` in `df` with `col - value`.
+pub fn df_sub_scalar(df: DataFrame, name: str, value: f64) -> DataFrame fails { bml.core.Error } {
+    df_scalar_arith_impl(df, name, value, .Sub, name)?
+}
+
+/// Replace column `name` in `df` with `col * value`.
+pub fn df_mul_scalar(df: DataFrame, name: str, value: f64) -> DataFrame fails { bml.core.Error } {
+    df_scalar_arith_impl(df, name, value, .Mul, name)?
+}
+
+/// Replace column `name` in `df` with `col / value`.
+pub fn df_div_scalar(df: DataFrame, name: str, value: f64) -> DataFrame fails { bml.core.Error } {
+    df_scalar_arith_impl(df, name, value, .Div, name)?
+}
+
+/// Write `df[name] + value` into column `out_name` (replacing or appending).
+pub fn df_add_scalar_as(df: DataFrame, name: str, value: f64, out_name: str) -> DataFrame fails { bml.core.Error } {
+    df_scalar_arith_impl(df, name, value, .Add, out_name)?
+}
+
+/// Write `df[name] - value` into column `out_name` (replacing or appending).
+pub fn df_sub_scalar_as(df: DataFrame, name: str, value: f64, out_name: str) -> DataFrame fails { bml.core.Error } {
+    df_scalar_arith_impl(df, name, value, .Sub, out_name)?
+}
+
+/// Write `df[name] * value` into column `out_name` (replacing or appending).
+pub fn df_mul_scalar_as(df: DataFrame, name: str, value: f64, out_name: str) -> DataFrame fails { bml.core.Error } {
+    df_scalar_arith_impl(df, name, value, .Mul, out_name)?
+}
+
+/// Write `df[name] / value` into column `out_name` (replacing or appending).
+pub fn df_div_scalar_as(df: DataFrame, name: str, value: f64, out_name: str) -> DataFrame fails { bml.core.Error } {
+    df_scalar_arith_impl(df, name, value, .Div, out_name)?
+}
+
+/// Compute `df[lhs] + df[rhs]` into column `<lhs>_plus_<rhs>`.
+pub fn df_add_cols(df: DataFrame, lhs: str, rhs: str) -> DataFrame fails { bml.core.Error } {
+    let out_name = arith_default_name(lhs, rhs, .Add)
+    df_cols_arith_impl(df, lhs, rhs, .Add, out_name)?
+}
+
+/// Compute `df[lhs] - df[rhs]` into column `<lhs>_minus_<rhs>`.
+pub fn df_sub_cols(df: DataFrame, lhs: str, rhs: str) -> DataFrame fails { bml.core.Error } {
+    let out_name = arith_default_name(lhs, rhs, .Sub)
+    df_cols_arith_impl(df, lhs, rhs, .Sub, out_name)?
+}
+
+/// Compute `df[lhs] * df[rhs]` into column `<lhs>_mul_<rhs>`.
+pub fn df_mul_cols(df: DataFrame, lhs: str, rhs: str) -> DataFrame fails { bml.core.Error } {
+    let out_name = arith_default_name(lhs, rhs, .Mul)
+    df_cols_arith_impl(df, lhs, rhs, .Mul, out_name)?
+}
+
+/// Compute `df[lhs] / df[rhs]` into column `<lhs>_div_<rhs>`.
+pub fn df_div_cols(df: DataFrame, lhs: str, rhs: str) -> DataFrame fails { bml.core.Error } {
+    let out_name = arith_default_name(lhs, rhs, .Div)
+    df_cols_arith_impl(df, lhs, rhs, .Div, out_name)?
+}
+
+/// Compute `df[lhs] + df[rhs]` into column `out_name`.
+pub fn df_add_cols_as(df: DataFrame, lhs: str, rhs: str, out_name: str) -> DataFrame fails { bml.core.Error } {
+    df_cols_arith_impl(df, lhs, rhs, .Add, out_name)?
+}
+
+/// Compute `df[lhs] - df[rhs]` into column `out_name`.
+pub fn df_sub_cols_as(df: DataFrame, lhs: str, rhs: str, out_name: str) -> DataFrame fails { bml.core.Error } {
+    df_cols_arith_impl(df, lhs, rhs, .Sub, out_name)?
+}
+
+/// Compute `df[lhs] * df[rhs]` into column `out_name`.
+pub fn df_mul_cols_as(df: DataFrame, lhs: str, rhs: str, out_name: str) -> DataFrame fails { bml.core.Error } {
+    df_cols_arith_impl(df, lhs, rhs, .Mul, out_name)?
+}
+
+/// Compute `df[lhs] / df[rhs]` into column `out_name`.
+pub fn df_div_cols_as(df: DataFrame, lhs: str, rhs: str, out_name: str) -> DataFrame fails { bml.core.Error } {
+    df_cols_arith_impl(df, lhs, rhs, .Div, out_name)?
+}
+
+pub fn DataFrame.add_scalar(df: DataFrame, name: str, value: f64) -> DataFrame fails { bml.core.Error } {
+    df_add_scalar(df, name, value)?
+}
+
+pub fn DataFrame.sub_scalar(df: DataFrame, name: str, value: f64) -> DataFrame fails { bml.core.Error } {
+    df_sub_scalar(df, name, value)?
+}
+
+pub fn DataFrame.mul_scalar(df: DataFrame, name: str, value: f64) -> DataFrame fails { bml.core.Error } {
+    df_mul_scalar(df, name, value)?
+}
+
+pub fn DataFrame.div_scalar(df: DataFrame, name: str, value: f64) -> DataFrame fails { bml.core.Error } {
+    df_div_scalar(df, name, value)?
+}
+
+pub fn DataFrame.add_scalar_as(df: DataFrame, name: str, value: f64, out_name: str) -> DataFrame fails { bml.core.Error } {
+    df_add_scalar_as(df, name, value, out_name)?
+}
+
+pub fn DataFrame.sub_scalar_as(df: DataFrame, name: str, value: f64, out_name: str) -> DataFrame fails { bml.core.Error } {
+    df_sub_scalar_as(df, name, value, out_name)?
+}
+
+pub fn DataFrame.mul_scalar_as(df: DataFrame, name: str, value: f64, out_name: str) -> DataFrame fails { bml.core.Error } {
+    df_mul_scalar_as(df, name, value, out_name)?
+}
+
+pub fn DataFrame.div_scalar_as(df: DataFrame, name: str, value: f64, out_name: str) -> DataFrame fails { bml.core.Error } {
+    df_div_scalar_as(df, name, value, out_name)?
+}
+
+pub fn DataFrame.add_cols(df: DataFrame, lhs: str, rhs: str) -> DataFrame fails { bml.core.Error } {
+    df_add_cols(df, lhs, rhs)?
+}
+
+pub fn DataFrame.sub_cols(df: DataFrame, lhs: str, rhs: str) -> DataFrame fails { bml.core.Error } {
+    df_sub_cols(df, lhs, rhs)?
+}
+
+pub fn DataFrame.mul_cols(df: DataFrame, lhs: str, rhs: str) -> DataFrame fails { bml.core.Error } {
+    df_mul_cols(df, lhs, rhs)?
+}
+
+pub fn DataFrame.div_cols(df: DataFrame, lhs: str, rhs: str) -> DataFrame fails { bml.core.Error } {
+    df_div_cols(df, lhs, rhs)?
+}
+
+pub fn DataFrame.add_cols_as(df: DataFrame, lhs: str, rhs: str, out_name: str) -> DataFrame fails { bml.core.Error } {
+    df_add_cols_as(df, lhs, rhs, out_name)?
+}
+
+pub fn DataFrame.sub_cols_as(df: DataFrame, lhs: str, rhs: str, out_name: str) -> DataFrame fails { bml.core.Error } {
+    df_sub_cols_as(df, lhs, rhs, out_name)?
+}
+
+pub fn DataFrame.mul_cols_as(df: DataFrame, lhs: str, rhs: str, out_name: str) -> DataFrame fails { bml.core.Error } {
+    df_mul_cols_as(df, lhs, rhs, out_name)?
+}
+
+pub fn DataFrame.div_cols_as(df: DataFrame, lhs: str, rhs: str, out_name: str) -> DataFrame fails { bml.core.Error } {
+    df_div_cols_as(df, lhs, rhs, out_name)?
+}

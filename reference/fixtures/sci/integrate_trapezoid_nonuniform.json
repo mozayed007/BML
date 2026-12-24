@@ -1,0 +1,84 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "sci/integrate_trapezoid_nonuniform",
+  "module": "sci",
+  "upstream": {
+    "package": "scipy",
+    "version": "1.18.1",
+    "function": "scipy.integrate.trapezoid"
+  },
+  "operation": "integrate_trapezoid",
+  "inputs": {
+    "x": {
+      "dtype": "f64",
+      "shape": [
+        6
+      ],
+      "data": [
+        0.0,
+        0.2,
+        0.7,
+        1.1,
+        1.8,
+        2.5
+      ]
+    },
+    "y": {
+      "dtype": "f64",
+      "shape": [
+        6
+      ],
+      "data": [
+        0.0,
+        0.21866933079506123,
+        0.889217687237691,
+        1.4962073600614354,
+        2.5938476308781953,
+        3.7234721441039564
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "integral": 4.418504865120143,
+      "cumulative": {
+        "dtype": "f64",
+        "shape": [
+          6
+        ],
+        "data": [
+          0.0,
+          0.021866933079506125,
+          0.2988386875876941,
+          0.7759236970475196,
+          2.2074429438763907,
+          4.418504865120143
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "integral": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "cumulative": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-10,
+    "atol": 1e-12
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_numeric_core.py",
+    "recipe": "scipy.integrate.trapezoid(y, x=x) and cumulative_trapezoid(y, x=x, initial=0.0) on nonuniform grid.",
+    "notes": "composite and cumulative trapezoidal quadrature",
+    "generated_on": "2026-12-23"
+  }
+}

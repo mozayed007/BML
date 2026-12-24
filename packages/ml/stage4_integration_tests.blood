@@ -1,0 +1,166 @@
+namespace bml.ml
+
+priv fn s4i_gather_rows(x: bml.array.Array, indices: [u64]) -> bml.array.Array fails { bml.core.Error } {
+    let cols = x.cols()
+    let rows = indices.len()
+    let out: Vec<f64> = []
+    for k in 0..rows {
+        for j in 0..cols {
+            out.push(x.get(indices[k], j)?)
+        }
+    }
+    bml.array.Array.from_f64(rows, cols, out)?
+}
+
+priv fn s4i_gather_values(v: bml.array.Vector, indices: [u64]) -> bml.array.Vector {
+    let out: Vec<f64> = []
+    for k in 0..indices.len() {
+        out.push(v.get(indices[k]) ?? 0.0)
+    }
+    bml.array.Vector.from_f64(out)
+}
+
+priv fn s4i_scaled_blobs_x() -> bml.array.Array fails { bml.core.Error } {
+    bml.array.Array.from_f64(8, 2, [
+        0.0, 0.0,
+        10.0, 0.0,
+        0.1, 200.0,
+        10.1, 200.0,
+        0.2, 100.0,
+        10.2, 100.0,
+        0.05, 300.0,
+        10.05, 300.0,
+    ])?
+}
+
+test "stage4 integration: StandardScaler + KNN with KFold cross-validation" {
+    let x = s4i_scaled_blobs_x()?
+    let y = bml.array.Vector.from_f64([0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0])
+    let folds = (KFold { n_splits: 4, shuffle: true, seed: 5 }).split(x.rows())?
+    assert folds.len() == 4
+    let total_accuracy: f64 = 0.0
+    for f in 0..4 {
+        let fold = folds[f]
+        assert fold.test_indices.len() == 2
+        assert fold.train_indices.len() == 6
+        let x_train = s4i_gather_rows(x, fold.train_indices)?
+        let y_train = s4i_gather_values(y, fold.train_indices)
+        let x_test = s4i_gather_rows(x, fold.test_indices)?
+        let y_test = s4i_gather_values(y, fold.test_indices)
+        let scaler = (StandardScaler {}).fit(x_train)?
+        let z_train = scaler.transform(x_train)?
+        let z_test = scaler.transform(x_test)?
+        let knn = (KNeighborsClassifier { k: 1 }).fit(z_train, y_train)?
+        let test_score = knn.score(z_test, y_test)?
+        assert (test_score - 1.0).abs() < 1e-12
+        let proba = knn.predict_proba(z_test)?
+        assert proba.shape() == (2, 2)
+        for i in 0..2 {
+            assert ((proba.get(i, 0)? + proba.get(i, 1)?) - 1.0).abs() < 1e-12
+        }
+        total_accuracy += test_score
+    }
+    assert (total_accuracy / 4.0 - 1.0).abs() < 1e-12
+
+    // Manual pipeline equivalence on held-out rows.
+    let cut = (StandardScaler {}).fit(x)?
+    let zx = cut.transform(x)?
+    let full_knn = (KNeighborsClassifier { k: 1 }).fit(zx, y)?
+    assert (full_knn.score(zx, y)? - 1.0).abs() < 1e-12
+    let query = bml.array.Array.from_f64(2, 2, [0.15, 150.0, 10.15, 150.0])?
+    let qpred = full_knn.predict(cut.transform(query)?)?
+    assert qpred.get(0)? == 0.0 && qpred.get(1)? == 1.0
+}
+
+test "stage4 integration: StandardScaler + GaussianNB with StratifiedKFold" {
+    let x = s4i_scaled_blobs_x()?
+    let y = bml.array.Vector.from_f64([0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0])
+    let folds = (StratifiedKFold { n_splits: 4 }).split(y)?
+    assert folds.len() == 4
+    let total_accuracy: f64 = 0.0
+    for f in 0..4 {
+        let fold = folds[f]
+        assert fold.test_indices.len() == 2
+        let x_train = s4i_gather_rows(x, fold.train_indices)?
+        let y_train = s4i_gather_values(y, fold.train_indices)
+        let x_test = s4i_gather_rows(x, fold.test_indices)?
+        let y_test = s4i_gather_values(y, fold.test_indices)
+        let scaler = (StandardScaler {}).fit(x_train)?
+        let z_train = scaler.transform(x_train)?
+        let z_test = scaler.transform(x_test)?
+        let nb = (GaussianNB {}).fit(z_train, y_train)?
+        let test_score = nb.score(z_test, y_test)?
+        assert (test_score - 1.0).abs() < 1e-12
+        let proba = nb.predict_proba(z_test)?
+        assert proba.shape() == (2, 2)
+        for i in 0..2 {
+            assert ((proba.get(i, 0)? + proba.get(i, 1)?) - 1.0).abs() < 1e-12
+        }
+        total_accuracy += test_score
+    }
+    assert (total_accuracy / 4.0 - 1.0).abs() < 1e-12
+}
+
+test "stage4 integration: StandardScaler + PCA + KNN and GaussianNB" {
+    let x = bml.array.Array.from_f64(6, 2, [
+        0.0, 0.0,
+        0.2, 0.1,
+        0.1, 0.2,
+        5.0, 5.0,
+        5.1, 4.9,
+        5.2, 5.1,
+    ])?
+    let y = bml.array.Vector.from_f64([0.0, 0.0, 0.0, 1.0, 1.0, 1.0])
+    let scaler = (StandardScaler {}).fit(x)?
+    let z = scaler.transform(x)?
+    let pca = (PCA { n_components: 1 }).fit(z)?
+    let ratio = pca.explained_variance_ratio().get(0)?
+    assert ratio > 0.99
+    let z1 = pca.transform(z)?
+    assert z1.shape() == (6, 1)
+    let recon = pca.inverse_transform(z1)?
+    assert recon.shape() == (6, 2)
+    assert pca.score(z)? > 0.99
+
+    let knn = (KNeighborsClassifier { k: 1 }).fit(z1, y)?
+    assert (knn.score(z1, y)? - 1.0).abs() < 1e-12
+    let nb = (GaussianNB {}).fit(z1, y)?
+    assert (nb.score(z1, y)? - 1.0).abs() < 1e-12
+    let query = bml.array.Array.from_f64(2, 2, [0.05, 0.05, 5.05, 5.05])?
+    let qz = pca.transform(scaler.transform(query)?)?
+    let qpred = knn.predict(qz)?
+    assert qpred.get(0)? == 0.0 && qpred.get(1)? == 1.0
+
+    let fit_transform_z = (PCA { n_components: 1 }).fit_transform(z)?
+    assert fit_transform_z.shape() == (6, 1)
+    for i in 0..6 {
+        assert (fit_transform_z.get(i, 0)? - z1.get(i, 0)?).abs() < 1e-12
+    }
+}
+
+test "stage4 integration: scaled PCA plus Naive Bayes remains calibrated" {
+    let x = bml.array.Array.from_f64(8, 2, [
+        0.0, 0.0,
+        0.2, 0.1,
+        0.1, 0.2,
+        0.15, 0.05,
+        5.0, 5.0,
+        5.1, 4.9,
+        5.2, 5.1,
+        5.05, 5.15,
+    ])?
+    let y = bml.array.Vector.from_f64([0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0])
+    let scaler = (StandardScaler {}).fit(x)?
+    let z = scaler.transform(x)?
+    let pca = (PCA { n_components: 1 }).fit(z)?
+    let z1 = pca.transform(z)?
+    let nb = (GaussianNB {}).fit(z1, y)?
+    assert (nb.score(z1, y)? - 1.0).abs() < 1e-12
+    let proba = nb.predict_proba(z1)?
+    assert proba.shape() == (8, 2)
+    for i in 0..8 {
+        assert ((proba.get(i, 0)? + proba.get(i, 1)?) - 1.0).abs() < 1e-12
+        let pred = nb.predict(bml.array.Array.from_f64(1, 1, [z1.get(i, 0)?])?)?
+        assert pred.get(0)? == y.get(i)?
+    }
+}

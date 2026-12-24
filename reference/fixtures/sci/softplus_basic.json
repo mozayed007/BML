@@ -1,0 +1,62 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "sci/softplus_basic",
+  "module": "sci",
+  "upstream": {
+    "package": "scipy",
+    "version": "1.18.1",
+    "function": "numpy.logaddexp"
+  },
+  "operation": "softplus",
+  "inputs": {
+    "x": {
+      "dtype": "f64",
+      "shape": [
+        5
+      ],
+      "data": [
+        -2.0,
+        -1.0,
+        0.0,
+        1.0,
+        2.0
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "out": {
+        "dtype": "f64",
+        "shape": [
+          5
+        ],
+        "data": [
+          0.1269280110429725,
+          0.31326168751822286,
+          0.6931471805599453,
+          1.3132616875182228,
+          2.1269280110429727
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "out": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-10,
+    "atol": 1e-12
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_numeric_core.py",
+    "recipe": "numpy.logaddexp(0, x).",
+    "notes": "log(1+exp(x)) stable",
+    "generated_on": "2026-12-23"
+  }
+}

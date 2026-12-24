@@ -1,0 +1,236 @@
+namespace bml.torch
+
+/// Stochastic gradient descent with optional momentum and L2 weight decay.
+/// Update: v = momentum * v + grad + weight_decay * param; param -= lr * v.
+/// Gradients are not zeroed by step; call Session.zero_grad explicitly.
+@derive(Copy)
+pub struct Sgd {
+    pub lr: f64 = 0.01
+    pub momentum: f64 = 0.0
+    pub weight_decay: f64 = 0.0
+}
+
+/// Per-parameter velocity buffers and the parameter IDs they belong to.
+pub struct SgdState {
+    priv velocity: Vec<bml.array.Array>
+    priv ids: Vec<u64>
+}
+
+/// Create an empty state; the first `step` lazily allocates zero velocities.
+pub fn SgdState.new() -> SgdState {
+    SgdState { velocity: [], ids: [] }
+}
+
+/// Allocate zero velocity buffers matching the current parameter shapes.
+/// An invalid ID is recorded without a velocity so step fails with a typed error.
+pub fn Sgd.init(s: Sgd, session: Session, params: Vec<u64>) -> SgdState {
+    let velocity: Vec<bml.array.Array> = []
+    let ids: Vec<u64> = []
+    let node_count = session.nodes.len()
+    for i in 0..params.len() {
+        let id = params[i]
+        ids.push(id)
+        if id < node_count {
+            let zero = session.nodes[id].value.scale(0.0)
+            velocity.push(zero)
+        }
+    }
+    SgdState { velocity, ids }
+}
+
+/// Apply one SGD update to every tracked parameter leaf in `params`.
+/// `params` must contain unique IDs in the same order as at init.
+pub fn Sgd.step(s: Sgd, mut session: Session, params: Vec<u64>, mut state: SgdState) -> () fails { bml.core.Error } {
+    if !s.lr.is_finite() || s.lr < 0.0
+        || !s.momentum.is_finite() || s.momentum < 0.0
+        || !s.weight_decay.is_finite() || s.weight_decay < 0.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_OPTIM_CONFIG }
+    }
+    let n = params.len()
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if params[i] == params[j] {
+                fail bml.core.Error.InvalidConfig { code: ERR_DUPLICATE_PARAM }
+            }
+        }
+    }
+    for i in 0..n {
+        valid_id(session, params[i])?
+        ensure_param(session, params[i])?
+    }
+    // An untouched empty state is lazily initialized on the first step.
+    if state.velocity.len() == 0 && state.ids.len() == 0 && n > 0 {
+        for i in 0..n {
+            let id = params[i]
+            let zero = session.nodes[id].value.scale(0.0)
+            state.ids.push(id)
+            state.velocity.push(zero)
+        }
+    }
+    if state.ids.len() != n || state.velocity.len() != n {
+        fail bml.core.Error.InvalidConfig { code: ERR_STATE_MISMATCH }
+    }
+    for i in 0..n {
+        let id = params[i]
+        if state.ids[i] != id {
+            fail bml.core.Error.InvalidConfig { code: ERR_STATE_MISMATCH }
+        }
+        let value = session.nodes[id].value.clone()
+        let grad = session.nodes[id].grad.clone()
+        if grad.rows() != value.rows() || grad.cols() != value.cols() {
+            fail bml.core.Error.ShapeMismatch { rows: value.rows(), cols: value.cols(), len: grad.len() }
+        }
+        let v_prev = state.velocity[i].clone()
+        if v_prev.rows() != value.rows() || v_prev.cols() != value.cols() {
+            fail bml.core.Error.ShapeMismatch { rows: value.rows(), cols: value.cols(), len: v_prev.len() }
+        }
+        let decayed = v_prev.scale(s.momentum)
+        let with_grad = decayed.add(grad)?
+        let new_v = if s.weight_decay > 0.0 {
+            let penalty = value.scale(s.weight_decay)
+            with_grad.add(penalty)?
+        } else {
+            with_grad
+        }
+        new_v.require_finite()?
+        let delta = new_v.scale(s.lr)
+        let next_value = value.sub(delta)?
+        next_value.require_finite()?
+        state.velocity[i] = new_v
+        session.nodes[id].value = next_value
+    }
+}
+
+/// Adam optimizer with L2 weight decay added to the gradient and bias-corrected
+/// first and second moments.
+@derive(Copy)
+pub struct Adam {
+    pub lr: f64 = 0.001
+    pub beta1: f64 = 0.9
+    pub beta2: f64 = 0.999
+    pub eps: f64 = 1.0e-8
+    pub weight_decay: f64 = 0.0
+}
+
+/// Per-parameter first moment, second moment, and shared step counter.
+pub struct AdamState {
+    priv m: Vec<bml.array.Array>
+    priv v: Vec<bml.array.Array>
+    priv ids: Vec<u64>
+    priv step: u64
+}
+
+/// Create an empty Adam state; the first `step` lazily allocates moments.
+pub fn AdamState.new() -> AdamState {
+    AdamState { m: [], v: [], ids: [], step: 0 }
+}
+
+/// Allocate zero first and second moments matching the current parameter shapes.
+pub fn Adam.init(a: Adam, session: Session, params: Vec<u64>) -> AdamState {
+    let m: Vec<bml.array.Array> = []
+    let v: Vec<bml.array.Array> = []
+    let ids: Vec<u64> = []
+    let node_count = session.nodes.len()
+    for i in 0..params.len() {
+        let id = params[i]
+        ids.push(id)
+        if id < node_count {
+            let zero_m = session.nodes[id].value.scale(0.0)
+            let zero_v = session.nodes[id].value.scale(0.0)
+            m.push(zero_m)
+            v.push(zero_v)
+        }
+    }
+    AdamState { m, v, ids, step: 0 }
+}
+
+/// Apply one Adam update to every tracked parameter leaf in `params`.
+pub fn Adam.step(a: Adam, mut session: Session, params: Vec<u64>, mut state: AdamState) -> () fails { bml.core.Error } {
+    if !a.lr.is_finite() || a.lr < 0.0
+        || !a.beta1.is_finite() || a.beta1 < 0.0 || a.beta1 >= 1.0
+        || !a.beta2.is_finite() || a.beta2 < 0.0 || a.beta2 >= 1.0
+        || !a.eps.is_finite() || a.eps <= 0.0
+        || !a.weight_decay.is_finite() || a.weight_decay < 0.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_OPTIM_CONFIG }
+    }
+    let n = params.len()
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if params[i] == params[j] {
+                fail bml.core.Error.InvalidConfig { code: ERR_DUPLICATE_PARAM }
+            }
+        }
+    }
+    for i in 0..n {
+        valid_id(session, params[i])?
+        ensure_param(session, params[i])?
+    }
+    if state.m.len() == 0 && state.v.len() == 0 && state.ids.len() == 0 && n > 0 {
+        for i in 0..n {
+            let id = params[i]
+            let zero_m = session.nodes[id].value.scale(0.0)
+            let zero_v = session.nodes[id].value.scale(0.0)
+            state.ids.push(id)
+            state.m.push(zero_m)
+            state.v.push(zero_v)
+        }
+    }
+    if state.ids.len() != n || state.m.len() != n || state.v.len() != n {
+        fail bml.core.Error.InvalidConfig { code: ERR_STATE_MISMATCH }
+    }
+    let t = state.step + 1
+    let tf = t.to_f64()
+    let bc1 = 1.0 - a.beta1.pow(tf)
+    let bc2 = 1.0 - a.beta2.pow(tf)
+    let one_minus_b1 = 1.0 - a.beta1
+    let one_minus_b2 = 1.0 - a.beta2
+    let inv_bc1 = 1.0 / bc1
+    let inv_bc2 = 1.0 / bc2
+    for i in 0..n {
+        let id = params[i]
+        if state.ids[i] != id {
+            fail bml.core.Error.InvalidConfig { code: ERR_STATE_MISMATCH }
+        }
+        let value = session.nodes[id].value.clone()
+        let grad = session.nodes[id].grad.clone()
+        if grad.rows() != value.rows() || grad.cols() != value.cols() {
+            fail bml.core.Error.ShapeMismatch { rows: value.rows(), cols: value.cols(), len: grad.len() }
+        }
+        let m_prev = state.m[i].clone()
+        let v_prev = state.v[i].clone()
+        if m_prev.rows() != value.rows() || m_prev.cols() != value.cols() {
+            fail bml.core.Error.ShapeMismatch { rows: value.rows(), cols: value.cols(), len: m_prev.len() }
+        }
+        if v_prev.rows() != value.rows() || v_prev.cols() != value.cols() {
+            fail bml.core.Error.ShapeMismatch { rows: value.rows(), cols: value.cols(), len: v_prev.len() }
+        }
+        let g = if a.weight_decay > 0.0 {
+            let penalty = value.scale(a.weight_decay)
+            grad.add(penalty)?
+        } else {
+            grad
+        }
+        let m_new = m_prev.scale(a.beta1).add(g.scale(one_minus_b1))?
+        let g_sq = g.mul(g)?
+        let v_new = v_prev.scale(a.beta2).add(g_sq.scale(one_minus_b2))?
+        m_new.require_finite()?
+        v_new.require_finite()?
+        let m_hat = m_new.scale(inv_bc1)
+        let v_hat = v_new.scale(inv_bc2)
+        let mh = m_hat.to_f64_vec()
+        let vh = v_hat.to_f64_vec()
+        let delta: Vec<f64> = []
+        for k in 0..mh.len() {
+            delta.push(a.lr * mh[k] / (vh[k].sqrt() + a.eps))
+        }
+        let step_arr = bml.array.Array.from_f64(value.rows(), value.cols(), delta)?
+        let next_value = value.sub(step_arr)?
+        next_value.require_finite()?
+        state.m[i] = m_new
+        state.v[i] = v_new
+        session.nodes[id].value = next_value
+    }
+    if n > 0 {
+        state.step = t
+    }
+}

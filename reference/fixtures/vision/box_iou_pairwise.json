@@ -1,0 +1,125 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "vision/box_iou_pairwise",
+  "module": "vision",
+  "upstream": {
+    "package": "torchvision",
+    "version": "0.29.2+cpu",
+    "function": "torchvision.ops.box_iou"
+  },
+  "operation": "box_iou",
+  "inputs": {
+    "boxes1": {
+      "dtype": "f64",
+      "shape": [
+        4,
+        4
+      ],
+      "data": [
+        [
+          0.0,
+          0.0,
+          10.0,
+          10.0
+        ],
+        [
+          5.0,
+          5.0,
+          15.0,
+          15.0
+        ],
+        [
+          2.0,
+          2.0,
+          8.0,
+          8.0
+        ],
+        [
+          20.0,
+          20.0,
+          30.0,
+          30.0
+        ]
+      ]
+    },
+    "boxes2": {
+      "dtype": "f64",
+      "shape": [
+        3,
+        4
+      ],
+      "data": [
+        [
+          0.0,
+          0.0,
+          10.0,
+          10.0
+        ],
+        [
+          10.0,
+          0.0,
+          20.0,
+          10.0
+        ],
+        [
+          4.0,
+          4.0,
+          12.0,
+          12.0
+        ]
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "iou": {
+        "dtype": "f64",
+        "shape": [
+          4,
+          3
+        ],
+        "data": [
+          [
+            1.0,
+            0.0,
+            0.28125
+          ],
+          [
+            0.14285714285714285,
+            0.14285714285714285,
+            0.4260869565217391
+          ],
+          [
+            0.36,
+            0.0,
+            0.19047619047619047
+          ],
+          [
+            0.0,
+            0.0,
+            0.0
+          ]
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "iou": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-12,
+    "atol": 1e-12
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_vision.py",
+    "recipe": "torchvision.ops.box_iou(boxes1 [4,4], boxes2 [3,4]) covering identical, overlapping, touching-edge, and disjoint boxes.",
+    "notes": "pairwise intersection-over-union matrix",
+    "generated_on": "2026-12-23"
+  }
+}

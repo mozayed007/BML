@@ -1,0 +1,69 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "ml/roc_auc_with_ties",
+  "module": "ml",
+  "upstream": {
+    "package": "scikit-learn",
+    "version": "1.10.0",
+    "function": "sklearn.metrics.roc_auc_score"
+  },
+  "operation": "roc_auc_score",
+  "inputs": {
+    "y_true": {
+      "dtype": "i64",
+      "shape": [
+        8
+      ],
+      "data": [
+        0,
+        0,
+        1,
+        0,
+        1,
+        1,
+        0,
+        1
+      ]
+    },
+    "y_score": {
+      "dtype": "f64",
+      "shape": [
+        8
+      ],
+      "data": [
+        0.1,
+        0.4,
+        0.4,
+        0.35,
+        0.8,
+        0.4,
+        0.9,
+        0.95
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "auc": 0.75
+    }
+  },
+  "comparators": {
+    "auc": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-09,
+    "atol": 1e-10
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_ml_wave3.py",
+    "recipe": "roc_auc_score(y_true, y_score) with 3-way tie at score=0.4.",
+    "notes": "Wave 3 deterministic scikit-learn 1.10.0 oracle for bml.ml.",
+    "generated_on": "2026-12-23"
+  }
+}

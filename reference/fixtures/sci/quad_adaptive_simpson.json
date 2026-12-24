@@ -1,0 +1,78 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "sci/quad_adaptive_simpson",
+  "module": "sci",
+  "upstream": {
+    "package": "scipy",
+    "version": "1.18.1",
+    "function": "scipy.integrate.quad"
+  },
+  "operation": "quad_adaptive",
+  "inputs": {
+    "intervals": {
+      "dtype": "f64",
+      "shape": [
+        3,
+        2
+      ],
+      "data": [
+        [
+          -2.0,
+          3.0
+        ],
+        [
+          0.0,
+          2.0
+        ],
+        [
+          0.0,
+          2.0
+        ]
+      ]
+    }
+  },
+  "options": {
+    "gauss_mean": 0.5,
+    "gauss_std": 1.2,
+    "sin_freq": 2.5,
+    "sin_phase": 0.3,
+    "sin_bias": 0.4,
+    "tol": 1e-12,
+    "max_subdivisions": 2000
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "val_gauss": 2.8959953263959024,
+      "val_sin": 0.9603848611785782,
+      "val_atan_closure": 1.1071487177940906
+    }
+  },
+  "comparators": {
+    "val_gauss": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    },
+    "val_sin": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    },
+    "val_atan_closure": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-09,
+    "atol": 1e-10
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_numeric_core.py",
+    "recipe": "scipy.integrate.quad on GaussianBell(0.5, 1.2), SinWave(2.5, 0.3, 0.4), and 1/(1+x^2).",
+    "notes": "iterative adaptive Simpson quadrature with Lyness-Richardson extrapolation",
+    "generated_on": "2026-12-23"
+  }
+}

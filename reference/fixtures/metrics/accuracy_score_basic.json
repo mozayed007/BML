@@ -1,0 +1,69 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "metrics/accuracy_score_basic",
+  "module": "metrics",
+  "upstream": {
+    "package": "scikit-learn",
+    "version": "1.10.0",
+    "function": "sklearn.metrics.accuracy_score"
+  },
+  "operation": "accuracy_score",
+  "inputs": {
+    "y_true": {
+      "dtype": "i64",
+      "shape": [
+        6
+      ],
+      "data": [
+        0,
+        1,
+        2,
+        2,
+        1,
+        0
+      ]
+    },
+    "y_pred": {
+      "dtype": "i64",
+      "shape": [
+        6
+      ],
+      "data": [
+        0,
+        2,
+        1,
+        2,
+        1,
+        0
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "score": 0.6666666666666666
+    }
+  },
+  "comparators": {
+    "score": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-12,
+    "atol": 1e-12
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_metrics.py",
+    "recipe": "Hard-coded 3-class integer labels y_true=[0,1,2,2,1,0], y_pred=[0,2,1,2,1,0]; accuracy_score(y_true, y_pred) = 4/6.",
+    "notes": "multiclass accuracy, default normalize=True",
+    "generated_on": "2026-12-23"
+  },
+  "metadata": {
+    "correct": 4,
+    "total": 6
+  }
+}

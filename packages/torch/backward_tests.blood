@@ -1,0 +1,353 @@
+namespace bml.torch
+
+priv fn test_binary_forward(kind: u64, mut s: Session, a: u64, b: u64) -> u64 fails { bml.core.Error } {
+    if kind == 0 {
+        add(mut s, a, b)?
+    } else if kind == 1 {
+        sub(mut s, a, b)?
+    } else {
+        mul(mut s, a, b)?
+    }
+}
+
+priv fn test_unary_forward(kind: u64, mut s: Session, a: u64) -> u64 fails { bml.core.Error } {
+    if kind == 0 {
+        relu(mut s, a)?
+    } else if kind == 1 {
+        sigmoid(mut s, a)?
+    } else if kind == 2 {
+        tanh(mut s, a)?
+    } else {
+        softmax_rows(mut s, a)?
+    }
+}
+
+priv fn test_perturb(a: bml.array.Array, row: u64, col: u64, delta: f64) -> bml.array.Array fails { bml.core.Error } {
+    let rows = a.rows()
+    let cols = a.cols()
+    let xs = a.to_f64_vec()
+    let idx = row * cols + col
+    xs[idx] += delta
+    bml.array.Array.from_f64(rows, cols, xs)?
+}
+
+priv fn test_check_binary(kind: u64, b_rows: u64, b_cols: u64) -> () fails { bml.core.Error } {
+    let a0 = bml.array.Array.from_f64(2, 3, [0.4, -0.7, 1.1, 0.9, -0.2, 0.3])?
+    let b_values: Vec<f64> = []
+    for i in 0..(b_rows * b_cols) {
+        b_values.push(0.25 + 0.3 * i.to_f64() - 0.1 * (i % 3).to_f64())
+    }
+    let b0 = bml.array.Array.from_f64(b_rows, b_cols, b_values)?
+    let s = Session.new()
+    let a = s.param(a0.clone())?
+    let b = s.param(b0.clone())?
+    let out = test_binary_forward(kind, mut s, a, b)?
+    let target = s.leaf(bml.array.Array.zeros(.F64, 2, 3)?)?
+    let loss = mse(mut s, out, target)?
+    s.backward(loss)?
+    let ga = s.grad(a)?
+    let gb = s.grad(b)?
+    let h = 1.0e-6
+    for i in 0..2 {
+        for j in 0..3 {
+            s.set_param(a, test_perturb(a0, i, j, h)?)?
+            let out_p = test_binary_forward(kind, mut s, a, b)?
+            let loss_p = mse(mut s, out_p, target)?
+            let lp = s.tensor(loss_p)?.get(0, 0)?
+            s.set_param(a, test_perturb(a0, i, j, -h)?)?
+            let out_m = test_binary_forward(kind, mut s, a, b)?
+            let loss_m = mse(mut s, out_m, target)?
+            let lm = s.tensor(loss_m)?.get(0, 0)?
+            let numeric = (lp - lm) / (2.0 * h)
+            assert (ga.get(i, j)? - numeric).abs() <= 1.0e-6
+        }
+    }
+    s.set_param(a, a0.clone())?
+    for i in 0..b_rows {
+        for j in 0..b_cols {
+            s.set_param(b, test_perturb(b0, i, j, h)?)?
+            let out_p = test_binary_forward(kind, mut s, a, b)?
+            let loss_p = mse(mut s, out_p, target)?
+            let lp = s.tensor(loss_p)?.get(0, 0)?
+            s.set_param(b, test_perturb(b0, i, j, -h)?)?
+            let out_m = test_binary_forward(kind, mut s, a, b)?
+            let loss_m = mse(mut s, out_m, target)?
+            let lm = s.tensor(loss_m)?.get(0, 0)?
+            let numeric = (lp - lm) / (2.0 * h)
+            assert (gb.get(i, j)? - numeric).abs() <= 1.0e-6
+        }
+    }
+    s.set_param(b, b0.clone())?
+}
+
+priv fn test_check_unary(kind: u64) -> () fails { bml.core.Error } {
+    let x0 = bml.array.Array.from_f64(2, 3, [0.7, -1.2, 0.35, 1.5, -0.45, 0.9])?
+    let s = Session.new()
+    let x = s.param(x0.clone())?
+    let out = test_unary_forward(kind, mut s, x)?
+    let o = s.tensor(out)?
+    assert o.shape() == (2, 3)
+    if kind == 3 {
+        for r in 0..2 {
+            let row_sum = o.get(r, 0)? + o.get(r, 1)? + o.get(r, 2)?
+            assert (row_sum - 1.0).abs() <= 1.0e-12
+        }
+    }
+    let target = s.leaf(bml.array.Array.zeros(.F64, 2, 3)?)?
+    let loss = mse(mut s, out, target)?
+    s.backward(loss)?
+    let gx = s.grad(x)?
+    let h = 1.0e-6
+    for i in 0..2 {
+        for j in 0..3 {
+            s.set_param(x, test_perturb(x0, i, j, h)?)?
+            let out_p = test_unary_forward(kind, mut s, x)?
+            let loss_p = mse(mut s, out_p, target)?
+            let lp = s.tensor(loss_p)?.get(0, 0)?
+            s.set_param(x, test_perturb(x0, i, j, -h)?)?
+            let out_m = test_unary_forward(kind, mut s, x)?
+            let loss_m = mse(mut s, out_m, target)?
+            let lm = s.tensor(loss_m)?.get(0, 0)?
+            let numeric = (lp - lm) / (2.0 * h)
+            assert (gx.get(i, j)? - numeric).abs() <= 1.0e-6
+        }
+    }
+    s.set_param(x, x0.clone())?
+}
+
+test "forward broadcast values for add sub and mul" {
+    let s = Session.new()
+    let a = s.leaf(bml.array.Array.from_f64(2, 3, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?)?
+    let row = s.leaf(bml.array.Array.from_f64(1, 3, [10.0, 20.0, 30.0])?)?
+    let col = s.leaf(bml.array.Array.from_f64(2, 1, [100.0, 200.0])?)?
+    let sum = add(mut s, a, row)?
+    let sv = s.tensor(sum)?
+    assert sv.shape() == (2, 3)
+    assert sv.get(0, 0)? == 11.0 && sv.get(1, 2)? == 36.0
+    let sum2 = add(mut s, a, col)?
+    assert s.tensor(sum2)?.get(1, 0)? == 204.0
+    let diff = sub(mut s, row, a)?
+    let dv = s.tensor(diff)?
+    assert dv.get(0, 0)? == 9.0 && dv.get(1, 2)? == 24.0
+    let prod = mul(mut s, a, col)?
+    let pv = s.tensor(prod)?
+    assert pv.get(0, 0)? == 100.0 && pv.get(1, 1)? == 1000.0
+}
+
+test "finite difference gradients for add sub mul with row column and scalar broadcast" {
+    test_check_binary(0, 1, 3)?
+    test_check_binary(0, 2, 1)?
+    test_check_binary(0, 1, 1)?
+    test_check_binary(1, 1, 3)?
+    test_check_binary(1, 2, 1)?
+    test_check_binary(1, 1, 1)?
+    test_check_binary(2, 1, 3)?
+    test_check_binary(2, 2, 1)?
+    test_check_binary(2, 1, 1)?
+}
+
+test "forward and finite difference gradients for matmul" {
+    let s = Session.new()
+    let a0 = bml.array.Array.from_f64(2, 3, [0.4, -0.7, 1.1, 0.9, -0.2, 0.3])?
+    let b0 = bml.array.Array.from_f64(3, 2, [0.3, -0.5, 0.8, 0.2, -0.6, 0.4])?
+    let a = s.param(a0.clone())?
+    let b = s.param(b0.clone())?
+    let out = matmul(mut s, a, b)?
+    let o = s.tensor(out)?
+    assert o.shape() == (2, 2)
+    // Check one entry directly: row0 . col0 = 0.4*0.3 + (-0.7)*0.8 + 1.1*(-0.6)
+    let expected = 0.4 * 0.3 + (-0.7) * 0.8 + 1.1 * (-0.6)
+    assert (o.get(0, 0)? - expected).abs() <= 1.0e-12
+    let target = s.leaf(bml.array.Array.zeros(.F64, 2, 2)?)?
+    let loss = mse(mut s, out, target)?
+    s.backward(loss)?
+    let ga = s.grad(a)?
+    let gb = s.grad(b)?
+    assert ga.shape() == (2, 3) && gb.shape() == (3, 2)
+    let h = 1.0e-6
+    for i in 0..2 {
+        for j in 0..3 {
+            s.set_param(a, test_perturb(a0, i, j, h)?)?
+            let out_p = matmul(mut s, a, b)?
+            let loss_p = mse(mut s, out_p, target)?
+            let lp = s.tensor(loss_p)?.get(0, 0)?
+            s.set_param(a, test_perturb(a0, i, j, -h)?)?
+            let out_m = matmul(mut s, a, b)?
+            let loss_m = mse(mut s, out_m, target)?
+            let lm = s.tensor(loss_m)?.get(0, 0)?
+            let numeric = (lp - lm) / (2.0 * h)
+            assert (ga.get(i, j)? - numeric).abs() <= 1.0e-6
+        }
+    }
+    s.set_param(a, a0.clone())?
+    for i in 0..3 {
+        for j in 0..2 {
+            s.set_param(b, test_perturb(b0, i, j, h)?)?
+            let out_p = matmul(mut s, a, b)?
+            let loss_p = mse(mut s, out_p, target)?
+            let lp = s.tensor(loss_p)?.get(0, 0)?
+            s.set_param(b, test_perturb(b0, i, j, -h)?)?
+            let out_m = matmul(mut s, a, b)?
+            let loss_m = mse(mut s, out_m, target)?
+            let lm = s.tensor(loss_m)?.get(0, 0)?
+            let numeric = (lp - lm) / (2.0 * h)
+            assert (gb.get(i, j)? - numeric).abs() <= 1.0e-6
+        }
+    }
+    s.set_param(b, b0.clone())?
+}
+
+test "forward and finite difference gradients for relu sigmoid tanh and softmax_rows" {
+    // Relu forward check.
+    let s = Session.new()
+    let r = s.leaf(bml.array.Array.from_f64(1, 4, [-2.0, 0.0, 0.5, 3.0])?)?
+    let r_id = relu(mut s, r)?
+    let rv = s.tensor(r_id)?
+    assert rv.get(0, 0)? == 0.0 && rv.get(0, 1)? == 0.0
+    assert rv.get(0, 2)? == 0.5 && rv.get(0, 3)? == 3.0
+    // Sigmoid and tanh forward checks.
+    let z = s.leaf(bml.array.Array.from_f64(1, 3, [0.0, 100.0, -100.0])?)?
+    let sg_id = sigmoid(mut s, z)?
+    let sg = s.tensor(sg_id)?
+    assert (sg.get(0, 0)? - 0.5).abs() <= 1.0e-15
+    assert sg.get(0, 1)? > 0.999999999999999
+    assert sg.get(0, 2)? < 1.0e-40
+    let th_id = tanh(mut s, z)?
+    let th = s.tensor(th_id)?
+    assert th.get(0, 0)? == 0.0
+    assert th.get(0, 1)? > 0.999999999999
+    assert th.get(0, 2)? < -0.999999999999
+    // Softmax row normalization and stability with large logits.
+    let big = s.leaf(bml.array.Array.from_f64(2, 3, [1000.0, 1000.0, 1000.0, -1000.0, -1000.0, -1000.0])?)?
+    let sm_id = softmax_rows(mut s, big)?
+    let sm = s.tensor(sm_id)?
+    for r_i in 0..2 {
+        for c in 0..3 {
+            assert (sm.get(r_i, c)? - (1.0 / 3.0)).abs() <= 1.0e-12
+        }
+    }
+    // Finite differences for every elementwise op.
+    test_check_unary(0)?
+    test_check_unary(1)?
+    test_check_unary(2)?
+    test_check_unary(3)?
+}
+
+test "forward and finite difference gradients for mse" {
+    let s = Session.new()
+    let p0 = bml.array.Array.from_f64(2, 2, [0.3, -0.8, 1.2, 0.5])?
+    let t0 = bml.array.Array.from_f64(2, 2, [1.0, 0.2, -0.4, 0.7])?
+    let p = s.param(p0.clone())?
+    let t = s.param(t0.clone())?
+    let loss = mse(mut s, p, t)?
+    let lv = s.tensor(loss)?
+    assert lv.shape() == (1, 1)
+    assert (lv.get(0, 0)? - 1.0225).abs() <= 1.0e-12
+    s.backward(loss)?
+    let gp = s.grad(p)?
+    let gt = s.grad(t)?
+    let h = 1.0e-6
+    for i in 0..2 {
+        for j in 0..2 {
+            s.set_param(p, test_perturb(p0, i, j, h)?)?
+            let loss_p = mse(mut s, p, t)?
+            let lp = s.tensor(loss_p)?.get(0, 0)?
+            s.set_param(p, test_perturb(p0, i, j, -h)?)?
+            let loss_m = mse(mut s, p, t)?
+            let lm = s.tensor(loss_m)?.get(0, 0)?
+            let num_p = (lp - lm) / (2.0 * h)
+            assert (gp.get(i, j)? - num_p).abs() <= 1.0e-6
+            s.set_param(t, test_perturb(t0, i, j, h)?)?
+            let loss_p2 = mse(mut s, p, t)?
+            let lp2 = s.tensor(loss_p2)?.get(0, 0)?
+            s.set_param(t, test_perturb(t0, i, j, -h)?)?
+            let loss_m2 = mse(mut s, p, t)?
+            let lm2 = s.tensor(loss_m2)?.get(0, 0)?
+            let num_t = (lp2 - lm2) / (2.0 * h)
+            assert (gt.get(i, j)? - num_t).abs() <= 1.0e-6
+        }
+    }
+    // Restore p for a final analytic check.
+    s.set_param(p, p0.clone())?
+    s.set_param(t, t0.clone())?
+}
+
+test "forward and finite difference gradients for bce_with_logits" {
+    let s = Session.new()
+    let z0 = bml.array.Array.from_f64(2, 3, [0.8, -1.3, 0.3, 1.7, -0.4, 0.6])?
+    let t0 = bml.array.Array.from_f64(2, 3, [0.9, 0.1, 0.25, 0.8, 0.5, 0.2])?
+    let z = s.param(z0.clone())?
+    let t = s.param(t0.clone())?
+    let loss = bce_with_logits(mut s, z, t)?
+    let lv = s.tensor(loss)?
+    assert lv.shape() == (1, 1)
+    let zv = z0.to_f64_vec()
+    let tv = t0.to_f64_vec()
+    let expected: f64 = 0.0
+    for i in 0..6 {
+        expected += bml.sci.softplus(zv[i]) - tv[i] * zv[i]
+    }
+    assert (lv.get(0, 0)? - expected / 6.0).abs() <= 1.0e-12
+    s.backward(loss)?
+    let gz = s.grad(z)?
+    let gt = s.grad(t)?
+    let h = 1.0e-6
+    for i in 0..2 {
+        for j in 0..3 {
+            s.set_param(z, test_perturb(z0, i, j, h)?)?
+            let loss_p = bce_with_logits(mut s, z, t)?
+            let lp = s.tensor(loss_p)?.get(0, 0)?
+            s.set_param(z, test_perturb(z0, i, j, -h)?)?
+            let loss_m = bce_with_logits(mut s, z, t)?
+            let lm = s.tensor(loss_m)?.get(0, 0)?
+            let numeric = (lp - lm) / (2.0 * h)
+            assert (gz.get(i, j)? - numeric).abs() <= 1.0e-6
+        }
+    }
+    s.set_param(z, z0.clone())?
+    for i in 0..2 {
+        for j in 0..3 {
+            s.set_param(t, test_perturb(t0, i, j, h)?)?
+            let loss_p2 = bce_with_logits(mut s, z, t)?
+            let lp2 = s.tensor(loss_p2)?.get(0, 0)?
+            s.set_param(t, test_perturb(t0, i, j, -h)?)?
+            let loss_m2 = bce_with_logits(mut s, z, t)?
+            let lm2 = s.tensor(loss_m2)?.get(0, 0)?
+            let numeric2 = (lp2 - lm2) / (2.0 * h)
+            assert (gt.get(i, j)? - numeric2).abs() <= 1.0e-6
+        }
+    }
+    s.set_param(t, t0.clone())?
+    // Stable with extreme logits: loss stays finite.
+    let zx = s.leaf(bml.array.Array.from_f64(1, 2, [1000.0, -1000.0])?)?
+    let tx = s.leaf(bml.array.Array.from_f64(1, 2, [1.0, 0.0])?)?
+    let lx_id = bce_with_logits(mut s, zx, tx)?
+    let lx = s.tensor(lx_id)?
+    assert lx.get(0, 0)?.is_finite()
+    assert (lx.get(0, 0)? - 0.0).abs() <= 1.0e-12
+}
+
+test "invalid operation shapes and configs fail typed" {
+    let s = Session.new()
+    let a = s.leaf(bml.array.Array.from_f64(2, 3, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?)?
+    let b = s.leaf(bml.array.Array.from_f64(2, 2, [1.0, 2.0, 3.0, 4.0])?)?
+    let small = s.leaf(bml.array.Array.from_f64(1, 2, [0.5, 0.75])?)?
+    let bad_broadcast = try { add(mut s, a, b)?; false } catch { bml.core.Error.BroadcastMismatch { lhs_rows: 2, lhs_cols: 3, rhs_rows: 2, rhs_cols: 2 } => true, _ => false }
+    assert bad_broadcast
+    let bad_mul_broadcast = try { mul(mut s, a, b)?; false } catch { bml.core.Error.BroadcastMismatch { lhs_rows: _, lhs_cols: _, rhs_rows: _, rhs_cols: _ } => true, _ => false }
+    assert bad_mul_broadcast
+    let bad_matmul = try { matmul(mut s, a, b)?; false } catch { bml.core.Error.DimensionMismatch { lhs: 3, rhs: 2 } => true, _ => false }
+    assert bad_matmul
+    let right = s.leaf(bml.array.Array.from_f64(3, 2, [1.0, 0.0, 0.0, 1.0, 1.0, 1.0])?)?
+    let good_matmul = matmul(mut s, a, right)?
+    let bad_mse = try { mse(mut s, good_matmul, small)?; false } catch { bml.core.Error.ShapeMismatch { rows: 2, cols: 2, len: 2 } => true, _ => false }
+    assert bad_mse
+    let bad_bce_shape = try { bce_with_logits(mut s, good_matmul, small)?; false } catch { bml.core.Error.ShapeMismatch { rows: 2, cols: 2, len: 2 } => true, _ => false }
+    assert bad_bce_shape
+    let bad_target = s.leaf(bml.array.Array.from_f64(2, 2, [0.0, 0.5, 1.0, 1.25])?)?
+    let bad_bce_target = try { bce_with_logits(mut s, good_matmul, bad_target)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => false }
+    assert bad_bce_target
+    let neg_target = s.leaf(bml.array.Array.from_f64(2, 2, [0.0, -0.1, 1.0, 0.5])?)?
+    let bad_bce_neg = try { bce_with_logits(mut s, good_matmul, neg_target)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => false }
+    assert bad_bce_neg
+}

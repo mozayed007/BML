@@ -1,0 +1,271 @@
+namespace bml.examples
+
+/// End-to-end Wave 3 ML workflow result: Pipeline + RandomForestClassifier + SvmClassifier + BMW3 reload.
+@derive(Copy)
+pub struct MlWave3DemoResult {
+    pub pipeline_accuracy: f64
+    pub rf_accuracy: f64
+    pub svm_accuracy: f64
+    pub rf_bmw3_identical: bool
+    pub svm_bmw3_identical: bool
+    pub rf_bytes: u64
+    pub svm_bytes: u64
+}
+
+/// End-to-end tabular frame workflow result: CSV/TSV -> left_join -> groupby_agg -> rolling_mean -> pivot_table -> BMDF reload.
+@derive(Copy)
+pub struct FrameDemoResult {
+    pub joined_rows: u64
+    pub group_rows: u64
+    pub rolling_last: f64
+    pub pivot_rows: u64
+    pub pivot_cols: u64
+    pub bmdf_identical: bool
+    pub bmdf_bytes: u64
+}
+
+/// End-to-end statistical modeling workflow result: OLS + diagnostics + GLM + AutoReg forecast + BMSM reload.
+pub struct StatsmodelsDemoResult {
+    pub ols_r2: f64
+    pub hat_sum: f64
+    pub durbin_watson_stat: f64
+    pub hc1_bse_slope: f64
+    pub glm_deviance: f64
+    pub glm_converged: bool
+    pub ar_forecast_steps: u64
+    pub ar_forecast_last: f64
+    pub bmsm_identical: bool
+    pub bmsm_bytes: u64
+}
+
+priv fn check_inner_magic(sealed: [u8], m0: u8, m1: u8, m2: u8, m3: u8) -> bool fails { bml.core.Error } {
+    let payload = bml.core.unseal(sealed)?
+    payload.len() >= 4 && payload[0] == m0 && payload[1] == m1 && payload[2] == m2 && payload[3] == m3
+}
+
+priv fn vectors_bit_equal(a: bml.array.Vector, b: bml.array.Vector) -> bool fails { bml.core.Error } {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if std.f64.to_bits(a.get(i)?) != std.f64.to_bits(b.get(i)?) {
+            return false
+        }
+    }
+    true
+}
+
+/// Run Pipeline, RandomForestClassifier, and RBF SvmClassifier with BMW3 sealed reload.
+pub fn run_ml_wave3_demo() -> MlWave3DemoResult fails { bml.core.Error } {
+    let x = bml.array.Array.from_f64(16, 2, [
+        1.0, 1.2,  1.3, 0.9,  1.5, 1.4,  0.8, 1.1,
+        1.7, 1.3,  1.2, 1.6,  6.0, 5.8,  6.3, 6.1,
+        5.9, 6.4,  6.5, 5.9,  6.2, 6.6,  5.7, 6.2,
+        1.1, 1.4,  1.4, 1.0,  6.1, 6.3,  6.4, 6.0,
+    ])?
+    let y = bml.array.Vector.from_f64([
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0,
+        1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0,
+    ])
+    let split = bml.ml.train_test_split(x, y, 0.25, false, 0)?
+
+    let stages: Vec<bml.ml.Stage> = []
+    stages.push(bml.ml.Stage.Scaler(bml.ml.StandardScaler {}))
+    stages.push(bml.ml.Stage.Logistic(bml.ml.LogisticRegression { C: 1.0, fit_intercept: true, max_iter: 200, tol: 1e-10 }))
+    let pipe_fit = bml.ml.Pipeline.new(stages).fit(split.x_train, split.y_train)?
+    let pipeline_accuracy = pipe_fit.score(split.x_test, split.y_test)?
+
+    let scaler = bml.ml.StandardScaler {}.fit(split.x_train)?
+    let x_tr = scaler.transform(split.x_train)?
+    let x_te = scaler.transform(split.x_test)?
+
+    let rf = bml.ml.RandomForestClassifier {
+        n_estimators: 15,
+        criterion: 0,
+        max_depth: 4,
+        min_samples_split: 2,
+        min_samples_leaf: 1,
+        max_features: 0,
+        seed: 42,
+    }
+    let rf_fit = rf.fit(x_tr, split.y_train)?
+    let rf_pred = rf_fit.predict(x_te)?
+    let rf_accuracy = bml.ml.accuracy_score(split.y_test, rf_pred)?
+    let rf_bytes = rf_fit.to_bytes()
+    let rf_reloaded = bml.ml.FittedRandomForestClassifier.from_bytes(rf_bytes)?
+    let rf_pred2 = rf_reloaded.predict(x_te)?
+    let rf_bmw3_identical = check_inner_magic(rf_bytes, 'B', 'M', 'W', '3')? && vectors_bit_equal(rf_pred, rf_pred2)?
+
+    let svm = bml.ml.SvmClassifier {
+        C: 2.0,
+        kernel: .Rbf { gamma: 0.5 },
+        max_iter: 500,
+        tol: 1e-4,
+    }
+    let svm_fit = svm.fit(x_tr, split.y_train)?
+    let svm_pred = svm_fit.predict(x_te)?
+    let svm_accuracy = bml.ml.accuracy_score(split.y_test, svm_pred)?
+    let svm_bytes = svm_fit.to_bytes()
+    let svm_reloaded = bml.ml.FittedSvmClassifier.from_bytes(svm_bytes)?
+    let svm_pred2 = svm_reloaded.predict(x_te)?
+    let svm_bmw3_identical = check_inner_magic(svm_bytes, 'B', 'M', 'W', '3')? && vectors_bit_equal(svm_pred, svm_pred2)?
+
+    MlWave3DemoResult {
+        pipeline_accuracy,
+        rf_accuracy,
+        svm_accuracy,
+        rf_bmw3_identical,
+        svm_bmw3_identical,
+        rf_bytes: rf_bytes.len(),
+        svm_bytes: svm_bytes.len(),
+    }
+}
+
+/// Run CSV + TSV parse -> left_join -> groupby_agg -> rolling_mean -> pivot_table -> BMDF sealed reload.
+pub fn run_frame_demo() -> FrameDemoResult fails { bml.core.Error } {
+    let sales_csv = "store_id,quarter,revenue\n1,Q1,120.0\n1,Q2,150.0\n2,Q1,90.0\n2,Q2,110.0\n3,Q1,200.0\n3,Q2,220.0\n"
+    let stores_tsv = "store_id\tregion\n1\tnorth\n2\tnorth\n3\tsouth\n"
+    let sales = bml.frame.DataFrame.from_csv(sales_csv, true, ',')?
+    let stores = bml.frame.DataFrame.from_csv(stores_tsv, true, '\t')?
+
+    let joined = bml.frame.left_join(sales, stores, "store_id")?
+    let grouped = bml.frame.groupby_agg(joined, "region", "revenue", .Sum)?
+    let roll_col = bml.frame.rolling_mean(joined.column("revenue")?, 3, 1)?.rename("rev_roll3")
+    let rolling_last = roll_col.get_f64(roll_col.len() - 1)?
+    let enriched = joined.with_column(roll_col)?
+    let pivoted = bml.frame.pivot_table(enriched, "region", "quarter", "revenue", .Sum)?
+
+    let bytes = pivoted.to_bytes()
+    let magic_ok = check_inner_magic(bytes, 'B', 'M', 'D', 'F')?
+    let reloaded = bml.frame.DataFrame.from_bytes(bytes)?
+    let same_shape = reloaded.nrows() == pivoted.nrows() && reloaded.ncols() == pivoted.ncols()
+    let same_cells = same_shape
+    if same_cells {
+        let q1_a = pivoted.column("Q1")?
+        let q1_b = reloaded.column("Q1")?
+        let q2_a = pivoted.column("Q2")?
+        let q2_b = reloaded.column("Q2")?
+        for i in 0..pivoted.nrows() {
+            if std.f64.to_bits(q1_a.get_f64(i)?) != std.f64.to_bits(q1_b.get_f64(i)?) {
+                same_cells = false
+            }
+            if std.f64.to_bits(q2_a.get_f64(i)?) != std.f64.to_bits(q2_b.get_f64(i)?) {
+                same_cells = false
+            }
+        }
+    }
+
+    FrameDemoResult {
+        joined_rows: joined.nrows(),
+        group_rows: grouped.nrows(),
+        rolling_last,
+        pivot_rows: pivoted.nrows(),
+        pivot_cols: pivoted.ncols(),
+        bmdf_identical: magic_ok && same_cells,
+        bmdf_bytes: bytes.len(),
+    }
+}
+
+/// Run OLS + hat_diagonals/durbin_watson/hc_bse + Poisson GLM + AutoReg forecast + BMSM sealed reload.
+pub fn run_statsmodels_demo() -> StatsmodelsDemoResult fails { bml.core.Error } {
+    let x = bml.array.Array.from_f64(8, 2, [
+        1.0, 0.5,
+        2.0, 1.0,
+        3.0, 0.8,
+        4.0, 1.5,
+        5.0, 1.2,
+        6.0, 2.0,
+        7.0, 1.8,
+        8.0, 2.5,
+    ])?
+    let y_ols = bml.array.Vector.from_f64([2.4, 4.1, 5.2, 7.3, 8.4, 10.6, 11.7, 13.9])
+    let ols_res = bml.statsmodels.Ols { add_intercept: true }.fit(x, y_ols)?
+
+    let design_vals: Vec<f64> = []
+    for i in 0..x.rows() {
+        design_vals.push(1.0)
+        design_vals.push(x.get(i, 0)?)
+        design_vals.push(x.get(i, 1)?)
+    }
+    let design = bml.array.Array.from_f64(x.rows(), 3, design_vals)?
+    let hats = bml.statsmodels.hat_diagonals(design)?
+    let hat_sum: f64 = 0.0
+    for i in 0..hats.len() {
+        hat_sum += hats.get(i)?
+    }
+    let dw = bml.statsmodels.durbin_watson(ols_res.residuals())?
+    let hc1 = bml.statsmodels.hc_bse(ols_res.residuals(), design, .Hc1)?
+    let hc1_bse_slope = hc1.get(1)?
+
+    let y_counts = bml.array.Vector.from_f64([2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 15.0, 22.0])
+    let glm_model = bml.statsmodels.Glm {
+        family: .Poisson,
+        link: .Log,
+        add_intercept: true,
+        max_iter: 100,
+        tol: 1.0e-9,
+        alpha_nb: 0.0,
+    }
+    let glm_res = glm_model.fit(x, y_counts)?
+
+    let series = bml.array.Vector.from_f64([
+        10.0, 11.2, 12.5, 13.4, 14.8, 15.9, 17.1, 18.4, 19.6, 20.9, 22.1, 23.4,
+    ])
+    let ar_res = bml.statsmodels.AutoReg { lags: 2, trend: .Constant }.fit(series)?
+    let fc = ar_res.forecast(4)?
+    let ar_forecast_last = fc.get(fc.len() - 1)?
+
+    let ols_bytes = ols_res.to_bytes()
+    let glm_bytes = glm_res.to_bytes()
+    let magic_ok = check_inner_magic(ols_bytes, 'B', 'M', 'S', 'M')? && check_inner_magic(glm_bytes, 'B', 'M', 'S', 'M')?
+    let ols_reload = bml.statsmodels.OlsResults.from_bytes(ols_bytes)?
+    let glm_reload = bml.statsmodels.GlmResults.from_bytes(glm_bytes)?
+    let bmsm_identical = magic_ok
+        && vectors_bit_equal(ols_res.params(), ols_reload.params())?
+        && vectors_bit_equal(glm_res.params(), glm_reload.params())?
+
+    StatsmodelsDemoResult {
+        ols_r2: ols_res.r2(),
+        hat_sum,
+        durbin_watson_stat: dw,
+        hc1_bse_slope,
+        glm_deviance: glm_res.deviance(),
+        glm_converged: glm_res.converged(),
+        ar_forecast_steps: fc.len(),
+        ar_forecast_last,
+        bmsm_identical,
+        bmsm_bytes: ols_bytes.len() + glm_bytes.len(),
+    }
+}
+
+test "ML wave 3 demo fits Pipeline, RandomForest, SVM, and reloads BMW3 bytes" {
+    let r = run_ml_wave3_demo()?
+    assert r.pipeline_accuracy == 1.0
+    assert r.rf_accuracy == 1.0
+    assert r.svm_accuracy == 1.0
+    assert r.rf_bmw3_identical
+    assert r.svm_bmw3_identical
+    assert r.rf_bytes > 32 && r.svm_bytes > 32
+}
+
+test "Frame demo joins CSV/TSV, aggregates, rolls, pivots, and reloads BMDF bytes" {
+    let r = run_frame_demo()?
+    assert r.joined_rows == 6
+    assert r.group_rows == 2
+    assert (r.rolling_last - 176.66666666666666).abs() < 1e-9
+    assert r.pivot_rows == 2 && r.pivot_cols == 3
+    assert r.bmdf_identical
+    assert r.bmdf_bytes > 32
+}
+
+test "Statsmodels demo runs OLS diagnostics, Poisson GLM, AutoReg forecast, and BMSM reload" {
+    let r = run_statsmodels_demo()?
+    assert r.ols_r2 > 0.99
+    assert (r.hat_sum - 3.0).abs() < 1e-10
+    assert r.durbin_watson_stat > 0.0 && r.durbin_watson_stat < 4.0
+    assert r.hc1_bse_slope > 0.0
+    assert r.glm_converged && r.glm_deviance >= 0.0
+    assert r.ar_forecast_steps == 4 && r.ar_forecast_last > 24.0
+    assert r.bmsm_identical
+    assert r.bmsm_bytes > 64
+}

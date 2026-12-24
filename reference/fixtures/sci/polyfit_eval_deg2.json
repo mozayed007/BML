@@ -1,0 +1,90 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "sci/polyfit_eval_deg2",
+  "module": "sci",
+  "upstream": {
+    "package": "scipy",
+    "version": "1.18.1",
+    "function": "scipy.linalg.lstsq"
+  },
+  "operation": "polyfit_eval",
+  "inputs": {
+    "x": {
+      "dtype": "f64",
+      "shape": [
+        6
+      ],
+      "data": [
+        0.0,
+        1.0,
+        2.0,
+        3.0,
+        4.0,
+        5.0
+      ]
+    },
+    "y": {
+      "dtype": "f64",
+      "shape": [
+        6
+      ],
+      "data": [
+        1.1,
+        2.9,
+        6.8,
+        13.1,
+        21.0,
+        31.2
+      ]
+    },
+    "x_new": {
+      "dtype": "f64",
+      "shape": [
+        4
+      ],
+      "data": [
+        0.5,
+        1.5,
+        2.5,
+        4.5
+      ]
+    }
+  },
+  "options": {
+    "degree": 2
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "y_new": {
+        "dtype": "f64",
+        "shape": [
+          4
+        ],
+        "data": [
+          1.7425000000000113,
+          4.666785714285723,
+          9.662500000000003,
+          25.868214285714274
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "y_new": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-09,
+    "atol": 1e-10
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_numeric_core.py",
+    "recipe": "Degree-2 polynomial least-squares fit via SVD/lstsq evaluated at x_new.",
+    "notes": "polynomial least squares evaluation",
+    "generated_on": "2026-12-23"
+  }
+}

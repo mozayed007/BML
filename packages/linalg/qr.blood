@@ -1,0 +1,136 @@
+namespace bml.linalg
+
+/// Reduced QR factorization of an m x n matrix with m >= n: A = Q R.
+/// `q` is m x n with orthonormal columns and `r` is n x n upper triangular.
+pub struct Qr {
+    pub q: bml.array.Array
+    pub r: bml.array.Array
+}
+
+/// Apply the Householder reflector H = I - 2 w w^T to rows k..m of an m x cols
+/// row-major matrix x. The unit vector w for step k is stored in hv[k*m .. k*m + (m-k)].
+priv fn qr_apply_reflector(mut x: Vec<f64>, m: u64, cols: u64, k: u64, hv: [f64]) {
+    let len = m - k
+    let base = k * m
+    for j in 0..cols {
+        let dot: f64 = 0.0
+        for t in 0..len {
+            dot += hv[base + t] * x[(k + t) * cols + j]
+        }
+        if dot != 0.0 {
+            let scale = 2.0 * dot
+            for t in 0..len {
+                let idx = (k + t) * cols + j
+                x[idx] = x[idx] - scale * hv[base + t]
+            }
+        }
+    }
+}
+
+/// Reduced QR factorization by Householder reflections, accumulated in f64.
+/// Supports m >= n (m rows, n columns, m and n nonzero); for m < n fails
+/// InvalidShape { rows: m, cols: n } and for an empty matrix fails EmptyInput.
+/// Non-finite inputs fail NonFinite. Q (m x n) has orthonormal columns and
+/// R (n x n) is upper triangular with A = Q R. Rank-deficient matrices are
+/// allowed; R then has zero diagonal entries. f32 inputs yield f64 outputs.
+pub fn qr(a: bml.array.Array) -> Qr fails { bml.core.Error } {
+    let m = a.rows()
+    let n = a.cols()
+    if m == 0 || n == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    if m < n {
+        fail bml.core.Error.InvalidShape { rows: m, cols: n }
+    }
+    let av = a.to_f64_vec()
+    check_finite(av)?
+    let rw: Vec<f64> = []
+    for i in 0..(m * n) {
+        rw.push(av[i])
+    }
+    let hv: Vec<f64> = []
+    for _ in 0..(m * n) {
+        hv.push(0.0)
+    }
+    for k in 0..n {
+        let colmax: f64 = 0.0
+        for i in k..m {
+            let ax = rw[i * n + k].abs()
+            if ax > colmax {
+                colmax = ax
+            }
+        }
+        if colmax == 0.0 {
+            // Column is already zero below the diagonal: identity reflector.
+        } else {
+            let scaled: f64 = 0.0
+            for i in k..m {
+                let qv = rw[i * n + k] / colmax
+                scaled += qv * qv
+            }
+            let norm = colmax * scaled.sqrt()
+            if !norm.is_finite() {
+                fail bml.core.Error.NonFinite { index: k }
+            }
+            let x0 = rw[k * n + k]
+            let alpha = if x0 >= 0.0 { -norm } else { norm }
+            // Householder vector v = x - alpha e_1, normalized to w = v / ||v||.
+            hv[k * m] = x0 - alpha
+            for t in 1..(m - k) {
+                hv[k * m + t] = rw[(k + t) * n + k]
+            }
+            let vmax: f64 = 0.0
+            for t in 0..(m - k) {
+                let ax = hv[k * m + t].abs()
+                if ax > vmax {
+                    vmax = ax
+                }
+            }
+            let vscaled: f64 = 0.0
+            for t in 0..(m - k) {
+                let qv = hv[k * m + t] / vmax
+                vscaled += qv * qv
+            }
+            let vnorm = vmax * vscaled.sqrt()
+            if !vnorm.is_finite() || vnorm == 0.0 {
+                fail bml.core.Error.NonFinite { index: k }
+            }
+            for t in 0..(m - k) {
+                hv[k * m + t] = hv[k * m + t] / vnorm
+            }
+            qr_apply_reflector(mut rw, m, n, k, hv)
+            rw[k * n + k] = alpha
+            for i in k + 1..m {
+                rw[i * n + k] = 0.0
+            }
+        }
+    }
+    // Reduced Q: first n columns of H_0 H_1 ... H_{n-1}; apply reflectors in reverse.
+    let qm: Vec<f64> = []
+    for i in 0..m {
+        for j in 0..n {
+            if i == j {
+                qm.push(1.0)
+            } else {
+                qm.push(0.0)
+            }
+        }
+    }
+    for step in 0..n {
+        let k = n - 1 - step
+        qr_apply_reflector(mut qm, m, n, k, hv)
+    }
+    let rout: Vec<f64> = []
+    for i in 0..n {
+        for j in 0..n {
+            if i <= j {
+                rout.push(rw[i * n + j])
+            } else {
+                rout.push(0.0)
+            }
+        }
+    }
+    let qa = bml.array.Array.from_f64(m, n, qm)?
+    let ra = bml.array.Array.from_f64(n, n, rout)?
+    Qr { q: qa, r: ra }
+}

@@ -1,0 +1,68 @@
+namespace bml.linalg
+
+/// Error code carried by `bml.core.Error.InvalidConfig { code }` when a matrix
+/// is not symmetric within SYMMETRY_TOL * max_abs(A). Used by `cholesky` and `eigh`.
+pub const NOT_SYMMETRIC: u64 = 1
+
+/// Relative symmetry tolerance: |a_ij - a_ji| <= 1e-10 * max_abs(A).
+pub const SYMMETRY_TOL: f64 = 1e-10
+
+/// Validate that an n x n row-major matrix is symmetric within
+/// SYMMETRY_TOL * amax; fails InvalidConfig { code: NOT_SYMMETRIC } otherwise.
+priv fn check_symmetric(av: [f64], n: u64, amax: f64) fails { bml.core.Error } {
+    let tol = SYMMETRY_TOL * amax
+    for i in 0..n {
+        for j in i + 1..n {
+            let diff = (av[i * n + j] - av[j * n + i]).abs()
+            if diff > tol {
+                fail bml.core.Error.InvalidConfig { code: NOT_SYMMETRIC }
+            }
+        }
+    }
+}
+
+/// Cholesky factorization A = L L^T for a symmetric positive-definite matrix.
+/// Returns a lower-triangular f64 Array L (upper entries are exactly 0.0);
+/// f32 inputs are promoted to f64. Fails InvalidShape for non-square A,
+/// EmptyInput for a 0 x 0 matrix, NonFinite for non-finite entries,
+/// InvalidConfig { code: NOT_SYMMETRIC } when |a_ij - a_ji| > 1e-10 * max_abs(A),
+/// and Singular { pivot: i } when the i-th diagonal pivot is <= 0 or non-finite.
+pub fn cholesky(a: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    let n = a.rows()
+    let acols = a.cols()
+    if acols != n {
+        fail bml.core.Error.InvalidShape { rows: n, cols: acols }
+    }
+    if n == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let av = a.to_f64_vec()
+    check_finite(av)?
+    let amax = max_abs(av)
+    check_symmetric(av, n, amax)?
+    let l: Vec<f64> = []
+    for _ in 0..(n * n) {
+        l.push(0.0)
+    }
+    for i in 0..n {
+        for j in 0..=i {
+            let sum = av[i * n + j]
+            for k in 0..j {
+                sum -= l[i * n + k] * l[j * n + k]
+            }
+            if i == j {
+                if !sum.is_finite() || sum <= 0.0 {
+                    fail bml.core.Error.Singular { pivot: i }
+                }
+                let d = sum.sqrt()
+                if !d.is_finite() {
+                    fail bml.core.Error.Singular { pivot: i }
+                }
+                l[i * n + j] = d
+            } else {
+                l[i * n + j] = sum / l[j * n + j]
+            }
+        }
+    }
+    bml.array.Array.from_f64(n, n, l)?
+}

@@ -1,0 +1,167 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "sci/signal_windows_hann_hamming_blackman",
+  "module": "sci",
+  "upstream": {
+    "package": "scipy",
+    "version": "1.18.1",
+    "function": "scipy.signal.windows.hann"
+  },
+  "operation": "signal_windows",
+  "inputs": {
+    "lengths": {
+      "dtype": "i64",
+      "shape": [
+        2
+      ],
+      "data": [
+        8,
+        7
+      ]
+    }
+  },
+  "options": {
+    "n_even": 8,
+    "n_odd": 7
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "hann_8": {
+        "dtype": "f64",
+        "shape": [
+          8
+        ],
+        "data": [
+          0.0,
+          0.18825509907063326,
+          0.6112604669781572,
+          0.9504844339512095,
+          0.9504844339512095,
+          0.6112604669781572,
+          0.18825509907063326,
+          0.0
+        ]
+      },
+      "hamming_8": {
+        "dtype": "f64",
+        "shape": [
+          8
+        ],
+        "data": [
+          0.08000000000000007,
+          0.25319469114498266,
+          0.6423596296199047,
+          0.9544456792351128,
+          0.9544456792351128,
+          0.6423596296199047,
+          0.25319469114498266,
+          0.08000000000000007
+        ]
+      },
+      "blackman_8": {
+        "dtype": "f64",
+        "shape": [
+          8
+        ],
+        "data": [
+          -1.3877787807814457e-17,
+          0.09045342435412808,
+          0.45918295754596367,
+          0.9203636180999082,
+          0.9203636180999082,
+          0.45918295754596367,
+          0.09045342435412808,
+          -1.3877787807814457e-17
+        ]
+      },
+      "hann_7": {
+        "dtype": "f64",
+        "shape": [
+          7
+        ],
+        "data": [
+          0.0,
+          0.2499999999999999,
+          0.75,
+          1.0,
+          0.7500000000000002,
+          0.25000000000000033,
+          0.0
+        ]
+      },
+      "hamming_7": {
+        "dtype": "f64",
+        "shape": [
+          7
+        ],
+        "data": [
+          0.08000000000000007,
+          0.30999999999999994,
+          0.77,
+          1.0,
+          0.7700000000000002,
+          0.31000000000000033,
+          0.08000000000000007
+        ]
+      },
+      "blackman_7": {
+        "dtype": "f64",
+        "shape": [
+          7
+        ],
+        "data": [
+          -1.3877787807814457e-17,
+          0.1299999999999999,
+          0.6299999999999999,
+          0.9999999999999999,
+          0.6300000000000002,
+          0.1300000000000002,
+          -1.3877787807814457e-17
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "hann_8": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "hamming_8": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "blackman_8": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "hann_7": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "hamming_7": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "blackman_7": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-10,
+    "atol": 1e-12
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_numeric_core.py",
+    "recipe": "Symmetric Hann, Hamming, and Blackman windows for even (8) and odd (7) lengths.",
+    "notes": "spectral window tapers",
+    "generated_on": "2026-12-23"
+  }
+}

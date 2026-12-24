@@ -1,0 +1,146 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "ml/polynomial_features_deg2_and_inter",
+  "module": "ml",
+  "upstream": {
+    "package": "scikit-learn",
+    "version": "1.10.0",
+    "function": "sklearn.preprocessing.PolynomialFeatures"
+  },
+  "operation": "polynomial_features",
+  "inputs": {
+    "X": {
+      "dtype": "f64",
+      "shape": [
+        3,
+        3
+      ],
+      "data": [
+        [
+          1.0,
+          -2.0,
+          0.5
+        ],
+        [
+          0.0,
+          3.0,
+          -1.5
+        ],
+        [
+          2.0,
+          1.0,
+          2.5
+        ]
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "deg2_full": {
+        "dtype": "f64",
+        "shape": [
+          3,
+          10
+        ],
+        "data": [
+          [
+            1.0,
+            1.0,
+            -2.0,
+            0.5,
+            1.0,
+            -2.0,
+            0.5,
+            4.0,
+            -1.0,
+            0.25
+          ],
+          [
+            1.0,
+            0.0,
+            3.0,
+            -1.5,
+            0.0,
+            0.0,
+            0.0,
+            9.0,
+            -4.5,
+            2.25
+          ],
+          [
+            1.0,
+            2.0,
+            1.0,
+            2.5,
+            4.0,
+            2.0,
+            5.0,
+            1.0,
+            2.5,
+            6.25
+          ]
+        ]
+      },
+      "deg3_inter_nobias": {
+        "dtype": "f64",
+        "shape": [
+          3,
+          7
+        ],
+        "data": [
+          [
+            1.0,
+            -2.0,
+            0.5,
+            -2.0,
+            0.5,
+            -1.0,
+            -1.0
+          ],
+          [
+            0.0,
+            3.0,
+            -1.5,
+            0.0,
+            0.0,
+            -4.5,
+            0.0
+          ],
+          [
+            2.0,
+            1.0,
+            2.5,
+            2.0,
+            5.0,
+            2.5,
+            5.0
+          ]
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "deg2_full": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    },
+    "deg3_inter_nobias": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-09,
+    "atol": 1e-10
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_ml_wave3.py",
+    "recipe": "PolynomialFeatures(degree=2, include_bias=True) and PolynomialFeatures(degree=3, interaction_only=True, include_bias=False).",
+    "notes": "Wave 3 deterministic scikit-learn 1.10.0 oracle for bml.ml.",
+    "generated_on": "2026-12-23"
+  }
+}

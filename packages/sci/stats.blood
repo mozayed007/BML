@@ -1,0 +1,126 @@
+namespace bml.sci
+
+/// Summary statistics for one numeric sample. Variance uses the requested ddof.
+@derive(Show)
+pub struct Description {
+    pub count: u64
+    pub mean: f64
+    pub variance: f64
+    pub std: f64
+    pub min: f64
+    pub q1: f64
+    pub median: f64
+    pub q3: f64
+    pub max: f64
+}
+
+pub fn sorted_f64(v: bml.array.Vector) -> Vec<f64> {
+    let xs: Vec<f64> = []
+    for i in 0..v.len() { xs.push(v.get(i) ?? 0.0) }
+    xs.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    xs
+}
+
+/// Linear-interpolation quantile (NumPy default, Hyndman-Fan type 7).
+pub fn quantile(v: bml.array.Vector, q: f64) -> f64 fails { bml.core.Error } {
+    let n = v.len()
+    if n == 0 { fail bml.core.Error.EmptyInput }
+    if !std.f64.is_finite(q) || q < 0.0 || q > 1.0 {
+        fail bml.core.Error.InvalidConfig { code: 301 }
+    }
+    let xs = sorted_f64(v)
+    let pos = q * (n - 1).to_f64()
+    let lo = pos.floor().to_u64()
+    let hi = pos.ceil().to_u64()
+    if lo == hi { return xs[lo] }
+    let frac = pos - lo.to_f64()
+    xs[lo] + frac * (xs[hi] - xs[lo])
+}
+
+pub fn median(v: bml.array.Vector) -> f64 fails { bml.core.Error } {
+    quantile(v, 0.5)?
+}
+
+pub fn describe(v: bml.array.Vector, ddof: u64) -> Description fails { bml.core.Error } {
+    let n = v.len()
+    if n == 0 { fail bml.core.Error.EmptyInput }
+    let mean = v.mean()?
+    let variance = v.variance(ddof)?
+    let xs = sorted_f64(v)
+    Description {
+        count: n,
+        mean,
+        variance,
+        std: variance.sqrt(),
+        min: xs[0],
+        q1: quantile(v, 0.25)?,
+        median: quantile(v, 0.5)?,
+        q3: quantile(v, 0.75)?,
+        max: xs[n - 1],
+    }
+}
+
+/// Sample covariance with the requested ddof (1 for the unbiased sample covariance).
+pub fn covariance(x: bml.array.Vector, y: bml.array.Vector, ddof: u64) -> f64 fails { bml.core.Error } {
+    if x.len() != y.len() { fail bml.core.Error.DimensionMismatch { lhs: x.len(), rhs: y.len() } }
+    if x.len() <= ddof { fail bml.core.Error.EmptyInput }
+    let mx = x.mean()?
+    let my = y.mean()?
+    let acc: f64 = 0.0
+    for i in 0..x.len() {
+        acc += ((x.get(i)?) - mx) * ((y.get(i)?) - my)
+    }
+    acc / (x.len() - ddof).to_f64()
+}
+
+/// Pearson correlation coefficient. Returns NaN when either input has zero variance.
+pub fn correlation(x: bml.array.Vector, y: bml.array.Vector) -> f64 fails { bml.core.Error } {
+    let vx = x.variance(0)?
+    let vy = y.variance(0)?
+    let cov = covariance(x, y, 0)?
+    let denom = (vx * vy).sqrt()
+    if denom == 0.0 { return std.f64.NAN }
+    cov / denom
+}
+
+/// Column-wise z-score: (x - mean) / std with population std; zero-variance columns map to 0.
+pub fn zscore(v: bml.array.Vector) -> bml.array.Vector fails { bml.core.Error } {
+    let n = v.len()
+    if n == 0 { fail bml.core.Error.EmptyInput }
+    let mean = v.mean()?
+    let sd = v.variance(0)?.sqrt()
+    let out_f32 = v.dtype() == .F32
+    let out64: Vec<f64> = []
+    let out32: Vec<f32> = []
+    for i in 0..n {
+        let z = if sd == 0.0 { 0.0 } else { ((v.get(i)?) - mean) / sd }
+        if out_f32 { out32.push(z.to_f32()) } else { out64.push(z) }
+    }
+    if out_f32 { bml.array.Vector.from_f32(out32) } else { bml.array.Vector.from_f64(out64) }
+}
+
+test "quantiles match numpy linear interpolation" {
+    let v = bml.array.Vector.from_f64([1.0, 2.0, 3.0, 4.0])
+    assert quantile(v, 0.0)? == 1.0
+    assert quantile(v, 0.5)? == 2.5
+    assert (quantile(v, 0.25)? - 1.75).abs() < 1e-15
+    assert quantile(v, 1.0)? == 4.0
+    let bad = try { quantile(v, 1.5)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => false }
+    assert bad
+}
+
+test "describe, covariance and correlation" {
+    let v = bml.array.Vector.from_f64([2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0])
+    let d = describe(v, 0)?
+    assert d.count == 8 && d.mean == 5.0 && d.variance == 4.0 && d.std == 2.0
+    assert d.min == 2.0 && d.max == 9.0 && d.median == 4.5
+    let x = bml.array.Vector.from_f64([1.0, 2.0, 3.0])
+    let y = bml.array.Vector.from_f64([2.0, 4.0, 6.0])
+    assert (correlation(x, y)? - 1.0).abs() < 1e-15
+    assert (covariance(x, y, 1)? - 2.0).abs() < 1e-15
+    let z = zscore(x)?
+    assert (z.sum()).abs() < 1e-15
+    let flat = bml.array.Vector.from_f64([3.0, 3.0, 3.0])
+    assert zscore(flat)?.sum() == 0.0
+    assert std.f64.is_nan(correlation(flat, x)?)
+}

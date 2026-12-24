@@ -1,0 +1,366 @@
+namespace bml.ml
+
+pub fn accuracy_score(y_true: bml.array.Vector, y_pred: bml.array.Vector) -> f64 fails { bml.core.Error } {
+    if y_true.len() != y_pred.len() {
+        fail bml.core.Error.DimensionMismatch { lhs: y_true.len(), rhs: y_pred.len() }
+    }
+    if y_true.len() == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    check_vector_finite(y_true)?
+    check_vector_finite(y_pred)?
+    let correct: u64 = 0
+    for i in 0..y_true.len() {
+        if y_true.get(i)? == y_pred.get(i)? {
+            correct += 1
+        }
+    }
+    correct.to_f64() / y_true.len().to_f64()
+}
+
+pub fn mean_squared_error(y_true: bml.array.Vector, y_pred: bml.array.Vector) -> f64 fails { bml.core.Error } {
+    if y_true.len() != y_pred.len() {
+        fail bml.core.Error.DimensionMismatch { lhs: y_true.len(), rhs: y_pred.len() }
+    }
+    if y_true.len() == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    check_vector_finite(y_true)?
+    check_vector_finite(y_pred)?
+    let sse: f64 = 0.0
+    for i in 0..y_true.len() {
+        let d = y_true.get(i)? - y_pred.get(i)?
+        sse += d * d
+    }
+    sse / y_true.len().to_f64()
+}
+
+pub fn r2_score(y_true: bml.array.Vector, y_pred: bml.array.Vector) -> f64 fails { bml.core.Error } {
+    if y_true.len() != y_pred.len() {
+        fail bml.core.Error.DimensionMismatch { lhs: y_true.len(), rhs: y_pred.len() }
+    }
+    if y_true.len() == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    check_vector_finite(y_true)?
+    check_vector_finite(y_pred)?
+    let mean = y_true.mean()?
+    let sse: f64 = 0.0
+    let sst: f64 = 0.0
+    for i in 0..y_true.len() {
+        let yt = y_true.get(i)?
+        let d = yt - y_pred.get(i)?
+        sse += d * d
+        let centered = yt - mean
+        sst += centered * centered
+    }
+    if sst == 0.0 {
+        if sse == 0.0 { 1.0 } else { 0.0 }
+    } else {
+        1.0 - sse / sst
+    }
+}
+
+// ===========================================================================
+// Wave 3 metrics breadth. Zero-division conventions follow the common
+// `zero_division=0` behavior: a precision/recall/F1 with a zero denominator
+// contributes 0.0 instead of failing.
+
+/// Averaging mode for precision/recall/F1.
+/// `Binary` treats the larger sorted label as positive and requires exactly
+/// two labels in the union of true and predicted labels.
+@derive(Copy, Eq, Show)
+pub enum Average {
+    Binary
+    Macro
+    Micro
+    Weighted
+}
+
+priv fn met_check_pair(y_true: bml.array.Vector, y_pred: bml.array.Vector) -> () fails { bml.core.Error } {
+    if y_true.len() != y_pred.len() {
+        fail bml.core.Error.DimensionMismatch { lhs: y_true.len(), rhs: y_pred.len() }
+    }
+    if y_true.len() == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    check_vector_finite(y_true)?
+    check_vector_finite(y_pred)?
+}
+
+priv fn met_values(v: bml.array.Vector) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 0..v.len() {
+        out.push(v.get(i) ?? 0.0)
+    }
+    out
+}
+
+priv fn met_union_labels(y_true: bml.array.Vector, y_pred: bml.array.Vector) -> Vec<f64> {
+    let combined: Vec<f64> = []
+    for i in 0..y_true.len() {
+        combined.push(y_true.get(i) ?? 0.0)
+    }
+    for i in 0..y_pred.len() {
+        combined.push(y_pred.get(i) ?? 0.0)
+    }
+    s4_sorted_unique(combined)
+}
+
+priv fn met_label_index(labels: [f64], value: f64) -> u64 {
+    let idx: u64 = 0
+    for c in 0..labels.len() {
+        if labels[c] == value {
+            idx = c
+        }
+    }
+    idx
+}
+
+/// Per-class (tp, fp, fn, support) over sorted union labels.
+priv fn met_per_class(y_true: bml.array.Vector, y_pred: bml.array.Vector, labels: [f64]) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
+    let k = labels.len()
+    let tp: Vec<f64> = []
+    let fp: Vec<f64> = []
+    let fnv: Vec<f64> = []
+    let support: Vec<f64> = []
+    for _ in 0..k {
+        tp.push(0.0)
+        fp.push(0.0)
+        fnv.push(0.0)
+        support.push(0.0)
+    }
+    for i in 0..y_true.len() {
+        let t = met_label_index(labels, y_true.get(i) ?? 0.0)
+        let p = met_label_index(labels, y_pred.get(i) ?? 0.0)
+        support[t] += 1.0
+        if t == p {
+            tp[t] += 1.0
+        } else {
+            fp[p] += 1.0
+            fnv[t] += 1.0
+        }
+    }
+    (tp, fp, fnv, support)
+}
+
+priv fn met_prf_one(tp: f64, fp: f64, fnv: f64) -> (f64, f64, f64) {
+    let precision = if tp + fp > 0.0 { tp / (tp + fp) } else { 0.0 }
+    let recall = if tp + fnv > 0.0 { tp / (tp + fnv) } else { 0.0 }
+    let f1 = if precision + recall > 0.0 {
+        2.0 * precision * recall / (precision + recall)
+    } else {
+        0.0
+    }
+    (precision, recall, f1)
+}
+
+priv fn met_prf(y_true: bml.array.Vector, y_pred: bml.array.Vector, average: Average) -> (f64, f64, f64) fails { bml.core.Error } {
+    met_check_pair(y_true, y_pred)?
+    let labels = met_union_labels(y_true, y_pred)
+    let (tp, fp, fnv, support) = met_per_class(y_true, y_pred, labels)
+    let k = labels.len()
+    match average {
+        Average.Binary => {
+            if k < 2 {
+                fail bml.core.Error.InvalidLabels
+            }
+            if k > 2 {
+                fail bml.core.Error.UnsupportedMulticlass
+            }
+            met_prf_one(tp[1], fp[1], fnv[1])
+        }
+        Average.Macro => {
+            let sp: f64 = 0.0
+            let sr: f64 = 0.0
+            let sf: f64 = 0.0
+            for c in 0..k {
+                let (p, r, f) = met_prf_one(tp[c], fp[c], fnv[c])
+                sp += p
+                sr += r
+                sf += f
+            }
+            let kf = k.to_f64()
+            (sp / kf, sr / kf, sf / kf)
+        }
+        Average.Micro => {
+            let stp: f64 = 0.0
+            let sfp: f64 = 0.0
+            let sfn: f64 = 0.0
+            for c in 0..k {
+                stp += tp[c]
+                sfp += fp[c]
+                sfn += fnv[c]
+            }
+            met_prf_one(stp, sfp, sfn)
+        }
+        Average.Weighted => {
+            let sp: f64 = 0.0
+            let sr: f64 = 0.0
+            let sf: f64 = 0.0
+            let total: f64 = 0.0
+            for c in 0..k {
+                let (p, r, f) = met_prf_one(tp[c], fp[c], fnv[c])
+                sp += support[c] * p
+                sr += support[c] * r
+                sf += support[c] * f
+                total += support[c]
+            }
+            if total == 0.0 {
+                (0.0, 0.0, 0.0)
+            } else {
+                (sp / total, sr / total, sf / total)
+            }
+        }
+    }
+}
+
+/// Precision with the given averaging mode (see `Average`).
+pub fn precision_score(y_true: bml.array.Vector, y_pred: bml.array.Vector, average: Average) -> f64 fails { bml.core.Error } {
+    let (p, _, _) = met_prf(y_true, y_pred, average)?
+    p
+}
+
+/// Recall with the given averaging mode (see `Average`).
+pub fn recall_score(y_true: bml.array.Vector, y_pred: bml.array.Vector, average: Average) -> f64 fails { bml.core.Error } {
+    let (_, r, _) = met_prf(y_true, y_pred, average)?
+    r
+}
+
+/// F1 score with the given averaging mode (see `Average`).
+pub fn f1_score(y_true: bml.array.Vector, y_pred: bml.array.Vector, average: Average) -> f64 fails { bml.core.Error } {
+    let (_, _, f) = met_prf(y_true, y_pred, average)?
+    f
+}
+
+/// (precision, recall, F1) computed in one pass with the given averaging mode.
+pub fn precision_recall_f1_score(y_true: bml.array.Vector, y_pred: bml.array.Vector, average: Average) -> (f64, f64, f64) fails { bml.core.Error } {
+    met_prf(y_true, y_pred, average)?
+}
+
+/// Sorted union of labels in `y_true` and `y_pred` (confusion matrix order).
+pub fn confusion_matrix_labels(y_true: bml.array.Vector, y_pred: bml.array.Vector) -> bml.array.Vector fails { bml.core.Error } {
+    met_check_pair(y_true, y_pred)?
+    bml.array.Vector.from_f64(met_union_labels(y_true, y_pred))
+}
+
+/// Confusion matrix over the sorted union of labels: rows are true labels,
+/// columns are predicted labels, entries are counts stored as f64.
+pub fn confusion_matrix(y_true: bml.array.Vector, y_pred: bml.array.Vector) -> bml.array.Array fails { bml.core.Error } {
+    met_check_pair(y_true, y_pred)?
+    let labels = met_union_labels(y_true, y_pred)
+    let k = labels.len()
+    let counts: Vec<f64> = []
+    for _ in 0..(k * k) {
+        counts.push(0.0)
+    }
+    for i in 0..y_true.len() {
+        let t = met_label_index(labels, y_true.get(i)?)
+        let p = met_label_index(labels, y_pred.get(i)?)
+        counts[t * k + p] += 1.0
+    }
+    bml.array.Array.from_f64(k, k, counts)?
+}
+
+/// Mean absolute error between true and predicted values.
+pub fn mean_absolute_error(y_true: bml.array.Vector, y_pred: bml.array.Vector) -> f64 fails { bml.core.Error } {
+    met_check_pair(y_true, y_pred)?
+    let acc: f64 = 0.0
+    for i in 0..y_true.len() {
+        acc += (y_true.get(i)? - y_pred.get(i)?).abs()
+    }
+    acc / y_true.len().to_f64()
+}
+
+/// Binary log loss. `y_prob` holds P(positive class) per sample, where the
+/// positive class is the larger of the two sorted labels in `y_true`.
+/// Probabilities are clipped to [1e-15, 1 - 1e-15] and must lie in [0, 1].
+pub fn log_loss(y_true: bml.array.Vector, y_prob: bml.array.Vector) -> f64 fails { bml.core.Error } {
+    met_check_pair(y_true, y_prob)?
+    let labels = s4_sorted_unique(met_values(y_true))
+    if labels.len() < 2 {
+        fail bml.core.Error.InvalidLabels
+    }
+    if labels.len() > 2 {
+        fail bml.core.Error.UnsupportedMulticlass
+    }
+    let positive = labels[1]
+    let eps = 1e-15
+    let acc: f64 = 0.0
+    for i in 0..y_true.len() {
+        let p_raw = y_prob.get(i)?
+        if p_raw < 0.0 || p_raw > 1.0 {
+            fail bml.core.Error.InvalidConfig { code: 11 }
+        }
+        let p = if p_raw < eps {
+            eps
+        } else if p_raw > 1.0 - eps {
+            1.0 - eps
+        } else {
+            p_raw
+        }
+        let y01 = if y_true.get(i)? == positive { 1.0 } else { 0.0 }
+        acc -= y01 * p.ln() + (1.0 - y01) * (1.0 - p).ln()
+    }
+    acc / y_true.len().to_f64()
+}
+
+/// Binary ROC AUC via the Mann-Whitney rank statistic with average ranks
+/// for tied scores. The positive class is the larger sorted label.
+pub fn roc_auc_score(y_true: bml.array.Vector, y_score: bml.array.Vector) -> f64 fails { bml.core.Error } {
+    met_check_pair(y_true, y_score)?
+    let labels = s4_sorted_unique(met_values(y_true))
+    if labels.len() < 2 {
+        fail bml.core.Error.InvalidLabels
+    }
+    if labels.len() > 2 {
+        fail bml.core.Error.UnsupportedMulticlass
+    }
+    let positive = labels[1]
+    let n = y_true.len()
+    let scores = met_values(y_score)
+    let is_pos: Vec<bool> = []
+    let n_pos: u64 = 0
+    for i in 0..n {
+        let flag = (y_true.get(i)?) == positive
+        is_pos.push(flag)
+        if flag {
+            n_pos += 1
+        }
+    }
+    let n_neg = n - n_pos
+    let order: Vec<u64> = []
+    for i in 0..n {
+        order.push(i)
+    }
+    order.sort_by { a, b =>
+        let va = scores[a]
+        let vb = scores[b]
+        if va < vb { .Less } else if va > vb { .Greater } else if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+    let ranks: Vec<f64> = []
+    for _ in 0..n {
+        ranks.push(0.0)
+    }
+    let start: u64 = 0
+    while start < n {
+        let mut_end = start + 1
+        while mut_end < n && scores[order[mut_end]] == scores[order[start]] {
+            mut_end += 1
+        }
+        let avg_rank = ((start + 1).to_f64() + mut_end.to_f64()) / 2.0
+        for t in start..mut_end {
+            ranks[order[t]] = avg_rank
+        }
+        start = mut_end
+    }
+    let rank_sum_pos: f64 = 0.0
+    for i in 0..n {
+        if is_pos[i] {
+            rank_sum_pos += ranks[i]
+        }
+    }
+    let np = n_pos.to_f64()
+    let nn = n_neg.to_f64()
+    (rank_sum_pos - np * (np + 1.0) / 2.0) / (np * nn)
+}

@@ -1,0 +1,59 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "sci/minimize_scalar_golden_quartic",
+  "module": "sci",
+  "upstream": {
+    "package": "scipy",
+    "version": "1.18.1",
+    "function": "scipy.optimize.minimize_scalar"
+  },
+  "operation": "minimize_scalar_golden",
+  "inputs": {
+    "bracket": {
+      "dtype": "f64",
+      "shape": [
+        2
+      ],
+      "data": [
+        0.5,
+        2.0
+      ]
+    }
+  },
+  "options": {
+    "objective": "quartic_t4_minus_3t2_plus_t_plus_2",
+    "a": 0.5,
+    "b": 2.0,
+    "tol": 1e-11,
+    "max_iter": 200
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "x": 1.130901122437177,
+      "fun": 0.9297698182238459
+    }
+  },
+  "comparators": {
+    "x": {
+      "kind": "close",
+      "rtol": 1e-06,
+      "atol": 1e-06
+    },
+    "fun": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-11
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-06,
+    "atol": 1e-06
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_numeric_core.py",
+    "recipe": "scipy.optimize.minimize_scalar(t^4 - 3*t^2 + t + 2, bounds=(0.5, 2.0), xatol=1e-12).",
+    "notes": "zeroth-order golden-section search limited by sqrt(eps) in x and eps in f(x)",
+    "generated_on": "2026-12-23"
+  }
+}

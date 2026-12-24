@@ -1,0 +1,196 @@
+namespace bml.array
+
+test "ndarray constructors, access, set, and shape metadata" {
+    let z = NdArray.zeros([2, 3, 4])?
+    assert z.ndim() == 3
+    assert z.len() == 24
+    assert !z.is_empty()
+    assert z.is_contiguous()
+    assert z.shape() == [2u64, 3, 4]
+    assert z.strides() == [12u64, 4, 1]
+    assert z.offset() == 0
+    assert z.sum_all() == 0.0
+
+    let o = NdArray.ones([2, 2, 3])?
+    assert o.sum_all() == 12.0
+    assert o.mean_all()? == 1.0
+
+    let f = NdArray.full([2, 3], -2.5)?
+    assert f.get([1, 2])? == -2.5
+    assert f.sum_all() == -15.0
+
+    let a = NdArray.from_f64([2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
+    assert a.get([0, 2])? == 3.0
+    assert a.get([1, 0])? == 4.0
+    a.set([1, 1], 50.0)?
+    assert a.get([1, 1])? == 50.0
+    assert a.sum_all() == 66.0
+
+    let empty = NdArray.zeros([2, 0, 3])?
+    assert empty.len() == 0
+    assert empty.is_empty()
+    assert empty.sum_all() == 0.0
+}
+
+test "ndarray transpose, permute, slice, reshape, and to_contiguous" {
+    let vals: Vec<f64> = []
+    for i in 0..24 {
+        vals.push(i.to_f64())
+    }
+    let a = NdArray.from_f64([2, 3, 4], vals)?
+    // a[i, j, k] = 12*i + 4*j + k
+    assert a.get([1, 2, 3])? == 23.0
+
+    let p = a.permute([2, 0, 1])?
+    assert p.shape() == [4u64, 2, 3]
+    assert p.strides() == [1u64, 12, 4]
+    assert !p.is_contiguous()
+    assert p.get([3, 1, 2])? == 23.0
+    assert p.get([1, 0, 2])? == 9.0
+
+    let pc = p.to_contiguous()
+    assert pc.is_contiguous()
+    assert pc.shape() == [4u64, 2, 3]
+    assert pc.strides() == [6u64, 3, 1]
+    assert pc.offset() == 0
+    assert pc.get([3, 1, 2])? == 23.0
+    assert pc.get([1, 0, 2])? == 9.0
+
+    let t = a.transpose()
+    assert t.shape() == [4u64, 3, 2]
+    assert t.get([3, 2, 1])? == 23.0
+
+    // Slice [0..2, 1..3, 1..4] -> shape [2, 2, 3], offset = 0*12 + 1*4 + 1*1 = 5
+    let s = a.slice([0, 1, 1], [2, 3, 4])?
+    assert s.shape() == [2u64, 2, 3]
+    assert s.offset() == 5
+    assert !s.is_contiguous()
+    assert s.get([0, 0, 0])? == 5.0
+    assert s.get([1, 1, 2])? == 23.0
+
+    // Reshaping a non-contiguous sliced view preserves logical row-major order
+    let sr = s.reshape([4, 3])?
+    assert sr.is_contiguous()
+    assert sr.shape() == [4u64, 3]
+    assert sr.get([0, 0])? == 5.0
+    assert sr.get([3, 2])? == 23.0
+
+    let sa = a.slice_axis(1, 1, 3)?
+    assert sa.shape() == [2u64, 2, 4]
+    assert sa.get([1, 0, 2])? == 18.0
+}
+
+test "ndarray general N-D broadcasting arithmetic" {
+    // Shape [2, 1, 3] op Shape [4, 1] -> Broadcast shape [2, 4, 3]
+    let a = NdArray.from_f64([2, 1, 3], [1.0, 2.0, 3.0, 10.0, 20.0, 30.0])?
+    let b = NdArray.from_f64([4, 1], [100.0, 200.0, 300.0, 400.0])?
+    let c = a.add(b)?
+    assert c.shape() == [2u64, 4, 3]
+    assert c.get([0, 0, 0])? == 101.0
+    assert c.get([0, 3, 2])? == 403.0
+    assert c.get([1, 2, 1])? == 320.0
+
+    let d = c.sub(b)?
+    assert d.get([1, 2, 1])? == 20.0
+
+    // Broadcast with a strided view
+    let m = NdArray.from_f64([2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
+    let mt = m.transpose() // shape [3, 2]
+    let col = NdArray.from_f64([3, 1], [2.0, 3.0, 4.0])?
+    let prod = mt.mul(col)?
+    assert prod.shape() == [3u64, 2]
+    // mt[2, 1] == 6.0, col[2, 0] == 4.0 -> 24.0
+    assert prod.get([2, 1])? == 24.0
+    let quot = prod.div(col)?
+    assert (quot.get([2, 1])? - 6.0).abs() < 1e-12
+}
+
+test "ndarray axis reductions with and without keepdims" {
+    let a = NdArray.from_f64(
+        [2, 2, 3],
+        [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0],
+    )?
+    assert a.sum_all() == 78.0
+    assert (a.mean_all()? - 6.5).abs() < 1e-12
+
+    let s0 = a.sum_axis(0, false)?
+    assert s0.shape() == [2u64, 3]
+    assert s0.to_f64_vec() == [8.0, 10.0, 12.0, 14.0, 16.0, 18.0]
+
+    let s1k = a.sum_axis(1, true)?
+    assert s1k.shape() == [2u64, 1, 3]
+    assert s1k.to_f64_vec() == [5.0, 7.0, 9.0, 17.0, 19.0, 21.0]
+
+    let m2 = a.mean_axis(2, false)?
+    assert m2.shape() == [2u64, 2]
+    assert m2.to_f64_vec() == [2.0, 5.0, 8.0, 11.0]
+
+    let mn0 = a.min_axis(0, false)?
+    assert mn0.to_f64_vec() == [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+
+    let mx2 = a.max_axis(2, true)?
+    assert mx2.shape() == [2u64, 2, 1]
+    assert mx2.to_f64_vec() == [3.0, 6.0, 9.0, 12.0]
+
+    // 1D reduction with keepdims=false yields 0-D scalar NdArray
+    let v1 = NdArray.from_f64([4], [2.0, 4.0, 6.0, 8.0])?
+    let sv = v1.sum_axis(0, false)?
+    assert sv.ndim() == 0
+    assert sv.len() == 1
+    assert sv.get([])? == 20.0
+}
+
+test "ndarray 1D Vector and 2D Array interop and NaN/Inf masks" {
+    let arr2 = Array.from_f64(2, 3, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
+    let nd2 = NdArray.from_array_2d(arr2)?
+    assert nd2.shape() == [2u64, 3]
+    let nd2_t = nd2.transpose()
+    let back2 = nd2_t.to_array_2d()?
+    assert back2.shape() == (3, 2)
+    assert back2.get(2, 1)? == 6.0
+
+    let vec1 = nd2.slice([1, 0], [2, 3])?.reshape([3])?.to_vector()?
+    assert vec1.to_f64_vec() == [4.0, 5.0, 6.0]
+    let from_v = NdArray.from_vector(vec1)?
+    assert from_v.shape() == [3u64] && from_v.get([1])? == 5.0
+
+    let special = NdArray.from_f64(
+        [2, 3],
+        [1.0, std.f64.NAN, std.f64.INFINITY, -std.f64.INFINITY, 0.0, std.f64.NAN],
+    )?
+    let nan_m = special.is_nan_mask()
+    let pos_m = special.is_pos_inf_mask()
+    let neg_m = special.is_neg_inf_mask()
+    assert nan_m.shape() == [2u64, 3]
+    assert nan_m.to_f64_vec() == [0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    assert pos_m.to_f64_vec() == [0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
+    assert neg_m.to_f64_vec() == [0.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+    assert special.first_non_finite() is .Some(1)
+}
+
+test "ndarray typed error handling" {
+    let bad_shape = try { NdArray.from_f64([2, 2], [1.0, 2.0, 3.0])?; false } catch { bml.core.Error.ShapeMismatch { rows: _, cols: _, len: _ } => true, _ => false }
+    assert bad_shape
+
+    let a = NdArray.zeros([2, 3])?
+    let bad_dim = try { a.get([0])?; false } catch { bml.core.Error.DimensionMismatch { lhs: 2, rhs: 1 } => true, _ => false }
+    assert bad_dim
+
+    let bad_oob = try { a.get([2, 0])?; false } catch { bml.core.Error.IndexOutOfBounds { index: 2, len: 2 } => true, _ => false }
+    assert bad_oob
+
+    let bad_perm = try { a.permute([1, 1])?; false } catch { bml.core.Error.InvalidConfig { code: 1001 } => true, _ => false }
+    assert bad_perm
+
+    let bad_bcast = try { a.add(NdArray.zeros([2, 2])?)?; false } catch { bml.core.Error.BroadcastMismatch { lhs_rows: _, lhs_cols: _, rhs_rows: _, rhs_cols: _ } => true, _ => false }
+    assert bad_bcast
+
+    let bad_to_vec = try { a.to_vector()?; false } catch { bml.core.Error.InvalidShape { rows: 2, cols: 1 } => true, _ => false }
+    assert bad_to_vec
+
+    let empty = NdArray.zeros([0, 3])?
+    let bad_mean = try { empty.mean_all()?; false } catch { bml.core.Error.EmptyInput => true, _ => false }
+    assert bad_mean
+    let bad_min = try { empty.min_axis(0, false)?; false } catch { bml.core.Error.EmptyInput => true, _ => false }
+    assert bad_min
+}

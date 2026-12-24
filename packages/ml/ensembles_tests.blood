@@ -1,0 +1,162 @@
+namespace bml.ml
+
+test "BaggingClassifier and RandomForestClassifier deterministic fit, importances and predict" {
+    // 3 features: x0 and x1 define a quadrant XOR pattern; x2 is uninformative noise
+    let x = bml.array.Array.from_f64(12, 3, [
+        -2.0, -2.0,  0.1,
+        -1.5, -1.8, -0.2,
+        -1.8, -1.2,  0.4,
+         2.0,  2.0, -0.3,
+         1.5,  1.8,  0.2,
+         1.8,  1.2, -0.1,
+        -2.0,  2.0,  0.3,
+        -1.5,  1.8, -0.4,
+        -1.8,  1.2,  0.0,
+         2.0, -2.0, -0.2,
+         1.5, -1.8,  0.5,
+         1.8, -1.2, -0.3,
+    ])?
+    let y = bml.array.Vector.from_f64([
+        0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0,
+        1.0, 1.0, 1.0,
+        1.0, 1.0, 1.0,
+    ])
+
+    let bag1 = (BaggingClassifier { n_estimators: 15, seed: 42 }).fit(x, y)?
+    let bag2 = (BaggingClassifier { n_estimators: 15, seed: 42 }).fit(x, y)?
+    assert bag1.score(x, y)? == 1.0
+    assert bag1.n_estimators() == 15
+    let bp1 = bag1.predict_proba(x)?
+    let bp2 = bag2.predict_proba(x)?
+    for i in 0..12 {
+        assert std.f64.to_bits(bp1.get(i, 0)?) == std.f64.to_bits(bp2.get(i, 0)?)
+        assert (bp1.get(i, 0)? + bp1.get(i, 1)? - 1.0).abs() < 1e-12
+    }
+    let b_imp = bag1.feature_importances()
+    assert b_imp.len() == 3
+    assert (b_imp.sum() - 1.0).abs() < 1e-12
+    assert b_imp.get(0)? + b_imp.get(1)? > 0.7
+
+    let rf1 = (RandomForestClassifier { n_estimators: 25, max_features: 2, seed: 99 }).fit(x, y)?
+    let rf2 = (RandomForestClassifier { n_estimators: 25, max_features: 2, seed: 99 }).fit(x, y)?
+    assert rf1.score(x, y)? == 1.0
+    let r_imp1 = rf1.feature_importances()
+    let r_imp2 = rf2.feature_importances()
+    assert (r_imp1.sum() - 1.0).abs() < 1e-12
+    for j in 0..3 {
+        assert std.f64.to_bits(r_imp1.get(j)?) == std.f64.to_bits(r_imp2.get(j)?)
+    }
+    assert r_imp1.get(0)? + r_imp1.get(1)? > r_imp1.get(2)?
+
+    let bad_mf = try {
+        let _ = (RandomForestClassifier { max_features: 5 }).fit(x, y)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: _ } => true,
+        _ => false,
+    }
+    assert bad_mf
+}
+
+test "BaggingRegressor and RandomForestRegressor non-linear recovery and importances" {
+    // Non-linear step + quadratic function of x0; x1 is constant/weak noise
+    let x = bml.array.Array.from_f64(10, 2, [
+        0.0, 0.1,
+        1.0, 0.2,
+        2.0, 0.0,
+        3.0, 0.3,
+        4.0, 0.1,
+        5.0, 0.2,
+        6.0, 0.0,
+        7.0, 0.1,
+        8.0, 0.3,
+        9.0, 0.2,
+    ])?
+    let y = bml.array.Vector.from_f64([0.0, 1.0, 4.0, 9.0, 16.0, 25.0, 36.0, 49.0, 64.0, 81.0])
+
+    let bag = (BaggingRegressor { n_estimators: 20, seed: 7 }).fit(x, y)?
+    assert bag.score(x, y)? > 0.94
+    let b_imp = bag.feature_importances()
+    assert (b_imp.sum() - 1.0).abs() < 1e-12
+    assert b_imp.get(0)? > 0.85
+
+    let rf = (RandomForestRegressor { n_estimators: 25, max_features: 0, seed: 7 }).fit(x, y)?
+    assert rf.score(x, y)? > 0.92
+    let r_imp = rf.feature_importances()
+    assert (r_imp.sum() - 1.0).abs() < 1e-12
+    assert r_imp.get(0)? > 0.75
+}
+
+test "AdaBoostClassifier decision stumps combine axis-aligned boundaries" {
+    // 2D L-shaped boundary: positive iff x0 > 0 AND x1 > 0 (needs multiple stumps!)
+    let x = bml.array.Array.from_f64(9, 3, [
+        -2.0, -2.0, 0.0,
+        -2.0,  1.0, 1.0,
+        -2.0,  2.0, 0.0,
+         1.0, -2.0, 1.0,
+         2.0, -2.0, 0.0,
+         1.0,  1.0, 0.0,
+         1.0,  2.0, 1.0,
+         2.0,  1.0, 0.0,
+         2.0,  2.0, 1.0,
+    ])?
+    let y = bml.array.Vector.from_f64([0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0])
+
+    let ada = (AdaBoostClassifier { n_estimators: 25, learning_rate: 0.8 }).fit(x, y)?
+    assert ada.score(x, y)? == 1.0
+    assert ada.n_estimators() >= 2
+    let imp = ada.feature_importances()
+    assert (imp.sum() - 1.0).abs() < 1e-12
+    // Signal is entirely in x0 and x1
+    assert imp.get(0)? + imp.get(1)? > 0.95
+    let proba = ada.predict_proba(x)?
+    assert proba.shape() == (9, 2)
+    for i in 0..9 {
+        assert (proba.get(i, 0)? + proba.get(i, 1)? - 1.0).abs() < 1e-12
+    }
+
+    let single_err = try {
+        let _ = (AdaBoostClassifier {}).fit(x, bml.array.Vector.from_f64([1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]))?
+        false
+    } catch {
+        bml.core.Error.InvalidLabels => true,
+        _ => false,
+    }
+    assert single_err
+}
+
+test "GradientBoostingRegressor residual boosting reduces MSE monotonically" {
+    // Additive non-linear target: y = x0^2 + 3 * (x1 > 0); x2 is orthogonal to (x0, x1)
+    let x = bml.array.Array.from_f64(10, 3, [
+        -2.0, -1.0, 0.0,
+        -1.0, -1.0, 1.0,
+         0.0, -1.0, 0.0,
+         1.0, -1.0, 1.0,
+         2.0, -1.0, 0.0,
+        -2.0,  1.0, 1.0,
+        -1.0,  1.0, 0.0,
+         0.0,  1.0, 1.0,
+         1.0,  1.0, 0.0,
+         2.0,  1.0, 1.0,
+    ])?
+    let y = bml.array.Vector.from_f64([4.0, 1.0, 0.0, 1.0, 4.0, 7.0, 4.0, 3.0, 4.0, 7.0])
+
+    let gbr_small = (GradientBoostingRegressor { n_estimators: 3, learning_rate: 0.2, max_depth: 2 }).fit(x, y)?
+    let gbr_full = (GradientBoostingRegressor { n_estimators: 40, learning_rate: 0.2, max_depth: 2 }).fit(x, y)?
+    assert gbr_full.score(x, y)? > gbr_small.score(x, y)?
+    assert gbr_full.score(x, y)? > 0.995
+    assert (gbr_full.init_prediction() - 3.5).abs() < 1e-12
+    let imp = gbr_full.feature_importances()
+    assert (imp.sum() - 1.0).abs() < 1e-12
+    assert imp.get(0)? + imp.get(1)? > 0.95
+
+    let bad_lr = try {
+        let _ = (GradientBoostingRegressor { learning_rate: 0.0 }).fit(x, y)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: _ } => true,
+        _ => false,
+    }
+    assert bad_lr
+}

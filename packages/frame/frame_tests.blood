@@ -1,0 +1,1455 @@
+namespace bml.frame
+
+test "column constructors accessors and masks" {
+    let f = Column.from_f64("f", [1.0, 2.5])
+    assert f.name() == "f"
+    assert f.len() == 2
+    assert f.dtype() == .F64
+    assert !f.is_empty()
+    assert f.null_count() == 0
+    assert f.is_numeric()
+    assert !f.is_null(0)?
+    assert f.get_f64(0)? == 1.0
+    assert f.get_number(1)? == 2.5
+
+    let i = Column.from_i64("i", [-3, 7])
+    assert i.dtype() == .I64
+    assert i.is_numeric()
+    assert i.get_i64(0)? == -3
+    assert i.get_i64(1)? == 7
+    assert i.get_number(1)? == 7.0
+
+    let b = Column.from_bool("b", [true, false])
+    assert b.dtype() == .Bool
+    assert !b.is_numeric()
+    assert b.get_bool(0)?
+    assert !b.get_bool(1)?
+
+    let s = Column.from_str("s", ["a", "bb"])
+    assert s.dtype() == .Str
+    assert !s.is_numeric()
+    assert s.get_str(1)? == "bb"
+    assert s.get_str(0)? == "a"
+
+    let f32c = Column.from_f32("f32", [1.5f32, 2.5f32])
+    assert f32c.dtype() == .F32
+    assert f32c.is_numeric()
+    assert f32c.get_f32(0)? == 1.5f32
+    assert f32c.get_number(1)? == 2.5
+
+    let m = Column.from_f64_masked("m", [1.0, 999.0, 3.0], [true, false, true])?
+    assert m.null_count() == 1
+    assert m.is_null(1)?
+    assert !m.is_null(0)?
+    assert m.get_f64(0)? == 1.0
+    assert m.get_f64(2)? == 3.0
+    let vm = m.valid_mask()
+    assert vm[0] && !vm[1] && vm[2]
+    let miss = try { m.get_f64(1)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_MISSING, _ => false }
+    assert miss
+
+    let ms = Column.from_str_masked("ms", ["x", "IGNORED", ""], [true, false, true])?
+    assert ms.null_count() == 1
+    assert ms.get_str(0)? == "x"
+    assert ms.get_str(2)? == ""
+    let ms_miss = try { ms.get_str(1)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_MISSING, _ => false }
+    assert ms_miss
+
+    let mb = Column.from_bool_masked("mb", [true, true], [false, true])?
+    assert mb.is_null(0)?
+    assert mb.get_bool(1)?
+    let mb_miss = try { mb.get_bool(0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_MISSING, _ => false }
+    assert mb_miss
+
+    let mi = Column.from_i64_masked("mi", [9, 9, 9], [true, false, true])?
+    assert mi.get_i64(0)? == 9
+    assert mi.is_null(1)?
+    assert mi.get_i64(2)? == 9
+    assert mi.null_count() == 1
+
+    let mf = Column.from_f32_masked("mf", [1.0f32, 2.0f32], [false, true])?
+    assert mf.dtype() == .F32
+    assert mf.is_null(0)?
+    assert mf.get_f32(1)? == 2.0f32
+
+    let nulls = Column.nulls("n", .I64, 3)
+    assert nulls.len() == 3
+    assert nulls.null_count() == 3
+    assert nulls.is_null(2)?
+    assert nulls.dtype() == .I64
+    let nulls_s = Column.nulls("ns", .Str, 2)
+    assert nulls_s.dtype() == .Str
+    assert nulls_s.null_count() == 2
+
+    let e = Column.empty("e", .Bool)
+    assert e.len() == 0
+    assert e.is_empty()
+    assert e.dtype() == .Bool
+    assert e.null_count() == 0
+
+    let badmask = try { Column.from_f64_masked("x", [1.0, 2.0], [true])?; false } catch { bml.core.Error.DimensionMismatch { lhs, rhs } => lhs == 2 && rhs == 1, _ => false }
+    assert badmask
+
+    let oob_get = try { f.get_f64(5)?; false } catch { bml.core.Error.IndexOutOfBounds { index, len } => index == 5 && len == 2, _ => false }
+    assert oob_get
+    let oob_null = try { f.is_null(2)?; false } catch { bml.core.Error.IndexOutOfBounds { index, len } => index == 2 && len == 2, _ => false }
+    assert oob_null
+
+    let wrong1 = try { i.get_f64(0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => false }
+    assert wrong1
+    let wrong2 = try { f.get_i64(0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => false }
+    assert wrong2
+    let wrong3 = try { f.get_f32(0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => false }
+    assert wrong3
+    let wrong4 = try { f.get_bool(0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => false }
+    assert wrong4
+    let wrong5 = try { f.get_str(0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => false }
+    assert wrong5
+    let wrong6 = try { b.get_number(0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => false }
+    assert wrong6
+    let wrong7 = try { s.get_number(0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => false }
+    assert wrong7
+}
+
+test "column setters and set_null" {
+    let c = Column.from_f64("c", [1.0, 2.0, 3.0])
+    c.set_f64(1, 9.5)?
+    assert c.get_f64(1)? == 9.5
+    c.set_null(0)?
+    assert c.is_null(0)?
+    assert c.null_count() == 1
+    let miss = try { c.get_f64(0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_MISSING, _ => false }
+    assert miss
+    c.set_f64(0, 7.0)?
+    assert c.null_count() == 0
+    assert c.get_f64(0)? == 7.0
+
+    let si = Column.from_i64("i", [1, 2])
+    si.set_null(0)?
+    assert si.is_null(0)?
+    si.set_i64(0, -5)?
+    assert si.get_i64(0)? == -5
+
+    let sb = Column.from_bool("b", [true])
+    sb.set_null(0)?
+    assert sb.is_null(0)?
+    sb.set_bool(0, false)?
+    assert !sb.get_bool(0)?
+
+    let ss = Column.from_str("s", ["hi"])
+    ss.set_null(0)?
+    assert ss.is_null(0)?
+    assert ss.null_count() == 1
+    ss.set_str(0, "bye")?
+    assert ss.get_str(0)? == "bye"
+
+    let sf = Column.from_f32("f", [1.0f32])
+    sf.set_null(0)?
+    assert sf.is_null(0)?
+    sf.set_f32(0, 2.5f32)?
+    assert sf.get_f32(0)? == 2.5f32
+
+    let badset = try { si.set_f64(0, 1.0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => false }
+    assert badset
+    let badset2 = try { ss.set_i64(0, 1)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => false }
+    assert badset2
+    let oobset = try { si.set_i64(3, 1)?; false } catch { bml.core.Error.IndexOutOfBounds { index, len } => index == 3 && len == 2, _ => false }
+    assert oobset
+    let oobnull = try { si.set_null(2)?; false } catch { bml.core.Error.IndexOutOfBounds { index, len } => index == 2 && len == 2, _ => false }
+    assert oobnull
+    let oobstr = try { ss.set_str(5, "x")?; false } catch { bml.core.Error.IndexOutOfBounds { index, len } => index == 5 && len == 1, _ => false }
+    assert oobstr
+}
+
+test "column take and slice preserve mask" {
+    let c = Column.from_str_masked("s", ["a", "x", "c", "d"], [true, false, true, true])?
+    let t = c.take([3, 1, 0, 1])?
+    assert t.name() == "s"
+    assert t.len() == 4
+    assert t.dtype() == .Str
+    assert t.get_str(0)? == "d"
+    assert t.is_null(1)?
+    assert t.get_str(2)? == "a"
+    assert t.is_null(3)?
+    assert t.null_count() == 2
+    let orig_miss = try { c.get_str(1)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_MISSING, _ => false }
+    assert orig_miss
+
+    let none: Vec<u64> = []
+    let t0 = c.take(none)?
+    assert t0.len() == 0
+    assert t0.dtype() == .Str
+    assert t0.name() == "s"
+
+    let oob = try { c.take([0, 9])?; false } catch { bml.core.Error.IndexOutOfBounds { index, len } => index == 9 && len == 4, _ => false }
+    assert oob
+
+    let sl = c.slice(1, 3)?
+    assert sl.len() == 2
+    assert sl.is_null(0)?
+    assert sl.get_str(1)? == "c"
+    let badsl = try { c.slice(3, 1)?; false } catch { bml.core.Error.IndexOutOfBounds { index: _, len: _ } => true, _ => false }
+    assert badsl
+    let badsl2 = try { c.slice(0, 5)?; false } catch { bml.core.Error.IndexOutOfBounds { index, len } => index == 5 && len == 4, _ => false }
+    assert badsl2
+    let sle = c.slice(4, 4)?
+    assert sle.len() == 0
+
+    let f = Column.from_f64_masked("f", [1.0, 0.0, 3.0], [true, false, true])?
+    let ft = f.take([2, 1, 0])?
+    assert ft.get_f64(0)? == 3.0
+    assert ft.is_null(1)?
+    assert ft.get_f64(2)? == 1.0
+    assert ft.null_count() == 1
+}
+
+test "dataframe construction schema and selection" {
+    let cols: Vec<Column> = []
+    cols.push(Column.from_f64("a", [1.0, 2.0, 3.0]))
+    cols.push(Column.from_str("s", ["x", "y", "z"]))
+    let df = DataFrame.new(cols)?
+    assert df.len() == 3
+    assert df.nrows() == 3
+    assert df.width() == 2
+    assert df.ncols() == 2
+    assert !df.is_empty()
+    assert df.has_column("a")
+    assert df.has_column("s")
+    assert !df.has_column("q")
+    assert df.schema_string() == "DataFrame(rows=3, cols=2)[a: F64, s: Str]"
+    let names = df.columns()
+    assert names.len() == 2
+    assert names[0] == "a"
+    assert names[1] == "s"
+    let dts = df.dtypes()
+    assert dts[0] == .F64
+    assert dts[1] == .Str
+    assert df.column("a")?.get_f64(2)? == 3.0
+    assert df.column("s")?.get_str(1)? == "y"
+    assert df.column_at(1)?.name() == "s"
+    assert df.column_name_at(0)? == "a"
+
+    let noc = try { df.column("zz")?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_COLUMN_NOT_FOUND, _ => false }
+    assert noc
+    let oobc = try { df.column_at(2)?; false } catch { bml.core.Error.IndexOutOfBounds { index, len } => index == 2 && len == 2, _ => false }
+    assert oobc
+    let oobn = try { df.column_name_at(5)?; false } catch { bml.core.Error.IndexOutOfBounds { index, len } => index == 5 && len == 2, _ => false }
+    assert oobn
+
+    let empty = DataFrame.empty()
+    assert empty.len() == 0
+    assert empty.width() == 0
+    assert empty.columns().len() == 0
+    assert empty.is_empty()
+    assert empty.schema_string() == "DataFrame(rows=0, cols=0)[]"
+    let no_cols: Vec<Column> = []
+    let df0 = DataFrame.new(no_cols)?
+    assert df0.width() == 0
+    assert df0.len() == 0
+
+    let dupcols: Vec<Column> = []
+    dupcols.push(Column.from_i64("x", [1, 2]))
+    dupcols.push(Column.from_i64("x", [3, 4]))
+    let dup = try { DataFrame.new(dupcols)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DUPLICATE_COLUMN, _ => false }
+    assert dup
+    let badcols: Vec<Column> = []
+    badcols.push(Column.from_i64("x", [1, 2]))
+    badcols.push(Column.from_i64("y", [1, 2, 3]))
+    let badlen = try { DataFrame.new(badcols)?; false } catch { bml.core.Error.DimensionMismatch { lhs, rhs } => lhs == 2 && rhs == 3, _ => false }
+    assert badlen
+
+    let reordered = df.select(["s", "a"])?
+    assert reordered.columns()[0] == "s"
+    assert reordered.columns()[1] == "a"
+    assert reordered.column("a")?.get_f64(0)? == 1.0
+    assert reordered.len() == 3
+    let seldup = try { df.select(["a", "a"])?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DUPLICATE_COLUMN, _ => false }
+    assert seldup
+    let selmiss = try { df.select(["a", "zz"])?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_COLUMN_NOT_FOUND, _ => false }
+    assert selmiss
+    let none_names: Vec<str> = []
+    let empty_sel = df.select(none_names)?
+    assert empty_sel.width() == 0
+    assert empty_sel.len() == 3
+    assert empty_sel.schema_string() == "DataFrame(rows=3, cols=0)[]"
+
+    let dropped = df.drop(["a"])?
+    assert dropped.width() == 1
+    assert dropped.columns()[0] == "s"
+    assert dropped.len() == 3
+    let dropped_twice = df.drop(["a", "a"])?
+    assert dropped_twice.width() == 1
+    let dropmiss = try { df.drop(["nope"])?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_COLUMN_NOT_FOUND, _ => false }
+    assert dropmiss
+    let drop_all = df.drop(["a", "s"])?
+    assert drop_all.width() == 0
+    assert drop_all.len() == 3
+    let without = df.without_column("s")?
+    assert without.width() == 1
+    assert without.columns()[0] == "a"
+    let without_miss = try { df.without_column("s")?.without_column("s")?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_COLUMN_NOT_FOUND, _ => false }
+    assert without_miss
+
+    let grown = empty.with_column(Column.from_i64("id", [10, 20]))?
+    assert grown.len() == 2
+    assert grown.width() == 1
+    assert grown.column("id")?.get_i64(1)? == 20
+    let replaced = grown.with_column(Column.from_f64("id", [1.5, 2.5]))?
+    assert replaced.width() == 1
+    assert replaced.column("id")?.dtype() == .F64
+    assert replaced.column("id")?.get_f64(0)? == 1.5
+    let appended = replaced.with_column(Column.from_bool("flag", [true, false]))?
+    assert appended.width() == 2
+    assert appended.columns()[0] == "id"
+    assert appended.columns()[1] == "flag"
+    let replaced2 = appended.with_column(Column.from_i64("id", [7, 8]))?
+    assert replaced2.columns()[0] == "id"
+    assert replaced2.columns()[1] == "flag"
+    assert replaced2.column("id")?.dtype() == .I64
+    let badwith = try { appended.with_column(Column.from_i64("z", [1]))?; false } catch { bml.core.Error.DimensionMismatch { lhs, rhs } => lhs == 2 && rhs == 1, _ => false }
+    assert badwith
+}
+
+test "dataframe row operations stack filter and to_array" {
+    let cols: Vec<Column> = []
+    cols.push(Column.from_i64("id", [10, 20, 30, 40]))
+    cols.push(Column.from_f64("v", [1.0, 2.0, 3.0, 4.0]))
+    let df = DataFrame.new(cols)?
+
+    let sl = df.slice(1, 3)?
+    assert sl.len() == 2
+    assert sl.width() == 2
+    assert sl.column("id")?.get_i64(0)? == 20
+    assert sl.column("id")?.get_i64(1)? == 30
+    let sl0 = df.slice(2, 2)?
+    assert sl0.len() == 0
+    assert sl0.width() == 2
+    assert sl0.column("v")?.dtype() == .F64
+    let badsl = try { df.slice(2, 5)?; false } catch { bml.core.Error.IndexOutOfBounds { index, len } => index == 5 && len == 4, _ => false }
+    assert badsl
+    let badsl2 = try { df.slice(3, 1)?; false } catch { bml.core.Error.IndexOutOfBounds { index: _, len: _ } => true, _ => false }
+    assert badsl2
+
+    let h = df.head(2)
+    assert h.len() == 2
+    assert h.column("id")?.get_i64(0)? == 10
+    assert h.column("id")?.get_i64(1)? == 20
+    let h0 = df.head(0)
+    assert h0.len() == 0
+    assert h0.width() == 2
+    assert h0.column("id")?.dtype() == .I64
+    let hall = df.head(99)
+    assert hall.len() == 4
+    let tl = df.tail(2)
+    assert tl.len() == 2
+    assert tl.column("id")?.get_i64(0)? == 30
+    assert tl.column("id")?.get_i64(1)? == 40
+    let tl0 = df.tail(0)
+    assert tl0.len() == 0
+    assert tl0.width() == 2
+    let tlall = df.tail(99)
+    assert tlall.len() == 4
+
+    let tk = df.take([3, 1, 1])?
+    assert tk.len() == 3
+    assert tk.column("id")?.get_i64(0)? == 40
+    assert tk.column("id")?.get_i64(1)? == 20
+    assert tk.column("id")?.get_i64(2)? == 20
+    let no_idx: Vec<u64> = []
+    let tk0 = df.take(no_idx)?
+    assert tk0.len() == 0
+    assert tk0.width() == 2
+    let tkoob = try { df.take([0, 9])?; false } catch { bml.core.Error.IndexOutOfBounds { index, len } => index == 9 && len == 4, _ => false }
+    assert tkoob
+
+    let mask = bml.array.Vector.from_f64([1.0, 0.0, 2.0, std.f64.NAN])
+    let fl = df.filter(mask)?
+    assert fl.len() == 2
+    assert fl.column("id")?.get_i64(0)? == 10
+    assert fl.column("id")?.get_i64(1)? == 30
+    let zero = bml.array.Vector.from_f64([0.0, 0.0, 0.0, 0.0])
+    assert df.filter(zero)?.len() == 0
+    let short = bml.array.Vector.from_f64([1.0, 0.0])
+    let badmask = try { df.filter(short)?; false } catch { bml.core.Error.DimensionMismatch { lhs, rhs } => lhs == 4 && rhs == 2, _ => false }
+    assert badmask
+
+    let m = Column.from_bool_masked("m", [true, false, true, true], [true, true, false, true])?
+    let flc = df.filter_column(m)?
+    assert flc.len() == 2
+    assert flc.column("id")?.get_i64(0)? == 10
+    assert flc.column("id")?.get_i64(1)? == 40
+    let badmaskcol = try { df.filter_column(Column.from_i64("m", [1, 0, 1, 1]))?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => false }
+    assert badmaskcol
+    let badmasklen = try { df.filter_column(Column.from_bool("m", [true, false]))?; false } catch { bml.core.Error.DimensionMismatch { lhs, rhs } => lhs == 4 && rhs == 2, _ => false }
+    assert badmasklen
+
+    let cols2: Vec<Column> = []
+    cols2.push(Column.from_i64("id", [50, 60]))
+    cols2.push(Column.from_f64_masked("v", [5.0, 0.0], [true, false])?)
+    let df2 = DataFrame.new(cols2)?
+    let st = df.vstack(df2)?
+    assert st.len() == 6
+    assert st.column("id")?.get_i64(4)? == 50
+    assert st.column("v")?.get_f64(4)? == 5.0
+    assert st.column("v")?.is_null(5)?
+    assert st.column("v")?.null_count() == 1
+    let st0 = df.vstack(df.head(0))?
+    assert st0.len() == 4
+    assert st0.column("v")?.get_f64(3)? == 4.0
+
+    let cols3: Vec<Column> = []
+    cols3.push(Column.from_i64("id", [1, 2]))
+    cols3.push(Column.from_f64("w", [1.0, 2.0]))
+    let df3 = DataFrame.new(cols3)?
+    let badname = try { df.vstack(df3)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_SCHEMA_MISMATCH, _ => false }
+    assert badname
+    let cols4: Vec<Column> = []
+    cols4.push(Column.from_f64("id", [1.0, 2.0]))
+    cols4.push(Column.from_f64("v", [1.0, 2.0]))
+    let df4 = DataFrame.new(cols4)?
+    let baddtype = try { df.vstack(df4)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_SCHEMA_MISMATCH, _ => false }
+    assert baddtype
+    let onlyid = df.select(["id"])?
+    let badwidth = try { df.vstack(onlyid)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_SCHEMA_MISMATCH, _ => false }
+    assert badwidth
+
+    let scorecols: Vec<Column> = []
+    scorecols.push(Column.from_f64("score", [9.0, 8.0, 7.0, 6.0]))
+    let scoreframe = DataFrame.new(scorecols)?
+    let hs = df.hstack(scoreframe)?
+    assert hs.len() == 4
+    assert hs.width() == 3
+    assert hs.columns()[2] == "score"
+    assert hs.column("score")?.get_f64(1)? == 8.0
+    let hbadrow = try { df.hstack(scoreframe.head(2))?; false } catch { bml.core.Error.DimensionMismatch { lhs, rhs } => lhs == 4 && rhs == 2, _ => false }
+    assert hbadrow
+    let hdup = try { df.hstack(df)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DUPLICATE_COLUMN, _ => false }
+    assert hdup
+
+    let mat = df.to_array(["v", "id"])?
+    assert mat.rows() == 4
+    assert mat.cols() == 2
+    assert mat.get(0, 0)? == 1.0
+    assert mat.get(0, 1)? == 10.0
+    assert mat.get(3, 0)? == 4.0
+    assert mat.get(3, 1)? == 40.0
+    let no_names: Vec<str> = []
+    let m0 = df.to_array(no_names)?
+    assert m0.rows() == 4
+    assert m0.cols() == 0
+
+    let with_null = df.with_column(Column.from_f64_masked("v2", [1.0, 0.0, 3.0, 4.0], [true, false, true, true])?)?
+    let nullarr = try { with_null.to_array(["v2"])?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_MISSING, _ => false }
+    assert nullarr
+    let with_str = df.with_column(Column.from_str("s", ["a", "b", "c", "d"]))?
+    let nonnum = try { with_str.to_array(["id", "s"])?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_NON_NUMERIC, _ => false }
+    assert nonnum
+    let missname = try { df.to_array(["v", "nope"])?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_COLUMN_NOT_FOUND, _ => false }
+    assert missname
+    let dupname = try { df.to_array(["v", "v"])?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DUPLICATE_COLUMN, _ => false }
+    assert dupname
+    let with_nan = df.with_column(Column.from_f64("bad", [1.0, std.f64.NAN, 3.0, 4.0]))?
+    let nanarr = try { with_nan.to_array(["bad"])?; false } catch { bml.core.Error.NonFinite { index } => index == 1, _ => false }
+    assert nanarr
+    let with_f32 = df.with_column(Column.from_f32("f32", [0.5f32, 1.5f32, 2.5f32, 3.5f32]))?
+    let fm = with_f32.to_array(["f32"])?
+    assert fm.rows() == 4
+    assert fm.cols() == 1
+    assert fm.get(2, 0)? == 2.5
+}
+
+test "fill_null constant mean and typed fills" {
+    let cols: Vec<Column> = []
+    cols.push(Column.from_f64_masked("a", [1.0, 0.0, 3.0], [true, false, true])?)
+    cols.push(Column.from_f64_masked("b", [10.0, 20.0, 0.0], [true, true, false])?)
+    cols.push(Column.from_i64("i", [2, 4, 6]))
+    let df = DataFrame.new(cols)?
+
+    let meanfilled = fill_null(df, ["a", "b"], .Mean, 0.0)?
+    assert meanfilled.column("a")?.null_count() == 0
+    assert meanfilled.column("a")?.get_f64(1)? == 2.0
+    assert meanfilled.column("b")?.get_f64(2)? == 15.0
+    assert meanfilled.column("i")?.get_i64(0)? == 2
+
+    let constfilled = fill_null(df, ["a"], .Constant, 9.0)?
+    assert constfilled.column("a")?.get_f64(1)? == 9.0
+    assert constfilled.column("a")?.get_f64(0)? == 1.0
+    assert constfilled.column("b")?.is_null(2)?
+
+    let with_mean = fill_null_mean(df, ["b"])?
+    assert with_mean.column("b")?.get_f64(2)? == 15.0
+    assert with_mean.column("a")?.is_null(1)?
+
+    let with_i64 = df.with_column(Column.from_i64_masked("ii", [1, 0, 2], [true, false, true])?)?
+    let mean_i = fill_null(with_i64, ["ii"], .Mean, 0.0)?
+    assert mean_i.column("ii")?.dtype() == .F64
+    assert mean_i.column("ii")?.get_f64(0)? == 1.0
+    assert mean_i.column("ii")?.get_f64(1)? == 1.5
+    assert mean_i.column("ii")?.get_f64(2)? == 2.0
+    assert mean_i.column("ii")?.null_count() == 0
+
+    let const_i = fill_null(with_i64, ["ii"], .Constant, 7.0)?
+    assert const_i.column("ii")?.dtype() == .I64
+    assert const_i.column("ii")?.get_i64(1)? == 7
+    let frac_i = try { fill_null(with_i64, ["ii"], .Constant, 2.5)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_VALUE_RANGE, _ => false }
+    assert frac_i
+    let nan_const = try { fill_null(df, ["a"], .Constant, std.f64.NAN)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_INVALID_CONFIG, _ => false }
+    assert nan_const
+    let big_i = fill_null_i64(with_i64, "ii", 9007199254740993)?
+    assert big_i.column("ii")?.dtype() == .I64
+    assert big_i.column("ii")?.get_i64(1)? == 9007199254740993
+    assert big_i.column("ii")?.get_i64(0)? == 1
+    let wrong_i = try { fill_null_i64(df, "a", 1)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => false }
+    assert wrong_i
+
+    let f32cols: Vec<Column> = []
+    f32cols.push(Column.from_f32_masked("f", [1.0f32, 0.0f32, 3.0f32], [true, false, true])?)
+    let f32df = DataFrame.new(f32cols)?
+    let f32mean = fill_null(f32df, ["f"], .Mean, 0.0)?
+    assert f32mean.column("f")?.dtype() == .F32
+    assert f32mean.column("f")?.get_f32(1)? == 2.0f32
+    let f32const = fill_null(f32df, ["f"], .Constant, 4.5)?
+    assert f32const.column("f")?.dtype() == .F32
+    assert f32const.column("f")?.get_f32(1)? == 4.5f32
+
+    let typedcols: Vec<Column> = []
+    typedcols.push(Column.from_bool_masked("ok", [true, false, true], [true, false, true])?)
+    typedcols.push(Column.from_str_masked("name", ["x", "", "z"], [true, false, true])?)
+    let typed = DataFrame.new(typedcols)?
+    let bfill = fill_null_bool(typed, "ok", false)?
+    assert bfill.column("ok")?.null_count() == 0
+    assert !bfill.column("ok")?.get_bool(1)?
+    let sfill = fill_null_str(typed, "name", "missing")?
+    assert sfill.column("name")?.null_count() == 0
+    assert sfill.column("name")?.get_str(1)? == "missing"
+    let bool_wrong = try { fill_null(typed, ["name"], .Constant, 1.0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => false }
+    assert bool_wrong
+    let bool_wrong2 = try { fill_null_bool(typed, "name", true)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => false }
+    assert bool_wrong2
+    let mean_wrong = try { fill_null(typed, ["ok"], .Mean, 0.0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => false }
+    assert mean_wrong
+    let miss_col = try { fill_null(df, ["nope"], .Constant, 1.0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_COLUMN_NOT_FOUND, _ => false }
+    assert miss_col
+
+    let allnullcols: Vec<Column> = []
+    allnullcols.push(Column.nulls("n", .F64, 2))
+    let allnull = DataFrame.new(allnullcols)?
+    let empty_mean = try { fill_null(allnull, ["n"], .Mean, 0.0)?; false } catch { bml.core.Error.EmptyInput => true, _ => false }
+    assert empty_mean
+}
+
+test "drop_nulls and dropna" {
+    let cols: Vec<Column> = []
+    cols.push(Column.from_f64_masked("a", [1.0, 0.0, 3.0, 4.0], [true, false, true, true])?)
+    cols.push(Column.from_i64_masked("b", [10, 20, 30, 0], [true, true, false, true])?)
+    cols.push(Column.from_str("s", ["p", "q", "r", "s"]))
+    let df = DataFrame.new(cols)?
+
+    let drop_a = drop_nulls(df, ["a"])?
+    assert drop_a.len() == 3
+    assert drop_a.column("a")?.get_f64(0)? == 1.0
+    assert drop_a.column("a")?.get_f64(1)? == 3.0
+    assert drop_a.column("s")?.get_str(0)? == "p"
+    assert drop_a.column("s")?.get_str(1)? == "r"
+    assert drop_a.column("s")?.get_str(2)? == "s"
+
+    let drop_ab = drop_nulls(df, ["a", "b"])?
+    assert drop_ab.len() == 2
+    assert drop_ab.column("b")?.get_i64(0)? == 10
+    assert drop_ab.column("b")?.get_i64(1)? == 0
+    assert drop_ab.column("s")?.get_str(0)? == "p"
+    assert drop_ab.column("s")?.get_str(1)? == "s"
+
+    let dn = dropna(df)?
+    assert dn.len() == 2
+    assert dn.column("s")?.get_str(0)? == "p"
+    assert dn.column("s")?.get_str(1)? == "s"
+    assert dn.column("b")?.get_i64(1)? == 0
+
+    let no_names: Vec<str> = []
+    let keep_all = drop_nulls(df, no_names)?
+    assert keep_all.len() == 4
+    let keep_s = drop_nulls(df, ["s"])?
+    assert keep_s.len() == 4
+    let miss = try { drop_nulls(df, ["nope"])?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_COLUMN_NOT_FOUND, _ => false }
+    assert miss
+}
+
+test "sort_by stable asc desc with nulls last" {
+    let cols: Vec<Column> = []
+    cols.push(Column.from_i64_masked("k", [2, 1, 2, 0, 1, 0], [true, true, true, false, true, false])?)
+    cols.push(Column.from_str("tag", ["a", "b", "c", "d", "e", "f"]))
+    let df = DataFrame.new(cols)?
+
+    let asc = sort_by(df, "k", .Asc)?
+    assert asc.column("tag")?.get_str(0)? == "b"
+    assert asc.column("tag")?.get_str(1)? == "e"
+    assert asc.column("tag")?.get_str(2)? == "a"
+    assert asc.column("tag")?.get_str(3)? == "c"
+    assert asc.column("tag")?.get_str(4)? == "d"
+    assert asc.column("tag")?.get_str(5)? == "f"
+    assert asc.column("k")?.get_i64(0)? == 1
+    assert asc.column("k")?.get_i64(1)? == 1
+    assert asc.column("k")?.get_i64(2)? == 2
+    assert asc.column("k")?.get_i64(3)? == 2
+    assert asc.column("k")?.is_null(4)?
+    assert asc.column("k")?.is_null(5)?
+
+    let desc = sort_by(df, "k", .Desc)?
+    assert desc.column("tag")?.get_str(0)? == "a"
+    assert desc.column("tag")?.get_str(1)? == "c"
+    assert desc.column("tag")?.get_str(2)? == "b"
+    assert desc.column("tag")?.get_str(3)? == "e"
+    assert desc.column("tag")?.get_str(4)? == "d"
+    assert desc.column("tag")?.get_str(5)? == "f"
+    assert desc.column("k")?.is_null(4)?
+    assert desc.column("k")?.is_null(5)?
+
+    let asc2 = sort_asc(df, "k")?
+    let desc2 = sort_desc(df, "k")?
+    assert asc2.column("tag")?.get_str(0)? == "b"
+    assert desc2.column("tag")?.get_str(0)? == "a"
+
+    let by_tag = sort_by(df, "tag", .Desc)?
+    assert by_tag.column("tag")?.get_str(0)? == "f"
+    assert by_tag.column("tag")?.get_str(5)? == "a"
+    let by_tag_asc = sort_by(df, "tag", .Asc)?
+    assert by_tag_asc.column("tag")?.get_str(0)? == "a"
+
+    let fcols: Vec<Column> = []
+    fcols.push(Column.from_f64_masked("x", [2.5, 1.5, 0.0, 1.5, 3.5], [true, true, false, true, true])?)
+    fcols.push(Column.from_str("tag", ["u", "v", "w", "x", "y"]))
+    let fdf = DataFrame.new(fcols)?
+    let fa = sort_by(fdf, "x", .Asc)?
+    assert fa.column("tag")?.get_str(0)? == "v"
+    assert fa.column("tag")?.get_str(1)? == "x"
+    assert fa.column("tag")?.get_str(2)? == "u"
+    assert fa.column("tag")?.get_str(3)? == "y"
+    assert fa.column("tag")?.get_str(4)? == "w"
+    let fd = sort_by(fdf, "x", .Desc)?
+    assert fd.column("tag")?.get_str(0)? == "y"
+    assert fd.column("tag")?.get_str(1)? == "u"
+    assert fd.column("tag")?.get_str(2)? == "v"
+    assert fd.column("tag")?.get_str(3)? == "x"
+    assert fd.column("tag")?.get_str(4)? == "w"
+
+    let bcols: Vec<Column> = []
+    bcols.push(Column.from_bool_masked("ok", [true, false, false, true, false], [true, true, false, true, true])?)
+    bcols.push(Column.from_str("tag", ["a", "b", "c", "d", "e"]))
+    let bdf = DataFrame.new(bcols)?
+    let ba = sort_by(bdf, "ok", .Asc)?
+    assert ba.column("tag")?.get_str(0)? == "b"
+    assert ba.column("tag")?.get_str(1)? == "e"
+    assert ba.column("tag")?.get_str(2)? == "a"
+    assert ba.column("tag")?.get_str(3)? == "d"
+    assert ba.column("tag")?.get_str(4)? == "c"
+
+    let f32cols: Vec<Column> = []
+    f32cols.push(Column.from_f32("x", [2.0f32, 1.0f32, 3.0f32]))
+    f32cols.push(Column.from_str("tag", ["p", "q", "r"]))
+    let f32df = DataFrame.new(f32cols)?
+    let fa32 = sort_by(f32df, "x", .Asc)?
+    assert fa32.column("tag")?.get_str(0)? == "q"
+    assert fa32.column("tag")?.get_str(2)? == "r"
+
+    let miss = try { sort_by(df, "nope", .Asc)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_COLUMN_NOT_FOUND, _ => false }
+    assert miss
+}
+
+test "groupby_agg sum mean count sorted and null rules" {
+    let cols: Vec<Column> = []
+    cols.push(Column.from_str_masked("k", ["b", "a", "b", "c", "a", ""], [true, true, true, true, true, false])?)
+    cols.push(Column.from_f64_masked("v", [2.0, 1.0, 0.0, 4.0, 3.0, 100.0], [true, true, false, true, true, true])?)
+    let df = DataFrame.new(cols)?
+
+    let s = groupby_agg(df, "k", "v", .Sum)?
+    assert s.len() == 3
+    assert s.width() == 2
+    assert s.schema_string() == "DataFrame(rows=3, cols=2)[k: Str, v_sum: F64]"
+    assert s.column("k")?.get_str(0)? == "a"
+    assert s.column("k")?.get_str(1)? == "b"
+    assert s.column("k")?.get_str(2)? == "c"
+    assert s.column("v_sum")?.get_f64(0)? == 4.0
+    assert s.column("v_sum")?.get_f64(1)? == 2.0
+    assert s.column("v_sum")?.get_f64(2)? == 4.0
+
+    let m = groupby_agg(df, "k", "v", .Mean)?
+    assert m.column("k")?.get_str(0)? == "a"
+    assert m.column("v_mean")?.get_f64(0)? == 2.0
+    assert m.column("v_mean")?.get_f64(1)? == 2.0
+    assert m.column("v_mean")?.get_f64(2)? == 4.0
+    assert m.column("v_mean")?.dtype() == .F64
+
+    let c = groupby_agg(df, "k", "v", .Count)?
+    assert c.schema_string() == "DataFrame(rows=3, cols=2)[k: Str, v_count: I64]"
+    assert c.column("v_count")?.get_i64(0)? == 2
+    assert c.column("v_count")?.get_i64(1)? == 1
+    assert c.column("v_count")?.get_i64(2)? == 1
+
+    // A group whose values are all null: Sum = 0.0, Mean = null, Count = 0.
+    let ncols: Vec<Column> = []
+    ncols.push(Column.from_str("k", ["a", "b", "a", "b"]))
+    ncols.push(Column.from_f64_masked("v", [1.0, 0.0, 3.0, 0.0], [true, false, true, false])?)
+    let ndf = DataFrame.new(ncols)?
+    let ns = groupby_agg(ndf, "k", "v", .Sum)?
+    assert ns.column("v_sum")?.get_f64(0)? == 4.0
+    assert ns.column("v_sum")?.get_f64(1)? == 0.0
+    assert !ns.column("v_sum")?.is_null(1)?
+    let nm = groupby_agg(ndf, "k", "v", .Mean)?
+    assert nm.column("v_mean")?.get_f64(0)? == 2.0
+    assert nm.column("v_mean")?.is_null(1)?
+    assert nm.column("v_mean")?.null_count() == 1
+    let nc = groupby_agg(ndf, "k", "v", .Count)?
+    assert nc.column("v_count")?.get_i64(0)? == 2
+    assert nc.column("v_count")?.get_i64(1)? == 0
+
+    // I64 keys sort numerically ascending; null keys excluded.
+    let icols: Vec<Column> = []
+    icols.push(Column.from_i64_masked("k", [10, -1, 2, 10, 0], [true, true, true, true, false])?)
+    icols.push(Column.from_f64("v", [1.0, 2.0, 3.0, 4.0, 100.0]))
+    let idf = DataFrame.new(icols)?
+    let isum = groupby_agg(idf, "k", "v", .Sum)?
+    assert isum.column("k")?.dtype() == .I64
+    assert isum.column("k")?.get_i64(0)? == -1
+    assert isum.column("k")?.get_i64(1)? == 2
+    assert isum.column("k")?.get_i64(2)? == 10
+    assert isum.column("v_sum")?.get_f64(0)? == 2.0
+    assert isum.column("v_sum")?.get_f64(1)? == 3.0
+    assert isum.column("v_sum")?.get_f64(2)? == 5.0
+    let icnt = groupby_agg(idf, "k", "v", .Count)?
+    assert icnt.column("v_count")?.get_i64(2)? == 2
+
+    // F32 values aggregate to F64 Sum/Mean.
+    let f32cols: Vec<Column> = []
+    f32cols.push(Column.from_str("k", ["x", "x"]))
+    f32cols.push(Column.from_f32("v", [1.5f32, 2.5f32]))
+    let f32df = DataFrame.new(f32cols)?
+    let f32sum = groupby_agg(f32df, "k", "v", .Sum)?
+    assert f32sum.column("v_sum")?.dtype() == .F64
+    assert f32sum.column("v_sum")?.get_f64(0)? == 4.0
+    let f32mean = groupby_agg(f32df, "k", "v", .Mean)?
+    assert f32mean.column("v_mean")?.get_f64(0)? == 2.0
+
+    // Count works on non-numeric value columns and counts valid cells.
+    let scols: Vec<Column> = []
+    scols.push(Column.from_str("k", ["a", "a", "b"]))
+    scols.push(Column.from_str_masked("s", ["p", "", "q"], [true, false, true])?)
+    let sdf = DataFrame.new(scols)?
+    let scnt = groupby_agg(sdf, "k", "s", .Count)?
+    assert scnt.schema_string() == "DataFrame(rows=2, cols=2)[k: Str, s_count: I64]"
+    assert scnt.column("s_count")?.get_i64(0)? == 1
+    assert scnt.column("s_count")?.get_i64(1)? == 1
+    let str_sum = try { groupby_agg(sdf, "k", "s", .Sum)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_NON_NUMERIC, _ => false }
+    assert str_sum
+
+    // Empty input and all-null keys produce a 0-row frame with the same schema.
+    let ecols: Vec<Column> = []
+    ecols.push(Column.empty("k", .Str))
+    ecols.push(Column.empty("v", .F64))
+    let edf = DataFrame.new(ecols)?
+    let es = groupby_agg(edf, "k", "v", .Sum)?
+    assert es.len() == 0
+    assert es.width() == 2
+    assert es.columns()[0] == "k"
+    assert es.columns()[1] == "v_sum"
+    assert es.column("k")?.dtype() == .Str
+    assert es.column("v_sum")?.dtype() == .F64
+    let ec = groupby_agg(edf, "k", "v", .Count)?
+    assert ec.column("v_count")?.dtype() == .I64
+    let ancols: Vec<Column> = []
+    ancols.push(Column.from_str_masked("k", ["a", "b"], [false, false])?)
+    ancols.push(Column.from_f64("v", [1.0, 2.0]))
+    let andf = DataFrame.new(ancols)?
+    let ans = groupby_agg(andf, "k", "v", .Sum)?
+    assert ans.len() == 0
+    assert ans.width() == 2
+
+    // Errors.
+    let miss_key = try { groupby_agg(df, "nope", "v", .Sum)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_COLUMN_NOT_FOUND, _ => false }
+    assert miss_key
+    let miss_val = try { groupby_agg(df, "k", "nope", .Sum)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_COLUMN_NOT_FOUND, _ => false }
+    assert miss_val
+    let fcols: Vec<Column> = []
+    fcols.push(Column.from_f64("k", [1.0, 2.0]))
+    fcols.push(Column.from_f64("v", [1.0, 2.0]))
+    let fdf = DataFrame.new(fcols)?
+    let bad_key = try { groupby_agg(fdf, "k", "v", .Sum)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_KEY_TYPE, _ => false }
+    assert bad_key
+    let bcols: Vec<Column> = []
+    bcols.push(Column.from_bool("k", [true, false]))
+    bcols.push(Column.from_f64("v", [1.0, 2.0]))
+    let bdf = DataFrame.new(bcols)?
+    let bad_key2 = try { groupby_agg(bdf, "k", "v", .Count)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_KEY_TYPE, _ => false }
+    assert bad_key2
+    let nan_cols: Vec<Column> = []
+    nan_cols.push(Column.from_str("k", ["a", "a"]))
+    nan_cols.push(Column.from_f64("v", [1.0, std.f64.NAN]))
+    let nandf = DataFrame.new(nan_cols)?
+    let nan_sum = try { groupby_agg(nandf, "k", "v", .Sum)?; false } catch { bml.core.Error.NonFinite { index } => index == 1, _ => false }
+    assert nan_sum
+    let collcols: Vec<Column> = []
+    collcols.push(Column.from_str("v_sum", ["a", "b"]))
+    collcols.push(Column.from_i64("v", [1, 2]))
+    let colldf = DataFrame.new(collcols)?
+    let collision = try { groupby_agg(colldf, "v_sum", "v", .Sum)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DUPLICATE_COLUMN, _ => false }
+    assert collision
+}
+
+test "inner_join and left_join on i64 key with suffix and nulls" {
+    let lcols: Vec<Column> = []
+    lcols.push(Column.from_i64_masked("id", [1, 2, 3, 0, 2], [true, true, true, false, true])?)
+    lcols.push(Column.from_str("lv", ["a", "b", "c", "d", "e"]))
+    let left = DataFrame.new(lcols)?
+    let rcols: Vec<Column> = []
+    rcols.push(Column.from_i64_masked("id", [2, 3, 4, 0, 2], [true, true, true, false, true])?)
+    rcols.push(Column.from_str("lv", ["r0", "r1", "r2", "r3", "r4"]))
+    rcols.push(Column.from_f64("rv", [20.0, 30.0, 40.0, 99.0, 21.0]))
+    let right = DataFrame.new(rcols)?
+
+    let inner = inner_join(left, right, "id")?
+    assert inner.schema_string() == "DataFrame(rows=5, cols=4)[id: I64, lv: Str, lv_right: Str, rv: F64]"
+    assert inner.len() == 5
+    assert inner.column("id")?.get_i64(0)? == 2
+    assert inner.column("id")?.get_i64(1)? == 2
+    assert inner.column("id")?.get_i64(2)? == 3
+    assert inner.column("id")?.get_i64(3)? == 2
+    assert inner.column("id")?.get_i64(4)? == 2
+    assert inner.column("lv")?.get_str(0)? == "b"
+    assert inner.column("lv")?.get_str(1)? == "b"
+    assert inner.column("lv")?.get_str(2)? == "c"
+    assert inner.column("lv")?.get_str(3)? == "e"
+    assert inner.column("lv")?.get_str(4)? == "e"
+    assert inner.column("lv_right")?.get_str(0)? == "r0"
+    assert inner.column("lv_right")?.get_str(1)? == "r4"
+    assert inner.column("lv_right")?.get_str(2)? == "r1"
+    assert inner.column("lv_right")?.get_str(3)? == "r0"
+    assert inner.column("lv_right")?.get_str(4)? == "r4"
+    assert inner.column("rv")?.get_f64(0)? == 20.0
+    assert inner.column("rv")?.get_f64(1)? == 21.0
+    assert inner.column("rv")?.get_f64(2)? == 30.0
+    assert inner.column("rv")?.get_f64(3)? == 20.0
+    assert inner.column("rv")?.get_f64(4)? == 21.0
+    assert inner.column("rv")?.null_count() == 0
+
+    let lj = left_join(left, right, "id")?
+    assert lj.schema_string() == "DataFrame(rows=7, cols=4)[id: I64, lv: Str, lv_right: Str, rv: F64]"
+    assert lj.len() == 7
+    assert lj.column("lv")?.get_str(0)? == "a"
+    assert lj.column("lv")?.get_str(1)? == "b"
+    assert lj.column("lv")?.get_str(2)? == "b"
+    assert lj.column("lv")?.get_str(3)? == "c"
+    assert lj.column("lv")?.get_str(4)? == "d"
+    assert lj.column("lv")?.get_str(5)? == "e"
+    assert lj.column("lv")?.get_str(6)? == "e"
+    assert lj.column("lv_right")?.is_null(0)?
+    assert lj.column("rv")?.is_null(0)?
+    assert lj.column("lv_right")?.get_str(1)? == "r0"
+    assert lj.column("lv_right")?.get_str(2)? == "r4"
+    assert lj.column("lv_right")?.get_str(3)? == "r1"
+    assert lj.column("lv_right")?.is_null(4)?
+    assert lj.column("rv")?.is_null(4)?
+    assert lj.column("id")?.is_null(4)?
+    assert lj.column("id")?.get_i64(1)? == 2
+    assert lj.column("lv_right")?.get_str(5)? == "r0"
+    assert lj.column("lv_right")?.get_str(6)? == "r4"
+    assert lj.column("rv")?.get_f64(3)? == 30.0
+    assert lj.column("rv")?.get_f64(5)? == 20.0
+    assert lj.column("rv")?.get_f64(6)? == 21.0
+    assert lj.column("lv_right")?.null_count() == 2
+    assert lj.column("rv")?.null_count() == 2
+    assert lj.column("id")?.null_count() == 1
+
+    let explicit_inner = join(left, right, "id", .Inner)?
+    let explicit_left = join(left, right, "id", .Left)?
+    assert explicit_inner.schema_string() == inner.schema_string()
+    assert explicit_left.schema_string() == lj.schema_string()
+    assert explicit_inner.column("rv")?.get_f64(1)? == 21.0
+    assert explicit_left.column("rv")?.is_null(4)?
+
+    let right_empty = right.head(0)
+    let lj_empty = left_join(left, right_empty, "id")?
+    assert lj_empty.len() == 5
+    assert lj_empty.width() == 4
+    assert lj_empty.column("lv_right")?.null_count() == 5
+    assert lj_empty.column("rv")?.null_count() == 5
+    assert lj_empty.column("lv_right")?.dtype() == .Str
+    assert lj_empty.column("rv")?.dtype() == .F64
+    assert lj_empty.column("id")?.is_null(3)?
+    let ij_empty = inner_join(left, right_empty, "id")?
+    assert ij_empty.len() == 0
+    assert ij_empty.width() == 4
+    assert ij_empty.columns()[2] == "lv_right"
+
+    let rkcols: Vec<Column> = []
+    rkcols.push(Column.from_i64("id", [2, 2, 3]))
+    let rk = DataFrame.new(rkcols)?
+    let lj_keyonly = left_join(left, rk, "id")?
+    assert lj_keyonly.width() == 2
+    assert lj_keyonly.schema_string() == "DataFrame(rows=7, cols=2)[id: I64, lv: Str]"
+    let ij_keyonly = inner_join(left, rk, "id")?
+    assert ij_keyonly.len() == 5
+    assert ij_keyonly.width() == 2
+}
+
+test "joins on str keys and join errors" {
+    let lcols: Vec<Column> = []
+    lcols.push(Column.from_str_masked("k", ["x", "y", "z", "none"], [true, true, true, false])?)
+    lcols.push(Column.from_i64("v", [1, 2, 3, 4]))
+    let left = DataFrame.new(lcols)?
+    let rcols: Vec<Column> = []
+    rcols.push(Column.from_str("k", ["y", "x", "x", "w"]))
+    rcols.push(Column.from_f64("w", [20.0, 10.0, 11.0, 40.0]))
+    let right = DataFrame.new(rcols)?
+
+    let inner = inner_join(left, right, "k")?
+    assert inner.schema_string() == "DataFrame(rows=3, cols=3)[k: Str, v: I64, w: F64]"
+    assert inner.column("k")?.get_str(0)? == "x"
+    assert inner.column("k")?.get_str(1)? == "x"
+    assert inner.column("k")?.get_str(2)? == "y"
+    assert inner.column("v")?.get_i64(0)? == 1
+    assert inner.column("v")?.get_i64(1)? == 1
+    assert inner.column("v")?.get_i64(2)? == 2
+    assert inner.column("w")?.get_f64(0)? == 10.0
+    assert inner.column("w")?.get_f64(1)? == 11.0
+    assert inner.column("w")?.get_f64(2)? == 20.0
+
+    let lj = left_join(left, right, "k")?
+    assert lj.schema_string() == "DataFrame(rows=5, cols=3)[k: Str, v: I64, w: F64]"
+    assert lj.column("k")?.get_str(0)? == "x"
+    assert lj.column("k")?.get_str(1)? == "x"
+    assert lj.column("k")?.get_str(2)? == "y"
+    assert lj.column("k")?.get_str(3)? == "z"
+    assert lj.column("k")?.is_null(4)?
+    assert lj.column("w")?.get_f64(0)? == 10.0
+    assert lj.column("w")?.get_f64(1)? == 11.0
+    assert lj.column("w")?.get_f64(2)? == 20.0
+    assert lj.column("w")?.is_null(3)?
+    assert lj.column("w")?.is_null(4)?
+    assert lj.column("v")?.get_i64(3)? == 3
+    assert lj.column("v")?.get_i64(4)? == 4
+    assert lj.column("w")?.null_count() == 2
+
+    let miss_left = try { inner_join(right, left, "nope")?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_COLUMN_NOT_FOUND, _ => false }
+    assert miss_left
+    let miss_right = try { inner_join(left, right, "nope")?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_COLUMN_NOT_FOUND, _ => false }
+    assert miss_right
+
+    let fcols: Vec<Column> = []
+    fcols.push(Column.from_f64("k", [1.0, 2.0]))
+    let fr = DataFrame.new(fcols)?
+    let bad_float = try { inner_join(fr, fr, "k")?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_KEY_TYPE, _ => false }
+    assert bad_float
+
+    let bcols: Vec<Column> = []
+    bcols.push(Column.from_bool("k", [true, false]))
+    let br = DataFrame.new(bcols)?
+    let bad_bool = try { inner_join(br, br, "k")?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_KEY_TYPE, _ => false }
+    assert bad_bool
+
+    let icols: Vec<Column> = []
+    icols.push(Column.from_i64("k", [1, 2]))
+    icols.push(Column.from_i64("v", [10, 20]))
+    let il = DataFrame.new(icols)?
+    let scols: Vec<Column> = []
+    scols.push(Column.from_str("k", ["1", "2"]))
+    scols.push(Column.from_i64("v", [30, 40]))
+    let sr = DataFrame.new(scols)?
+    let bad_mixed = try { inner_join(il, sr, "k")?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_KEY_TYPE, _ => false }
+    assert bad_mixed
+
+    let clcols: Vec<Column> = []
+    clcols.push(Column.from_i64("k", [1]))
+    clcols.push(Column.from_i64("x", [10]))
+    clcols.push(Column.from_i64("x_right", [11]))
+    let cl = DataFrame.new(clcols)?
+    let crcols: Vec<Column> = []
+    crcols.push(Column.from_i64("k", [1]))
+    crcols.push(Column.from_i64("x", [20]))
+    let cr = DataFrame.new(crcols)?
+    let collision = try { inner_join(cl, cr, "k")?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DUPLICATE_COLUMN, _ => false }
+    assert collision
+}
+
+test "describe computes count mean std quartiles" {
+    let cols: Vec<Column> = []
+    cols.push(Column.from_f64_masked("x", [1.0, 2.0, 0.0, 3.0, 4.0], [true, true, false, true, true])?)
+    cols.push(Column.from_i64("y", [10, 20, 30, 40, 50]))
+    cols.push(Column.from_str("label", ["a", "b", "c", "d", "e"]))
+    let df = DataFrame.new(cols)?
+
+    let d = describe(df)?
+    assert d.len() == 2
+    assert d.width() == 9
+    assert d.schema_string() == "DataFrame(rows=2, cols=9)[column: Str, count: I64, mean: F64, std: F64, min: F64, q1: F64, median: F64, q3: F64, max: F64]"
+    assert d.column("column")?.get_str(0)? == "x"
+    assert d.column("column")?.get_str(1)? == "y"
+    assert d.column("count")?.get_i64(0)? == 4
+    assert d.column("count")?.get_i64(1)? == 5
+    assert d.column("mean")?.get_f64(0)? == 2.5
+    assert (d.column("std")?.get_f64(0)? - 1.2909944487358056).abs() < 1e-12
+    assert d.column("min")?.get_f64(0)? == 1.0
+    assert d.column("q1")?.get_f64(0)? == 1.75
+    assert d.column("median")?.get_f64(0)? == 2.5
+    assert d.column("q3")?.get_f64(0)? == 3.25
+    assert d.column("max")?.get_f64(0)? == 4.0
+
+    assert d.column("mean")?.get_f64(1)? == 30.0
+    assert (d.column("std")?.get_f64(1)? - 15.811388300841896).abs() < 1e-12
+    assert d.column("min")?.get_f64(1)? == 10.0
+    assert d.column("q1")?.get_f64(1)? == 20.0
+    assert d.column("median")?.get_f64(1)? == 30.0
+    assert d.column("q3")?.get_f64(1)? == 40.0
+    assert d.column("max")?.get_f64(1)? == 50.0
+    assert !d.has_column("label")
+
+    let edgecols: Vec<Column> = []
+    edgecols.push(Column.nulls("a", .F64, 2))
+    edgecols.push(Column.from_f64_masked("b", [5.0, 0.0], [true, false])?)
+    edgecols.push(Column.from_str("s", ["q", "r"]))
+    let edge = DataFrame.new(edgecols)?
+    let ed = describe(edge)?
+    assert ed.len() == 2
+    assert ed.column("column")?.get_str(0)? == "a"
+    assert ed.column("count")?.get_i64(0)? == 0
+    assert ed.column("mean")?.is_null(0)?
+    assert ed.column("std")?.is_null(0)?
+    assert ed.column("min")?.is_null(0)?
+    assert ed.column("q1")?.is_null(0)?
+    assert ed.column("median")?.is_null(0)?
+    assert ed.column("q3")?.is_null(0)?
+    assert ed.column("max")?.is_null(0)?
+    assert ed.column("count")?.get_i64(1)? == 1
+    assert ed.column("mean")?.get_f64(1)? == 5.0
+    assert ed.column("std")?.is_null(1)?
+    assert ed.column("min")?.get_f64(1)? == 5.0
+    assert ed.column("q1")?.get_f64(1)? == 5.0
+    assert ed.column("median")?.get_f64(1)? == 5.0
+    assert ed.column("q3")?.get_f64(1)? == 5.0
+    assert ed.column("max")?.get_f64(1)? == 5.0
+
+    let noncols: Vec<Column> = []
+    noncols.push(Column.from_str("s", ["a", "b"]))
+    let nondf = DataFrame.new(noncols)?
+    let nd = describe(nondf)?
+    assert nd.len() == 0
+    assert nd.width() == 9
+    assert nd.columns()[0] == "column"
+    assert nd.columns()[1] == "count"
+    assert nd.columns()[2] == "mean"
+    let ndts = nd.dtypes()
+    assert ndts[0] == .Str
+    assert ndts[1] == .I64
+    assert ndts[2] == .F64
+
+    let badcols: Vec<Column> = []
+    badcols.push(Column.from_f64("bad", [1.0, std.f64.NAN, 3.0]))
+    let badf = DataFrame.new(badcols)?
+    let nf = try { describe(badf)?; false } catch { bml.core.Error.NonFinite { index } => index == 1, _ => false }
+    assert nf
+}
+
+test "corr matrix pairwise complete" {
+    let cols: Vec<Column> = []
+    cols.push(Column.from_f64("x", [1.0, 2.0, 3.0, 4.0]))
+    cols.push(Column.from_f64("y", [2.0, 4.0, 6.0, 8.0]))
+    cols.push(Column.from_f64("z", [4.0, 3.0, 2.0, 1.0]))
+    cols.push(Column.from_f64("c", [5.0, 5.0, 5.0, 5.0]))
+    cols.push(Column.from_str("s", ["a", "b", "c", "d"]))
+    let df = DataFrame.new(cols)?
+
+    let m = corr(df, ["x", "y", "z"])?
+    assert m.rows() == 3
+    assert m.cols() == 3
+    assert m.dtype() == .F64
+    assert (m.get(0, 0)? - 1.0).abs() < 1e-12
+    assert (m.get(0, 1)? - 1.0).abs() < 1e-12
+    assert (m.get(1, 0)? - 1.0).abs() < 1e-12
+    assert (m.get(1, 1)? - 1.0).abs() < 1e-12
+    assert (m.get(0, 2)? + 1.0).abs() < 1e-12
+    assert (m.get(2, 0)? + 1.0).abs() < 1e-12
+    assert (m.get(2, 2)? - 1.0).abs() < 1e-12
+    assert (m.get(1, 2)? + 1.0).abs() < 1e-12
+    assert (m.get(2, 1)? + 1.0).abs() < 1e-12
+
+    let mc = corr(df, ["x", "c"])?
+    assert (mc.get(0, 0)? - 1.0).abs() < 1e-12
+    assert mc.get(0, 1)?.is_nan()
+    assert mc.get(1, 0)?.is_nan()
+    assert mc.get(1, 1)? == 1.0
+
+    let pcols: Vec<Column> = []
+    pcols.push(Column.from_f64_masked("p", [1.0, 2.0, 0.0, 4.0, 5.0], [true, true, false, true, true])?)
+    pcols.push(Column.from_f64("q", [2.0, 4.0, 6.0, 8.0, 10.0]))
+    pcols.push(Column.from_f64("r", [5.0, 4.0, 3.0, 2.0, 1.0]))
+    let pdf = DataFrame.new(pcols)?
+    let pm = corr(pdf, ["p", "q", "r"])?
+    assert (pm.get(0, 1)? - 1.0).abs() < 1e-12
+    assert (pm.get(0, 2)? + 1.0).abs() < 1e-12
+    assert (pm.get(1, 2)? + 1.0).abs() < 1e-12
+
+    let fcols: Vec<Column> = []
+    fcols.push(Column.from_f64_masked("f", [1.0, 0.0, 0.0], [true, false, false])?)
+    fcols.push(Column.from_f64("g", [1.0, 2.0, 3.0]))
+    let few = DataFrame.new(fcols)?
+    let fm = corr(few, ["f", "g"])?
+    assert fm.get(0, 0)?.is_nan()
+    assert fm.get(0, 1)?.is_nan()
+    assert fm.get(1, 1)? == 1.0
+    assert fm.get(1, 0)?.is_nan()
+
+    let nonnum = try { corr(df, ["x", "s"])?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_NON_NUMERIC, _ => false }
+    assert nonnum
+    let miss = try { corr(df, ["x", "nope"])?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_COLUMN_NOT_FOUND, _ => false }
+    assert miss
+    let dup = try { corr(df, ["x", "x"])?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DUPLICATE_COLUMN, _ => false }
+    assert dup
+    let none_names: Vec<str> = []
+    let cm0 = corr(df, none_names)?
+    assert cm0.rows() == 0
+    assert cm0.cols() == 0
+    let badcols: Vec<Column> = []
+    badcols.push(Column.from_f64("bad", [1.0, std.f64.NAN, 3.0]))
+    let badf = DataFrame.new(badcols)?
+    let nf = try { corr(badf, ["bad"])?; false } catch { bml.core.Error.NonFinite { index } => index == 1, _ => false }
+    assert nf
+}
+
+test "csv parsing inference quoting missing and line endings" {
+    let text = "id,name,score,active,note\n1,Alice,95.5,true,hello\n2,Bob,80,false,\n3,,90.0,TRUE,\"quoted, comma\"\n4,\"Carol \"\"CJ\"\"\",,false,\"line\nbreak\"\n"
+    let df = DataFrame.from_csv(text)?
+    assert df.schema_string() == "DataFrame(rows=4, cols=5)[id: I64, name: Str, score: F64, active: Bool, note: Str]"
+    assert df.len() == 4
+    assert df.column("id")?.dtype() == .I64
+    assert df.column("id")?.get_i64(0)? == 1
+    assert df.column("id")?.get_i64(3)? == 4
+    assert df.column("name")?.get_str(0)? == "Alice"
+    assert df.column("name")?.get_str(1)? == "Bob"
+    assert df.column("name")?.is_null(2)?
+    assert df.column("name")?.get_str(3)? == "Carol \"CJ\""
+    assert df.column("name")?.null_count() == 1
+    assert df.column("score")?.dtype() == .F64
+    assert df.column("score")?.get_f64(0)? == 95.5
+    assert df.column("score")?.get_f64(1)? == 80.0
+    assert df.column("score")?.get_f64(2)? == 90.0
+    assert df.column("score")?.is_null(3)?
+    assert df.column("score")?.null_count() == 1
+    assert df.column("active")?.get_bool(0)?
+    assert !df.column("active")?.get_bool(1)?
+    assert df.column("active")?.get_bool(2)?
+    assert !df.column("active")?.get_bool(3)?
+    assert df.column("note")?.get_str(0)? == "hello"
+    assert df.column("note")?.is_null(1)?
+    assert df.column("note")?.get_str(2)? == "quoted, comma"
+    assert df.column("note")?.get_str(3)? == "line\nbreak"
+    assert df.column("note")?.null_count() == 1
+    let missing_score = try { df.column("score")?.get_f64(3)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_MISSING, _ => false }
+    assert missing_score
+
+    let nohead = DataFrame.from_csv("1,2\n3,4\n", false)?
+    assert nohead.schema_string() == "DataFrame(rows=2, cols=2)[c0: I64, c1: I64]"
+    assert nohead.column("c0")?.get_i64(1)? == 3
+    assert nohead.column("c1")?.get_i64(0)? == 2
+
+    let semi = DataFrame.from_csv("a;b\n1;x\n2;y\n", true, ';')?
+    assert semi.width() == 2
+    assert semi.column("a")?.get_i64(1)? == 2
+    assert semi.column("b")?.get_str(0)? == "x"
+    let tab = DataFrame.from_csv("a\tb\n1\t2\n", true, '\t')?
+    assert tab.column("a")?.get_i64(0)? == 1
+
+    let bad_delim1 = try { DataFrame.from_csv("a\n1\n", true, '"')?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_CSV_DELIMITER, _ => false }
+    assert bad_delim1
+    let bad_delim2 = try { DataFrame.from_csv("a\n1\n", true, '\n')?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_CSV_DELIMITER, _ => false }
+    assert bad_delim2
+    let bad_d: u8 = 200
+    let bad_delim3 = try { DataFrame.from_csv("a\n1\n", true, bad_d)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_CSV_DELIMITER, _ => false }
+    assert bad_delim3
+
+    let crlf = DataFrame.from_csv("a,b\r\n1,2\r\n3,4\r\n")?
+    assert crlf.len() == 2
+    assert crlf.column("a")?.get_i64(1)? == 3
+    assert crlf.column("b")?.get_i64(0)? == 2
+    let blanks = DataFrame.from_csv("a,b\n\n1,2\n\n3,4\n")?
+    assert blanks.len() == 2
+    let lonecr = DataFrame.from_csv("a,b\r1,2\r3,4\r")?
+    assert lonecr.len() == 2
+    assert lonecr.column("b")?.get_i64(1)? == 4
+
+    let qempty = DataFrame.from_csv("a,b\n\"\",x\n")?
+    assert qempty.len() == 1
+    assert qempty.column("a")?.dtype() == .Str
+    assert qempty.column("a")?.get_str(0)? == ""
+    assert qempty.column("a")?.null_count() == 0
+    assert !qempty.column("a")?.is_null(0)?
+    assert qempty.column("b")?.get_str(0)? == "x"
+
+    let allnull = DataFrame.from_csv("a,b\n,1\n,2\n")?
+    assert allnull.column("a")?.dtype() == .F64
+    assert allnull.column("a")?.null_count() == 2
+    assert allnull.column("a")?.is_null(0)?
+    assert allnull.column("a")?.is_null(1)?
+    assert allnull.column("b")?.get_i64(1)? == 2
+    let allnull_miss = try { allnull.column("a")?.get_f64(0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_MISSING, _ => false }
+    assert allnull_miss
+
+    let quoted = DataFrame.from_csv("s,t\n\"he said \"\"hi\"\"\",1\n\"a,b\",2\n")?
+    assert quoted.len() == 2
+    assert quoted.column("s")?.get_str(0)? == "he said \"hi\""
+    assert quoted.column("s")?.get_str(1)? == "a,b"
+    assert quoted.column("t")?.get_i64(1)? == 2
+    let qnl = DataFrame.from_csv("s,t\n\"a\nb\",1\n")?
+    assert qnl.len() == 1
+    assert qnl.column("s")?.get_str(0)? == "a\nb"
+    assert qnl.column("t")?.get_i64(0)? == 1
+
+    let lead = DataFrame.from_csv("v\n007\n-12\n")?
+    assert lead.column("v")?.dtype() == .I64
+    assert lead.column("v")?.get_i64(0)? == 7
+    assert lead.column("v")?.get_i64(1)? == -12
+    let frac = DataFrame.from_csv("v\n1\n2.5\n")?
+    assert frac.column("v")?.dtype() == .F64
+    assert frac.column("v")?.get_f64(0)? == 1.0
+    let sci = DataFrame.from_csv("v\n1e3\n2\n")?
+    assert sci.column("v")?.dtype() == .F64
+    assert sci.column("v")?.get_f64(0)? == 1000.0
+    let bools = DataFrame.from_csv("v\ntrue\nFalse\n")?
+    assert bools.column("v")?.dtype() == .Bool
+    assert bools.column("v")?.get_bool(0)?
+    assert !bools.column("v")?.get_bool(1)?
+    let mixed = DataFrame.from_csv("v\ntrue\n1\n")?
+    assert mixed.column("v")?.dtype() == .Str
+    assert mixed.column("v")?.get_str(0)? == "true"
+    let spaced = DataFrame.from_csv("v\n 1\n2\n")?
+    assert spaced.column("v")?.dtype() == .Str
+    assert spaced.column("v")?.get_str(0)? == " 1"
+    let qnum = DataFrame.from_csv("v\n\"1\"\n2\n")?
+    assert qnum.column("v")?.dtype() == .I64
+    assert qnum.column("v")?.get_i64(0)? == 1
+    let nanf = DataFrame.from_csv("v\nnan\n1.5\n")?
+    assert nanf.column("v")?.dtype() == .F64
+    assert !nanf.column("v")?.is_null(0)?
+    assert nanf.column("v")?.get_f64(0)?.is_nan()
+    assert nanf.column("v")?.get_f64(1)? == 1.5
+    let boolmiss = DataFrame.from_csv("b,x\ntrue,1\n,2\nfalse,3\n")?
+    assert boolmiss.column("b")?.dtype() == .Bool
+    assert boolmiss.column("b")?.null_count() == 1
+    assert boolmiss.column("b")?.is_null(1)?
+    assert boolmiss.column("b")?.get_bool(0)?
+    assert !boolmiss.column("b")?.get_bool(2)?
+
+    let header_only = DataFrame.from_csv("a,b\n")?
+    assert header_only.len() == 0
+    assert header_only.width() == 2
+    assert header_only.column("a")?.dtype() == .F64
+    assert header_only.column("b")?.null_count() == 0
+
+    let empty_err = try { DataFrame.from_csv("")?; false } catch { bml.core.Error.EmptyInput => true, _ => false }
+    assert empty_err
+    let blank_err = try { DataFrame.from_csv("\n\n")?; false } catch { bml.core.Error.EmptyInput => true, _ => false }
+    assert blank_err
+    let dup_head = try { DataFrame.from_csv("a,a\n1,2\n")?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DUPLICATE_COLUMN, _ => false }
+    assert dup_head
+    let empty_head = try { DataFrame.from_csv("a,,c\n1,2,3\n")?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_CSV_HEADER, _ => false }
+    assert empty_head
+    let ragged = try { DataFrame.from_csv("a,b\n1,2\n3\n")?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_CSV_WIDTH, _ => false }
+    assert ragged
+    let ragged2 = try { DataFrame.from_csv("a,b\n1,2,3\n")?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_CSV_WIDTH, _ => false }
+    assert ragged2
+    let unclosed = try { DataFrame.from_csv("a\n\"oops\n")?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_CSV_SYNTAX, _ => false }
+    assert unclosed
+    let stray = try { DataFrame.from_csv("a\nab\"cd\n")?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_CSV_SYNTAX, _ => false }
+    assert stray
+    let trailing = try { DataFrame.from_csv("a\n\"x\"y\n")?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_CSV_SYNTAX, _ => false }
+    assert trailing
+}
+
+test "csv roundtrip and deterministic export" {
+    let cols: Vec<Column> = []
+    cols.push(Column.from_i64("id", [1, 2]))
+    cols.push(Column.from_str("name", ["Alice", "Bob"]))
+    cols.push(Column.from_f64("score", [95.5, 80.0]))
+    cols.push(Column.from_bool("active", [true, false]))
+    let df = DataFrame.new(cols)?
+
+    let text = to_csv(df)
+    assert text == "id,name,score,active\n1,Alice,95.5,true\n2,Bob,80.0,false"
+    assert df.to_csv() == text
+    assert to_csv(df, "") == text
+    let back = DataFrame.from_csv(text)?
+    assert back.schema_string() == df.schema_string()
+    assert back.len() == 2
+    assert back.column("id")?.get_i64(0)? == 1
+    assert back.column("id")?.get_i64(1)? == 2
+    assert back.column("name")?.get_str(1)? == "Bob"
+    assert back.column("score")?.dtype() == .F64
+    assert back.column("score")?.get_f64(0)? == 95.5
+    assert back.column("score")?.get_f64(1)? == 80.0
+    assert back.column("active")?.get_bool(0)?
+    assert !back.column("active")?.get_bool(1)?
+
+    let cols2: Vec<Column> = []
+    cols2.push(Column.from_f64_masked("a", [1.0, 0.0, 3.0], [true, false, true])?)
+    cols2.push(Column.from_str_masked("b", ["plain", "a,b", ""], [true, true, false])?)
+    cols2.push(Column.from_str("c", ["say \"hi\"", "", "line\nbreak"]))
+    cols2.push(Column.from_bool_masked("d", [true, false, false], [true, false, true])?)
+    let df2 = DataFrame.new(cols2)?
+    let t2 = to_csv(df2)
+    assert t2 == "a,b,c,d\n1.0,plain,\"say \"\"hi\"\"\",true\n,\"a,b\",\"\",\n3.0,,\"line\nbreak\",false"
+    let b2 = DataFrame.from_csv(t2)?
+    assert b2.schema_string() == "DataFrame(rows=3, cols=4)[a: F64, b: Str, c: Str, d: Bool]"
+    assert b2.column("a")?.get_f64(0)? == 1.0
+    assert b2.column("a")?.is_null(1)?
+    assert b2.column("a")?.get_f64(2)? == 3.0
+    assert b2.column("a")?.null_count() == 1
+    assert b2.column("b")?.get_str(0)? == "plain"
+    assert b2.column("b")?.get_str(1)? == "a,b"
+    assert b2.column("b")?.is_null(2)?
+    assert b2.column("b")?.null_count() == 1
+    assert b2.column("c")?.get_str(0)? == "say \"hi\""
+    assert b2.column("c")?.get_str(1)? == ""
+    assert !b2.column("c")?.is_null(1)?
+    assert b2.column("c")?.get_str(2)? == "line\nbreak"
+    assert b2.column("c")?.null_count() == 0
+    assert b2.column("d")?.get_bool(0)?
+    assert b2.column("d")?.is_null(1)?
+    assert !b2.column("d")?.get_bool(2)?
+    assert b2.column("d")?.null_count() == 1
+
+    let na = to_csv(df2, "NA")
+    assert na == "a,b,c,d\n1.0,plain,\"say \"\"hi\"\"\",true\nNA,\"a,b\",\"\",NA\n3.0,NA,\"line\nbreak\",false"
+
+    let header_only = df.head(0).to_csv()
+    assert header_only == "id,name,score,active"
+    let empty = DataFrame.empty()
+    assert empty.to_csv() == ""
+    let hb = DataFrame.from_csv(header_only)?
+    assert hb.len() == 0
+    assert hb.width() == 4
+    assert hb.columns()[0] == "id"
+
+    let fcols: Vec<Column> = []
+    fcols.push(Column.from_f64("x", [1.0, 2.0]))
+    let fdf = DataFrame.new(fcols)?
+    let ft = to_csv(fdf)
+    assert ft == "x\n1.0\n2.0"
+    let fback = DataFrame.from_csv(ft)?
+    assert fback.column("x")?.dtype() == .F64
+    assert fback.column("x")?.get_f64(1)? == 2.0
+
+    let icols: Vec<Column> = []
+    icols.push(Column.from_i64("n", [-5, 0, 42]))
+    icols.push(Column.from_bool("flag", [false, true, true]))
+    let idf = DataFrame.new(icols)?
+    let it = to_csv(idf)
+    assert it == "n,flag\n-5,false\n0,true\n42,true"
+    let iback = DataFrame.from_csv(it)?
+    assert iback.schema_string() == idf.schema_string()
+    assert iback.column("n")?.get_i64(0)? == -5
+    assert iback.column("flag")?.get_bool(0)? == false
+    assert iback.column("flag")?.get_bool(2)? == true
+}
+
+test "method call aliases delegate to free operations" {
+    let cols: Vec<Column> = []
+    cols.push(Column.from_i64("id", [1, 1, 2]))
+    cols.push(Column.from_str("k", ["a", "a", "b"]))
+    cols.push(Column.from_f64_masked("v", [1.0, 0.0, 3.0], [true, false, true])?)
+    let df = DataFrame.new(cols)?
+
+    let m = df.fill_null(["v"], .Mean, 0.0)?
+    assert m.column("v")?.get_f64(1)? == 2.0
+    let dm = df.fill_null_mean(["v"])?
+    assert dm.column("v")?.get_f64(1)? == 2.0
+    let d1 = df.drop_nulls(["v"])?
+    assert d1.len() == 2
+    let d2 = df.dropna()?
+    assert d2.len() == 2
+    let sa = df.sort_by("v", .Asc)?
+    assert sa.len() == 3
+    assert sa.column("v")?.get_f64(0)? == 1.0
+    let sd = df.sort_desc("v")?
+    assert sd.column("v")?.is_null(2)?
+    let sa2 = df.sort_asc("v")?
+    assert sa2.column("v")?.get_f64(0)? == 1.0
+
+    let g = df.groupby_agg("k", "v", .Sum)?
+    assert g.column("v_sum")?.get_f64(0)? == 1.0
+    assert g.column("v_sum")?.get_f64(1)? == 3.0
+    let desc = df.describe()?
+    assert desc.len() == 2
+    let cm = df.corr(["v", "id"])?
+    assert cm.rows() == 2
+    assert cm.cols() == 2
+
+    let rcols: Vec<Column> = []
+    rcols.push(Column.from_i64("id", [1, 2]))
+    rcols.push(Column.from_f64("w", [10.0, 20.0]))
+    let right = DataFrame.new(rcols)?
+    assert df.inner_join(right, "id")?.len() == 3
+    assert df.left_join(right, "id")?.len() == 3
+    assert df.join(right, "id", .Inner)?.len() == 3
+
+    let ncols: Vec<Column> = []
+    ncols.push(Column.from_i64_masked("n", [1, 0, 3], [true, false, true])?)
+    ncols.push(Column.from_bool_masked("ok", [true, false, true], [true, false, true])?)
+    ncols.push(Column.from_str_masked("s", ["a", "", "c"], [true, false, true])?)
+    let ndf = DataFrame.new(ncols)?
+    assert ndf.fill_null_i64("n", 9)?.column("n")?.get_i64(1)? == 9
+    assert ndf.fill_null_bool("ok", true)?.column("ok")?.get_bool(1)?
+    assert ndf.fill_null_str("s", "z")?.column("s")?.get_str(1)? == "z"
+    assert ndf.fill_null(["n"], .Constant, 5.0)?.column("n")?.get_i64(1)? == 5
+}
+
+test "joins preserve nulls in matched non-key cells" {
+    let lcols: Vec<Column> = []
+    lcols.push(Column.from_i64("id", [1, 2, 3]))
+    lcols.push(Column.from_str_masked("lv", ["a", "", "c"], [true, false, true])?)
+    let left = DataFrame.new(lcols)?
+    let rcols: Vec<Column> = []
+    rcols.push(Column.from_i64("id", [1, 2, 2]))
+    rcols.push(Column.from_f64_masked("rv", [10.0, 0.0, 30.0], [true, false, true])?)
+    let right = DataFrame.new(rcols)?
+
+    let inner = inner_join(left, right, "id")?
+    assert inner.len() == 3
+    assert inner.column("lv")?.get_str(0)? == "a"
+    assert inner.column("lv")?.is_null(1)?
+    assert inner.column("lv")?.is_null(2)?
+    assert inner.column("lv")?.null_count() == 2
+    assert inner.column("rv")?.get_f64(0)? == 10.0
+    assert inner.column("rv")?.is_null(1)?
+    assert inner.column("rv")?.get_f64(2)? == 30.0
+    assert inner.column("rv")?.null_count() == 1
+
+    let lj = left_join(left, right, "id")?
+    assert lj.len() == 4
+    assert lj.column("id")?.get_i64(0)? == 1
+    assert lj.column("id")?.get_i64(1)? == 2
+    assert lj.column("id")?.get_i64(2)? == 2
+    assert lj.column("id")?.get_i64(3)? == 3
+    assert lj.column("lv")?.get_str(0)? == "a"
+    assert lj.column("lv")?.is_null(1)?
+    assert lj.column("lv")?.is_null(2)?
+    assert lj.column("lv")?.get_str(3)? == "c"
+    assert lj.column("rv")?.get_f64(0)? == 10.0
+    assert lj.column("rv")?.is_null(1)?
+    assert lj.column("rv")?.get_f64(2)? == 30.0
+    assert lj.column("rv")?.is_null(3)?
+    assert lj.column("rv")?.null_count() == 2
+}
+
+test "csv header names with delimiters and quotes roundtrip" {
+    let cols: Vec<Column> = []
+    cols.push(Column.from_i64("a,b", [1, 2]))
+    cols.push(Column.from_str("q\"uote", ["x", "y"]))
+    let df = DataFrame.new(cols)?
+    let text = to_csv(df)
+    assert text == "\"a,b\",\"q\"\"uote\"\n1,x\n2,y"
+    let back = DataFrame.from_csv(text)?
+    assert back.columns()[0] == "a,b"
+    assert back.columns()[1] == "q\"uote"
+    assert back.column("a,b")?.get_i64(1)? == 2
+    assert back.column("q\"uote")?.get_str(0)? == "x"
+    assert back.len() == 2
+    assert back.width() == 2
+}

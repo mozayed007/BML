@@ -1,0 +1,176 @@
+namespace bml.linalg
+
+priv fn svd_t_max_diff(a: bml.array.Array, b: bml.array.Array) -> f64 fails { bml.core.Error } {
+    let av = a.to_f64_vec()
+    let bv = b.to_f64_vec()
+    if av.len() != bv.len() {
+        fail bml.core.Error.DimensionMismatch { lhs: av.len(), rhs: bv.len() }
+    }
+    let worst: f64 = 0.0
+    for i in 0..av.len() {
+        let d = (av[i] - bv[i]).abs()
+        if d > worst {
+            worst = d
+        }
+    }
+    worst
+}
+
+priv fn svd_t_random(rows: u64, cols: u64, seed: u64) -> bml.array.Array fails { bml.core.Error } {
+    let rng = bml.core.SplitMix64.new(seed)
+    let vals: Vec<f64> = []
+    for _ in 0..(rows * cols) {
+        vals.push(2.0 * rng.next_f64() - 1.0)
+    }
+    bml.array.Array.from_f64(rows, cols, vals)?
+}
+
+priv fn svd_t_eye_error(gram: bml.array.Array, k: u64) -> f64 fails { bml.core.Error } {
+    let worst: f64 = 0.0
+    for i in 0..k {
+        for j in 0..k {
+            let target: f64 = if i == j { 1.0 } else { 0.0 }
+            let d = (gram.get(i, j)? - target).abs()
+            if d > worst {
+                worst = d
+            }
+        }
+    }
+    worst
+}
+
+priv fn check_svd_properties(a: bml.array.Array, d: Svd, tol: f64) fails { bml.core.Error } {
+    let m = a.rows()
+    let n = a.cols()
+    let k = if m < n { m } else { n }
+    assert d.u.rows() == m
+    assert d.u.cols() == k
+    assert d.s.len() == k
+    assert d.vt.rows() == k
+    assert d.vt.cols() == n
+    assert d.u.dtype() == .F64
+    assert d.s.dtype() == .F64
+    assert d.vt.dtype() == .F64
+    let svals = d.s.to_f64_vec()
+    for j in 0..k {
+        assert svals[j] >= 0.0
+        if j > 0 {
+            assert svals[j] <= svals[j - 1]
+        }
+    }
+    let us: Vec<f64> = []
+    for i in 0..m {
+        for j in 0..k {
+            us.push(d.u.get(i, j)? * svals[j])
+        }
+    }
+    let usa = bml.array.Array.from_f64(m, k, us)?
+    let recon = usa.matmul(d.vt)?
+    assert svd_t_max_diff(recon, a)? <= tol
+    let utu = d.u.transpose().matmul(d.u)?
+    assert svd_t_eye_error(utu, k)? <= tol
+    let vvt = d.vt.matmul(d.vt.transpose())?
+    assert svd_t_eye_error(vvt, k)? <= tol
+}
+
+test "svd matches known tall, square, wide, and rank-deficient matrices" {
+    let tall = bml.array.Array.from_f64(3, 2, [3.0, 0.0, 0.0, 2.0, 0.0, 0.0])?
+    let dt = svd(tall)?
+    check_svd_properties(tall, dt, 1e-12)?
+    assert (dt.s.get(0)? - 3.0).abs() < 1e-12
+    assert (dt.s.get(1)? - 2.0).abs() < 1e-12
+    let sq = bml.array.Array.from_f64(2, 2, [1.0, 2.0, 3.0, 4.0])?
+    let ds = svd(sq)?
+    check_svd_properties(sq, ds, 1e-9)?
+    let s2: f64 = 221.0
+    let root = s2.sqrt()
+    let expected0 = (15.0 + root).sqrt()
+    let expected1 = (15.0 - root).sqrt()
+    assert (ds.s.get(0)? - expected0).abs() < 1e-9
+    assert (ds.s.get(1)? - expected1).abs() < 1e-9
+    assert (ds.s.get(0)? * ds.s.get(1)? - 2.0).abs() < 1e-9
+    let wide = bml.array.Array.from_f64(2, 3, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
+    let dw = svd(wide)?
+    check_svd_properties(wide, dw, 1e-9)?
+    assert dw.s.get(0)? > dw.s.get(1)?
+    let rank1_tall = bml.array.Array.from_f64(3, 2, [1.0, 2.0, 2.0, 4.0, 3.0, 6.0])?
+    let drt = svd(rank1_tall)?
+    check_svd_properties(rank1_tall, drt, 1e-9)?
+    let rt_s = drt.s.to_f64_vec()
+    let seventy: f64 = 70.0
+    assert (rt_s[0] - seventy.sqrt()).abs() < 1e-9
+    assert rt_s[1] == 0.0
+    let rank1_wide = bml.array.Array.from_f64(2, 3, [1.0, 2.0, 3.0, 2.0, 4.0, 6.0])?
+    let drw = svd(rank1_wide)?
+    check_svd_properties(rank1_wide, drw, 1e-9)?
+    let rw_s = drw.s.to_f64_vec()
+    assert rw_s[1] == 0.0
+    let one = bml.array.Array.from_f64(1, 1, [-5.0])?
+    let d1 = svd(one)?
+    check_svd_properties(one, d1, 1e-12)?
+    assert (d1.s.get(0)? - 5.0).abs() < 1e-12
+    let af = bml.array.Array.from_f32(2, 2, [1.0f32, 2.0f32, 3.0f32, 4.0f32])?
+    let df = svd(af)?
+    assert df.u.dtype() == .F64
+    assert df.s.dtype() == .F64
+    assert df.vt.dtype() == .F64
+    assert df.s.get(0)? > df.s.get(1)?
+}
+
+test "svd of zero matrices returns orthonormal factors and zero singular values" {
+    let z23 = bml.array.Array.zeros(.F64, 2, 3)?
+    let dz = svd(z23)?
+    check_svd_properties(z23, dz, 1e-12)?
+    assert dz.s.get(0)? == 0.0
+    assert dz.s.get(1)? == 0.0
+    let z32 = bml.array.Array.zeros(.F64, 3, 2)?
+    let dzt = svd(z32)?
+    check_svd_properties(z32, dzt, 1e-12)?
+    assert dzt.u.rows() == 3
+    assert dzt.u.cols() == 2
+    assert dzt.vt.rows() == 2
+    assert dzt.vt.cols() == 2
+    assert dz.u.rows() == 2
+    assert dz.u.cols() == 2
+    assert dz.vt.rows() == 2
+    assert dz.vt.cols() == 3
+}
+
+test "svd random matrices reconstruct with orthonormal factors" {
+    let a53 = svd_t_random(5, 3, 500)?
+    let d53 = svd(a53)?
+    check_svd_properties(a53, d53, 1e-9)?
+    let a35 = svd_t_random(3, 5, 501)?
+    let d35 = svd(a35)?
+    check_svd_properties(a35, d35, 1e-9)?
+    let a44 = svd_t_random(4, 4, 502)?
+    let d44 = svd(a44)?
+    check_svd_properties(a44, d44, 1e-9)?
+    let a62 = svd_t_random(6, 2, 503)?
+    let d62 = svd(a62)?
+    check_svd_properties(a62, d62, 1e-9)?
+    let a26 = svd_t_random(2, 6, 504)?
+    let d26 = svd(a26)?
+    check_svd_properties(a26, d26, 1e-9)?
+    let a74 = svd_t_random(7, 4, 505)?
+    let d74 = svd(a74)?
+    check_svd_properties(a74, d74, 1e-9)?
+    let a47 = svd_t_random(4, 7, 506)?
+    let d47 = svd(a47)?
+    check_svd_properties(a47, d47, 1e-9)?
+}
+
+test "svd reports typed shape and non-finite errors" {
+    let empty_rows = bml.array.Array.from_f64(0, 2, [])?
+    let bad_empty_rows = try { svd(empty_rows)?; false } catch { bml.core.Error.EmptyInput => true, _ => false }
+    assert bad_empty_rows
+    let empty_cols = bml.array.Array.from_f64(2, 0, [])?
+    let bad_empty_cols = try { svd(empty_cols)?; false } catch { bml.core.Error.EmptyInput => true, _ => false }
+    assert bad_empty_cols
+    let nan_m = bml.array.Array.from_f64(2, 2, [1.0, 0.0, std.f64.NAN, 1.0])?
+    let bad_nan = try { svd(nan_m)?; false } catch { bml.core.Error.NonFinite { index: 2 } => true, _ => false }
+    assert bad_nan
+    let inf_m = bml.array.Array.from_f64(3, 1, [1.0, std.f64.INFINITY, 2.0])?
+    let bad_inf = try { svd(inf_m)?; false } catch { bml.core.Error.NonFinite { index: 1 } => true, _ => false }
+    assert bad_inf
+}

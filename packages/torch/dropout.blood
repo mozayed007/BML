@@ -1,0 +1,49 @@
+namespace bml.torch
+
+// Dropout as a tape op over an explicit mask node. The mask holds the scale
+// that multiplies each input element (0 for dropped units, 1/keep_prob for
+// kept units in train mode), so forward is x * mask and backward multiplies
+// the upstream gradient by the same mask.
+
+/// Train-mode dropout with an explicit mask node of the same shape as `a`.
+/// The mask entries are used verbatim as multipliers.
+pub fn dropout_with_mask(mut s: Session, a_id: u64, mask_id: u64) -> u64 fails { bml.core.Error } {
+    let x = s.tensor(a_id)?
+    let m = s.tensor(mask_id)?
+    if x.rows() != m.rows() || x.cols() != m.cols() {
+        fail bml.core.Error.ShapeMismatch { rows: x.rows(), cols: x.cols(), len: m.len() }
+    }
+    let out = x.mul(m)?
+    out.require_finite()?
+    let sh = unary_result_shape(s, a_id, out.clone())
+    push_node_shaped(mut s, move out, move sh, Op.Dropout(a_id, mask_id))
+}
+
+/// Train-mode dropout: draw a fresh mask from SplitMix64(seed) row-major,
+/// keeping each element with probability `keep_prob` and scaling kept
+/// elements by 1/keep_prob (inverted dropout). The generated mask is appended
+/// to the tape as a leaf so the same mask drives the backward pass.
+/// Requires 0 < keep_prob <= 1.
+pub fn dropout(mut s: Session, a_id: u64, keep_prob: f64, seed: u64) -> u64 fails { bml.core.Error } {
+    if !keep_prob.is_finite() || keep_prob <= 0.0 || keep_prob > 1.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_DOMAIN }
+    }
+    let x = s.tensor(a_id)?
+    let rng = bml.core.SplitMix64.new(seed)
+    let scale = 1.0 / keep_prob
+    let mask_values: Vec<f64> = []
+    for _ in 0..x.len() {
+        let u = rng.next_f64()
+        mask_values.push(if u < keep_prob { scale } else { 0.0 })
+    }
+    let mask = bml.array.Array.from_f64(x.rows(), x.cols(), mask_values)?
+    let mask_id = Session.leaf(mut s, mask)?
+    dropout_with_mask(mut s, a_id, mask_id)?
+}
+
+/// Inference-mode dropout: the identity. Returns `a_id` unchanged and
+/// appends no tape node.
+pub fn dropout_eval(s: Session, a_id: u64) -> u64 fails { bml.core.Error } {
+    valid_id(s, a_id)?
+    a_id
+}

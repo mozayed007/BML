@@ -1,0 +1,258 @@
+namespace bml.sci
+
+const BETA_EPS: f64 = 3.0e-14
+const BETA_FPMIN: f64 = 1.0e-300
+const GAMMA_EPS: f64 = 3.0e-14
+const GAMMA_FPMIN: f64 = 1.0e-300
+const PI: f64 = 3.14159265358979323846
+
+priv fn betacf(a: f64, b: f64, x: f64) -> f64 {
+    let qab = a + b
+    let qap = a + 1.0
+    let qam = a - 1.0
+    let c: f64 = 1.0
+    let mutd = 1.0 - qab * x / qap
+    if std.f64.abs(mutd) < BETA_FPMIN { mutd = BETA_FPMIN }
+    mutd = 1.0 / mutd
+    let h = mutd
+    let result = loop (m: u64 = 1, h: f64 = h, c: f64 = c, d: f64 = mutd) {
+        if m > 300 { break h }
+        let m2 = (2 * m).to_f64()
+        let mf = m.to_f64()
+        let aa = mf * (b - mf) * x / ((qam + m2) * (a + m2))
+        let d1 = 1.0 + aa * d
+        let dd = if std.f64.abs(d1) < BETA_FPMIN { BETA_FPMIN } else { d1 }
+        let c1 = 1.0 + aa / c
+        let cc = if std.f64.abs(c1) < BETA_FPMIN { BETA_FPMIN } else { c1 }
+        let d_inv = 1.0 / dd
+        let h1 = h * d_inv * cc
+
+        let aa2 = -(a + mf) * (qab + mf) * x / ((a + m2) * (qap + m2))
+        let d2 = 1.0 + aa2 * d_inv
+        let dd2 = if std.f64.abs(d2) < BETA_FPMIN { BETA_FPMIN } else { d2 }
+        let c2 = 1.0 + aa2 / cc
+        let cc2 = if std.f64.abs(c2) < BETA_FPMIN { BETA_FPMIN } else { c2 }
+        let d_final = 1.0 / dd2
+        let del = d_final * cc2
+        let h2 = h1 * del
+        if std.f64.abs(del - 1.0) < BETA_EPS { break h2 }
+        continue(m + 1, h2, cc2, d_final)
+    }
+    result
+}
+
+/// Regularized incomplete beta function I_x(a, b).
+pub fn betainc(a: f64, b: f64, x: f64) -> f64 fails { bml.core.Error } {
+    if !std.f64.is_finite(a) || !std.f64.is_finite(b) || !std.f64.is_finite(x) || a <= 0.0 || b <= 0.0 || x < 0.0 || x > 1.0 {
+        fail bml.core.Error.InvalidConfig { code: 401 }
+    }
+    if x == 0.0 { return 0.0 }
+    if x == 1.0 { return 1.0 }
+    let ln_bt = lgamma(a + b) - lgamma(a) - lgamma(b) + a * x.ln() + b * std.f64.log1p(-x)
+    let bt = ln_bt.exp()
+    if x < (a + 1.0) / (a + b + 2.0) {
+        bt * betacf(a, b, x) / a
+    } else {
+        1.0 - bt * betacf(b, a, 1.0 - x) / b
+    }
+}
+
+priv fn gser(a: f64, x: f64) -> f64 {
+    let ap = a
+    let sum = 1.0 / a
+    let del = sum
+    let result = loop (n: u64 = 1, ap: f64 = ap, del: f64 = del, sum: f64 = sum) {
+        if n > 1000 { break sum }
+        let ap1 = ap + 1.0
+        let del1 = del * x / ap1
+        let sum1 = sum + del1
+        if std.f64.abs(del1) < std.f64.abs(sum1) * GAMMA_EPS { break sum1 }
+        continue(n + 1, ap1, del1, sum1)
+    }
+    let _ = a
+    result * (-x + a * x.ln() - lgamma(a)).exp()
+}
+
+priv fn gcf(a: f64, x: f64) -> f64 {
+    let b = x + 1.0 - a
+    let c = 1.0 / GAMMA_FPMIN
+    let mutd = 1.0 / b
+    let h = mutd
+    let result = loop (i: u64 = 1, b: f64 = b, c: f64 = c, d: f64 = mutd, h: f64 = h) {
+        if i > 1000 { break h }
+        let an = -i.to_f64() * (i.to_f64() - a)
+        let b1 = b + 2.0
+        let d1 = an * d + b1
+        let dd = if std.f64.abs(d1) < GAMMA_FPMIN { GAMMA_FPMIN } else { d1 }
+        let c1 = b1 + an / c
+        let cc = if std.f64.abs(c1) < GAMMA_FPMIN { GAMMA_FPMIN } else { c1 }
+        let d_inv = 1.0 / dd
+        let del = d_inv * cc
+        let h1 = h * del
+        if std.f64.abs(del - 1.0) < GAMMA_EPS { break h1 }
+        continue(i + 1, b1, cc, d_inv, h1)
+    }
+    result * (-x + a * a_ln_safe(x) - lgamma(a)).exp()
+}
+
+priv fn a_ln_safe(x: f64) -> f64 { x.ln() }
+
+/// Regularized lower incomplete gamma function P(a, x).
+pub fn gammainc_p(a: f64, x: f64) -> f64 fails { bml.core.Error } {
+    if !std.f64.is_finite(a) || !std.f64.is_finite(x) || a <= 0.0 || x < 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 402 }
+    }
+    if x == 0.0 { return 0.0 }
+    if x < a + 1.0 { gser(a, x) } else { 1.0 - gcf(a, x) }
+}
+
+/// Regularized upper incomplete gamma function Q(a, x) = 1 - P(a, x).
+pub fn gammainc_q(a: f64, x: f64) -> f64 fails { bml.core.Error } {
+    1.0 - gammainc_p(a, x)?
+}
+
+/// Student t density with df degrees of freedom.
+pub fn t_pdf(t: f64, df: f64) -> f64 fails { bml.core.Error } {
+    if !std.f64.is_finite(df) || df <= 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 403 }
+    }
+    let log_norm = lgamma((df + 1.0) / 2.0) - lgamma(df / 2.0) - 0.5 * (df * PI).ln()
+    (log_norm - ((df + 1.0) / 2.0) * std.f64.log1p(t * t / df)).exp()
+}
+
+/// Student t cumulative distribution with df degrees of freedom.
+pub fn t_cdf(t: f64, df: f64) -> f64 fails { bml.core.Error } {
+    if !std.f64.is_finite(df) || df <= 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 403 }
+    }
+    if std.f64.is_nan(t) { return t }
+    let x = df / (df + t * t)
+    let tail = 0.5 * betainc(df / 2.0, 0.5, x)?
+    if t >= 0.0 { 1.0 - tail } else { tail }
+}
+
+/// Student t quantile via bracket doubling + bisection on the CDF.
+pub fn t_ppf(p: f64, df: f64) -> f64 fails { bml.core.Error } {
+    if !std.f64.is_finite(df) || df <= 0.0 || std.f64.is_nan(p) || p < 0.0 || p > 1.0 {
+        fail bml.core.Error.InvalidConfig { code: 403 }
+    }
+    if p == 0.0 { return -std.f64.INFINITY }
+    if p == 1.0 { return std.f64.INFINITY }
+    if p == 0.5 { return 0.0 }
+    let target_upper = p > 0.5
+    let target = if target_upper { p } else { 1.0 - p }
+    let lo0: f64 = 0.0
+    let hi0: f64 = 1.0e6
+    let (b_lo, b_hi) = loop (step: u64 = 0, lo: f64 = lo0, hi: f64 = hi0) {
+        if step >= 900 || hi >= 1.0e300 { break (lo, hi) }
+        if t_cdf(hi, df)? >= target { break (lo, hi) }
+        continue(step + 1, hi, hi * 2.0)
+    }
+    let root = loop (i: u64 = 0, lo: f64 = b_lo, hi: f64 = b_hi) {
+        if i >= 200 { break 0.5 * (lo + hi) }
+        let mid = 0.5 * (lo + hi)
+        let c = t_cdf(mid, df)?
+        if c < target { continue(i + 1, mid, hi) }
+        continue(i + 1, lo, mid)
+    }
+    if target_upper { root } else { -root }
+}
+
+/// Chi-square CDF with df degrees of freedom.
+pub fn chi2_cdf(x: f64, df: f64) -> f64 fails { bml.core.Error } {
+    if !std.f64.is_finite(df) || df <= 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 404 }
+    }
+    if std.f64.is_nan(x) { return x }
+    if x <= 0.0 { return 0.0 }
+    gammainc_p(df / 2.0, x / 2.0)?
+}
+
+/// Chi-square quantile via dynamic upper-bracket doubling + bisection on the CDF.
+pub fn chi2_ppf(p: f64, df: f64) -> f64 fails { bml.core.Error } {
+    if !std.f64.is_finite(df) || df <= 0.0 || std.f64.is_nan(p) || p < 0.0 || p > 1.0 {
+        fail bml.core.Error.InvalidConfig { code: 404 }
+    }
+    if p == 0.0 { return 0.0 }
+    if p == 1.0 { return std.f64.INFINITY }
+    let hi0 = if df * 2.0 > 10.0 { df * 2.0 } else { 10.0 }
+    let (b_lo, b_hi) = loop (step: u64 = 0, lo: f64 = 0.0, hi: f64 = hi0) {
+        if step >= 1000 || hi >= 1.0e300 { break (lo, hi) }
+        if chi2_cdf(hi, df)? >= p { break (lo, hi) }
+        continue(step + 1, hi, hi * 2.0)
+    }
+    let result = loop (i: u64 = 0, lo: f64 = b_lo, hi: f64 = b_hi) {
+        if i >= 200 { break 0.5 * (lo + hi) }
+        let mid = 0.5 * (lo + hi)
+        let c = chi2_cdf(mid, df)?
+        if c < p { continue(i + 1, mid, hi) }
+        continue(i + 1, lo, mid)
+    }
+    result
+}
+
+/// F distribution CDF with d1 and d2 degrees of freedom.
+pub fn f_cdf(f: f64, d1: f64, d2: f64) -> f64 fails { bml.core.Error } {
+    if !std.f64.is_finite(d1) || !std.f64.is_finite(d2) || d1 <= 0.0 || d2 <= 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 405 }
+    }
+    if std.f64.is_nan(f) { return f }
+    if f <= 0.0 { return 0.0 }
+    let x = (d1 * f) / (d1 * f + d2)
+    betainc(d1 / 2.0, d2 / 2.0, x)?
+}
+
+/// F distribution quantile via bracket doubling + bisection on the CDF.
+pub fn f_ppf(p: f64, d1: f64, d2: f64) -> f64 fails { bml.core.Error } {
+    if !std.f64.is_finite(d1) || !std.f64.is_finite(d2) || d1 <= 0.0 || d2 <= 0.0 || std.f64.is_nan(p) || p < 0.0 || p > 1.0 {
+        fail bml.core.Error.InvalidConfig { code: 405 }
+    }
+    if p == 0.0 { return 0.0 }
+    if p == 1.0 { return std.f64.INFINITY }
+    let (b_lo, b_hi) = loop (step: u64 = 0, lo: f64 = 0.0, hi: f64 = 1.0e6) {
+        if step >= 900 || hi >= 1.0e300 { break (lo, hi) }
+        if f_cdf(hi, d1, d2)? >= p { break (lo, hi) }
+        continue(step + 1, hi, hi * 2.0)
+    }
+    let result = loop (i: u64 = 0, lo: f64 = b_lo, hi: f64 = b_hi) {
+        if i >= 200 { break 0.5 * (lo + hi) }
+        let mid = 0.5 * (lo + hi)
+        let c = f_cdf(mid, d1, d2)?
+        if c < p { continue(i + 1, mid, hi) }
+        continue(i + 1, lo, mid)
+    }
+    result
+}
+
+test "regularized incomplete beta" {
+    assert (betainc(2.0, 3.0, 0.5)? - 0.6875).abs() < 1e-12
+    assert (betainc(0.5, 0.5, 0.5)? - 0.5).abs() < 1e-12
+    assert betainc(2.0, 3.0, 0.0)? == 0.0
+    assert betainc(2.0, 3.0, 1.0)? == 1.0
+}
+
+test "student t cdf and ppf" {
+    assert (t_cdf(0.0, 10.0)? - 0.5).abs() < 1e-14
+    assert (t_cdf(2.2281388519649385, 10.0)? - 0.975).abs() < 1e-10
+    assert (t_cdf(-2.2281388519649385, 10.0)? - 0.025).abs() < 1e-10
+    assert (t_ppf(0.975, 10.0)? - 2.2281388519649385).abs() < 1e-7
+    assert (t_ppf(0.025, 10.0)? + 2.2281388519649385).abs() < 1e-7
+    assert (t_ppf(0.5, 10.0)?).abs() < 1e-15
+    assert (t_cdf(1.959963984540054, 1.0e9)? - 0.975).abs() < 1e-7
+}
+
+test "chi-square and F distributions" {
+    assert (chi2_cdf(9.487729036781154, 4.0)? - 0.95).abs() < 1e-10
+    assert (chi2_cdf(3.841458820694124, 1.0)? - 0.95).abs() < 1e-10
+    assert (chi2_ppf(0.95, 4.0)? - 9.487729036781154).abs() < 1e-7
+    // High-quantile chi2_ppf beyond initial hi0 = max(2*df, 10)
+    let q_high = chi2_ppf(0.9999, 4.0)?
+    assert q_high > 20.0
+    assert (chi2_cdf(q_high, 4.0)? - 0.9999).abs() < 1e-10
+    let q_large_df = chi2_ppf(0.99999, 50.0)?
+    assert q_large_df > 100.0
+    assert (chi2_cdf(q_large_df, 50.0)? - 0.99999).abs() < 1e-10
+    assert (f_cdf(4.102821015130399, 2.0, 10.0)? - 0.95).abs() < 1e-9
+    assert (f_ppf(0.95, 2.0, 10.0)? - 4.102821015130399).abs() < 1e-6
+    assert (f_cdf(0.0, 2.0, 10.0)?) == 0.0
+}

@@ -1,0 +1,245 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "statsmodels/probit_overlap",
+  "module": "statsmodels",
+  "upstream": {
+    "package": "statsmodels",
+    "version": "0.15.0",
+    "function": "statsmodels.api.GLM"
+  },
+  "operation": "probit",
+  "inputs": {
+    "X": {
+      "dtype": "f64",
+      "shape": [
+        8,
+        1
+      ],
+      "data": [
+        [
+          -3.0
+        ],
+        [
+          -2.0
+        ],
+        [
+          -1.5
+        ],
+        [
+          -1.0
+        ],
+        [
+          1.0
+        ],
+        [
+          1.5
+        ],
+        [
+          2.0
+        ],
+        [
+          3.0
+        ]
+      ]
+    },
+    "y": {
+      "dtype": "f64",
+      "shape": [
+        8
+      ],
+      "data": [
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        1.0
+      ]
+    }
+  },
+  "options": {
+    "add_intercept": true,
+    "tol": 1e-12,
+    "max_iter": 200
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "params": {
+        "dtype": "f64",
+        "shape": [
+          2
+        ],
+        "data": [
+          8.881784197001252e-16,
+          0.5904452817298622
+        ]
+      },
+      "bse": {
+        "dtype": "f64",
+        "shape": [
+          2
+        ],
+        "data": [
+          0.5588699730054554,
+          0.32180774091380027
+        ]
+      },
+      "zvalues": {
+        "dtype": "f64",
+        "shape": [
+          2
+        ],
+        "data": [
+          1.589239827868611e-15,
+          1.8347765036765211
+        ]
+      },
+      "pvalues": {
+        "dtype": "f64",
+        "shape": [
+          2
+        ],
+        "data": [
+          0.9999999999999988,
+          0.06653881140564082
+        ]
+      },
+      "fitted": {
+        "dtype": "f64",
+        "shape": [
+          8
+        ],
+        "data": [
+          0.0382524350325449,
+          0.1188231002725968,
+          0.18789824928601656,
+          0.2774460800504177,
+          0.7225539199495828,
+          0.8121017507139838,
+          0.8811768997274035,
+          0.9617475649674553
+        ]
+      },
+      "pearson_residuals": {
+        "dtype": "f64",
+        "shape": [
+          8
+        ],
+        "data": [
+          -0.19943390610509293,
+          -0.3672137106254185,
+          -0.4810122574291761,
+          1.6137855935453498,
+          -1.613785593545352,
+          0.4810122574291754,
+          0.3672137106254179,
+          0.19943390610509243
+        ]
+      },
+      "deviance_residuals": {
+        "dtype": "f64",
+        "shape": [
+          8
+        ],
+        "data": [
+          -0.2792965063504073,
+          -0.5029848485992294,
+          -0.6451815836024504,
+          1.6013298665797433,
+          -1.6013298665797449,
+          0.6451815836024495,
+          0.5029848485992287,
+          0.27929650635040654
+        ]
+      },
+      "nobs": 8,
+      "df_resid": 6,
+      "llf": -3.311516913799998,
+      "aic": 10.623033827599997,
+      "bic": 10.781916910959668,
+      "deviance": 6.623033827599996,
+      "scale": 1.0
+    }
+  },
+  "comparators": {
+    "params": {
+      "kind": "close",
+      "rtol": 1e-07,
+      "atol": 1e-08
+    },
+    "bse": {
+      "kind": "close",
+      "rtol": 1e-07,
+      "atol": 1e-08
+    },
+    "zvalues": {
+      "kind": "close",
+      "rtol": 1e-07,
+      "atol": 1e-08
+    },
+    "pvalues": {
+      "kind": "close",
+      "rtol": 1e-07,
+      "atol": 1e-08
+    },
+    "fitted": {
+      "kind": "close",
+      "rtol": 1e-07,
+      "atol": 1e-08
+    },
+    "pearson_residuals": {
+      "kind": "close",
+      "rtol": 1e-07,
+      "atol": 1e-08
+    },
+    "deviance_residuals": {
+      "kind": "close",
+      "rtol": 1e-07,
+      "atol": 1e-08
+    },
+    "nobs": {
+      "kind": "int_exact"
+    },
+    "df_resid": {
+      "kind": "int_exact"
+    },
+    "llf": {
+      "kind": "close",
+      "rtol": 1e-07,
+      "atol": 1e-08
+    },
+    "aic": {
+      "kind": "close",
+      "rtol": 1e-07,
+      "atol": 1e-08
+    },
+    "bic": {
+      "kind": "close",
+      "rtol": 1e-07,
+      "atol": 1e-08
+    },
+    "deviance": {
+      "kind": "close",
+      "rtol": 1e-07,
+      "atol": 1e-08
+    },
+    "scale": {
+      "kind": "close",
+      "rtol": 1e-07,
+      "atol": 1e-08
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-07,
+    "atol": 1e-08
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_statsmodels.py",
+    "recipe": "sm.GLM(y, sm.add_constant(x), family=Binomial(Probit())).fit(tol=1e-13, maxiter=200) Fisher-scoring probit on 8x1 binary overlap data.",
+    "notes": "Fisher-scoring IRLS general GLM parity: params, bse, z, p, fitted, Pearson/deviance residuals, llf, deviance, scale, AIC, BIC (-2*llf + k*ln(n)).",
+    "generated_on": "2026-12-23"
+  }
+}

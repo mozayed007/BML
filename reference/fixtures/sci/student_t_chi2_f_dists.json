@@ -1,0 +1,210 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "sci/student_t_chi2_f_dists",
+  "module": "sci",
+  "upstream": {
+    "package": "scipy",
+    "version": "1.18.1",
+    "function": "scipy.stats.t"
+  },
+  "operation": "student_t_chi2_f_dists",
+  "inputs": {
+    "t_x": {
+      "dtype": "f64",
+      "shape": [
+        5
+      ],
+      "data": [
+        -2.0,
+        -0.5,
+        0.0,
+        1.0,
+        2.5
+      ]
+    },
+    "p": {
+      "dtype": "f64",
+      "shape": [
+        5
+      ],
+      "data": [
+        0.025,
+        0.25,
+        0.5,
+        0.75,
+        0.95
+      ]
+    },
+    "chi2_x": {
+      "dtype": "f64",
+      "shape": [
+        4
+      ],
+      "data": [
+        0.5,
+        2.0,
+        4.0,
+        9.5
+      ]
+    },
+    "f_x": {
+      "dtype": "f64",
+      "shape": [
+        4
+      ],
+      "data": [
+        0.5,
+        1.5,
+        3.0,
+        5.0
+      ]
+    }
+  },
+  "options": {
+    "df_t": 8.0,
+    "df_chi2": 4.0,
+    "d1": 3.0,
+    "d2": 10.0
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "t_pdf": {
+        "dtype": "f64",
+        "shape": [
+          5
+        ],
+        "data": [
+          0.0623680846346818,
+          0.3366938979282275,
+          0.38669902096139325,
+          0.2276075801453031,
+          0.028781347589314513
+        ]
+      },
+      "t_cdf": {
+        "dtype": "f64",
+        "shape": [
+          5
+        ],
+        "data": [
+          0.04025811897863131,
+          0.3152680377784882,
+          0.5,
+          0.8267032464563329,
+          0.981528981143188
+        ]
+      },
+      "t_ppf": {
+        "dtype": "f64",
+        "shape": [
+          5
+        ],
+        "data": [
+          -2.3060041352041662,
+          -0.7063866126448388,
+          0.0,
+          0.7063866126448388,
+          1.8595480375308973
+        ]
+      },
+      "chi2_cdf": {
+        "dtype": "f64",
+        "shape": [
+          4
+        ],
+        "data": [
+          0.026499021160743912,
+          0.2642411176571153,
+          0.5939941502901616,
+          0.9502527525820563
+        ]
+      },
+      "chi2_ppf": {
+        "dtype": "f64",
+        "shape": [
+          5
+        ],
+        "data": [
+          0.4844185570879299,
+          1.9225575262295542,
+          3.3566939800333224,
+          5.38526905777939,
+          9.487729036781154
+        ]
+      },
+      "f_cdf": {
+        "dtype": "f64",
+        "shape": [
+          4
+        ],
+        "data": [
+          0.30937775446644245,
+          0.7262234440214034,
+          0.9182530481901753,
+          0.9773860772489038
+        ]
+      },
+      "f_ppf": {
+        "dtype": "f64",
+        "shape": [
+          5
+        ],
+        "data": [
+          0.06935321586551406,
+          0.4090533620943785,
+          0.8450805765917141,
+          1.6028488305554063,
+          3.7082648190468435
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "t_pdf": {
+      "kind": "close",
+      "rtol": 1e-06,
+      "atol": 1e-07
+    },
+    "t_cdf": {
+      "kind": "close",
+      "rtol": 1e-06,
+      "atol": 1e-07
+    },
+    "t_ppf": {
+      "kind": "close",
+      "rtol": 1e-06,
+      "atol": 1e-07
+    },
+    "chi2_cdf": {
+      "kind": "close",
+      "rtol": 1e-06,
+      "atol": 1e-07
+    },
+    "chi2_ppf": {
+      "kind": "close",
+      "rtol": 1e-06,
+      "atol": 1e-07
+    },
+    "f_cdf": {
+      "kind": "close",
+      "rtol": 1e-06,
+      "atol": 1e-07
+    },
+    "f_ppf": {
+      "kind": "close",
+      "rtol": 1e-06,
+      "atol": 1e-07
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-06,
+    "atol": 1e-07
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_numeric_core.py",
+    "recipe": "scipy.stats.{t(df=8), chi2(df=4), f(3, 10)} pdf/cdf/ppf.",
+    "notes": "continuous inference distributions via incomplete beta/gamma and CDF bisection",
+    "generated_on": "2026-12-23"
+  }
+}

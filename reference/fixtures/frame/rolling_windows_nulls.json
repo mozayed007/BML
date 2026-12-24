@@ -1,0 +1,148 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "frame/rolling_windows_nulls",
+  "module": "frame",
+  "upstream": {
+    "package": "pandas",
+    "version": "3.1.2",
+    "function": "pandas.Series.rolling"
+  },
+  "operation": "rolling_windows",
+  "inputs": {
+    "frame": "{\"columns\":[{\"name\":\"v\",\"dtype\":\"f64\",\"data\":[2.0,0.0,4.0,6.0,0.0,0.0,10.0,14.0],\"valid\":[true,false,true,true,false,false,true,true]}]}"
+  },
+  "options": {
+    "window": 3,
+    "min_periods": 2
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "rolling_sum": {
+        "dtype": "f64",
+        "shape": [
+          8
+        ],
+        "data": [
+          0.0,
+          0.0,
+          6.0,
+          10.0,
+          10.0,
+          0.0,
+          0.0,
+          24.0
+        ]
+      },
+      "rolling_mean": {
+        "dtype": "f64",
+        "shape": [
+          8
+        ],
+        "data": [
+          0.0,
+          0.0,
+          3.0,
+          5.0,
+          5.0,
+          0.0,
+          0.0,
+          12.0
+        ]
+      },
+      "rolling_std": {
+        "dtype": "f64",
+        "shape": [
+          8
+        ],
+        "data": [
+          0.0,
+          0.0,
+          1.4142135623730951,
+          1.4142135623730951,
+          1.4142135623730951,
+          0.0,
+          0.0,
+          2.8284271247461903
+        ]
+      },
+      "rolling_min": {
+        "dtype": "f64",
+        "shape": [
+          8
+        ],
+        "data": [
+          0.0,
+          0.0,
+          2.0,
+          4.0,
+          4.0,
+          0.0,
+          0.0,
+          10.0
+        ]
+      },
+      "rolling_max": {
+        "dtype": "f64",
+        "shape": [
+          8
+        ],
+        "data": [
+          0.0,
+          0.0,
+          4.0,
+          6.0,
+          6.0,
+          0.0,
+          0.0,
+          14.0
+        ]
+      },
+      "sum_valid": "0|0|1|1|1|0|0|1",
+      "std_valid": "0|0|1|1|1|0|0|1"
+    }
+  },
+  "comparators": {
+    "rolling_sum": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    },
+    "rolling_mean": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    },
+    "rolling_std": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    },
+    "rolling_min": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    },
+    "rolling_max": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    },
+    "sum_valid": {
+      "kind": "exact"
+    },
+    "std_valid": {
+      "kind": "exact"
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-12,
+    "atol": 1e-12
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_frame.py",
+    "recipe": "Series.rolling(window=3, min_periods=2) sum/mean/std(ddof=1)/min/max with skip-null counting.",
+    "notes": "pandas oracle for bml.frame; string outputs summarize schemas/keys/masks, numeric arrays compare values.",
+    "generated_on": "2026-12-23"
+  }
+}

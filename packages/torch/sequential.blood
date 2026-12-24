@@ -1,0 +1,78 @@
+namespace bml.torch
+
+/// Activation applied between Sequential layers (not after the last one).
+@derive(Copy, Eq)
+pub enum Activation {
+    Relu
+    Sigmoid
+    Tanh
+    Identity
+}
+
+/// A stack of Linear layers with one shared inter-layer activation:
+/// h = act(x @ W1 + b1); ...; y = h @ Wn + bn. `dims` in the constructor
+/// lists every width including input and output, e.g. [2, 8, 1] is a
+/// 2 -> 8 -> 1 network. There are no stored closures or trait objects:
+/// the layer list is plain data over the same Linear parameters Mlp uses.
+pub struct Sequential {
+    pub layers: Vec<Linear>
+    pub activation: Activation
+}
+
+/// Build a Sequential from layer widths. Child seeds are derived in order
+/// from SplitMix64(seed); each Linear draws Glorot-uniform weights.
+/// Fails if fewer than two widths are given or any width is 0.
+pub fn Sequential.new(mut s: Session, seed: u64, dims: Vec<u64>, activation: Activation) -> Sequential fails { bml.core.Error } {
+    if dims.len() < 2 {
+        fail bml.core.Error.InvalidConfig { code: ERR_LAYER_SHAPE }
+    }
+    for d in dims {
+        if d == 0 {
+            fail bml.core.Error.InvalidConfig { code: ERR_ZERO_DIM }
+        }
+    }
+    let rng = bml.core.SplitMix64.new(seed)
+    let layers: Vec<Linear> = []
+    for i in 0..(dims.len() - 1) {
+        let child_seed = rng.next_u64()
+        let layer = Linear.new(mut s, child_seed, dims[i], dims[i + 1])?
+        layers.push(layer)
+    }
+    Sequential { layers, activation }
+}
+
+/// Apply every layer in order, with the activation between layers only.
+pub fn Sequential.forward(seq: Sequential, mut s: Session, x_id: u64) -> u64 fails { bml.core.Error } {
+    if seq.layers.len() == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_LAYER_SHAPE }
+    }
+    let cur = x_id
+    for i in 0..seq.layers.len() {
+        let layer = seq.layers[i]
+        let next = Linear.forward(layer, mut s, cur)?
+        let last = i + 1 == seq.layers.len()
+        let activated = if last {
+            next
+        } else {
+            match seq.activation {
+                .Relu => relu(mut s, next)?,
+                .Sigmoid => sigmoid(mut s, next)?,
+                .Tanh => tanh(mut s, next)?,
+                .Identity => next,
+            }
+        }
+        cur = activated
+    }
+    cur
+}
+
+/// Parameter IDs in layer order: [W1, b1, W2, b2, ...].
+pub fn Sequential.parameters(seq: Sequential) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..seq.layers.len() {
+        let layer = seq.layers[i]
+        out.push(layer.weight)
+        out.push(layer.bias)
+    }
+    out
+}

@@ -1,0 +1,250 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "pipeline/scaler_ridge",
+  "module": "pipeline",
+  "upstream": {
+    "package": "scikit-learn",
+    "version": "1.10.0",
+    "function": "sklearn.pipeline.Pipeline"
+  },
+  "operation": "pipeline_scaler_ridge",
+  "inputs": {
+    "X_train": {
+      "dtype": "f64",
+      "shape": [
+        8,
+        3
+      ],
+      "data": [
+        [
+          -1.3971,
+          -1.7026,
+          1.4325
+        ],
+        [
+          0.9518,
+          0.7708,
+          -0.7719
+        ],
+        [
+          0.7159,
+          1.3185,
+          1.985
+        ],
+        [
+          0.479,
+          -0.0818,
+          2.1898
+        ],
+        [
+          0.5935,
+          -0.2851,
+          0.1723
+        ],
+        [
+          -1.5877,
+          -0.9156,
+          1.249
+        ],
+        [
+          -0.2621,
+          0.1523,
+          0.1261
+        ],
+        [
+          0.4042,
+          -0.2318,
+          -0.137
+        ]
+      ]
+    },
+    "y_train": {
+      "dtype": "f64",
+      "shape": [
+        8
+      ],
+      "data": [
+        2.836752,
+        -0.030287,
+        0.689356,
+        2.934847,
+        2.188608,
+        0.692382,
+        -0.252834,
+        1.727628
+      ]
+    },
+    "X_eval": {
+      "dtype": "f64",
+      "shape": [
+        4,
+        3
+      ],
+      "data": [
+        [
+          0.7634,
+          1.1669,
+          -3.0416
+        ],
+        [
+          0.5862,
+          -0.3412,
+          0.6265
+        ],
+        [
+          -0.1235,
+          0.9991,
+          0.6828
+        ],
+        [
+          -1.6876,
+          0.2703,
+          0.2125
+        ]
+      ]
+    },
+    "y_eval": {
+      "dtype": "f64",
+      "shape": [
+        4
+      ],
+      "data": [
+        -2.774306,
+        2.668851,
+        -1.125869,
+        -2.323285
+      ]
+    }
+  },
+  "options": {
+    "steps": [
+      "standard_scaler",
+      "ridge"
+    ],
+    "scaler": {
+      "with_mean": true,
+      "with_std": true
+    },
+    "model": {
+      "alpha": 1.0,
+      "fit_intercept": true
+    },
+    "save_reload_check": true
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "scaler_mean": {
+        "dtype": "f64",
+        "shape": [
+          3
+        ],
+        "data": [
+          -0.01281249999999999,
+          -0.12191249999999998,
+          0.7807250000000001
+        ]
+      },
+      "scaler_scale": {
+        "dtype": "f64",
+        "shape": [
+          3
+        ],
+        "data": [
+          0.9153933422817484,
+          0.8743385734906987,
+          1.0081816053544124
+        ]
+      },
+      "coef": {
+        "dtype": "f64",
+        "shape": [
+          3
+        ],
+        "data": [
+          0.8030536084293927,
+          -1.0857004207348704,
+          0.5634780806882363
+        ]
+      },
+      "intercept": 1.3483065,
+      "predict": {
+        "dtype": "f64",
+        "shape": [
+          4
+        ],
+        "data": [
+          -1.7074268154520524,
+          2.0599071375090445,
+          -0.19553300117190964,
+          -0.9255558006371509
+        ]
+      },
+      "score": 0.7638205446295173
+    }
+  },
+  "comparators": {
+    "scaler_mean": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-09
+    },
+    "scaler_scale": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-09
+    },
+    "coef": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-09
+    },
+    "intercept": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-09
+    },
+    "predict": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-09
+    },
+    "score": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-09
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-08,
+    "atol": 1e-09
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_pipeline.py",
+    "recipe": "Pipeline([('scaler', StandardScaler()), ('ridge', Ridge(alpha=1.0, fit_intercept=True))]).fit(X_train, y_train) on deterministic 8x3 data (seed 4101); evaluate predict/score on deterministic 4x3 X_eval (seed 4102); coef is on standardized features; intercept is on the original y scale.",
+    "notes": "End-to-end pipeline: scaler fit on X_train only, ridge fit on scaled X_train with unpenalized intercept; evaluation transforms X_eval with the fitted scaler. Save/reload must be bit-identical (see metadata.save_reload).",
+    "generated_on": "2026-12-23"
+  },
+  "metadata": {
+    "dataset_seed": 4101,
+    "eval_seed": 4102,
+    "design_rank": 3,
+    "design_condition_number": 3.437172942511498,
+    "eval_recipe": "RandomState(4102); X_eval=round(normal((4,3)),4); y_eval=round(X_eval@[1.5,-2.0,0.75]+0.6+round(0.15*normal(4),6),6)",
+    "coef_definition": "ridge weights on standardized features (w_scaled)",
+    "score_definition": "R^2 on (X_eval, y_eval)",
+    "save_reload": {
+      "required": true,
+      "expectation": "bit_identical",
+      "description": "The conformance binary must fit the pipeline, emit outputs, serialize the fitted pipeline with Blood's own save format, reload it, and recompute all outputs. Reloaded outputs must be bit-identical to the pre-save outputs and match the expected values within tolerance.",
+      "fields_checked": [
+        "scaler_mean",
+        "scaler_scale",
+        "coef",
+        "intercept",
+        "predict",
+        "score"
+      ]
+    }
+  }
+}
