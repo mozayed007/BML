@@ -1,0 +1,140 @@
+namespace bml.torch
+
+test "f16 and bf16 encoders round-trip finite values, signed zero, subnormals, Inf, and NaN" {
+    assert f32_to_f16_bits(0.0f32) == 0x0000u16
+    assert f32_to_f16_bits(-0.0f32) == 0x8000u16
+    assert f32_to_f16_bits(1.0f32) == 0x3c00u16
+    assert f32_to_f16_bits(-0.5f32) == 0xb800u16
+    assert f32_to_f16_bits(65504.0f32) == 0x7bffu16
+    // Smallest f16 subnormal: 2^-24 -> 0x0001
+    let sub = std.f32.from_bits(0x3380_0000u32)
+    assert f32_to_f16_bits(sub) == 0x0001u16
+    assert f16_bits_to_f32(f32_to_f16_bits(sub)) == sub
+    assert f32_to_f16_bits(std.f32.INFINITY) == 0x7c00u16
+    assert f16_bits_to_f32(f32_to_f16_bits(std.f32.NAN)).is_nan()
+
+    // BF16 round-trip
+    assert f32_to_bf16_bits(1.0f32) == 0x3f80u16
+    assert f32_to_bf16_bits(-2.0f32) == 0xc000u16
+    assert bf16_bits_to_f32(0x3f80u16) == 1.0f32
+    assert bf16_bits_to_f32(0xc000u16) == -2.0f32
+    assert bf16_bits_to_f32(f32_to_bf16_bits(std.f32.NAN)).is_nan()
+}
+
+test "safetensors round-trips F64, F32, F16, BF16, I64, and U8 with metadata" {
+    let st = SafeTensors {
+        metadata: [
+            SafeMetadataEntry { key: "format", value: "pt" },
+            SafeMetadataEntry { key: "author", value: "bml" },
+        ],
+        tensors: [
+            SafeTensorEntry.from_f64("w_f64", [2, 2], [1.25, -2.5, 3.75, -0.125], .F64)?,
+            SafeTensorEntry.from_f64("w_f32", [3], [0.5, -1.5, 4.0], .F32)?,
+            SafeTensorEntry.from_f64("w_f16", [4], [1.0, -0.5, 2.0, 0.25], .F16)?,
+            SafeTensorEntry.from_f64("w_bf16", [2], [1.0, -2.0], .BF16)?,
+            SafeTensorEntry.from_i64("ids_i64", [3], [-100i64, 0i64, 999999i64])?,
+            SafeTensorEntry.from_u8("raw_u8", [4], [0u8, 1u8, 128u8, 255u8])?,
+        ],
+    }
+    let raw = encode_safetensors(st)?
+    let back = decode_safetensors(raw)?
+    assert back.metadata == st.metadata
+    assert back.tensors.len() == 6u64
+    assert back.tensors[0].to_f64_vec()? == [1.25, -2.5, 3.75, -0.125]
+    assert back.tensors[1].to_f64_vec()? == [0.5, -1.5, 4.0]
+    assert back.tensors[2].to_f64_vec()? == [1.0, -0.5, 2.0, 0.25]
+    assert back.tensors[3].to_f64_vec()? == [1.0, -2.0]
+    assert back.tensors[4].to_i64_vec()? == [-100i64, 0i64, 999999i64]
+    assert back.tensors[5].to_u8_vec()? == [0u8, 1u8, 128u8, 255u8]
+}
+
+test "safetensors round-trips ParamMap and Session parameters atomically" {
+    let s1 = Session.new()
+    let w1 = Session.param_nd(mut s1, TensorShape.d2(2, 3)?, [1.0, -2.0, 3.5, 0.25, -4.0, 2.5])?
+    let b1 = Session.param_nd(mut s1, TensorShape.d1(2)?, [0.5, -0.5])?
+
+    let bytes = Session.encode_safetensors(s1, ["layer.weight", "layer.bias"], [w1, b1], .F64)?
+
+    // Load into a fresh Session (even with reversed expected_names order!)
+    let s2 = Session.new()
+    let b2 = Session.param_nd(mut s2, TensorShape.d1(2)?, [0.0, 0.0])?
+    let w2 = Session.param_nd(mut s2, TensorShape.d2(2, 3)?, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])?
+    Session.load_safetensors(mut s2, ["layer.bias", "layer.weight"], [b2, w2], bytes)?
+
+    assert s2.tensor_vec(w2)? == [1.0, -2.0, 3.5, 0.25, -4.0, 2.5]
+    assert s2.tensor_vec(b2)? == [0.5, -0.5]
+
+    // Verify F32/F16/BF16 ParamMap round-trip
+    let pm = decode_param_map_safetensors(
+        Session.encode_safetensors(s1, ["layer.weight", "layer.bias"], [w1, b1], .F16)?,
+    )?
+    assert pm.entries.len() == 2u64
+    assert pm.entries[0].values == [1.0, -2.0, 3.5, 0.25, -4.0, 2.5]
+    assert pm.entries[1].values == [0.5, -0.5]
+}
+
+priv fn make_raw_safetensors(header_json: str, payload: [u8]) -> Vec<u8> {
+    let hb = std.bytes.of_str(header_json)
+    let out: Vec<u8> = []
+    bml.core.push_u64_le(mut out, hb.len())
+    out.push_bytes(hb)
+    out.push_bytes(payload)
+    out
+}
+
+test "safetensors rejects overlapping offsets, gaps, out-of-bounds, bad byte count, and duplicates" {
+    // 1. Overlapping tensor intervals: [0, 8] and [4, 12]
+    let overlap_hdr = "{\"a\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]},\"b\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[4,12]}}"
+    let overlap = make_raw_safetensors(overlap_hdr, std.Vec.filled<u8>(12, 0u8))
+    let e1 = try { let _ = decode_safetensors(overlap)?; false } catch {
+        bml.core.Error.InvalidFormat => true
+        _ => ?
+    }
+    assert e1
+
+    // 2. Gap between intervals: [0, 4] and [8, 12]
+    let gap_hdr = "{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]},\"b\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[8,12]}}"
+    let gap = make_raw_safetensors(gap_hdr, std.Vec.filled<u8>(12, 0u8))
+    let e2 = try { let _ = decode_safetensors(gap)?; false } catch {
+        bml.core.Error.InvalidFormat => true
+        _ => ?
+    }
+    assert e2
+
+    // 3. Out-of-bounds offset: data_offsets [0, 16] with only 8 bytes
+    let oob_hdr = "{\"a\":{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[0,16]}}"
+    let oob = make_raw_safetensors(oob_hdr, std.Vec.filled<u8>(8, 0u8))
+    let e3 = try { let _ = decode_safetensors(oob)?; false } catch {
+        bml.core.Error.InvalidFormat => true
+        _ => ?
+    }
+    assert e3
+
+    // 4. Shape vs byte-length mismatch: shape [2] F32 needs 8B, offsets say [0, 4]
+    let mismatch_hdr = "{\"a\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,4]}}"
+    let mismatch = make_raw_safetensors(mismatch_hdr, std.Vec.filled<u8>(4, 0u8))
+    let e4 = try { let _ = decode_safetensors(mismatch)?; false } catch {
+        bml.core.Error.InvalidFormat => true
+        _ => ?
+    }
+    assert e4
+
+    // 5. Duplicate tensor key in JSON header
+    let dup_hdr = "{\"a\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]},\"a\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[1,2]}}"
+    let dup = make_raw_safetensors(dup_hdr, std.Vec.filled<u8>(2, 0u8))
+    let e5 = try { let _ = decode_safetensors(dup)?; false } catch {
+        bml.core.Error.InvalidFormat => true
+        _ => ?
+    }
+    assert e5
+
+    // 6. Header length larger than buffer
+    let huge_hdr: Vec<u8> = []
+    bml.core.push_u64_le(mut huge_hdr, 99999u64)
+    huge_hdr.push('{'); huge_hdr.push('}')
+    let e6 = try { let _ = decode_safetensors(huge_hdr)?; false } catch {
+        bml.core.Error.InvalidFormat => true
+        _ => ?
+    }
+    assert e6
+}

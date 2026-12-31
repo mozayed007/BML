@@ -1,0 +1,308 @@
+namespace bml.tokenizer
+
+priv fn make_full_gpt2_byte_vocab() -> Vec<str> {
+    let vocab: Vec<str> = []
+    for b in 0..256u64 {
+        vocab.push(gpt2_byte_str(b.to_u8()))
+    }
+    vocab
+}
+
+priv fn push_gguf_str_tok(mut out: Vec<u8>, s: str) {
+    let b = std.bytes.of_str(s)
+    bml.core.push_u64_le(mut out, b.len())
+    out.push_bytes(b)
+}
+
+priv fn build_gguf_bpe_fixture() -> Vec<u8> {
+    let vocab = make_full_gpt2_byte_vocab()
+    let sp = gpt2_byte_str(' ')
+    let g_w = sp.clone()
+    g_w.push("w")
+    let g_wo = g_w.clone()
+    g_wo.push("o")
+    let g_wor = g_wo.clone()
+    g_wor.push("r")
+    let g_worl = g_wor.clone()
+    g_worl.push("l")
+    let g_world = g_worl.clone()
+    g_world.push("d")
+
+    vocab.push("he")       // 256
+    vocab.push("ll")       // 257
+    vocab.push("hell")     // 258
+    vocab.push("hello")    // 259
+    vocab.push(g_w.clone())        // 260
+    vocab.push(g_wo.clone())       // 261
+    vocab.push(g_wor.clone())      // 262
+    vocab.push(g_worl.clone())     // 263
+    vocab.push(g_world.clone())    // 264
+    vocab.push("<|bos|>")  // 265
+    vocab.push("<|eos|>")  // 266
+    vocab.push("<|unk|>")  // 267
+
+    let merges: Vec<str> = []
+    merges.push("h e")
+    merges.push("l l")
+    merges.push("he ll")
+    merges.push("hell o")
+    let m1 = sp.clone(); m1.push(" w"); merges.push(m1)
+    let m2 = g_w.clone(); m2.push(" o"); merges.push(m2)
+    let m3 = g_wo.clone(); m3.push(" r"); merges.push(m3)
+    let m4 = g_wor.clone(); m4.push(" l"); merges.push(m4)
+    let m5 = g_worl.clone(); m5.push(" d"); merges.push(m5)
+
+    let buf: Vec<u8> = []
+    buf.push('G'); buf.push('G'); buf.push('U'); buf.push('F')
+    bml.core.push_u32_le(mut buf, 3u32)
+    bml.core.push_u64_le(mut buf, 0u64) // 0 tensors
+    bml.core.push_u64_le(mut buf, 6u64) // 6 KV pairs
+
+    // 1. tokenizer.ggml.model = "gpt2"
+    push_gguf_str_tok(mut buf, "tokenizer.ggml.model")
+    bml.core.push_u32_le(mut buf, 8u32)
+    push_gguf_str_tok(mut buf, "gpt2")
+
+    // 2. tokenizer.ggml.tokens = Array<String>
+    push_gguf_str_tok(mut buf, "tokenizer.ggml.tokens")
+    bml.core.push_u32_le(mut buf, 9u32)
+    bml.core.push_u32_le(mut buf, 8u32)
+    bml.core.push_u64_le(mut buf, vocab.len())
+    for t in vocab { push_gguf_str_tok(mut buf, t) }
+
+    // 3. tokenizer.ggml.merges = Array<String>
+    push_gguf_str_tok(mut buf, "tokenizer.ggml.merges")
+    bml.core.push_u32_le(mut buf, 9u32)
+    bml.core.push_u32_le(mut buf, 8u32)
+    bml.core.push_u64_le(mut buf, merges.len())
+    for m in merges { push_gguf_str_tok(mut buf, m) }
+
+    // 4. bos_token_id = 265
+    push_gguf_str_tok(mut buf, "tokenizer.ggml.bos_token_id")
+    bml.core.push_u32_le(mut buf, 4u32)
+    bml.core.push_u32_le(mut buf, 265u32)
+
+    // 5. eos_token_id = 266
+    push_gguf_str_tok(mut buf, "tokenizer.ggml.eos_token_id")
+    bml.core.push_u32_le(mut buf, 4u32)
+    bml.core.push_u32_le(mut buf, 266u32)
+
+    // 6. unknown_token_id = 267
+    push_gguf_str_tok(mut buf, "tokenizer.ggml.unknown_token_id")
+    bml.core.push_u32_le(mut buf, 4u32)
+    bml.core.push_u32_le(mut buf, 267u32)
+
+    // Pad to 32-byte alignment
+    while buf.len() % 32u64 != 0u64 { buf.push(0u8) }
+    buf
+}
+
+priv fn build_gguf_unigram_fixture() -> Vec<u8> {
+    let ms = metaspace_str()
+    let m_hel = ms.clone(); m_hel.push("hel")
+    let m_hello = ms.clone(); m_hello.push("hello")
+    let m_wo = ms.clone(); m_wo.push("wo")
+    let m_world = ms.clone(); m_world.push("world")
+    let vocab: Vec<str> = [
+        "<unk>",      // 0
+        "<s>",        // 1
+        "</s>",       // 2
+        ms.clone(),   // 3
+        "h",          // 4
+        "e",          // 5
+        "l",          // 6
+        "o",          // 7
+        "w",          // 8
+        "r",          // 9
+        "d",          // 10
+        "lo",         // 11
+        "rld",        // 12
+        m_hel,        // 13
+        m_hello,      // 14
+        m_wo,         // 15
+        m_world,      // 16
+    ]
+    // Make `▁hello` (-1.0) strictly beat `▁hel` (-2.5) + `lo` (-2.5),
+    // and `▁wo` (-0.4) + `rld` (-0.4) = -0.8 strictly beat `▁world` (-2.0) to test true Viterbi DP!
+    let scores: Vec<f32> = [
+        0.0f32, 0.0f32, 0.0f32, -5.0f32,
+        -6.0f32, -6.0f32, -6.0f32, -6.0f32, -6.0f32, -6.0f32, -6.0f32,
+        -2.5f32, -0.4f32, -2.5f32, -1.0f32, -0.4f32, -2.0f32,
+    ]
+    // Append all 256 byte-fallback tokens `<0x00>..<0xFF>` so arbitrary UTF-8 (emoji, CJK) round-trips!
+    for b in 0..256u64 {
+        vocab.push(byte_fallback_token(b.to_u8()))
+        scores.push(-12.0f32)
+    }
+
+    let buf: Vec<u8> = []
+    buf.push('G'); buf.push('G'); buf.push('U'); buf.push('F')
+    bml.core.push_u32_le(mut buf, 3u32)
+    bml.core.push_u64_le(mut buf, 0u64)
+    bml.core.push_u64_le(mut buf, 6u64)
+
+    push_gguf_str_tok(mut buf, "tokenizer.ggml.model")
+    bml.core.push_u32_le(mut buf, 8u32)
+    push_gguf_str_tok(mut buf, "llama")
+
+    push_gguf_str_tok(mut buf, "tokenizer.ggml.tokens")
+    bml.core.push_u32_le(mut buf, 9u32)
+    bml.core.push_u32_le(mut buf, 8u32)
+    bml.core.push_u64_le(mut buf, vocab.len())
+    for t in vocab { push_gguf_str_tok(mut buf, t) }
+
+    push_gguf_str_tok(mut buf, "tokenizer.ggml.scores")
+    bml.core.push_u32_le(mut buf, 9u32)
+    bml.core.push_u32_le(mut buf, 6u32) // Float32
+    bml.core.push_u64_le(mut buf, scores.len())
+    for s in scores { bml.core.push_u32_le(mut buf, std.f32.to_bits(s)) }
+
+    push_gguf_str_tok(mut buf, "tokenizer.ggml.bos_token_id")
+    bml.core.push_u32_le(mut buf, 4u32)
+    bml.core.push_u32_le(mut buf, 1u32)
+
+    push_gguf_str_tok(mut buf, "tokenizer.ggml.eos_token_id")
+    bml.core.push_u32_le(mut buf, 4u32)
+    bml.core.push_u32_le(mut buf, 2u32)
+
+    push_gguf_str_tok(mut buf, "tokenizer.ggml.unknown_token_id")
+    bml.core.push_u32_le(mut buf, 4u32)
+    bml.core.push_u32_le(mut buf, 0u32)
+
+    while buf.len() % 32u64 != 0u64 { buf.push(0u8) }
+    buf
+}
+
+test "GPT-2 byte_to_unicode table is a complete bijection over all 256 bytes" {
+    let seen = std.Vec.filled<bool>(512, false)
+    for b in 0..256u64 {
+        let cp = gpt2_byte_to_unicode(b.to_u8())
+        assert cp < 512u32
+        assert !seen[cp.to_u64()]
+        seen[cp.to_u64()] = true
+        assert gpt2_unicode_to_byte(cp) == .Some(b.to_u8())
+    }
+    // Canonical check points: space -> 0x120 ('Ġ'), newline -> 0x10A ('Ċ'), '!' -> 33, 173 -> 323
+    assert gpt2_byte_to_unicode(32u8) == 0x120u32
+    assert gpt2_byte_to_unicode(10u8) == 0x10au32
+    assert gpt2_byte_to_unicode(33u8) == 33u32
+    assert gpt2_byte_to_unicode(173u8) == 323u32
+}
+
+test "GGUF BPE loader encodes merges, special tokens, UTF-8 multi-byte text, and batch round-trips" {
+    let raw = build_gguf_bpe_fixture()
+    let tok = load_gguf_tokenizer(raw)?
+    assert tok.vocab_size() == 268u64
+    assert tok.bos_id() == .Some(265u32)
+    assert tok.eos_id() == .Some(266u32)
+    assert tok.unk_id() == .Some(267u32)
+
+    // Merge verification: "hello world" -> [259 ("hello"), 264 ("Ġworld")]
+    let ids = tok.encode("hello world", false)?
+    assert ids == [259u32, 264u32]
+    assert tok.decode(ids, false)? == "hello world"
+
+    // Special token wrapping + skipping on decode
+    let wrapped = tok.encode("hello world", true)?
+    assert wrapped == [265u32, 259u32, 264u32, 266u32]
+    assert tok.decode(wrapped, true)? == "hello world"
+    assert tok.decode(wrapped, false)? == "<|bos|>hello world<|eos|>"
+
+    // Inline special token splitting + UTF-8 multi-byte round-trip (accented, CJK, emoji)
+    let tricky = "café 日本語 🚀\nhello<|eos|> world!"
+    let tricky_ids = tok.encode(tricky, false)?
+    assert tok.decode(tricky_ids, false)? == tricky
+
+    // Batch encode
+    let batch = tok.encode_batch(["hello", " world", ""], false)?
+    assert batch.len() == 3u64
+    assert batch[0] == [259u32]
+    assert batch[1] == [264u32]
+    assert batch[2].len() == 0u64
+
+    // Partial UTF-8 byte token decode must remain valid UTF-8 (lossy U+FFFD, never crash)
+    let partial_utf8 = tok.decode([0xf0u32, 0x9fu32], false)?
+    assert !partial_utf8.is_empty()
+}
+
+test "GGUF Unigram loader runs optimal Viterbi DP segmentation and UTF-8 byte fallback" {
+    let raw = build_gguf_unigram_fixture()
+    let tok = load_gguf_tokenizer(raw)?
+    assert tok.bos_id() == .Some(1u32)
+    assert tok.eos_id() == .Some(2u32)
+    assert tok.unk_id() == .Some(0u32)
+
+    // Viterbi DP optimality:
+    // "hello" -> ▁hello (14, score -1.0) beats ▁hel + lo (-5.0)
+    // " world" -> ▁wo (15, -0.4) + rld (12, -0.4) = -0.8 beats ▁world (16, -2.0)
+    let ids = tok.encode("hello world", false)?
+    assert ids == [14u32, 15u32, 12u32]
+    assert tok.decode(ids, false)? == "hello world"
+
+    // With special tokens
+    let sp_ids = tok.encode("hello world", true)?
+    assert sp_ids == [1u32, 14u32, 15u32, 12u32, 2u32]
+    assert tok.decode(sp_ids, true)? == "hello world"
+    assert tok.decode(sp_ids, false)? == "<s>hello world</s>"
+
+    // Arbitrary UTF-8 (emojis + CJK) round-trips losslessly via `<0xHH>` byte fallback
+    let utf8_text = "hello 🌍 世界 world"
+    let utf8_ids = tok.encode(utf8_text, false)?
+    assert tok.decode(utf8_ids, false)? == utf8_text
+}
+
+test "HuggingFace tokenizer.json loads BPE (string and array merges) and Unigram" {
+    // 1. HF BPE with modern array-pair merges `[["a","b"]]` and `\u0120` space symbol
+    let bpe_json = "{\"version\":\"1.0\",\"added_tokens\":[{\"id\":10,\"content\":\"<|endoftext|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false},\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0,\"b\":1,\"c\":2,\"ab\":3,\"abc\":4,\"\\u0120\":5,\"\\u0120a\":6,\"\\u0120ab\":7,\"\\u0120abc\":8,\"<unk>\":9},\"merges\":[[\"a\",\"b\"],[\"ab\",\"c\"],[\"\\u0120\",\"a\"],[\"\\u0120a\",\"b\"],[\"\\u0120ab\",\"c\"]],\"unk_token\":\"<unk>\"}}"
+    let bpe = load_hf_bpe_json(std.bytes.of_str(bpe_json))?
+    assert bpe.vocab_size() == 11u64
+    assert bpe.eos_id == .Some(10u32)
+    assert bpe.unk_id == .Some(9u32)
+    // Merge-rank priority: ["a","b"] (rank 0) and ["ab","c"] (rank 1) fire before ["\u0120","a"] (rank 2),
+    // so " abc" merges to ["\u0120", "abc"] = [5, 4] rather than greedy left-to-right!
+    let ids = bpe.encode("abc abc", false)?
+    assert ids == [4u32, 5u32, 4u32]
+    assert bpe.decode(ids, false)? == "abc abc"
+    let with_eos = bpe.encode("abc", true)?
+    assert with_eos == [4u32, 10u32]
+    assert bpe.decode(with_eos, true)? == "abc"
+
+    // 1b. Legacy string merges where "\u0120 a" has rank 0 (beats "a b") -> " abc" merges to single token 8
+    let bpe_json2 = "{\"version\":\"1.0\",\"pre_tokenizer\":{\"type\":\"ByteLevel\"},\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0,\"b\":1,\"c\":2,\"ab\":3,\"abc\":4,\"\\u0120\":5,\"\\u0120a\":6,\"\\u0120ab\":7,\"\\u0120abc\":8},\"merges\":[\"\\u0120 a\",\"\\u0120a b\",\"\\u0120ab c\",\"a b\",\"ab c\"]}}"
+    let bpe2 = load_hf_bpe_json(std.bytes.of_str(bpe_json2))?
+    let ids2 = bpe2.encode("abc abc", false)?
+    assert ids2 == [4u32, 8u32]
+    assert bpe2.decode(ids2, false)? == "abc abc"
+
+    // 2. HF Unigram with `\u2581` metaspace scores
+    let uni_json = "{\"version\":\"1.0\",\"added_tokens\":[{\"id\":0,\"content\":\"<unk>\",\"special\":true},{\"id\":1,\"content\":\"<s>\",\"special\":true},{\"id\":2,\"content\":\"</s>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"Metaspace\",\"add_prefix_space\":true},\"model\":{\"type\":\"Unigram\",\"unk_id\":0,\"vocab\":[[\"<unk>\",0.0],[\"<s>\",0.0],[\"</s>\",0.0],[\"\\u2581\",-4.0],[\"a\",-3.0],[\"b\",-3.0],[\"\\u2581a\",-1.2],[\"\\u2581ab\",-0.5]]}}"
+    let uni = load_hf_unigram_json(std.bytes.of_str(uni_json))?
+    assert uni.bos_id == .Some(1u32)
+    assert uni.eos_id == .Some(2u32)
+    assert uni.unk_id == .Some(0u32)
+    let uids = uni.encode("ab a", false)?
+    assert uids == [7u32, 6u32]
+    assert uni.decode(uids, false)? == "ab a"
+}
+
+test "tokenizer rejects malformed GGUF, bad JSON, and out-of-range decode IDs" {
+    let e1 = try { let _ = load_gguf_tokenizer(std.bytes.of_str("NOTGGUF"))?; false } catch {
+        bml.core.Error.InvalidFormat => true
+        _ => ?
+    }
+    assert e1
+
+    let e2 = try { let _ = load_hf_tokenizer_json(std.bytes.of_str("{not valid json"))?; false } catch {
+        bml.core.Error.InvalidFormat => true
+        _ => ?
+    }
+    assert e2
+
+    let raw = build_gguf_bpe_fixture()
+    let tok = load_gguf_tokenizer(raw)?
+    let e3 = try { let _ = tok.decode([9999u32], false)?; false } catch {
+        bml.core.Error.IndexOutOfBounds { .. } => true
+        _ => ?
+    }
+    assert e3
+}

@@ -1,0 +1,273 @@
+namespace bml.tokenizer
+
+// GGUF v2/v3 metadata tokenizer loader using the official `gguf` package.
+// Reads `tokenizer.ggml.model`, `tokenizer.ggml.tokens`, `tokenizer.ggml.scores`,
+// `tokenizer.ggml.merges`, `tokenizer.ggml.token_type`, `tokenizer.ggml.bos_token_id`,
+// `tokenizer.ggml.eos_token_id`, `tokenizer.ggml.unknown_token_id`,
+// `tokenizer.ggml.padding_token_id`, and `tokenizer.ggml.add_space_prefix`.
+
+/// Unified tokenizer wrapping either Byte-Level BPE or SentencePiece Unigram.
+pub enum Tokenizer {
+    Bpe(BpeTokenizer)
+    Unigram(UnigramTokenizer)
+}
+
+pub fn Tokenizer.vocab_size(tok: Tokenizer) -> u64 {
+    match tok {
+        .Bpe(t) => t.vocab_size(),
+        .Unigram(t) => t.vocab_size(),
+    }
+}
+
+pub fn Tokenizer.encode(tok: Tokenizer, text: str, add_special_tokens: bool) -> Vec<u32> fails { bml.core.Error } {
+    match tok {
+        .Bpe(t) => t.encode(text, add_special_tokens)?,
+        .Unigram(t) => t.encode(text, add_special_tokens)?,
+    }
+}
+
+pub fn Tokenizer.encode_batch(
+    tok: Tokenizer,
+    texts: [str],
+    add_special_tokens: bool,
+) -> Vec<Vec<u32>> fails { bml.core.Error } {
+    match tok {
+        .Bpe(t) => t.encode_batch(texts, add_special_tokens)?,
+        .Unigram(t) => t.encode_batch(texts, add_special_tokens)?,
+    }
+}
+
+pub fn Tokenizer.decode(tok: Tokenizer, ids: [u32], skip_special_tokens: bool) -> str fails { bml.core.Error } {
+    match tok {
+        .Bpe(t) => t.decode(ids, skip_special_tokens)?,
+        .Unigram(t) => t.decode(ids, skip_special_tokens)?,
+    }
+}
+
+pub fn Tokenizer.bos_id(tok: Tokenizer) -> Option<u32> {
+    match tok {
+        .Bpe(t) => t.bos_id,
+        .Unigram(t) => t.bos_id,
+    }
+}
+
+pub fn Tokenizer.eos_id(tok: Tokenizer) -> Option<u32> {
+    match tok {
+        .Bpe(t) => t.eos_id,
+        .Unigram(t) => t.eos_id,
+    }
+}
+
+pub fn Tokenizer.unk_id(tok: Tokenizer) -> Option<u32> {
+    match tok {
+        .Bpe(t) => t.unk_id,
+        .Unigram(t) => t.unk_id,
+    }
+}
+
+pub fn Tokenizer.pad_id(tok: Tokenizer) -> Option<u32> {
+    match tok {
+        .Bpe(t) => t.pad_id,
+        .Unigram(t) => t.pad_id,
+    }
+}
+
+pub fn Tokenizer.token_id(tok: Tokenizer, piece: str) -> Option<u32> {
+    match tok {
+        .Bpe(t) => t.token_id(piece),
+        .Unigram(t) => t.token_id(piece),
+    }
+}
+
+pub fn Tokenizer.id_to_token(tok: Tokenizer, id: u32) -> Option<str> {
+    match tok {
+        .Bpe(t) => t.id_to_token(id),
+        .Unigram(t) => t.id_to_token(id),
+    }
+}
+
+priv fn gguf_read_str_array(bytes: [u8], key: str) -> Option<Vec<str>> fails { bml.core.Error } {
+    let .Some(arr) = gguf.get_array_info(bytes, key) else {
+        return .None
+    }
+    if arr.elem_type != .String {
+        fail bml.core.Error.InvalidFormat
+    }
+    let out = std.Vec.with_capacity<str>(arr.count)
+    let pos = arr.data_offset
+    for _ in 0..arr.count {
+        let .Some(sr) = gguf.read_str_span(bytes, pos, gguf.MAX_STR_LEN) else {
+            fail bml.core.Error.InvalidFormat
+        }
+        let .Some(s) = sr.span.to_str(bytes) else {
+            fail bml.core.Error.InvalidFormat
+        }
+        out.push(s)
+        pos = sr.next
+    }
+    .Some(out)
+}
+
+priv fn gguf_read_f32_array(bytes: [u8], key: str) -> Option<Vec<f64>> fails { bml.core.Error } {
+    let .Some(arr) = gguf.get_array_info(bytes, key) else {
+        return .None
+    }
+    if arr.elem_type != .Float32 && arr.elem_type != .Float64 {
+        fail bml.core.Error.InvalidFormat
+    }
+    let elem_sz: u64 = if arr.elem_type == .Float32 { 4u64 } else { 8u64 }
+    let byte_len = arr.count.checked_mul(elem_sz) ?? 0u64
+    if arr.count != 0u64 && byte_len / arr.count != elem_sz {
+        fail bml.core.Error.InvalidFormat
+    }
+    if arr.data_offset > bytes.len() || byte_len > bytes.len() - arr.data_offset {
+        fail bml.core.Error.InvalidFormat
+    }
+    let out = std.Vec.with_capacity<f64>(arr.count)
+    for i in 0..arr.count {
+        if arr.elem_type == .Float32 {
+            let bits = bml.core.read_u32_le(bytes, arr.data_offset + i * 4u64)
+            out.push(std.f32.from_bits(bits).to_f64())
+        } else {
+            let bits = bml.core.read_u64_le(bytes, arr.data_offset + i * 8u64)
+            out.push(std.f64.from_bits(bits))
+        }
+    }
+    .Some(out)
+}
+
+priv fn gguf_read_token_types(bytes: [u8]) -> Option<Vec<u32>> fails { bml.core.Error } {
+    let .Some(arr) = gguf.get_array_info(bytes, "tokenizer.ggml.token_type") else {
+        return .None
+    }
+    if arr.elem_type != .Int32 && arr.elem_type != .Uint32 {
+        fail bml.core.Error.InvalidFormat
+    }
+    let byte_len = arr.count.checked_mul(4u64) ?? 0u64
+    if arr.count != 0u64 && byte_len / arr.count != 4u64 {
+        fail bml.core.Error.InvalidFormat
+    }
+    if arr.data_offset > bytes.len() || byte_len > bytes.len() - arr.data_offset {
+        fail bml.core.Error.InvalidFormat
+    }
+    let out = std.Vec.with_capacity<u32>(arr.count)
+    for i in 0..arr.count {
+        out.push(bml.core.read_u32_le(bytes, arr.data_offset + i * 4u64))
+    }
+    .Some(out)
+}
+
+/// Split a single `"lhs rhs"` merge rule string into `(lhs, rhs)`.
+pub fn split_merge_rule(rule: str) -> (str, str) fails { bml.core.Error } {
+    let b = std.bytes.of_str(rule)
+    let split_at: Option<u64> = .None
+    for i in 0..b.len() {
+        if b[i] == ' ' {
+            split_at = .Some(i)
+            break
+        }
+    }
+    let .Some(pos) = split_at else {
+        fail bml.core.Error.InvalidFormat
+    }
+    if pos == 0u64 || pos + 1u64 >= b.len() {
+        fail bml.core.Error.InvalidFormat
+    }
+    let lhs = try {
+        std.text.from_utf8_slice(b[0..pos])?
+    } catch {
+        std.Malformed { .. } => fail bml.core.Error.InvalidFormat
+    }
+    let rhs = try {
+        std.text.from_utf8_slice(b[(pos + 1u64)..b.len()])?
+    } catch {
+        std.Malformed { .. } => fail bml.core.Error.InvalidFormat
+    }
+    (lhs, rhs)
+}
+
+priv fn gguf_collect_specials(vocab: [str], token_types: Option<Vec<u32>>) -> Vec<SpecialToken> fails { bml.core.Error } {
+    let out: Vec<SpecialToken> = []
+    if token_types is .Some(tt) {
+        if tt.len() != vocab.len() {
+            fail bml.core.Error.InvalidFormat
+        }
+        // GGML token types: 3 = CONTROL (special), 4 = USER_DEFINED (added special)
+        for i in 0..tt.len() {
+            if tt[i] == 3u32 || tt[i] == 4u32 {
+                out.push(SpecialToken { id: i.to_u32(), content: vocab[i].clone() })
+            }
+        }
+    }
+    out
+}
+
+/// Load a Byte-Level BPE tokenizer from GGUF v2/v3 metadata.
+pub fn load_gguf_bpe(bytes: [u8]) -> BpeTokenizer fails { bml.core.Error } {
+    let info = gguf.inspect(bytes, bytes.len())
+    if !info.is_ok() {
+        fail bml.core.Error.InvalidFormat
+    }
+    let .Some(vocab) = gguf_read_str_array(bytes, "tokenizer.ggml.tokens")? else {
+        fail bml.core.Error.InvalidFormat
+    }
+    let merges: Vec<(str, str)> = []
+    if gguf_read_str_array(bytes, "tokenizer.ggml.merges")? is .Some(raw_merges) {
+        for r in raw_merges {
+            merges.push(split_merge_rule(r)?)
+        }
+    }
+    let token_types = gguf_read_token_types(bytes)?
+    let specials = gguf_collect_specials(vocab, token_types)?
+    let bos_id = gguf.get_u32(bytes, "tokenizer.ggml.bos_token_id")
+    let eos_id = gguf.get_u32(bytes, "tokenizer.ggml.eos_token_id")
+    let unk_id = gguf.get_u32(bytes, "tokenizer.ggml.unknown_token_id")
+    let pad_id = gguf.get_u32(bytes, "tokenizer.ggml.padding_token_id")
+    BpeTokenizer.new(vocab, merges, specials, bos_id, eos_id, unk_id, pad_id, true, true)?
+}
+
+/// Load a SentencePiece Unigram tokenizer from GGUF v2/v3 metadata.
+pub fn load_gguf_unigram(bytes: [u8]) -> UnigramTokenizer fails { bml.core.Error } {
+    let info = gguf.inspect(bytes, bytes.len())
+    if !info.is_ok() {
+        fail bml.core.Error.InvalidFormat
+    }
+    let .Some(vocab) = gguf_read_str_array(bytes, "tokenizer.ggml.tokens")? else {
+        fail bml.core.Error.InvalidFormat
+    }
+    let scores = match gguf_read_f32_array(bytes, "tokenizer.ggml.scores")? {
+        .Some(sc) => sc,
+        .None => std.Vec.filled<f64>(vocab.len(), 0.0),
+    }
+    let token_types = gguf_read_token_types(bytes)?
+    let specials = gguf_collect_specials(vocab, token_types)?
+    let bos_id = gguf.get_u32(bytes, "tokenizer.ggml.bos_token_id")
+    let eos_id = gguf.get_u32(bytes, "tokenizer.ggml.eos_token_id")
+    let unk_id = gguf.get_u32(bytes, "tokenizer.ggml.unknown_token_id")
+    let pad_id = gguf.get_u32(bytes, "tokenizer.ggml.padding_token_id")
+    let add_space_prefix = gguf.get_bool(bytes, "tokenizer.ggml.add_space_prefix") ?? true
+    UnigramTokenizer.new(vocab, scores, specials, bos_id, eos_id, unk_id, pad_id, add_space_prefix)?
+}
+
+/// Auto-detect and load a BPE or SentencePiece Unigram tokenizer from GGUF v2/v3 metadata.
+pub fn load_gguf_tokenizer(bytes: [u8]) -> Tokenizer fails { bml.core.Error } {
+    let info = gguf.inspect(bytes, bytes.len())
+    if !info.is_ok() {
+        fail bml.core.Error.InvalidFormat
+    }
+    if gguf.get_str(bytes, "tokenizer.ggml.model") is .Some(model) {
+        if model == "gpt2" || model == "bpe" {
+            return .Bpe(load_gguf_bpe(bytes)?)
+        }
+        if model == "llama" || model == "spm" || model == "t5" || model == "unigram" {
+            return .Unigram(load_gguf_unigram(bytes)?)
+        }
+    }
+    if gguf.find_kv(bytes, "tokenizer.ggml.merges").is_some() {
+        .Bpe(load_gguf_bpe(bytes)?)
+    } else if gguf.find_kv(bytes, "tokenizer.ggml.scores").is_some() {
+        .Unigram(load_gguf_unigram(bytes)?)
+    } else {
+        .Bpe(load_gguf_bpe(bytes)?)
+    }
+}

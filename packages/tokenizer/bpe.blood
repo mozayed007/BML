@@ -1,0 +1,622 @@
+namespace bml.tokenizer
+
+// Pure-Blood Byte-Level BPE tokenizer (GPT-2 / Qwen2 / Llama-3 byte-to-unicode
+// table + rank-ordered merge rules), `caps: []`, zero unsafe, zero FFI.
+// Provides exact UTF-8 encode/decode round-trip, special tokens, and batch encoding.
+
+/// Registered special token entry (`id` and literal surface `content`).
+@derive(Eq, Show)
+pub struct SpecialToken {
+    pub id: u32
+    pub content: str
+}
+
+/// Byte-Level BPE tokenizer configuration and tables.
+pub struct BpeTokenizer {
+    pub vocab: Vec<str>
+    pub token_to_id: std.Map<str, u32>
+    pub merge_ranks: std.Map<str, u64>
+    pub special_tokens: Vec<SpecialToken>
+    pub special_id_set: std.Map<u32, str>
+    pub bos_id: Option<u32>
+    pub eos_id: Option<u32>
+    pub unk_id: Option<u32>
+    pub pad_id: Option<u32>
+    pub byte_level: bool
+    pub pretokenize: bool
+}
+
+/// Encode a Unicode scalar value `cp` (`0..=0x10FFFF`, excluding surrogates) to UTF-8 bytes.
+pub fn push_utf8_cp(mut out: Vec<u8>, cp: u32) {
+    if cp <= 0x7fu32 {
+        out.push(cp.to_u8())
+    } else if cp <= 0x7ffu32 {
+        out.push((0xc0u32 | (cp >> 6)).to_u8())
+        out.push((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else if cp <= 0xffffu32 {
+        out.push((0xe0u32 | (cp >> 12)).to_u8())
+        out.push((0x80u32 | ((cp >> 6) & 0x3fu32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else {
+        out.push((0xf0u32 | (cp >> 18)).to_u8())
+        out.push((0x80u32 | ((cp >> 12) & 0x3fu32)).to_u8())
+        out.push((0x80u32 | ((cp >> 6) & 0x3fu32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3fu32)).to_u8())
+    }
+}
+
+/// Decode one UTF-8 code point starting at `pos` in `bytes`.
+/// Returns `(codepoint, next_pos)`. On malformed UTF-8, returns `(0xFFFD, pos + 1)`.
+pub fn decode_utf8_at(bytes: [u8], pos: u64) -> (u32, u64) {
+    let n = bytes.len()
+    let b0 = bytes[pos]
+    if b0 < 0x80u8 {
+        return (b0.to_u32(), pos + 1u64)
+    }
+    if (b0 & 0xe0u8) == 0xc0u8 && pos + 1u64 < n {
+        let b1 = bytes[pos + 1u64]
+        if (b1 & 0xc0u8) == 0x80u8 {
+            let cp = ((b0 & 0x1fu8).to_u32() << 6) | (b1 & 0x3fu8).to_u32()
+            if cp >= 0x80u32 {
+                return (cp, pos + 2u64)
+            }
+        }
+    } else if (b0 & 0xf0u8) == 0xe0u8 && pos + 2u64 < n {
+        let b1 = bytes[pos + 1u64]
+        let b2 = bytes[pos + 2u64]
+        if (b1 & 0xc0u8) == 0x80u8 && (b2 & 0xc0u8) == 0x80u8 {
+            let cp = ((b0 & 0x0fu8).to_u32() << 12)
+                | ((b1 & 0x3fu8).to_u32() << 6)
+                | (b2 & 0x3fu8).to_u32()
+            if cp >= 0x800u32 && (cp < 0xd800u32 || cp > 0xdfffu32) {
+                return (cp, pos + 3u64)
+            }
+        }
+    } else if (b0 & 0xf8u8) == 0xf0u8 && pos + 3u64 < n {
+        let b1 = bytes[pos + 1u64]
+        let b2 = bytes[pos + 2u64]
+        let b3 = bytes[pos + 3u64]
+        if (b1 & 0xc0u8) == 0x80u8 && (b2 & 0xc0u8) == 0x80u8 && (b3 & 0xc0u8) == 0x80u8 {
+            let cp = ((b0 & 0x07u8).to_u32() << 18)
+                | ((b1 & 0x3fu8).to_u32() << 12)
+                | ((b2 & 0x3fu8).to_u32() << 6)
+                | (b3 & 0x3fu8).to_u32()
+            if cp >= 0x10000u32 && cp <= 0x10ffffu32 {
+                return (cp, pos + 4u64)
+            }
+        }
+    }
+    (0xfffdu32, pos + 1u64)
+}
+
+/// Safe UTF-8 byte buffer -> `str` decoder.
+/// Exact copy when valid UTF-8; replaces ill-formed byte sequences with U+FFFD otherwise.
+pub fn bytes_to_utf8_safe(bytes: [u8]) -> str {
+    try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { .. } => {
+            let out: Vec<u8> = []
+            let pos: u64 = 0u64
+            while pos < bytes.len() {
+                let (cp, next_pos) = decode_utf8_at(bytes, pos)
+                push_utf8_cp(mut out, cp)
+                pos = next_pos
+            }
+            std.text.from_utf8_slice(out) ?? ""
+        }
+    }
+}
+
+/// GPT-2 / Qwen2 / Llama-3 canonical `bytes_to_unicode` forward map:
+/// maps every raw byte `0..=255` bijectively to a printable Unicode code point.
+/// - `33..=126`, `161..=172`, `174..=255` map to themselves
+/// - the remaining 68 bytes (`0..=32`, `127..=160`, `173`) map in ascending order to `256..=323`.
+pub fn gpt2_byte_to_unicode(b: u8) -> u32 {
+    let v = b.to_u32()
+    if (v >= 33u32 && v <= 126u32)
+        || (v >= 161u32 && v <= 172u32)
+        || (v >= 174u32 && v <= 255u32)
+    {
+        return v
+    }
+    if v <= 32u32 {
+        256u32 + v
+    } else if v >= 127u32 && v <= 160u32 {
+        256u32 + 33u32 + (v - 127u32)
+    } else {
+        // v == 173 (soft hyphen U+00AD) -> 256 + 33 + 34 = 323 (U+0143)
+        323u32
+    }
+}
+
+/// Inverse of `gpt2_byte_to_unicode`: maps a GPT-2 Unicode code point back to its raw byte.
+pub fn gpt2_unicode_to_byte(cp: u32) -> Option<u8> {
+    if (cp >= 33u32 && cp <= 126u32)
+        || (cp >= 161u32 && cp <= 172u32)
+        || (cp >= 174u32 && cp <= 255u32)
+    {
+        return .Some(cp.to_u8())
+    }
+    if cp >= 256u32 && cp <= 288u32 {
+        return .Some((cp - 256u32).to_u8())
+    }
+    if cp >= 289u32 && cp <= 322u32 {
+        return .Some((127u32 + (cp - 289u32)).to_u8())
+    }
+    if cp == 323u32 {
+        return .Some(173u8)
+    }
+    .None
+}
+
+/// Convert raw UTF-8 bytes into their GPT-2 byte-level Unicode string representation.
+pub fn encode_bytes_gpt2(raw: [u8]) -> str {
+    let out = std.Vec.with_capacity<u8>(raw.len() * 2u64)
+    for b in raw {
+        push_utf8_cp(mut out, gpt2_byte_to_unicode(b))
+    }
+    std.text.from_utf8_slice(out) ?? ""
+}
+
+/// Convert a single raw byte into its 1-character GPT-2 byte-level Unicode string.
+pub fn gpt2_byte_str(b: u8) -> str {
+    let out: Vec<u8> = []
+    push_utf8_cp(mut out, gpt2_byte_to_unicode(b))
+    std.text.from_utf8_slice(out) ?? ""
+}
+
+/// Append decoded raw bytes from a GPT-2 byte-level BPE token string into `out`.
+pub fn append_decoded_gpt2_token(s: str, mut out: Vec<u8>) {
+    let b = std.bytes.of_str(s)
+    let pos: u64 = 0u64
+    while pos < b.len() {
+        let (cp, next_pos) = decode_utf8_at(b, pos)
+        match gpt2_unicode_to_byte(cp) {
+            .Some(raw) => out.push(raw),
+            .None => push_utf8_cp(mut out, cp),
+        }
+        pos = next_pos
+    }
+}
+
+/// Collision-free merge pair key `"<len(a)>:<a>:<b>"`.
+priv fn make_merge_key(a: str, b: str) -> str {
+    let out = ""
+    std.text.push_u64(mut out, a.len())
+    out.push(":")
+    out.push(a)
+    out.push(":")
+    out.push(b)
+    out
+}
+
+priv fn map_get_u32(m: std.Map<str, u32>, key: str) -> Option<u32> {
+    try {
+        .Some(m.get(key)?)
+    } catch {
+        std.NotFound {} => .None
+    }
+}
+
+priv fn map_get_u64(m: std.Map<str, u64>, key: str) -> Option<u64> {
+    try {
+        .Some(m.get(key)?)
+    } catch {
+        std.NotFound {} => .None
+    }
+}
+
+priv fn map_get_special(m: std.Map<u32, str>, id: u32) -> Option<str> {
+    try {
+        .Some(m.get(id)?.clone())
+    } catch {
+        std.NotFound {} => .None
+    }
+}
+
+/// Construct a `BpeTokenizer` from ordered `vocab` (index = token ID), merge pairs
+/// `(lhs, rhs)` in priority order (index 0 = highest priority), special tokens,
+/// optional special IDs, and mode flags.
+pub fn BpeTokenizer.new(
+    vocab: Vec<str>,
+    merges: Vec<(str, str)>,
+    special_tokens: Vec<SpecialToken>,
+    bos_id: Option<u32>,
+    eos_id: Option<u32>,
+    unk_id: Option<u32>,
+    pad_id: Option<u32>,
+    byte_level: bool,
+    pretokenize: bool,
+) -> BpeTokenizer fails { bml.core.Error } {
+    if vocab.len() == 0u64 {
+        fail bml.core.Error.InvalidFormat
+    }
+    let token_to_id = std.Map.new<str, u32>()
+    for i in 0..vocab.len() {
+        let tok = vocab[i].clone()
+        // Keep first occurrence if vocab has duplicates.
+        if map_get_u32(token_to_id, tok).is_none() {
+            token_to_id.insert(tok, i.to_u32())
+        }
+    }
+
+    let merge_ranks = std.Map.new<str, u64>()
+    for r in 0..merges.len() {
+        let key = make_merge_key(merges[r].0, merges[r].1)
+        if map_get_u64(merge_ranks, key).is_none() {
+            merge_ranks.insert(key, r)
+        }
+    }
+
+    let special_id_set = std.Map.new<u32, str>()
+    let kept_specials: Vec<SpecialToken> = []
+    for sp in special_tokens {
+        if sp.id.to_u64() >= vocab.len() {
+            fail bml.core.Error.InvalidFormat
+        }
+        if !sp.content.is_empty() {
+            special_id_set.insert(sp.id, sp.content.clone())
+            kept_specials.push(SpecialToken { id: sp.id, content: sp.content.clone() })
+        }
+    }
+
+    // Also mark bos/eos/pad in special_id_set if present in vocab and not already listed.
+    let extra_ids: [Option<u32>; 3] = [bos_id, eos_id, pad_id]
+    for opt_id in extra_ids {
+        if opt_id is .Some(id) {
+            if id.to_u64() >= vocab.len() {
+                fail bml.core.Error.InvalidFormat
+            }
+            if map_get_special(special_id_set, id).is_none() {
+                let content = vocab[id.to_u64()].clone()
+                if !content.is_empty() {
+                    special_id_set.insert(id, content.clone())
+                    kept_specials.push(SpecialToken { id, content })
+                }
+            }
+        }
+    }
+    if unk_id is .Some(id) {
+        if id.to_u64() >= vocab.len() {
+            fail bml.core.Error.InvalidFormat
+        }
+    }
+
+    BpeTokenizer {
+        vocab: vocab.clone(),
+        token_to_id,
+        merge_ranks,
+        special_tokens: kept_specials,
+        special_id_set,
+        bos_id,
+        eos_id,
+        unk_id,
+        pad_id,
+        byte_level,
+        pretokenize,
+    }
+}
+
+pub fn BpeTokenizer.vocab_size(tok: BpeTokenizer) -> u64 {
+    tok.vocab.len()
+}
+
+pub fn BpeTokenizer.token_id(tok: BpeTokenizer, piece: str) -> Option<u32> {
+    map_get_u32(tok.token_to_id, piece)
+}
+
+pub fn BpeTokenizer.id_to_token(tok: BpeTokenizer, id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= tok.vocab.len() {
+        .None
+    } else {
+        .Some(tok.vocab[idx].clone())
+    }
+}
+
+/// Segment produced when splitting text around registered special tokens.
+pub struct TextPiece {
+    pub is_special: bool
+    pub special_id: u32
+    pub text: str
+}
+
+priv fn bytes_match_at(hay: [u8], pos: u64, needle: [u8]) -> bool {
+    let n = needle.len()
+    if n == 0u64 || pos > hay.len() || n > hay.len() - pos {
+        return false
+    }
+    for i in 0..n {
+        if hay[pos + i] != needle[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Split `text` into alternating ordinary text slices and registered special tokens
+/// using earliest-position, longest-match precedence.
+pub fn split_special_tokens(text: str, specials: Vec<SpecialToken>) -> Vec<TextPiece> {
+    let out: Vec<TextPiece> = []
+    if text.is_empty() {
+        return out
+    }
+    if specials.len() == 0u64 {
+        out.push(TextPiece { is_special: false, special_id: 0u32, text: text.clone() })
+        return out
+    }
+    let raw = std.bytes.of_str(text)
+    let n = raw.len()
+    let seg_start: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < n {
+        let best_len: u64 = 0u64
+        let best_id: u32 = 0u32
+        for sp in specials {
+            let sp_bytes = std.bytes.of_str(sp.content)
+            if sp_bytes.len() > best_len && bytes_match_at(raw, pos, sp_bytes) {
+                best_len = sp_bytes.len()
+                best_id = sp.id
+            }
+        }
+        if best_len > 0u64 {
+            if pos > seg_start {
+                let plain = std.text.from_utf8_slice(raw[seg_start..pos]) ?? ""
+                out.push(TextPiece { is_special: false, special_id: 0u32, text: plain })
+            }
+            let sp_str = std.text.from_utf8_slice(raw[pos..(pos + best_len)]) ?? ""
+            out.push(TextPiece { is_special: true, special_id: best_id, text: sp_str })
+            pos += best_len
+            seg_start = pos
+        } else {
+            pos += 1u64
+        }
+    }
+    if seg_start < n {
+        let tail = std.text.from_utf8_slice(raw[seg_start..n]) ?? ""
+        out.push(TextPiece { is_special: false, special_id: 0u32, text: tail })
+    }
+    out
+}
+
+priv fn is_ascii_letter(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ascii_space(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn is_newline(b: u8) -> bool {
+    b == '\n' || b == '\r'
+}
+
+/// Lossless GPT-2-style byte-preserving pre-tokenizer:
+/// partitions `raw` into chunks (never dropping any byte) so that a single leading `' '`
+/// attaches to a following word/digit/punctuation run, digits group together, newlines split,
+/// and non-ASCII UTF-8 bytes stay grouped with letters.
+priv fn pretokenize_byte_chunks(raw: [u8]) -> Vec<Vec<u8>> {
+    let chunks: Vec<Vec<u8>> = []
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let start = i
+        let b = raw[i]
+        if is_newline(b) {
+            i += 1u64
+            while i < n && is_newline(raw[i]) {
+                i += 1u64
+            }
+        } else if b == ' ' && i + 1u64 < n && !is_ascii_space(raw[i + 1u64]) && !is_newline(raw[i + 1u64]) {
+            // Single leading space attaches to the next token class
+            let next_b = raw[i + 1u64]
+            i += 2u64
+            if is_ascii_letter(next_b) || next_b >= 0x80u8 {
+                while i < n && (is_ascii_letter(raw[i]) || raw[i] >= 0x80u8) {
+                    i += 1u64
+                }
+            } else if is_ascii_digit(next_b) {
+                while i < n && is_ascii_digit(raw[i]) {
+                    i += 1u64
+                }
+            } else {
+                while i < n
+                    && !is_ascii_letter(raw[i])
+                    && !is_ascii_digit(raw[i])
+                    && !is_ascii_space(raw[i])
+                    && !is_newline(raw[i])
+                    && raw[i] < 0x80u8
+                {
+                    i += 1u64
+                }
+            }
+        } else if is_ascii_space(b) {
+            i += 1u64
+            while i < n && is_ascii_space(raw[i]) {
+                // Leave final single space before a word for the next chunk
+                if raw[i] == ' ' && i + 1u64 < n && !is_ascii_space(raw[i + 1u64]) && !is_newline(raw[i + 1u64]) {
+                    break
+                }
+                i += 1u64
+            }
+        } else if is_ascii_letter(b) || b >= 0x80u8 {
+            i += 1u64
+            while i < n && (is_ascii_letter(raw[i]) || raw[i] >= 0x80u8) {
+                i += 1u64
+            }
+        } else if is_ascii_digit(b) {
+            i += 1u64
+            while i < n && is_ascii_digit(raw[i]) {
+                i += 1u64
+            }
+        } else {
+            i += 1u64
+            while i < n
+                && !is_ascii_letter(raw[i])
+                && !is_ascii_digit(raw[i])
+                && !is_ascii_space(raw[i])
+                && !is_newline(raw[i])
+                && raw[i] < 0x80u8
+            {
+                i += 1u64
+            }
+        }
+        chunks.push(raw[start..i].to_vec())
+    }
+    chunks
+}
+
+/// Apply BPE merges to an initial sequence of string symbols until no mergeable pair exists.
+priv fn bpe_merge_symbols(tok: BpeTokenizer, initial: Vec<str>) -> Vec<str> {
+    let syms = initial.clone()
+    while syms.len() >= 2u64 {
+        let best_rank: u64 = 0xffff_ffff_ffff_ffffu64
+        let found = false
+        let best_a = ""
+        let best_b = ""
+        for i in 0..(syms.len() - 1u64) {
+            let key = make_merge_key(syms[i], syms[i + 1u64])
+            if map_get_u64(tok.merge_ranks, key) is .Some(rank) {
+                if !found || rank < best_rank {
+                    best_rank = rank
+                    best_a = syms[i].clone()
+                    best_b = syms[i + 1u64].clone()
+                    found = true
+                }
+            }
+        }
+        if !found {
+            break
+        }
+        let next_syms: Vec<str> = []
+        let i: u64 = 0u64
+        while i < syms.len() {
+            if i + 1u64 < syms.len() && syms[i] == best_a && syms[i + 1u64] == best_b {
+                let merged = best_a.clone()
+                merged.push(best_b)
+                next_syms.push(move merged)
+                i += 2u64
+            } else {
+                next_syms.push(syms[i].clone())
+                i += 1u64
+            }
+        }
+        syms = move next_syms
+    }
+    syms
+}
+
+priv fn bpe_encode_chunk(tok: BpeTokenizer, raw: [u8], mut out: Vec<u32>) -> () fails { bml.core.Error } {
+    if raw.len() == 0u64 {
+        return
+    }
+    let init_syms: Vec<str> = []
+    if tok.byte_level {
+        for b in raw {
+            init_syms.push(gpt2_byte_str(b))
+        }
+    } else {
+        // Character-level BPE fallback: split UTF-8 code points
+        let pos: u64 = 0u64
+        while pos < raw.len() {
+            let (_, next_pos) = decode_utf8_at(raw, pos)
+            let ch = std.text.from_utf8_slice(raw[pos..next_pos]) ?? ""
+            init_syms.push(ch)
+            pos = next_pos
+        }
+    }
+    let merged = bpe_merge_symbols(tok, init_syms)
+    for sym in merged {
+        match map_get_u32(tok.token_to_id, sym) {
+            .Some(id) => out.push(id),
+            .None => {
+                match tok.unk_id {
+                    .Some(uid) => out.push(uid),
+                    .None => fail bml.core.Error.InvalidFormat,
+                }
+            }
+        }
+    }
+}
+
+/// Encode `text` into token IDs, optionally wrapping with `bos_id` / `eos_id`.
+pub fn BpeTokenizer.encode(tok: BpeTokenizer, text: str, add_special_tokens: bool) -> Vec<u32> fails { bml.core.Error } {
+    let out: Vec<u32> = []
+    if add_special_tokens {
+        if tok.bos_id is .Some(bid) {
+            out.push(bid)
+        }
+    }
+    let pieces = split_special_tokens(text, tok.special_tokens)
+    for piece in pieces {
+        if piece.is_special {
+            out.push(piece.special_id)
+        } else {
+            let raw = std.bytes.of_str(piece.text)
+            if tok.pretokenize {
+                let chunks = pretokenize_byte_chunks(raw)
+                for ch in chunks {
+                    bpe_encode_chunk(tok, ch, mut out)?
+                }
+            } else {
+                bpe_encode_chunk(tok, raw, mut out)?
+            }
+        }
+    }
+    if add_special_tokens {
+        if tok.eos_id is .Some(eid) {
+            out.push(eid)
+        }
+    }
+    out
+}
+
+/// Encode a batch of strings into token ID sequences.
+pub fn BpeTokenizer.encode_batch(
+    tok: BpeTokenizer,
+    texts: [str],
+    add_special_tokens: bool,
+) -> Vec<Vec<u32>> fails { bml.core.Error } {
+    let batch = std.Vec.with_capacity<Vec<u32>>(texts.len())
+    for t in texts {
+        batch.push(tok.encode(t, add_special_tokens)?)
+    }
+    batch
+}
+
+/// Decode token IDs back into a valid UTF-8 `str`, optionally skipping special tokens.
+pub fn BpeTokenizer.decode(tok: BpeTokenizer, ids: [u32], skip_special_tokens: bool) -> str fails { bml.core.Error } {
+    let out_str = ""
+    let pending: Vec<u8> = []
+    for id in ids {
+        let idx = id.to_u64()
+        if idx >= tok.vocab.len() {
+            fail bml.core.Error.IndexOutOfBounds { index: idx, len: tok.vocab.len() }
+        }
+        if map_get_special(tok.special_id_set, id) is .Some(sp_text) {
+            if !skip_special_tokens {
+                if pending.len() > 0u64 {
+                    out_str.push(bytes_to_utf8_safe(pending))
+                    pending = []
+                }
+                out_str.push(sp_text)
+            }
+        } else {
+            let piece = tok.vocab[idx]
+            if tok.byte_level {
+                append_decoded_gpt2_token(piece, mut pending)
+            } else {
+                pending.push_bytes(std.bytes.of_str(piece))
+            }
+        }
+    }
+    if pending.len() > 0u64 {
+        out_str.push(bytes_to_utf8_safe(pending))
+    }
+    out_str
+}

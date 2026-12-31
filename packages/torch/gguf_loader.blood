@@ -265,6 +265,30 @@ pub fn decode_gguf_tensor(bytes: [u8], tensor_name: str) -> (TensorShape, Vec<f6
         }
         let f32s = dequantize_q8_0(data, numel)?
         for v in f32s { vals.push(v.to_f64()) }
+    } else if t.elem_type == GGUF_TYPE_Q4_K {
+        if t.dims[0] % GGML_QK_K != 0 {
+            fail bml.core.Error.InvalidFormat
+        }
+        let f32s = dequantize_q4_k(data, numel)?
+        for v in f32s { vals.push(v.to_f64()) }
+    } else if t.elem_type == GGUF_TYPE_Q5_K {
+        if t.dims[0] % GGML_QK_K != 0 {
+            fail bml.core.Error.InvalidFormat
+        }
+        let f32s = dequantize_q5_k(data, numel)?
+        for v in f32s { vals.push(v.to_f64()) }
+    } else if t.elem_type == GGUF_TYPE_Q6_K {
+        if t.dims[0] % GGML_QK_K != 0 {
+            fail bml.core.Error.InvalidFormat
+        }
+        let f32s = dequantize_q6_k(data, numel)?
+        for v in f32s { vals.push(v.to_f64()) }
+    } else if t.elem_type == GGUF_TYPE_Q8_K {
+        if t.dims[0] % GGML_QK_K != 0 {
+            fail bml.core.Error.InvalidFormat
+        }
+        let f32s = dequantize_q8_k(data, numel)?
+        for v in f32s { vals.push(v.to_f64()) }
     } else if t.elem_type == GGUF_TYPE_F64 {
         if data.len() != numel * 8 { fail bml.core.Error.InvalidFormat }
         for i in 0..numel {

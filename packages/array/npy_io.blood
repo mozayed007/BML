@@ -1,0 +1,1049 @@
+namespace bml.array
+
+// Pure-Blood NumPy `.npy` v1.0/v2.0 and uncompressed `STORE` `.npz` (ZIP + IEEE CRC-32)
+// readers & writers (`caps: []`, zero unsafe, zero FFI) with strict header/bounds/CRC validation.
+// Supports `<f8`, `<f4`, `<i8`, `<u8`, `<u1`/`|u1`, and `|b1` in both C-order and F-order.
+
+/// Element data types supported by `.npy` and `.npz` serialization.
+@derive(Copy, Eq, Show)
+pub enum NpyDType {
+    F64
+    F32
+    I64
+    U64
+    U8
+    Bool
+}
+
+/// Byte width of one element for `dtype`.
+pub fn NpyDType.byte_size(dtype: NpyDType) -> u64 {
+    match dtype {
+        .F64 | .I64 | .U64 => 8u64,
+        .F32 => 4u64,
+        .U8 | .Bool => 1u64,
+    }
+}
+
+/// Canonical NumPy little-endian `descr` string for `dtype`.
+pub fn NpyDType.descr(dtype: NpyDType) -> str {
+    match dtype {
+        .F64 => "<f8",
+        .F32 => "<f4",
+        .I64 => "<i8",
+        .U64 => "<u8",
+        .U8 => "|u1",
+        .Bool => "|b1",
+    }
+}
+
+/// Parse a NumPy `descr` string into `NpyDType` (rejecting unsupported or big-endian multi-byte formats).
+pub fn NpyDType.from_descr(s: str) -> NpyDType fails { bml.core.Error } {
+    if s == "<f8" || s == "=f8" {
+        .F64
+    } else if s == "<f4" || s == "=f4" {
+        .F32
+    } else if s == "<i8" || s == "=i8" {
+        .I64
+    } else if s == "<u8" || s == "=u8" {
+        .U64
+    } else if s == "<u1" || s == "|u1" || s == "=u1" {
+        .U8
+    } else if s == "|b1" || s == "<b1" || s == "=b1" {
+        .Bool
+    } else {
+        fail bml.core.Error.InvalidFormat
+    }
+}
+
+/// Typed logical row-major element buffer for `.npy` / `.npz` payloads.
+@derive(Eq)
+pub enum NpyData {
+    F64(Vec<f64>)
+    F32(Vec<f32>)
+    I64(Vec<i64>)
+    U64(Vec<u64>)
+    U8(Vec<u8>)
+    Bool(Vec<bool>)
+}
+
+/// Decoded or serializable NumPy array.
+/// `data` is always stored in logical row-major (C-order); `fortran_order` controls
+/// wire layout when encoding and records the source layout when decoding.
+@derive(Eq)
+pub struct NpyArray {
+    pub dtype: NpyDType
+    pub shape: Vec<u64>
+    pub fortran_order: bool
+    pub data: NpyData
+}
+
+/// One named array entry in a `.npz` archive.
+@derive(Eq)
+pub struct NpzEntry {
+    pub name: str
+    pub array: NpyArray
+}
+
+priv fn npy_push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xffu16).to_u8())
+    out.push(((v >> 8) & 0xffu16).to_u8())
+}
+
+priv fn npy_read_u16_le(bytes: [u8], at: u64) -> u16 {
+    bytes[at].to_u16() | (bytes[at + 1u64].to_u16() << 8)
+}
+
+priv fn npy_need(bytes: [u8], at: u64, n: u64) -> () fails { bml.core.Error } {
+    if at > bytes.len() || n > bytes.len() - at {
+        fail bml.core.Error.InvalidFormat
+    }
+}
+
+priv fn npy_checked_numel(shape: [u64]) -> u64 fails { bml.core.Error } {
+    if shape.len() == 0u64 {
+        return 1u64
+    }
+    let acc: u64 = 1u64
+    for d in shape {
+        if d == 0u64 {
+            return 0u64
+        }
+        let next = acc.checked_mul(d) ?? 0u64
+        if next / acc != d {
+            fail bml.core.Error.InvalidShape { rows: acc, cols: d }
+        }
+        acc = next
+    }
+    acc
+}
+
+priv fn npy_data_len(data: NpyData) -> (NpyDType, u64) {
+    match data {
+        .F64(xs) => (.F64, xs.len()),
+        .F32(xs) => (.F32, xs.len()),
+        .I64(xs) => (.I64, xs.len()),
+        .U64(xs) => (.U64, xs.len()),
+        .U8(xs) => (.U8, xs.len()),
+        .Bool(xs) => (.Bool, xs.len()),
+    }
+}
+
+/// Compute mapping from C-order linear index to Fortran-order linear index, or vice versa.
+/// Given `shape`, `c_idx_for_f_step[f_idx]` gives the C-order linear index of the element
+/// at Fortran-order position `f_idx`.
+priv fn npy_f_to_c_index_map(shape: [u64], numel: u64) -> Vec<u64> {
+    let ndim = shape.len()
+    let map = std.Vec.with_capacity<u64>(numel)
+    if numel == 0u64 {
+        return map
+    }
+    if ndim <= 1u64 {
+        for i in 0..numel {
+            map.push(i)
+        }
+        return map
+    }
+    let c_strides = nd_contiguous_strides(shape)
+    let coords = std.Vec.filled<u64>(ndim, 0u64)
+    for step in 0..numel {
+        let c_pos: u64 = 0u64
+        for ax in 0..ndim {
+            c_pos += coords[ax] * c_strides[ax]
+        }
+        map.push(c_pos)
+        if step + 1u64 < numel {
+            // Advance Fortran coordinates (axis 0 varies fastest).
+            let ax: u64 = 0u64
+            while ax < ndim {
+                coords[ax] = coords[ax] + 1u64
+                if coords[ax] < shape[ax] {
+                    ax = ndim
+                } else {
+                    coords[ax] = 0u64
+                    ax += 1u64
+                }
+            }
+        }
+    }
+    map
+}
+
+priv fn npy_build_header_dict(dtype: NpyDType, fortran_order: bool, shape: [u64]) -> Vec<u8> {
+    let hdr = "{'descr': '"
+    hdr.push(dtype.descr())
+    hdr.push("', 'fortran_order': ")
+    if fortran_order {
+        hdr.push("True")
+    } else {
+        hdr.push("False")
+    }
+    hdr.push(", 'shape': (")
+    let ndim = shape.len()
+    for i in 0..ndim {
+        if i > 0u64 {
+            hdr.push(", ")
+        }
+        std.text.push_u64(mut hdr, shape[i])
+    }
+    if ndim == 1u64 {
+        hdr.push(",")
+    }
+    hdr.push("), }")
+    std.bytes.of_str(hdr)
+}
+
+priv fn npy_encode_with_version(arr: NpyArray, force_v2: bool) -> Vec<u8> fails { bml.core.Error } {
+    let (data_dtype, data_len) = npy_data_len(arr.data)
+    if data_dtype != arr.dtype {
+        fail bml.core.Error.InvalidFormat
+    }
+    let numel = npy_checked_numel(arr.shape)?
+    if data_len != numel {
+        fail bml.core.Error.ShapeMismatch { rows: numel, cols: arr.shape.len(), len: data_len }
+    }
+    let dict_bytes = npy_build_header_dict(arr.dtype, arr.fortran_order, arr.shape)
+    // Header must end with '\n' and total (preamble + header_len) be a multiple of 64 bytes.
+    let use_v2 = force_v2 || (dict_bytes.len() + 1u64 > 65535u64)
+    let preamble_len: u64 = if use_v2 { 12u64 } else { 10u64 }
+    let raw_total = preamble_len + dict_bytes.len() + 1u64
+    let pad = (64u64 - (raw_total % 64u64)) % 64u64
+    let header_len = dict_bytes.len() + pad + 1u64
+    if !use_v2 && header_len > 65535u64 {
+        use_v2 = true
+        preamble_len = 12u64
+        let raw_v2 = preamble_len + dict_bytes.len() + 1u64
+        pad = (64u64 - (raw_v2 % 64u64)) % 64u64
+        header_len = dict_bytes.len() + pad + 1u64
+    }
+    if header_len > 0xffff_ffffu64 {
+        fail bml.core.Error.InvalidFormat
+    }
+
+    let elem_bytes = arr.dtype.byte_size()
+    let payload_bytes = numel.checked_mul(elem_bytes) ?? 0u64
+    if numel != 0u64 && payload_bytes / numel != elem_bytes {
+        fail bml.core.Error.InvalidFormat
+    }
+
+    let out = std.Vec.with_capacity<u8>(preamble_len + header_len + payload_bytes)
+    out.push(0x93u8)
+    out.push('N')
+    out.push('U')
+    out.push('M')
+    out.push('P')
+    out.push('Y')
+    if use_v2 {
+        out.push(2u8)
+        out.push(0u8)
+        bml.core.push_u32_le(mut out, header_len.to_u32())
+    } else {
+        out.push(1u8)
+        out.push(0u8)
+        npy_push_u16_le(mut out, header_len.to_u16())
+    }
+    out.push_bytes(dict_bytes)
+    for _ in 0..pad {
+        out.push(' ')
+    }
+    out.push('\n')
+
+    let order_map: Vec<u64> = if arr.fortran_order && arr.shape.len() > 1u64 && numel > 0u64 {
+        npy_f_to_c_index_map(arr.shape, numel)
+    } else {
+        []
+    }
+    let use_map = order_map.len() == numel && arr.fortran_order && arr.shape.len() > 1u64
+
+    match arr.data {
+        .F64(xs) => {
+            for i in 0..numel {
+                let src_idx = if use_map { order_map[i] } else { i }
+                bml.core.push_u64_le(mut out, std.f64.to_bits(xs[src_idx]))
+            }
+        }
+        .F32(xs) => {
+            for i in 0..numel {
+                let src_idx = if use_map { order_map[i] } else { i }
+                bml.core.push_u32_le(mut out, std.f32.to_bits(xs[src_idx]))
+            }
+        }
+        .I64(xs) => {
+            for i in 0..numel {
+                let src_idx = if use_map { order_map[i] } else { i }
+                bml.core.push_u64_le(mut out, xs[src_idx].to_u64())
+            }
+        }
+        .U64(xs) => {
+            for i in 0..numel {
+                let src_idx = if use_map { order_map[i] } else { i }
+                bml.core.push_u64_le(mut out, xs[src_idx])
+            }
+        }
+        .U8(xs) => {
+            for i in 0..numel {
+                let src_idx = if use_map { order_map[i] } else { i }
+                out.push(xs[src_idx])
+            }
+        }
+        .Bool(xs) => {
+            for i in 0..numel {
+                let src_idx = if use_map { order_map[i] } else { i }
+                out.push(if xs[src_idx] { 1u8 } else { 0u8 })
+            }
+        }
+    }
+    out
+}
+
+/// Encode `arr` in NumPy `.npy` v1.0 format (auto-upgrading to v2.0 if the header exceeds 65535 bytes).
+pub fn encode_npy(arr: NpyArray) -> Vec<u8> fails { bml.core.Error } {
+    npy_encode_with_version(arr, false)?
+}
+
+/// Encode `arr` explicitly in NumPy `.npy` v2.0 format (32-bit wide header length).
+pub fn encode_npy_wide_header(arr: NpyArray) -> Vec<u8> fails { bml.core.Error } {
+    npy_encode_with_version(arr, true)?
+}
+
+priv fn npy_skip_ws(b: [u8], pos: u64) -> u64 {
+    let i = pos
+    while i < b.len() && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r' || b[i] == '\n') {
+        i += 1u64
+    }
+    i
+}
+
+priv fn npy_parse_quoted_str(b: [u8], pos: u64) -> (str, u64) fails { bml.core.Error } {
+    if pos >= b.len() {
+        fail bml.core.Error.InvalidFormat
+    }
+    let quote = b[pos]
+    if quote != '\'' && quote != '"' {
+        fail bml.core.Error.InvalidFormat
+    }
+    let start = pos + 1u64
+    let i = start
+    while i < b.len() && b[i] != quote {
+        if b[i] == '\\' {
+            fail bml.core.Error.InvalidFormat
+        }
+        i += 1u64
+    }
+    if i >= b.len() {
+        fail bml.core.Error.InvalidFormat
+    }
+    let s = try {
+        std.text.from_utf8_slice(b[start..i])?
+    } catch {
+        std.Malformed { .. } => fail bml.core.Error.InvalidFormat
+    }
+    (s, i + 1u64)
+}
+
+priv fn npy_parse_bool(b: [u8], pos: u64) -> (bool, u64) fails { bml.core.Error } {
+    if pos + 4u64 <= b.len()
+        && b[pos] == 'T' && b[pos + 1u64] == 'r' && b[pos + 2u64] == 'u' && b[pos + 3u64] == 'e'
+    {
+        return (true, pos + 4u64)
+    }
+    if pos + 5u64 <= b.len()
+        && b[pos] == 'F' && b[pos + 1u64] == 'a' && b[pos + 2u64] == 'l' && b[pos + 3u64] == 's' && b[pos + 4u64] == 'e'
+    {
+        return (false, pos + 5u64)
+    }
+    fail bml.core.Error.InvalidFormat
+}
+
+priv fn npy_parse_u64(b: [u8], pos: u64) -> (u64, u64) fails { bml.core.Error } {
+    if pos >= b.len() || b[pos] < '0' || b[pos] > '9' {
+        fail bml.core.Error.InvalidFormat
+    }
+    let acc: u64 = 0u64
+    let i = pos
+    while i < b.len() && b[i] >= '0' && b[i] <= '9' {
+        let d = (b[i] - '0').to_u64()
+        let mul = acc.checked_mul(10u64) ?? 0u64
+        if acc != 0u64 && mul / acc != 10u64 {
+            fail bml.core.Error.InvalidFormat
+        }
+        let next = mul.checked_add(d) ?? 0u64
+        if next < mul {
+            fail bml.core.Error.InvalidFormat
+        }
+        acc = next
+        i += 1u64
+    }
+    // Python 2/legacy NumPy sometimes writes trailing 'L' on integers in headers.
+    if i < b.len() && b[i] == 'L' {
+        i += 1u64
+    }
+    (acc, i)
+}
+
+priv fn npy_parse_shape(b: [u8], pos: u64) -> (Vec<u64>, u64) fails { bml.core.Error } {
+    if pos >= b.len() || b[pos] != '(' {
+        fail bml.core.Error.InvalidFormat
+    }
+    let i = npy_skip_ws(b, pos + 1u64)
+    let dims: Vec<u64> = []
+    if i < b.len() && b[i] == ')' {
+        return (dims, i + 1u64)
+    }
+    loop {
+        i = npy_skip_ws(b, i)
+        let (d, next_i) = npy_parse_u64(b, i)?
+        dims.push(d)
+        i = npy_skip_ws(b, next_i)
+        if i >= b.len() {
+            fail bml.core.Error.InvalidFormat
+        }
+        if b[i] == ',' {
+            i = npy_skip_ws(b, i + 1u64)
+            if i < b.len() && b[i] == ')' {
+                return (dims, i + 1u64)
+            }
+        } else if b[i] == ')' {
+            return (dims, i + 1u64)
+        } else {
+            fail bml.core.Error.InvalidFormat
+        }
+    }
+}
+
+priv struct NpyHeader {
+    dtype: NpyDType
+    fortran_order: bool
+    shape: Vec<u64>
+}
+
+priv fn npy_parse_header_dict(hdr: [u8]) -> NpyHeader fails { bml.core.Error } {
+    if hdr.len() == 0u64 || hdr[hdr.len() - 1u64] != '\n' {
+        fail bml.core.Error.InvalidFormat
+    }
+    let i = npy_skip_ws(hdr, 0u64)
+    if i >= hdr.len() || hdr[i] != '{' {
+        fail bml.core.Error.InvalidFormat
+    }
+    i = npy_skip_ws(hdr, i + 1u64)
+
+    let has_descr = false
+    let has_fortran = false
+    let has_shape = false
+    let dtype: NpyDType = .F64
+    let fortran_order = false
+    let shape: Vec<u64> = []
+
+    while i < hdr.len() && hdr[i] != '}' {
+        let (key, after_key) = npy_parse_quoted_str(hdr, i)?
+        i = npy_skip_ws(hdr, after_key)
+        if i >= hdr.len() || hdr[i] != ':' {
+            fail bml.core.Error.InvalidFormat
+        }
+        i = npy_skip_ws(hdr, i + 1u64)
+
+        if key == "descr" {
+            if has_descr { fail bml.core.Error.InvalidFormat }
+            let (dstr, next_i) = npy_parse_quoted_str(hdr, i)?
+            dtype = NpyDType.from_descr(dstr)?
+            has_descr = true
+            i = next_i
+        } else if key == "fortran_order" {
+            if has_fortran { fail bml.core.Error.InvalidFormat }
+            let (fo, next_i) = npy_parse_bool(hdr, i)?
+            fortran_order = fo
+            has_fortran = true
+            i = next_i
+        } else if key == "shape" {
+            if has_shape { fail bml.core.Error.InvalidFormat }
+            let (sh, next_i) = npy_parse_shape(hdr, i)?
+            shape = sh
+            has_shape = true
+            i = next_i
+        } else {
+            fail bml.core.Error.InvalidFormat
+        }
+
+        i = npy_skip_ws(hdr, i)
+        if i < hdr.len() && hdr[i] == ',' {
+            i = npy_skip_ws(hdr, i + 1u64)
+        } else if i < hdr.len() && hdr[i] == '}' {
+            break
+        } else {
+            fail bml.core.Error.InvalidFormat
+        }
+    }
+
+    if i >= hdr.len() || hdr[i] != '}' {
+        fail bml.core.Error.InvalidFormat
+    }
+    i = npy_skip_ws(hdr, i + 1u64)
+    if i != hdr.len() {
+        fail bml.core.Error.InvalidFormat
+    }
+    if !has_descr || !has_fortran || !has_shape {
+        fail bml.core.Error.InvalidFormat
+    }
+    NpyHeader { dtype, fortran_order, shape }
+}
+
+/// Decode and strictly validate a NumPy `.npy` v1.0 or v2.0 buffer.
+pub fn decode_npy(bytes: [u8]) -> NpyArray fails { bml.core.Error } {
+    if bytes.len() < 10u64 {
+        fail bml.core.Error.InvalidFormat
+    }
+    if bytes[0] != 0x93u8
+        || bytes[1] != 'N'
+        || bytes[2] != 'U'
+        || bytes[3] != 'M'
+        || bytes[4] != 'P'
+        || bytes[5] != 'Y'
+    {
+        fail bml.core.Error.InvalidFormat
+    }
+    let major = bytes[6]
+    let minor = bytes[7]
+    let header_len: u64 = 0u64
+    let header_start: u64 = 0u64
+    if major == 1u8 && minor == 0u8 {
+        header_len = npy_read_u16_le(bytes, 8u64).to_u64()
+        header_start = 10u64
+    } else if major == 2u8 && minor == 0u8 {
+        if bytes.len() < 12u64 {
+            fail bml.core.Error.InvalidFormat
+        }
+        header_len = bml.core.read_u32_le(bytes, 8u64).to_u64()
+        header_start = 12u64
+    } else {
+        fail bml.core.Error.InvalidFormat
+    }
+    if header_len == 0u64 {
+        fail bml.core.Error.InvalidFormat
+    }
+    npy_need(bytes, header_start, header_len)?
+    let hdr = npy_parse_header_dict(bytes[header_start..(header_start + header_len)])?
+
+    let data_start = header_start + header_len
+    let numel = npy_checked_numel(hdr.shape)?
+    let elem_bytes = hdr.dtype.byte_size()
+    let expected_bytes = numel.checked_mul(elem_bytes) ?? 0u64
+    if numel != 0u64 && expected_bytes / numel != elem_bytes {
+        fail bml.core.Error.InvalidFormat
+    }
+    if bytes.len() - data_start != expected_bytes {
+        fail bml.core.Error.InvalidFormat
+    }
+
+    let use_f = hdr.fortran_order && hdr.shape.len() > 1u64 && numel > 0u64
+    let f_to_c: Vec<u64> = if use_f { npy_f_to_c_index_map(hdr.shape, numel) } else { [] }
+
+    let data: NpyData = match hdr.dtype {
+        .F64 => {
+            let vals = std.Vec.filled<f64>(numel, 0.0)
+            for i in 0..numel {
+                let dst = if use_f { f_to_c[i] } else { i }
+                let bits = bml.core.read_u64_le(bytes, data_start + i * 8u64)
+                vals[dst] = std.f64.from_bits(bits)
+            }
+            .F64(move vals)
+        }
+        .F32 => {
+            let vals = std.Vec.filled<f32>(numel, 0.0f32)
+            for i in 0..numel {
+                let dst = if use_f { f_to_c[i] } else { i }
+                let bits = bml.core.read_u32_le(bytes, data_start + i * 4u64)
+                vals[dst] = std.f32.from_bits(bits)
+            }
+            .F32(move vals)
+        }
+        .I64 => {
+            let vals = std.Vec.filled<i64>(numel, 0i64)
+            for i in 0..numel {
+                let dst = if use_f { f_to_c[i] } else { i }
+                let raw = bml.core.read_u64_le(bytes, data_start + i * 8u64)
+                vals[dst] = raw.to_i64()
+            }
+            .I64(move vals)
+        }
+        .U64 => {
+            let vals = std.Vec.filled<u64>(numel, 0u64)
+            for i in 0..numel {
+                let dst = if use_f { f_to_c[i] } else { i }
+                vals[dst] = bml.core.read_u64_le(bytes, data_start + i * 8u64)
+            }
+            .U64(move vals)
+        }
+        .U8 => {
+            let vals = std.Vec.filled<u8>(numel, 0u8)
+            for i in 0..numel {
+                let dst = if use_f { f_to_c[i] } else { i }
+                vals[dst] = bytes[data_start + i]
+            }
+            .U8(move vals)
+        }
+        .Bool => {
+            let vals = std.Vec.filled<bool>(numel, false)
+            for i in 0..numel {
+                let dst = if use_f { f_to_c[i] } else { i }
+                vals[dst] = bytes[data_start + i] != 0u8
+            }
+            .Bool(move vals)
+        }
+    }
+
+    NpyArray { dtype: hdr.dtype, shape: hdr.shape, fortran_order: hdr.fortran_order, data }
+}
+
+/// Convert an `NpyArray` (`F64`) to a `bml.array.NdArray`.
+pub fn NpyArray.to_ndarray(arr: NpyArray) -> NdArray fails { bml.core.Error } {
+    match arr.data {
+        .F64(xs) => NdArray.from_f64(arr.shape, xs)?,
+        _ => fail bml.core.Error.InvalidFormat,
+    }
+}
+
+/// Convert an `NpyArray` (`F32`) to a `bml.array.F32NdArray`.
+pub fn NpyArray.to_f32_ndarray(arr: NpyArray) -> F32NdArray fails { bml.core.Error } {
+    match arr.data {
+        .F32(xs) => F32NdArray.from_f32(arr.shape, xs)?,
+        _ => fail bml.core.Error.InvalidFormat,
+    }
+}
+
+/// Convert an `NpyArray` (`I64`) to a `bml.array.I64NdArray`.
+pub fn NpyArray.to_i64_ndarray(arr: NpyArray) -> I64NdArray fails { bml.core.Error } {
+    match arr.data {
+        .I64(xs) => I64NdArray.from_i64(arr.shape, xs)?,
+        _ => fail bml.core.Error.InvalidFormat,
+    }
+}
+
+/// Convert an `NpyArray` (`U8`) to a `bml.array.U8NdArray`.
+pub fn NpyArray.to_u8_ndarray(arr: NpyArray) -> U8NdArray fails { bml.core.Error } {
+    match arr.data {
+        .U8(xs) => U8NdArray.from_u8(arr.shape, xs)?,
+        _ => fail bml.core.Error.InvalidFormat,
+    }
+}
+
+/// Convert an `NpyArray` (`Bool`) to a `bml.array.BoolNdArray`.
+pub fn NpyArray.to_bool_ndarray(arr: NpyArray) -> BoolNdArray fails { bml.core.Error } {
+    match arr.data {
+        .Bool(xs) => BoolNdArray.from_bool(arr.shape, xs)?,
+        _ => fail bml.core.Error.InvalidFormat,
+    }
+}
+
+pub fn NdArray.to_npy(a: NdArray) -> Vec<u8> fails { bml.core.Error } {
+    encode_npy(NpyArray { dtype: .F64, shape: a.shape(), fortran_order: false, data: .F64(a.to_f64_vec()) })?
+}
+
+pub fn NdArray.from_npy(bytes: [u8]) -> NdArray fails { bml.core.Error } {
+    let arr = decode_npy(bytes)?
+    let vals: Vec<f64> = match arr.data {
+        .F64(xs) => xs.clone(),
+        _ => fail bml.core.Error.InvalidFormat,
+    }
+    let sh = nd_copy_u64(arr.shape)
+    let st = nd_contiguous_strides(sh)
+    nd_from_owned_parts(move vals, move sh, move st)
+}
+
+pub fn F32NdArray.to_npy(a: F32NdArray) -> Vec<u8> fails { bml.core.Error } {
+    encode_npy(NpyArray { dtype: .F32, shape: a.shape(), fortran_order: false, data: .F32(a.to_f32_vec()) })?
+}
+
+pub fn F32NdArray.from_npy(bytes: [u8]) -> F32NdArray fails { bml.core.Error } {
+    let arr = decode_npy(bytes)?
+    let vals: Vec<f32> = match arr.data {
+        .F32(xs) => xs.clone(),
+        _ => fail bml.core.Error.InvalidFormat,
+    }
+    let sh = nd_copy_u64(arr.shape)
+    let st = nd_contiguous_strides(sh)
+    f32_nd_from_owned_parts(move vals, move sh, move st)
+}
+
+pub fn I64NdArray.to_npy(a: I64NdArray) -> Vec<u8> fails { bml.core.Error } {
+    encode_npy(NpyArray { dtype: .I64, shape: a.shape(), fortran_order: false, data: .I64(a.to_vec()) })?
+}
+
+pub fn I64NdArray.from_npy(bytes: [u8]) -> I64NdArray fails { bml.core.Error } {
+    let arr = decode_npy(bytes)?
+    let vals: Vec<i64> = match arr.data {
+        .I64(xs) => xs.clone(),
+        _ => fail bml.core.Error.InvalidFormat,
+    }
+    let sh = nd_copy_u64(arr.shape)
+    let st = nd_contiguous_strides(sh)
+    i64_nd_from_owned(move vals, move sh, move st)
+}
+
+pub fn U8NdArray.to_npy(a: U8NdArray) -> Vec<u8> fails { bml.core.Error } {
+    encode_npy(NpyArray { dtype: .U8, shape: a.shape(), fortran_order: false, data: .U8(a.to_vec()) })?
+}
+
+pub fn U8NdArray.from_npy(bytes: [u8]) -> U8NdArray fails { bml.core.Error } {
+    let arr = decode_npy(bytes)?
+    let vals: Vec<u8> = match arr.data {
+        .U8(xs) => xs.clone(),
+        _ => fail bml.core.Error.InvalidFormat,
+    }
+    let sh = nd_copy_u64(arr.shape)
+    let st = nd_contiguous_strides(sh)
+    u8_nd_from_owned(move vals, move sh, move st)
+}
+
+pub fn BoolNdArray.to_npy(a: BoolNdArray) -> Vec<u8> fails { bml.core.Error } {
+    encode_npy(NpyArray { dtype: .Bool, shape: a.shape(), fortran_order: false, data: .Bool(a.to_vec()) })?
+}
+
+pub fn BoolNdArray.from_npy(bytes: [u8]) -> BoolNdArray fails { bml.core.Error } {
+    let arr = decode_npy(bytes)?
+    let vals: Vec<bool> = match arr.data {
+        .Bool(xs) => xs.clone(),
+        _ => fail bml.core.Error.InvalidFormat,
+    }
+    let sh = nd_copy_u64(arr.shape)
+    let st = nd_contiguous_strides(sh)
+    bool_nd_from_owned(move vals, move sh, move st)
+}
+
+// ============================================================================
+// Uncompressed STORE `.npz` (ZIP + IEEE CRC-32 via `bml.core.crc32`)
+// ============================================================================
+
+priv const ZIP_SIG_LOCAL: u32 = 0x0403_4b50u32
+priv const ZIP_SIG_CD: u32 = 0x0201_4b50u32
+priv const ZIP_SIG_EOCD: u32 = 0x0605_4b50u32
+
+priv fn npz_ends_with_npy(name: str) -> bool {
+    let b = std.bytes.of_str(name)
+    let n = b.len()
+    n >= 4u64
+        && b[n - 4u64] == '.'
+        && b[n - 3u64] == 'n'
+        && b[n - 2u64] == 'p'
+        && b[n - 1u64] == 'y'
+}
+
+priv fn npz_strip_npy_suffix(name: str) -> str {
+    if !npz_ends_with_npy(name) {
+        return name.clone()
+    }
+    let b = std.bytes.of_str(name)
+    let n = b.len() - 4u64
+    std.text.from_utf8_slice(b[0..n]) ?? name.clone()
+}
+
+priv fn npz_ensure_npy_suffix(name: str) -> str {
+    if npz_ends_with_npy(name) {
+        name.clone()
+    } else {
+        let out = name.clone()
+        out.push(".npy")
+        out
+    }
+}
+
+/// Encode named arrays into an uncompressed (`STORE`) NumPy `.npz` ZIP archive
+/// with IEEE CRC-32 checksums (`bml.core.crc32`).
+pub fn encode_npz(entries: [NpzEntry]) -> Vec<u8> fails { bml.core.Error } {
+    let count = entries.len()
+    if count > 65535u64 {
+        fail bml.core.Error.InvalidFormat
+    }
+    let seen_names: Vec<str> = []
+    let file_names: Vec<Vec<u8>> = []
+    let payloads: Vec<Vec<u8>> = []
+    let crcs: Vec<u32> = []
+    let local_offsets: Vec<u32> = []
+
+    for i in 0..count {
+        if entries[i].name.is_empty() {
+            fail bml.core.Error.InvalidFormat
+        }
+        let zip_name = npz_ensure_npy_suffix(entries[i].name)
+        for prev in seen_names {
+            if prev == zip_name {
+                fail bml.core.Error.InvalidFormat
+            }
+        }
+        seen_names.push(zip_name.clone())
+        let name_bytes = std.bytes.of_str(zip_name)
+        if name_bytes.len() > 65535u64 {
+            fail bml.core.Error.InvalidFormat
+        }
+        let npy = encode_npy(entries[i].array.clone())?
+        if npy.len() > 0xffff_ffffu64 {
+            fail bml.core.Error.InvalidFormat
+        }
+        crcs.push(bml.core.crc32(npy))
+        file_names.push(move name_bytes)
+        payloads.push(move npy)
+    }
+
+    let out: Vec<u8> = []
+    for i in 0..count {
+        if out.len() > 0xffff_ffffu64 {
+            fail bml.core.Error.InvalidFormat
+        }
+        local_offsets.push(out.len().to_u32())
+        let sz = payloads[i].len().to_u32()
+        let nlen = file_names[i].len().to_u16()
+        // Local File Header (30 bytes + name)
+        bml.core.push_u32_le(mut out, ZIP_SIG_LOCAL)
+        npy_push_u16_le(mut out, 20u16) // version needed
+        npy_push_u16_le(mut out, 0u16)  // flags
+        npy_push_u16_le(mut out, 0u16)  // method = STORE
+        npy_push_u16_le(mut out, 0u16)  // mod time
+        npy_push_u16_le(mut out, 0u16)  // mod date
+        bml.core.push_u32_le(mut out, crcs[i])
+        bml.core.push_u32_le(mut out, sz)
+        bml.core.push_u32_le(mut out, sz)
+        npy_push_u16_le(mut out, nlen)
+        npy_push_u16_le(mut out, 0u16)  // extra len
+        out.push_bytes(file_names[i])
+        out.push_bytes(payloads[i])
+    }
+
+    let cd_offset = out.len()
+    if cd_offset > 0xffff_ffffu64 {
+        fail bml.core.Error.InvalidFormat
+    }
+    for i in 0..count {
+        let sz = payloads[i].len().to_u32()
+        let nlen = file_names[i].len().to_u16()
+        // Central Directory File Header (46 bytes + name)
+        bml.core.push_u32_le(mut out, ZIP_SIG_CD)
+        npy_push_u16_le(mut out, 20u16) // version made by
+        npy_push_u16_le(mut out, 20u16) // version needed
+        npy_push_u16_le(mut out, 0u16)  // flags
+        npy_push_u16_le(mut out, 0u16)  // method = STORE
+        npy_push_u16_le(mut out, 0u16)  // mod time
+        npy_push_u16_le(mut out, 0u16)  // mod date
+        bml.core.push_u32_le(mut out, crcs[i])
+        bml.core.push_u32_le(mut out, sz)
+        bml.core.push_u32_le(mut out, sz)
+        npy_push_u16_le(mut out, nlen)
+        npy_push_u16_le(mut out, 0u16)  // extra len
+        npy_push_u16_le(mut out, 0u16)  // comment len
+        npy_push_u16_le(mut out, 0u16)  // disk start
+        npy_push_u16_le(mut out, 0u16)  // internal attr
+        bml.core.push_u32_le(mut out, 0u32) // external attr
+        bml.core.push_u32_le(mut out, local_offsets[i])
+        out.push_bytes(file_names[i])
+    }
+    let cd_size = out.len() - cd_offset
+    if cd_size > 0xffff_ffffu64 {
+        fail bml.core.Error.InvalidFormat
+    }
+
+    // End of Central Directory Record (22 bytes)
+    bml.core.push_u32_le(mut out, ZIP_SIG_EOCD)
+    npy_push_u16_le(mut out, 0u16) // disk num
+    npy_push_u16_le(mut out, 0u16) // cd disk
+    npy_push_u16_le(mut out, count.to_u16())
+    npy_push_u16_le(mut out, count.to_u16())
+    bml.core.push_u32_le(mut out, cd_size.to_u32())
+    bml.core.push_u32_le(mut out, cd_offset.to_u32())
+    npy_push_u16_le(mut out, 0u16) // comment len
+    out
+}
+
+priv fn npz_find_eocd(bytes: [u8]) -> u64 fails { bml.core.Error } {
+    if bytes.len() < 22u64 {
+        fail bml.core.Error.InvalidFormat
+    }
+    let max_scan: u64 = 22u64 + 65535u64
+    let min_pos: u64 = if bytes.len() > max_scan { bytes.len() - max_scan } else { 0u64 }
+    let pos = bytes.len() - 22u64
+    loop {
+        if bml.core.read_u32_le(bytes, pos) == ZIP_SIG_EOCD {
+            let comment_len = npy_read_u16_le(bytes, pos + 20u64).to_u64()
+            if pos + 22u64 + comment_len == bytes.len() {
+                return pos
+            }
+        }
+        if pos == min_pos {
+            fail bml.core.Error.InvalidFormat
+        }
+        pos -= 1u64
+    }
+}
+
+priv const ZIP64_SENTINEL: u64 = 0xffff_ffffu64
+
+/// Parse ZIP64 Extended Information Extra Field (`0x0001`) to resolve sentinel
+/// `0xFFFFFFFF` values in `uncomp`, `comp`, and/or `local_off`.
+priv fn npz_resolve_zip64_extra(
+    extra: [u8],
+    want_uncomp: bool,
+    want_comp: bool,
+    want_off: bool,
+    mut uncomp: u64,
+    mut comp: u64,
+    mut local_off: u64,
+) -> () fails { bml.core.Error } {
+    let pos: u64 = 0u64
+    while pos + 4u64 <= extra.len() {
+        let tag = npy_read_u16_le(extra, pos)
+        let sz = npy_read_u16_le(extra, pos + 2u64).to_u64()
+        let body = pos + 4u64
+        if sz > extra.len() - body {
+            fail bml.core.Error.InvalidFormat
+        }
+        if tag == 0x0001u16 {
+            let cur = body
+            let end = body + sz
+            if want_uncomp {
+                if cur + 8u64 > end { fail bml.core.Error.InvalidFormat }
+                uncomp = bml.core.read_u64_le(extra, cur)
+                cur += 8u64
+            }
+            if want_comp {
+                if cur + 8u64 > end { fail bml.core.Error.InvalidFormat }
+                comp = bml.core.read_u64_le(extra, cur)
+                cur += 8u64
+            }
+            if want_off {
+                if cur + 8u64 > end { fail bml.core.Error.InvalidFormat }
+                local_off = bml.core.read_u64_le(extra, cur)
+            }
+            return
+        }
+        pos = body + sz
+    }
+    fail bml.core.Error.InvalidFormat
+}
+
+/// Decode and strictly validate an uncompressed (`STORE`) NumPy `.npz` archive,
+/// verifying ZIP headers (including ZIP64 extra fields emitted by `numpy.savez`),
+/// bounds, and IEEE CRC-32 checksums.
+pub fn decode_npz(bytes: [u8]) -> Vec<NpzEntry> fails { bml.core.Error } {
+    let eocd_pos = npz_find_eocd(bytes)?
+    let disk_num = npy_read_u16_le(bytes, eocd_pos + 4u64)
+    let cd_disk = npy_read_u16_le(bytes, eocd_pos + 6u64)
+    let disk_entries = npy_read_u16_le(bytes, eocd_pos + 8u64).to_u64()
+    let total_entries = npy_read_u16_le(bytes, eocd_pos + 10u64).to_u64()
+    let cd_size = bml.core.read_u32_le(bytes, eocd_pos + 12u64).to_u64()
+    let cd_offset = bml.core.read_u32_le(bytes, eocd_pos + 16u64).to_u64()
+    if disk_num != 0u16 || cd_disk != 0u16 || disk_entries != total_entries {
+        fail bml.core.Error.InvalidFormat
+    }
+    if cd_offset > eocd_pos || cd_size > eocd_pos - cd_offset {
+        fail bml.core.Error.InvalidFormat
+    }
+    let cd_end = cd_offset + cd_size
+    let at = cd_offset
+
+    let entries: Vec<NpzEntry> = []
+    let seen: Vec<str> = []
+    for _ in 0..total_entries {
+        if at > cd_end || 46u64 > cd_end - at {
+            fail bml.core.Error.InvalidFormat
+        }
+        if bml.core.read_u32_le(bytes, at) != ZIP_SIG_CD {
+            fail bml.core.Error.InvalidFormat
+        }
+        let flags = npy_read_u16_le(bytes, at + 8u64)
+        let method = npy_read_u16_le(bytes, at + 10u64)
+        if (flags & 1u16) != 0u16 || method != 0u16 {
+            fail bml.core.Error.InvalidFormat
+        }
+        let expected_crc = bml.core.read_u32_le(bytes, at + 16u64)
+        let comp_size = bml.core.read_u32_le(bytes, at + 20u64).to_u64()
+        let uncomp_size = bml.core.read_u32_le(bytes, at + 24u64).to_u64()
+        let name_len = npy_read_u16_le(bytes, at + 28u64).to_u64()
+        let extra_len = npy_read_u16_le(bytes, at + 30u64).to_u64()
+        let comment_len = npy_read_u16_le(bytes, at + 32u64).to_u64()
+        let local_off = bml.core.read_u32_le(bytes, at + 42u64).to_u64()
+
+        let meta_extra = name_len + extra_len + comment_len
+        if 46u64 + meta_extra > cd_end - at {
+            fail bml.core.Error.InvalidFormat
+        }
+        if uncomp_size == ZIP64_SENTINEL || comp_size == ZIP64_SENTINEL || local_off == ZIP64_SENTINEL {
+            let cd_extra_start = at + 46u64 + name_len
+            let cd_extra = bytes[cd_extra_start..(cd_extra_start + extra_len)]
+            npz_resolve_zip64_extra(
+                cd_extra,
+                uncomp_size == ZIP64_SENTINEL,
+                comp_size == ZIP64_SENTINEL,
+                local_off == ZIP64_SENTINEL,
+                mut uncomp_size,
+                mut comp_size,
+                mut local_off,
+            )?
+        }
+        if comp_size != uncomp_size {
+            fail bml.core.Error.InvalidFormat
+        }
+        let raw_name = try {
+            std.text.from_utf8_slice(bytes[(at + 46u64)..(at + 46u64 + name_len)])?
+        } catch {
+            std.Malformed { .. } => fail bml.core.Error.InvalidFormat
+        }
+        if raw_name.is_empty() {
+            fail bml.core.Error.InvalidFormat
+        }
+        let logical_name = npz_strip_npy_suffix(raw_name)
+        for prev in seen {
+            if prev == logical_name {
+                fail bml.core.Error.InvalidFormat
+            }
+        }
+        seen.push(logical_name.clone())
+
+        // Validate local file header at `local_off`
+        if local_off > cd_offset || 30u64 > cd_offset - local_off {
+            fail bml.core.Error.InvalidFormat
+        }
+        if bml.core.read_u32_le(bytes, local_off) != ZIP_SIG_LOCAL {
+            fail bml.core.Error.InvalidFormat
+        }
+        let lh_flags = npy_read_u16_le(bytes, local_off + 6u64)
+        let lh_method = npy_read_u16_le(bytes, local_off + 8u64)
+        if lh_method != 0u16 {
+            fail bml.core.Error.InvalidFormat
+        }
+        let lh_name_len = npy_read_u16_le(bytes, local_off + 26u64).to_u64()
+        let lh_extra_len = npy_read_u16_le(bytes, local_off + 28u64).to_u64()
+        let data_off = local_off + 30u64 + lh_name_len + lh_extra_len
+        if data_off > cd_offset || comp_size > cd_offset - data_off {
+            fail bml.core.Error.InvalidFormat
+        }
+        if (lh_flags & 8u16) == 0u16 {
+            let lh_crc = bml.core.read_u32_le(bytes, local_off + 14u64)
+            let lh_comp = bml.core.read_u32_le(bytes, local_off + 18u64).to_u64()
+            let lh_uncomp = bml.core.read_u32_le(bytes, local_off + 22u64).to_u64()
+            if lh_uncomp == ZIP64_SENTINEL || lh_comp == ZIP64_SENTINEL {
+                let lh_extra_start = local_off + 30u64 + lh_name_len
+                let lh_extra = bytes[lh_extra_start..(lh_extra_start + lh_extra_len)]
+                let dummy_off: u64 = 0u64
+                npz_resolve_zip64_extra(
+                    lh_extra,
+                    lh_uncomp == ZIP64_SENTINEL,
+                    lh_comp == ZIP64_SENTINEL,
+                    false,
+                    mut lh_uncomp,
+                    mut lh_comp,
+                    mut dummy_off,
+                )?
+            }
+            if lh_crc != expected_crc || lh_comp != comp_size || lh_uncomp != uncomp_size {
+                fail bml.core.Error.InvalidFormat
+            }
+        }
+        let payload = bytes[data_off..(data_off + comp_size)]
+        if bml.core.crc32(payload) != expected_crc {
+            fail bml.core.Error.ChecksumMismatch
+        }
+        let arr = decode_npy(payload)?
+        entries.push(NpzEntry { name: logical_name, array: arr })
+        at += 46u64 + meta_extra
+    }
+    if at != cd_end {
+        fail bml.core.Error.InvalidFormat
+    }
+    entries
+}

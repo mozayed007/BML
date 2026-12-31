@@ -1,0 +1,427 @@
+namespace bml.tokenizer
+
+// Pure-Blood SentencePiece Unigram tokenizer (Viterbi DP log-probability
+// segmentation with `▁` U+2581 metaspace prefix and `<0xHH>` byte fallback),
+// `caps: []`, zero unsafe, zero FFI.
+
+/// Canonical SentencePiece metaspace string `▁` (U+2581, UTF-8 `0xE2 0x96 0x81`).
+pub fn metaspace_str() -> str {
+    let b: [u8; 3] = [0xe2u8, 0x96u8, 0x81u8]
+    std.text.from_utf8_slice(b) ?? "_"
+}
+
+/// SentencePiece Unigram tokenizer with Viterbi DP segmentation.
+pub struct UnigramTokenizer {
+    pub vocab: Vec<str>
+    pub scores: Vec<f64>
+    pub token_to_id: std.Map<str, u32>
+    pub special_tokens: Vec<SpecialToken>
+    pub special_id_set: std.Map<u32, str>
+    pub bos_id: Option<u32>
+    pub eos_id: Option<u32>
+    pub unk_id: Option<u32>
+    pub pad_id: Option<u32>
+    pub add_dummy_prefix: bool
+    pub max_piece_bytes: u64
+    pub unk_penalty: f64
+}
+
+priv fn unigram_hex_digit(nibble: u8) -> u8 {
+    if nibble < 10u8 {
+        '0' + nibble
+    } else {
+        'A' + (nibble - 10u8)
+    }
+}
+
+priv fn unigram_parse_hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'A' && b <= 'F' {
+        .Some(10u8 + (b - 'A'))
+    } else if b >= 'a' && b <= 'f' {
+        .Some(10u8 + (b - 'a'))
+    } else {
+        .None
+    }
+}
+
+/// Format a raw byte `b` as a SentencePiece byte-fallback token `<0xHH>`.
+pub fn byte_fallback_token(b: u8) -> str {
+    let raw: [u8; 6] = [
+        '<',
+        '0',
+        'x',
+        unigram_hex_digit((b >> 4) & 0x0fu8),
+        unigram_hex_digit(b & 0x0fu8),
+        '>',
+    ]
+    std.text.from_utf8_slice(raw) ?? ""
+}
+
+/// Parse a SentencePiece `<0xHH>` byte-fallback token back to its raw byte, or `.None`.
+pub fn parse_byte_fallback_token(piece: str) -> Option<u8> {
+    let b = std.bytes.of_str(piece)
+    if b.len() != 6u64 {
+        return .None
+    }
+    if b[0] != '<' || b[1] != '0' || b[2] != 'x' || b[5] != '>' {
+        return .None
+    }
+    let .Some(hi) = unigram_parse_hex_nibble(b[3]) else { return .None }
+    let .Some(lo) = unigram_parse_hex_nibble(b[4]) else { return .None }
+    .Some((hi << 4) | lo)
+}
+
+/// Construct a `UnigramTokenizer` from parallel `vocab` pieces and log-probability `scores`.
+pub fn UnigramTokenizer.new(
+    vocab: Vec<str>,
+    scores: Vec<f64>,
+    special_tokens: Vec<SpecialToken>,
+    bos_id: Option<u32>,
+    eos_id: Option<u32>,
+    unk_id: Option<u32>,
+    pad_id: Option<u32>,
+    add_dummy_prefix: bool,
+) -> UnigramTokenizer fails { bml.core.Error } {
+    if vocab.len() == 0u64 || vocab.len() != scores.len() {
+        fail bml.core.Error.InvalidFormat
+    }
+    let token_to_id = std.Map.new<str, u32>()
+    let max_bytes: u64 = 1u64
+    let min_score: f64 = 0.0
+    for i in 0..vocab.len() {
+        let s = scores[i]
+        if !s.is_finite() {
+            fail bml.core.Error.NonFinite { index: i }
+        }
+        if i == 0u64 || s < min_score {
+            min_score = s
+        }
+        let tok = vocab[i].clone()
+        let blen = std.bytes.of_str(tok).len()
+        if blen > max_bytes {
+            max_bytes = blen
+        }
+        if map_get_u32(token_to_id, tok).is_none() {
+            token_to_id.insert(tok, i.to_u32())
+        }
+    }
+
+    let special_id_set = std.Map.new<u32, str>()
+    let kept_specials: Vec<SpecialToken> = []
+    for sp in special_tokens {
+        if sp.id.to_u64() >= vocab.len() {
+            fail bml.core.Error.InvalidFormat
+        }
+        if !sp.content.is_empty() {
+            special_id_set.insert(sp.id, sp.content.clone())
+            kept_specials.push(SpecialToken { id: sp.id, content: sp.content.clone() })
+        }
+    }
+
+    let extra_ids: [Option<u32>; 3] = [bos_id, eos_id, pad_id]
+    for opt_id in extra_ids {
+        if opt_id is .Some(id) {
+            if id.to_u64() >= vocab.len() {
+                fail bml.core.Error.InvalidFormat
+            }
+            if map_get_special(special_id_set, id).is_none() {
+                let content = vocab[id.to_u64()].clone()
+                if !content.is_empty() {
+                    special_id_set.insert(id, content.clone())
+                    kept_specials.push(SpecialToken { id, content })
+                }
+            }
+        }
+    }
+    if unk_id is .Some(id) {
+        if id.to_u64() >= vocab.len() {
+            fail bml.core.Error.InvalidFormat
+        }
+    }
+
+    UnigramTokenizer {
+        vocab: vocab.clone(),
+        scores: scores.clone(),
+        token_to_id,
+        special_tokens: kept_specials,
+        special_id_set,
+        bos_id,
+        eos_id,
+        unk_id,
+        pad_id,
+        add_dummy_prefix,
+        max_piece_bytes: max_bytes,
+        unk_penalty: min_score - 10.0,
+    }
+}
+
+pub fn UnigramTokenizer.vocab_size(tok: UnigramTokenizer) -> u64 {
+    tok.vocab.len()
+}
+
+pub fn UnigramTokenizer.token_id(tok: UnigramTokenizer, piece: str) -> Option<u32> {
+    map_get_u32(tok.token_to_id, piece)
+}
+
+pub fn UnigramTokenizer.id_to_token(tok: UnigramTokenizer, id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx >= tok.vocab.len() {
+        .None
+    } else {
+        .Some(tok.vocab[idx].clone())
+    }
+}
+
+/// Replace ASCII spaces with `▁` (U+2581) and optionally prepend a leading `▁`.
+priv fn unigram_normalize_metaspace(text: str, add_prefix: bool) -> str {
+    let raw = std.bytes.of_str(text)
+    if raw.len() == 0u64 {
+        return ""
+    }
+    let out = std.Vec.with_capacity<u8>(raw.len() + 16u64)
+    if add_prefix {
+        out.push(0xe2u8)
+        out.push(0x96u8)
+        out.push(0x81u8)
+    }
+    for b in raw {
+        if b == ' ' {
+            out.push(0xe2u8)
+            out.push(0x96u8)
+            out.push(0x81u8)
+        } else {
+            out.push(b)
+        }
+    }
+    std.text.from_utf8_slice(out) ?? ""
+}
+
+priv const UNIGRAM_FALLBACK_SENTINEL: u32 = 0xffff_ffffu32
+
+/// Viterbi dynamic-programming segmentation of a single normalized UTF-8 segment.
+priv fn unigram_viterbi_segment(
+    tok: UnigramTokenizer,
+    segment: str,
+    mut out: Vec<u32>,
+) -> () fails { bml.core.Error } {
+    let raw = std.bytes.of_str(segment)
+    let n = raw.len()
+    if n == 0u64 {
+        return
+    }
+    // Collect valid UTF-8 codepoint boundary offsets: char_pos[0..=m]
+    let char_pos: Vec<u64> = [0u64]
+    let p: u64 = 0u64
+    while p < n {
+        let (_, next_p) = decode_utf8_at(raw, p)
+        char_pos.push(next_p)
+        p = next_p
+    }
+    let m = char_pos.len() - 1u64
+    let neg_inf = -1.0e300
+    let best_score = std.Vec.filled<f64>(m + 1u64, neg_inf)
+    let best_prev = std.Vec.filled<u64>(m + 1u64, 0u64)
+    let best_id = std.Vec.filled<u32>(m + 1u64, UNIGRAM_FALLBACK_SENTINEL)
+    best_score[0] = 0.0
+
+    for i in 0..m {
+        if best_score[i] <= neg_inf * 0.5 {
+            continue
+        }
+        let start_b = char_pos[i]
+        let matched_single = false
+        let j = i + 1u64
+        while j <= m {
+            let end_b = char_pos[j]
+            if end_b - start_b > tok.max_piece_bytes {
+                break
+            }
+            let sub = std.text.from_utf8_slice(raw[start_b..end_b]) ?? ""
+            if map_get_u32(tok.token_to_id, sub) is .Some(id) {
+                // Skip special tokens inside regular text Viterbi matching
+                if map_get_special(tok.special_id_set, id).is_none() {
+                    let cand = best_score[i] + tok.scores[id.to_u64()]
+                    if cand > best_score[j] {
+                        best_score[j] = cand
+                        best_prev[j] = i
+                        best_id[j] = id
+                    }
+                    if j == i + 1u64 {
+                        matched_single = true
+                    }
+                }
+            }
+            j += 1u64
+        }
+        if !matched_single {
+            let cand = best_score[i] + tok.unk_penalty
+            if cand > best_score[i + 1u64] {
+                best_score[i + 1u64] = cand
+                best_prev[i + 1u64] = i
+                best_id[i + 1u64] = UNIGRAM_FALLBACK_SENTINEL
+            }
+        }
+    }
+
+    // Backtrack (collect character-span decisions in reverse order)
+    let rev_ids: Vec<u32> = []
+    let rev_start: Vec<u64> = []
+    let rev_end: Vec<u64> = []
+    let cur = m
+    while cur > 0u64 {
+        let prev = best_prev[cur]
+        rev_ids.push(best_id[cur])
+        rev_start.push(char_pos[prev])
+        rev_end.push(char_pos[cur])
+        cur = prev
+    }
+
+    let k = rev_ids.len()
+    while k > 0u64 {
+        k -= 1u64
+        let tid = rev_ids[k]
+        if tid != UNIGRAM_FALLBACK_SENTINEL {
+            out.push(tid)
+        } else {
+            // Try SentencePiece `<0xHH>` byte fallback for every byte of this character
+            let s_b = rev_start[k]
+            let e_b = rev_end[k]
+            let byte_ids: Vec<u32> = []
+            let all_ok = for bi in s_b..e_b {
+                let fb = byte_fallback_token(raw[bi])
+                match map_get_u32(tok.token_to_id, fb) {
+                    .Some(bid) => byte_ids.push(bid),
+                    .None => break false,
+                }
+            } else {
+                true
+            }
+            if all_ok {
+                for bid in byte_ids {
+                    out.push(bid)
+                }
+            } else {
+                match tok.unk_id {
+                    .Some(uid) => out.push(uid),
+                    .None => fail bml.core.Error.InvalidFormat,
+                }
+            }
+        }
+    }
+}
+
+/// Encode `text` using SentencePiece Unigram Viterbi DP segmentation.
+pub fn UnigramTokenizer.encode(
+    tok: UnigramTokenizer,
+    text: str,
+    add_special_tokens: bool,
+) -> Vec<u32> fails { bml.core.Error } {
+    let out: Vec<u32> = []
+    if add_special_tokens {
+        if tok.bos_id is .Some(bid) {
+            out.push(bid)
+        }
+    }
+    let pieces = split_special_tokens(text, tok.special_tokens)
+    let first_plain = true
+    for piece in pieces {
+        if piece.is_special {
+            out.push(piece.special_id)
+        } else {
+            let norm = unigram_normalize_metaspace(piece.text, tok.add_dummy_prefix && first_plain)
+            first_plain = false
+            unigram_viterbi_segment(tok, norm, mut out)?
+        }
+    }
+    if add_special_tokens {
+        if tok.eos_id is .Some(eid) {
+            out.push(eid)
+        }
+    }
+    out
+}
+
+/// Encode a batch of strings into token ID sequences.
+pub fn UnigramTokenizer.encode_batch(
+    tok: UnigramTokenizer,
+    texts: [str],
+    add_special_tokens: bool,
+) -> Vec<Vec<u32>> fails { bml.core.Error } {
+    let batch = std.Vec.with_capacity<Vec<u32>>(texts.len())
+    for t in texts {
+        batch.push(tok.encode(t, add_special_tokens)?)
+    }
+    batch
+}
+
+/// Replace `▁` (U+2581) with ASCII space `' '` in `text`.
+priv fn unigram_replace_metaspace_with_space(text: str) -> str {
+    let raw = std.bytes.of_str(text)
+    let n = raw.len()
+    let out = std.Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        if i + 2u64 < n && raw[i] == 0xe2u8 && raw[i + 1u64] == 0x96u8 && raw[i + 2u64] == 0x81u8 {
+            out.push(' ')
+            i += 3u64
+        } else {
+            out.push(raw[i])
+            i += 1u64
+        }
+    }
+    std.text.from_utf8_slice(out) ?? ""
+}
+
+/// Decode SentencePiece Unigram token IDs back into a valid UTF-8 `str`.
+pub fn UnigramTokenizer.decode(
+    tok: UnigramTokenizer,
+    ids: [u32],
+    skip_special_tokens: bool,
+) -> str fails { bml.core.Error } {
+    let out_str = ""
+    let pending: Vec<u8> = []
+    let strip_leading = tok.add_dummy_prefix
+    for id in ids {
+        let idx = id.to_u64()
+        if idx >= tok.vocab.len() {
+            fail bml.core.Error.IndexOutOfBounds { index: idx, len: tok.vocab.len() }
+        }
+        if map_get_special(tok.special_id_set, id) is .Some(sp_text) {
+            if !skip_special_tokens {
+                if pending.len() > 0u64 {
+                    let seg = unigram_replace_metaspace_with_space(bytes_to_utf8_safe(pending))
+                    let seg_b = std.bytes.of_str(seg)
+                    if strip_leading && seg_b.len() > 0u64 && seg_b[0] == ' ' {
+                        out_str.push(std.text.from_utf8_slice(seg_b[1..seg_b.len()]) ?? "")
+                        strip_leading = false
+                    } else {
+                        if seg_b.len() > 0u64 {
+                            strip_leading = false
+                        }
+                        out_str.push(seg)
+                    }
+                    pending = []
+                }
+                out_str.push(sp_text)
+            }
+        } else {
+            let piece = tok.vocab[idx]
+            match parse_byte_fallback_token(piece) {
+                .Some(raw_b) => pending.push(raw_b),
+                .None => pending.push_bytes(std.bytes.of_str(piece)),
+            }
+        }
+    }
+    if pending.len() > 0u64 {
+        let seg = unigram_replace_metaspace_with_space(bytes_to_utf8_safe(pending))
+        let seg_b = std.bytes.of_str(seg)
+        if strip_leading && seg_b.len() > 0u64 && seg_b[0] == ' ' {
+            out_str.push(std.text.from_utf8_slice(seg_b[1..seg_b.len()]) ?? "")
+        } else {
+            out_str.push(seg)
+        }
+    }
+    out_str
+}

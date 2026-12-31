@@ -1,0 +1,325 @@
+namespace bml.torch
+
+priv fn push_u16_le_kq(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xffu16).to_u8())
+    out.push(((v >> 8) & 0xffu16).to_u8())
+}
+
+priv fn push_gguf_str_kq(mut out: Vec<u8>, s: str) {
+    let b = std.bytes.of_str(s)
+    bml.core.push_u64_le(mut out, b.len())
+    out.push_bytes(b)
+}
+
+priv fn align_up_kq(mut out: Vec<u8>, alignment: u64) {
+    let rem = out.len() % alignment
+    if rem != 0 {
+        for _ in 0..(alignment - rem) { out.push(0u8) }
+    }
+}
+
+/// Pack 8 six-bit scales `sc[0..8]` and 8 six-bit mins `mn[0..8]` into 12 bytes
+/// matching GGML `block_q4_K` / `block_q5_K`.
+priv fn pack_scales_k4_test(sc: [u8; 8], mn: [u8; 8]) -> [u8; 12] {
+    let out: [u8; 12] = [0u8; 12]
+    for j in 0..4u64 {
+        out[j] = (sc[j] & 63u8) | ((sc[j + 4u64] & 0x30u8) << 2)
+        out[j + 4u64] = (mn[j] & 63u8) | ((mn[j + 4u64] & 0x30u8) << 2)
+        out[j + 8u64] = (sc[j + 4u64] & 0x0fu8) | ((mn[j + 4u64] & 0x0fu8) << 4)
+    }
+    out
+}
+
+priv fn make_q4_k_block(d_bits: u16, dmin_bits: u16, sc: [u8; 8], mn: [u8; 8]) -> Vec<u8> {
+    let buf: Vec<u8> = []
+    push_u16_le_kq(mut buf, d_bits)
+    push_u16_le_kq(mut buf, dmin_bits)
+    let packed = pack_scales_k4_test(sc, mn)
+    for b in packed { buf.push(b) }
+    for i in 0..128u64 {
+        let lo = (i % 16u64).to_u8()
+        let hi = ((i * 5u64 + 3u64) % 16u64).to_u8()
+        buf.push(lo | (hi << 4))
+    }
+    buf
+}
+
+priv fn make_q5_k_block(d_bits: u16, dmin_bits: u16, sc: [u8; 8], mn: [u8; 8]) -> Vec<u8> {
+    let buf: Vec<u8> = []
+    push_u16_le_kq(mut buf, d_bits)
+    push_u16_le_kq(mut buf, dmin_bits)
+    let packed = pack_scales_k4_test(sc, mn)
+    for b in packed { buf.push(b) }
+    // 32 bytes qh: deterministic bit pattern covering all 8 bit lanes
+    for l in 0..32u64 {
+        buf.push(((l * 37u64 + 13u64) & 0xffu64).to_u8())
+    }
+    // 128 bytes qs
+    for i in 0..128u64 {
+        let lo = ((i * 3u64 + 1u64) & 0x0fu64).to_u8()
+        let hi = ((i * 7u64 + 2u64) & 0x0fu64).to_u8()
+        buf.push(lo | (hi << 4))
+    }
+    buf
+}
+
+priv fn make_q6_k_block(d_bits: u16) -> Vec<u8> {
+    let buf: Vec<u8> = []
+    // 128 bytes ql
+    for i in 0..128u64 {
+        let lo = ((i * 5u64 + 1u64) & 0x0fu64).to_u8()
+        let hi = ((i * 11u64 + 7u64) & 0x0fu64).to_u8()
+        buf.push(lo | (hi << 4))
+    }
+    // 64 bytes qh
+    for i in 0..64u64 {
+        buf.push(((i * 29u64 + 5u64) & 0xffu64).to_u8())
+    }
+    // 16 bytes signed scales: mix positive and negative [-8..7]
+    for i in 0..16i32 {
+        let v = i - 8i32
+        let b: u8 = if v < 0i32 { (v + 256i32).to_u8() } else { v.to_u8() }
+        buf.push(b)
+    }
+    // 2 bytes f16 d at end (offset 208)
+    push_u16_le_kq(mut buf, d_bits)
+    buf
+}
+
+priv fn make_q8_k_block(d: f32) -> Vec<u8> {
+    let buf: Vec<u8> = []
+    bml.core.push_u32_le(mut buf, std.f32.to_bits(d))
+    for i in 0..256i32 {
+        let q = (i - 128i32)
+        let b: u8 = if q < 0i32 { (q + 256i32).to_u8() } else { q.to_u8() }
+        buf.push(b)
+    }
+    // 16 i16 bsums = 32 bytes
+    for g in 0..16i32 {
+        let s: i32 = 0i32
+        for k in 0..16i32 {
+            s += (g * 16i32 + k) - 128i32
+        }
+        let u: u16 = if s < 0i32 { (s + 65536i32).to_u16() } else { s.to_u16() }
+        push_u16_le_kq(mut buf, u)
+    }
+    buf
+}
+
+test "dequantize_q4_k matches canonical GGML super-block formula" {
+    let sc: [u8; 8] = [1u8, 2u8, 3u8, 4u8, 35u8, 49u8, 62u8, 17u8]
+    let mn: [u8; 8] = [5u8, 10u8, 15u8, 20u8, 41u8, 53u8, 63u8, 29u8]
+    // d = 0.25 (0x3400), dmin = 0.125 (0x3000)
+    let blk = make_q4_k_block(0x3400u16, 0x3000u16, sc, mn)
+    assert blk.len() == GGML_Q4_K_BLOCK_BYTES
+    let got = dequantize_q4_k(blk, 256u64)?
+    assert got.len() == 256u64
+    let d = 0.25f32
+    let dmin = 0.125f32
+    for chunk in 0..4u64 {
+        let d1 = d * sc[chunk * 2u64].to_u32().to_f32()
+        let m1 = dmin * mn[chunk * 2u64].to_u32().to_f32()
+        let d2 = d * sc[chunk * 2u64 + 1u64].to_u32().to_f32()
+        let m2 = dmin * mn[chunk * 2u64 + 1u64].to_u32().to_f32()
+        for l in 0..32u64 {
+            let idx = chunk * 32u64 + l
+            let lo = (idx % 16u64).to_f32()
+            let hi = ((idx * 5u64 + 3u64) % 16u64).to_f32()
+            let e1 = d1 * lo - m1
+            let e2 = d2 * hi - m2
+            assert (got[chunk * 64u64 + l] - e1).abs() < 1e-6f32
+            assert (got[chunk * 64u64 + 32u64 + l] - e2).abs() < 1e-6f32
+        }
+    }
+}
+
+test "dequantize_q5_k matches canonical GGML super-block formula" {
+    let sc: [u8; 8] = [2u8, 6u8, 12u8, 24u8, 33u8, 47u8, 59u8, 63u8]
+    let mn: [u8; 8] = [1u8, 3u8, 7u8, 19u8, 37u8, 42u8, 55u8, 61u8]
+    // d = 0.5 (0x3800), dmin = 0.25 (0x3400)
+    let blk = make_q5_k_block(0x3800u16, 0x3400u16, sc, mn)
+    assert blk.len() == GGML_Q5_K_BLOCK_BYTES
+    let got = dequantize_q5_k(blk, 256u64)?
+    assert got.len() == 256u64
+    let d = 0.5f32
+    let dmin = 0.25f32
+    for chunk in 0..4u64 {
+        let d1 = d * sc[chunk * 2u64].to_u32().to_f32()
+        let m1 = dmin * mn[chunk * 2u64].to_u32().to_f32()
+        let d2 = d * sc[chunk * 2u64 + 1u64].to_u32().to_f32()
+        let m2 = dmin * mn[chunk * 2u64 + 1u64].to_u32().to_f32()
+        let u1 = (1u64 << (chunk * 2u64)).to_u8()
+        let u2 = (2u64 << (chunk * 2u64)).to_u8()
+        for l in 0..32u64 {
+            let idx = chunk * 32u64 + l
+            let qh = ((l * 37u64 + 13u64) & 0xffu64).to_u8()
+            let lo = ((idx * 3u64 + 1u64) & 0x0fu64).to_u32() + (if (qh & u1) != 0u8 { 16u32 } else { 0u32 })
+            let hi = ((idx * 7u64 + 2u64) & 0x0fu64).to_u32() + (if (qh & u2) != 0u8 { 16u32 } else { 0u32 })
+            assert (got[chunk * 64u64 + l] - (d1 * lo.to_f32() - m1)).abs() < 1e-6f32
+            assert (got[chunk * 64u64 + 32u64 + l] - (d2 * hi.to_f32() - m2)).abs() < 1e-6f32
+        }
+    }
+}
+
+test "dequantize_q6_k matches canonical GGML super-block formula" {
+    // d = -0.125 (0xb000)
+    let blk = make_q6_k_block(0xb000u16)
+    assert blk.len() == GGML_Q6_K_BLOCK_BYTES
+    let got = dequantize_q6_k(blk, 256u64)?
+    assert got.len() == 256u64
+    let d = -0.125f32
+    for half in 0..2u64 {
+        for l in 0..32u64 {
+            let is = l / 16u64
+            let ql0 = blk[half * 64u64 + l]
+            let ql1 = blk[half * 64u64 + l + 32u64]
+            let qh = blk[128u64 + half * 32u64 + l]
+            let q1 = ((ql0 & 0x0fu8) | ((qh & 3u8) << 4)).to_i32() - 32i32
+            let q2 = ((ql1 & 0x0fu8) | (((qh >> 2) & 3u8) << 4)).to_i32() - 32i32
+            let q3 = ((ql0 >> 4) | (((qh >> 4) & 3u8) << 4)).to_i32() - 32i32
+            let q4 = ((ql1 >> 4) | (((qh >> 6) & 3u8) << 4)).to_i32() - 32i32
+            let base_sc = (half * 8u64 + is).to_i32()
+            let s0 = (base_sc - 8i32).to_f32()
+            let s2 = (base_sc + 2i32 - 8i32).to_f32()
+            let s4 = (base_sc + 4i32 - 8i32).to_f32()
+            let s6 = (base_sc + 6i32 - 8i32).to_f32()
+            let y = half * 128u64
+            assert (got[y + l] - d * s0 * q1.to_f32()).abs() < 1e-6f32
+            assert (got[y + l + 32u64] - d * s2 * q2.to_f32()).abs() < 1e-6f32
+            assert (got[y + l + 64u64] - d * s4 * q3.to_f32()).abs() < 1e-6f32
+            assert (got[y + l + 96u64] - d * s6 * q4.to_f32()).abs() < 1e-6f32
+        }
+    }
+}
+
+test "dequantize_q8_k matches canonical GGML super-block formula" {
+    let d = -0.375f32
+    let blk = make_q8_k_block(d)
+    assert blk.len() == GGML_Q8_K_BLOCK_BYTES
+    let got = dequantize_q8_k(blk, 256u64)?
+    assert got.len() == 256u64
+    for i in 0..256u64 {
+        let q = i.to_i32() - 128i32
+        assert (got[i] - d * q.to_f32()).abs() < 1e-6f32
+    }
+}
+
+test "load_gguf_tensor dispatches Q4_K, Q5_K, Q6_K, and Q8_K end to end" {
+    let sc: [u8; 8] = [4u8, 8u8, 12u8, 16u8, 20u8, 24u8, 28u8, 32u8]
+    let mn: [u8; 8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+    let b4 = make_q4_k_block(0x3400u16, 0x3000u16, sc, mn)
+    let b5 = make_q5_k_block(0x3800u16, 0x3400u16, sc, mn)
+    let b6 = make_q6_k_block(0x3c00u16)
+    let b8 = make_q8_k_block(0.25f32)
+
+    // Offsets aligned to 32 bytes:
+    // b4: 144 -> next offset 160
+    // b5: 176 -> 160 + 176 = 336 -> next offset 352
+    // b6: 210 -> 352 + 210 = 562 -> next offset 576
+    // b8: 292 -> 576 + 292 = 868
+    let buf: Vec<u8> = []
+    buf.push('G')
+    buf.push('G')
+    buf.push('U')
+    buf.push('F')
+    bml.core.push_u32_le(mut buf, 3u32)
+    bml.core.push_u64_le(mut buf, 4u64)
+    bml.core.push_u64_le(mut buf, 1u64)
+
+    push_gguf_str_kq(mut buf, "general.architecture")
+    bml.core.push_u32_le(mut buf, 8u32)
+    push_gguf_str_kq(mut buf, "bml-kquant")
+
+    // w_q4k [256] @ 0
+    push_gguf_str_kq(mut buf, "w_q4k")
+    bml.core.push_u32_le(mut buf, 1u32)
+    bml.core.push_u64_le(mut buf, 256u64)
+    bml.core.push_u32_le(mut buf, GGUF_TYPE_Q4_K)
+    bml.core.push_u64_le(mut buf, 0u64)
+
+    // w_q5k [256] @ 160
+    push_gguf_str_kq(mut buf, "w_q5k")
+    bml.core.push_u32_le(mut buf, 1u32)
+    bml.core.push_u64_le(mut buf, 256u64)
+    bml.core.push_u32_le(mut buf, GGUF_TYPE_Q5_K)
+    bml.core.push_u64_le(mut buf, 160u64)
+
+    // w_q6k [256] @ 352
+    push_gguf_str_kq(mut buf, "w_q6k")
+    bml.core.push_u32_le(mut buf, 1u32)
+    bml.core.push_u64_le(mut buf, 256u64)
+    bml.core.push_u32_le(mut buf, GGUF_TYPE_Q6_K)
+    bml.core.push_u64_le(mut buf, 352u64)
+
+    // w_q8k [256] @ 576
+    push_gguf_str_kq(mut buf, "w_q8k")
+    bml.core.push_u32_le(mut buf, 1u32)
+    bml.core.push_u64_le(mut buf, 256u64)
+    bml.core.push_u32_le(mut buf, GGUF_TYPE_Q8_K)
+    bml.core.push_u64_le(mut buf, 576u64)
+
+    align_up_kq(mut buf, 32u64)
+    buf.push_bytes(b4)
+    align_up_kq(mut buf, 32u64)
+    buf.push_bytes(b5)
+    align_up_kq(mut buf, 32u64)
+    buf.push_bytes(b6)
+    align_up_kq(mut buf, 32u64)
+    buf.push_bytes(b8)
+
+    let s = Session.new()
+    let id4 = load_gguf_tensor(mut s, buf, "w_q4k", true)?
+    let id5 = load_gguf_tensor(mut s, buf, "w_q5k", true)?
+    let id6 = load_gguf_tensor(mut s, buf, "w_q6k", false)?
+    let id8 = load_gguf_tensor(mut s, buf, "w_q8k", false)?
+
+    let v4 = s.tensor_vec(id4)?
+    let v5 = s.tensor_vec(id5)?
+    let v6 = s.tensor_vec(id6)?
+    let v8 = s.tensor_vec(id8)?
+    let r4 = dequantize_q4_k(b4, 256u64)?
+    let r5 = dequantize_q5_k(b5, 256u64)?
+    let r6 = dequantize_q6_k(b6, 256u64)?
+    let r8 = dequantize_q8_k(b8, 256u64)?
+    for i in 0..256u64 {
+        assert (v4[i] - r4[i].to_f64()).abs() == 0.0
+        assert (v5[i] - r5[i].to_f64()).abs() == 0.0
+        assert (v6[i] - r6[i].to_f64()).abs() == 0.0
+        assert (v8[i] - r8[i].to_f64()).abs() == 0.0
+    }
+}
+
+test "K-quant dequantizers reject bad lengths and non-finite scales" {
+    let e1 = try { let _ = dequantize_q4_k(std.Vec.filled<u8>(143, 0u8), 256u64)?; false } catch {
+        bml.core.Error.InvalidFormat => true
+        _ => ?
+    }
+    assert e1
+
+    let e2 = try { let _ = dequantize_q5_k(std.Vec.filled<u8>(176, 0u8), 128u64)?; false } catch {
+        bml.core.Error.InvalidFormat => true
+        _ => ?
+    }
+    assert e2
+
+    let bad6 = std.Vec.filled<u8>(210, 0u8)
+    bad6[208] = 0x00u8
+    bad6[209] = 0x7cu8 // +Inf
+    let e3 = try { let _ = dequantize_q6_k(bad6, 256u64)?; false } catch {
+        bml.core.Error.NonFinite { .. } => true
+        _ => ?
+    }
+    assert e3
+
+    let bad8 = std.Vec.filled<u8>(292, 0u8)
+    // NaN f32 = 0x7fc00000
+    bad8[0] = 0x00u8
+    bad8[1] = 0x00u8
+    bad8[2] = 0xc0u8
+    bad8[3] = 0x7fu8
+    let e4 = try { let _ = dequantize_q8_k(bad8, 256u64)?; false } catch {
+        bml.core.Error.NonFinite { .. } => true
+        _ => ?
+    }
+    assert e4
+}

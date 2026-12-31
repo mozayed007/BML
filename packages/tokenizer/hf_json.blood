@@ -1,0 +1,502 @@
+namespace bml.tokenizer
+
+// HuggingFace `tokenizer.json` loader built on `std.json.Pull` (`caps: []`).
+// Supports both Byte-Level BPE (legacy `"a b"` and HF >=0.20 `["a", "b"]` merges)
+// and SentencePiece Unigram (`[["piece", score], ...]`), plus `added_tokens` and
+// `pre_tokenizer` inspection.
+
+priv fn hf_parse_u32(mut p: std.json.Pull) -> u32 fails { bml.core.Error } {
+    let v = try {
+        p.read_u64()?
+    } catch {
+        std.json.Bad { .. } => fail bml.core.Error.InvalidFormat
+    }
+    if v > 0xffff_ffffu64 {
+        fail bml.core.Error.InvalidFormat
+    }
+    v.to_u32()
+}
+
+priv fn hf_parse_str(mut p: std.json.Pull) -> str fails { bml.core.Error } {
+    try {
+        p.read_str()?
+    } catch {
+        std.json.Bad { .. } => fail bml.core.Error.InvalidFormat
+    }
+}
+
+priv fn hf_parse_f64(mut p: std.json.Pull) -> f64 fails { bml.core.Error } {
+    try {
+        p.read_f64()?
+    } catch {
+        std.json.Bad { .. } => fail bml.core.Error.InvalidFormat
+    }
+}
+
+priv fn hf_parse_bool(mut p: std.json.Pull) -> bool fails { bml.core.Error } {
+    try {
+        p.read_bool()?
+    } catch {
+        std.json.Bad { .. } => fail bml.core.Error.InvalidFormat
+    }
+}
+
+priv fn hf_enter_object(mut p: std.json.Pull) -> () fails { bml.core.Error } {
+    try {
+        p.enter_object()?
+    } catch {
+        std.json.Bad { .. } => fail bml.core.Error.InvalidFormat
+    }
+}
+
+priv fn hf_enter_array(mut p: std.json.Pull) -> () fails { bml.core.Error } {
+    try {
+        p.enter_array()?
+    } catch {
+        std.json.Bad { .. } => fail bml.core.Error.InvalidFormat
+    }
+}
+
+priv fn hf_next_field_key(mut p: std.json.Pull) -> Option<str> fails { bml.core.Error } {
+    let raw = try {
+        p.next_field_key()?
+    } catch {
+        std.json.Bad { .. } => fail bml.core.Error.InvalidFormat
+    }
+    match raw {
+        .None => .None,
+        .Some(k) => {
+            let s = try {
+                std.json.key_str(k)?
+            } catch {
+                std.json.Bad { .. } => fail bml.core.Error.InvalidFormat
+            }
+            .Some(s)
+        }
+    }
+}
+
+priv fn hf_next_elem_kind(mut p: std.json.Pull) -> Option<std.json.Kind> fails { bml.core.Error } {
+    try {
+        p.next_elem_kind()?
+    } catch {
+        std.json.Bad { .. } => fail bml.core.Error.InvalidFormat
+    }
+}
+
+priv fn hf_peek_kind(p: std.json.Pull) -> std.json.Kind fails { bml.core.Error } {
+    try {
+        p.peek_kind()?
+    } catch {
+        std.json.Bad { .. } => fail bml.core.Error.InvalidFormat
+    }
+}
+
+priv fn hf_skip_value(mut p: std.json.Pull) -> () fails { bml.core.Error } {
+    try {
+        p.skip_value()?
+    } catch {
+        std.json.Bad { .. } => fail bml.core.Error.InvalidFormat
+    }
+}
+
+priv struct HfAddedToken {
+    id: u32
+    content: str
+    special: bool
+}
+
+@derive(Copy)
+priv struct HfPreTokHints {
+    has_byte_level: bool
+    has_metaspace: bool
+    add_prefix_space: Option<bool>
+}
+
+priv fn hf_parse_pre_tokenizer(mut p: std.json.Pull, mut hints: HfPreTokHints) -> () fails { bml.core.Error } {
+    let k = hf_peek_kind(p)?
+    if k == .Null {
+        hf_skip_value(mut p)?
+        return
+    }
+    if k != .Object {
+        hf_skip_value(mut p)?
+        return
+    }
+    hf_enter_object(mut p)?
+    loop {
+        let .Some(key) = hf_next_field_key(mut p)? else { break }
+        if key == "type" {
+            let ty = hf_parse_str(mut p)?
+            if ty == "ByteLevel" {
+                hints.has_byte_level = true
+            } else if ty == "Metaspace" {
+                hints.has_metaspace = true
+            }
+        } else if key == "add_prefix_space" {
+            if hf_peek_kind(p)? == .Bool {
+                hints.add_prefix_space = .Some(hf_parse_bool(mut p)?)
+            } else {
+                hf_skip_value(mut p)?
+            }
+        } else if key == "prepend_scheme" {
+            if hf_peek_kind(p)? == .Str {
+                let scheme = hf_parse_str(mut p)?
+                if scheme == "never" {
+                    hints.add_prefix_space = .Some(false)
+                } else if scheme == "always" || scheme == "first" {
+                    hints.add_prefix_space = .Some(true)
+                }
+            } else {
+                hf_skip_value(mut p)?
+            }
+        } else if key == "pretokenizers" {
+            if hf_peek_kind(p)? == .Array {
+                hf_enter_array(mut p)?
+                loop {
+                    let .Some(_) = hf_next_elem_kind(mut p)? else { break }
+                    hf_parse_pre_tokenizer(mut p, mut hints)?
+                }
+            } else {
+                hf_skip_value(mut p)?
+            }
+        } else {
+            hf_skip_value(mut p)?
+        }
+    }
+}
+
+priv fn hf_parse_added_tokens(mut p: std.json.Pull) -> Vec<HfAddedToken> fails { bml.core.Error } {
+    let out: Vec<HfAddedToken> = []
+    if hf_peek_kind(p)? == .Null {
+        hf_skip_value(mut p)?
+        return out
+    }
+    hf_enter_array(mut p)?
+    loop {
+        let .Some(_) = hf_next_elem_kind(mut p)? else { break }
+        hf_enter_object(mut p)?
+        let has_id = false
+        let has_content = false
+        let id: u32 = 0u32
+        let content = ""
+        let special = false
+        loop {
+            let .Some(key) = hf_next_field_key(mut p)? else { break }
+            if key == "id" {
+                id = hf_parse_u32(mut p)?
+                has_id = true
+            } else if key == "content" {
+                content = hf_parse_str(mut p)?
+                has_content = true
+            } else if key == "special" {
+                special = hf_parse_bool(mut p)?
+            } else {
+                hf_skip_value(mut p)?
+            }
+        }
+        if !has_id || !has_content {
+            fail bml.core.Error.InvalidFormat
+        }
+        out.push(HfAddedToken { id, content, special })
+    }
+    out
+}
+
+priv struct HfModelData {
+    model_type: str
+    bpe_pairs: Vec<(str, u32)>
+    bpe_merges: Vec<(str, str)>
+    bpe_unk_token: Option<str>
+    uni_pieces: Vec<str>
+    uni_scores: Vec<f64>
+    uni_unk_id: Option<u32>
+}
+
+priv fn hf_parse_model(mut p: std.json.Pull) -> HfModelData fails { bml.core.Error } {
+    hf_enter_object(mut p)?
+    let model_type = ""
+    let bpe_pairs: Vec<(str, u32)> = []
+    let bpe_merges: Vec<(str, str)> = []
+    let bpe_unk_token: Option<str> = .None
+    let uni_pieces: Vec<str> = []
+    let uni_scores: Vec<f64> = []
+    let uni_unk_id: Option<u32> = .None
+
+    loop {
+        let .Some(key) = hf_next_field_key(mut p)? else { break }
+        if key == "type" {
+            model_type = hf_parse_str(mut p)?
+        } else if key == "vocab" {
+            let vk = hf_peek_kind(p)?
+            if vk == .Object {
+                // BPE vocab: { "piece": id }
+                hf_enter_object(mut p)?
+                loop {
+                    let .Some(tok_str) = hf_next_field_key(mut p)? else { break }
+                    let id = hf_parse_u32(mut p)?
+                    bpe_pairs.push((tok_str, id))
+                }
+            } else if vk == .Array {
+                // Unigram vocab: [["piece", score], ...]
+                hf_enter_array(mut p)?
+                loop {
+                    let .Some(_) = hf_next_elem_kind(mut p)? else { break }
+                    hf_enter_array(mut p)?
+                    let .Some(_) = hf_next_elem_kind(mut p)? else { fail bml.core.Error.InvalidFormat }
+                    let piece = hf_parse_str(mut p)?
+                    let .Some(_) = hf_next_elem_kind(mut p)? else { fail bml.core.Error.InvalidFormat }
+                    let score = hf_parse_f64(mut p)?
+                    if hf_next_elem_kind(mut p)?.is_some() {
+                        fail bml.core.Error.InvalidFormat
+                    }
+                    uni_pieces.push(piece)
+                    uni_scores.push(score)
+                }
+            } else {
+                fail bml.core.Error.InvalidFormat
+            }
+        } else if key == "merges" {
+            hf_enter_array(mut p)?
+            loop {
+                let .Some(mk) = hf_next_elem_kind(mut p)? else { break }
+                if mk == .Str {
+                    let rule = hf_parse_str(mut p)?
+                    bpe_merges.push(split_merge_rule(rule)?)
+                } else if mk == .Array {
+                    hf_enter_array(mut p)?
+                    let .Some(_) = hf_next_elem_kind(mut p)? else { fail bml.core.Error.InvalidFormat }
+                    let lhs = hf_parse_str(mut p)?
+                    let .Some(_) = hf_next_elem_kind(mut p)? else { fail bml.core.Error.InvalidFormat }
+                    let rhs = hf_parse_str(mut p)?
+                    if hf_next_elem_kind(mut p)?.is_some() {
+                        fail bml.core.Error.InvalidFormat
+                    }
+                    bpe_merges.push((lhs, rhs))
+                } else {
+                    fail bml.core.Error.InvalidFormat
+                }
+            }
+        } else if key == "unk_token" {
+            if hf_peek_kind(p)? == .Null {
+                hf_skip_value(mut p)?
+            } else {
+                bpe_unk_token = .Some(hf_parse_str(mut p)?)
+            }
+        } else if key == "unk_id" {
+            if hf_peek_kind(p)? == .Null {
+                hf_skip_value(mut p)?
+            } else {
+                uni_unk_id = .Some(hf_parse_u32(mut p)?)
+            }
+        } else {
+            hf_skip_value(mut p)?
+        }
+    }
+
+    HfModelData {
+        model_type,
+        bpe_pairs,
+        bpe_merges,
+        bpe_unk_token,
+        uni_pieces,
+        uni_scores,
+        uni_unk_id,
+    }
+}
+
+priv fn hf_detect_special_role(
+    content: str,
+    id: u32,
+    mut bos_id: Option<u32>,
+    mut eos_id: Option<u32>,
+    mut unk_id: Option<u32>,
+    mut pad_id: Option<u32>,
+) {
+    if bos_id.is_none()
+        && (content == "<s>" || content == "<bos>" || content == "<|begin_of_text|>" || content == "<|startoftext|>")
+    {
+        bos_id = .Some(id)
+    }
+    if eos_id.is_none()
+        && (content == "</s>"
+            || content == "<eos>"
+            || content == "<|endoftext|>"
+            || content == "<|end_of_text|>"
+            || content == "<|im_end|>")
+    {
+        eos_id = .Some(id)
+    }
+    if unk_id.is_none() && (content == "<unk>" || content == "<|unk|>") {
+        unk_id = .Some(id)
+    }
+    if pad_id.is_none() && (content == "<pad>" || content == "<|pad|>") {
+        pad_id = .Some(id)
+    }
+}
+
+/// Parse a HuggingFace `tokenizer.json` payload into a unified `Tokenizer` (`Bpe` or `Unigram`).
+pub fn load_hf_tokenizer_json(bytes: [u8]) -> Tokenizer fails { bml.core.Error } {
+    let p = std.json.Pull.new(bytes)
+    hf_enter_object(mut p)?
+
+    let has_model = false
+    let model = HfModelData {
+        model_type: "",
+        bpe_pairs: [],
+        bpe_merges: [],
+        bpe_unk_token: .None,
+        uni_pieces: [],
+        uni_scores: [],
+        uni_unk_id: .None,
+    }
+    let added: Vec<HfAddedToken> = []
+    let hints = HfPreTokHints { has_byte_level: false, has_metaspace: false, add_prefix_space: .None }
+
+    loop {
+        let .Some(key) = hf_next_field_key(mut p)? else { break }
+        if key == "model" {
+            model = hf_parse_model(mut p)?
+            has_model = true
+        } else if key == "added_tokens" {
+            added = hf_parse_added_tokens(mut p)?
+        } else if key == "pre_tokenizer" {
+            hf_parse_pre_tokenizer(mut p, mut hints)?
+        } else {
+            hf_skip_value(mut p)?
+        }
+    }
+
+    if !has_model {
+        fail bml.core.Error.InvalidFormat
+    }
+
+    let bos_id: Option<u32> = .None
+    let eos_id: Option<u32> = .None
+    let unk_id: Option<u32> = model.uni_unk_id
+    let pad_id: Option<u32> = .None
+    let specials: Vec<SpecialToken> = []
+
+    for at in added {
+        if at.special {
+            specials.push(SpecialToken { id: at.id, content: at.content.clone() })
+            hf_detect_special_role(at.content, at.id, mut bos_id, mut eos_id, mut unk_id, mut pad_id)
+        }
+    }
+
+    let inferred_type = if !model.model_type.is_empty() {
+        model.model_type.clone()
+    } else if model.uni_pieces.len() > 0u64 {
+        "Unigram"
+    } else {
+        "BPE"
+    }
+
+    if inferred_type == "BPE" {
+        if model.bpe_pairs.len() == 0u64 {
+            fail bml.core.Error.InvalidFormat
+        }
+        let max_id: u64 = 0u64
+        for pair in model.bpe_pairs {
+            let id_u = pair.1.to_u64()
+            if id_u > max_id {
+                max_id = id_u
+            }
+        }
+        for at in added {
+            let id_u = at.id.to_u64()
+            if id_u > max_id {
+                max_id = id_u
+            }
+        }
+        if max_id >= 4_194_304u64 {
+            fail bml.core.Error.InvalidFormat
+        }
+        let vocab = std.Vec.filled<str>(max_id + 1u64, "")
+        for pair in model.bpe_pairs {
+            vocab[pair.1.to_u64()] = pair.0.clone()
+        }
+        for at in added {
+            vocab[at.id.to_u64()] = at.content.clone()
+        }
+        if unk_id.is_none() {
+            if model.bpe_unk_token is .Some(utok) {
+                for i in 0..vocab.len() {
+                    if vocab[i] == utok {
+                        unk_id = .Some(i.to_u32())
+                        break
+                    }
+                }
+            }
+        }
+        let byte_level = hints.has_byte_level || !hints.has_metaspace
+        let tok = BpeTokenizer.new(
+            vocab,
+            model.bpe_merges,
+            specials,
+            bos_id,
+            eos_id,
+            unk_id,
+            pad_id,
+            byte_level,
+            byte_level,
+        )?
+        .Bpe(tok)
+    } else if inferred_type == "Unigram" {
+        if model.uni_pieces.len() == 0u64 {
+            fail bml.core.Error.InvalidFormat
+        }
+        let max_id = model.uni_pieces.len() - 1u64
+        for at in added {
+            let id_u = at.id.to_u64()
+            if id_u > max_id {
+                max_id = id_u
+            }
+        }
+        if max_id >= 4_194_304u64 {
+            fail bml.core.Error.InvalidFormat
+        }
+        let vocab = model.uni_pieces
+        let scores = model.uni_scores
+        while vocab.len() <= max_id {
+            vocab.push("")
+            scores.push(0.0)
+        }
+        for at in added {
+            let id_u = at.id.to_u64()
+            if vocab[id_u].is_empty() {
+                vocab[id_u] = at.content.clone()
+            }
+        }
+        let add_dummy = hints.add_prefix_space ?? true
+        let tok = UnigramTokenizer.new(
+            vocab,
+            scores,
+            specials,
+            bos_id,
+            eos_id,
+            unk_id,
+            pad_id,
+            add_dummy,
+        )?
+        .Unigram(tok)
+    } else {
+        fail bml.core.Error.InvalidFormat
+    }
+}
+
+/// Load a HuggingFace `tokenizer.json` specifically as a `BpeTokenizer`.
+pub fn load_hf_bpe_json(bytes: [u8]) -> BpeTokenizer fails { bml.core.Error } {
+    match load_hf_tokenizer_json(bytes)? {
+        .Bpe(t) => t,
+        .Unigram(_) => fail bml.core.Error.InvalidFormat,
+    }
+}
+
+/// Load a HuggingFace `tokenizer.json` specifically as a `UnigramTokenizer`.
+pub fn load_hf_unigram_json(bytes: [u8]) -> UnigramTokenizer fails { bml.core.Error } {
+    match load_hf_tokenizer_json(bytes)? {
+        .Unigram(t) => t,
+        .Bpe(_) => fail bml.core.Error.InvalidFormat,
+    }
+}

@@ -1,0 +1,10 @@
+Package {
+    name: "bml.tokenizer"
+    version: "0.1.0"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "bml.core" }
+        Dep { name: "gguf", source: .Blood }
+    ]
+}

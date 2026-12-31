@@ -1,0 +1,159 @@
+namespace bml.array
+
+test "npy round-trips all supported dtypes (f8, f4, i8, u8, u1, b1) in C-order and v2.0" {
+    let f64_arr = NdArray.from_f64([2, 3], [1.5, -2.25, 0.0, 3.125, -4.5, 1024.0])?
+    let f64_bytes = f64_arr.to_npy()?
+    assert f64_bytes[0] == 0x93u8 && f64_bytes[6] == 1u8 && f64_bytes[7] == 0u8
+    let f64_back = NdArray.from_npy(f64_bytes)?
+    assert f64_back.shape() == [2, 3]
+    assert f64_back.to_f64_vec() == [1.5, -2.25, 0.0, 3.125, -4.5, 1024.0]
+
+    // F32
+    let f32_arr = F32NdArray.from_f32([4], [0.5f32, -1.25f32, 3.75f32, 16.0f32])?
+    let f32_back = F32NdArray.from_npy(f32_arr.to_npy()?)?
+    assert f32_back.shape() == [4]
+    assert f32_back.to_f32_vec() == [0.5f32, -1.25f32, 3.75f32, 16.0f32]
+
+    // I64 (including negative and extremes)
+    let i64_arr = I64NdArray.from_i64([2, 2], [-9000000000000i64, -1i64, 0i64, 9000000000000i64])?
+    let i64_back = I64NdArray.from_npy(i64_arr.to_npy()?)?
+    assert i64_back.shape() == [2, 2]
+    assert i64_back.to_vec() == [-9000000000000i64, -1i64, 0i64, 9000000000000i64]
+
+    // U64 via NpyArray + explicit v2.0
+    let u64_in = NpyArray {
+        dtype: .U64,
+        shape: [3],
+        fortran_order: false,
+        data: .U64([0u64, 42u64, 18446744073709551615u64]),
+    }
+    let u64_v2 = encode_npy_wide_header(u64_in)?
+    assert u64_v2[6] == 2u8 && u64_v2[7] == 0u8
+    let u64_out = decode_npy(u64_v2)?
+    assert u64_out == u64_in
+
+    // U8
+    let u8_arr = U8NdArray.from_u8([2, 3], [0u8, 1u8, 127u8, 128u8, 254u8, 255u8])?
+    let u8_back = U8NdArray.from_npy(u8_arr.to_npy()?)?
+    assert u8_back.shape() == [2, 3]
+    assert u8_back.to_vec() == [0u8, 1u8, 127u8, 128u8, 254u8, 255u8]
+
+    // Bool
+    let bool_arr = BoolNdArray.from_bool([2, 2], [true, false, false, true])?
+    let bool_back = BoolNdArray.from_npy(bool_arr.to_npy()?)?
+    assert bool_back.shape() == [2, 2]
+    assert bool_back.to_vec() == [true, false, false, true]
+}
+
+test "npy handles 0-D scalars, empty dimensions, and Fortran-order transposition" {
+    // 0-D scalar
+    let scalar = NpyArray { dtype: .F64, shape: [], fortran_order: false, data: .F64([42.5]) }
+    let s_back = decode_npy(encode_npy(scalar)?)?
+    assert s_back == scalar
+
+    // Zero-sized dimension
+    let empty = NpyArray { dtype: .F32, shape: [2, 0, 3], fortran_order: false, data: .F32([]) }
+    let e_back = decode_npy(encode_npy(empty)?)?
+    assert e_back == empty
+
+    // 3-D Fortran-order array [2, 3, 2]:
+    // Logical C-order values: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    // Element (i, j, k) has C-index i*6 + j*2 + k.
+    // In Fortran order (i varies fastest, then j, then k), wire order is:
+    // (0,0,0)=0, (1,0,0)=6, (0,1,0)=2, (1,1,0)=8, (0,2,0)=4, (1,2,0)=10,
+    // (0,0,1)=1, (1,0,1)=7, (0,1,1)=3, (1,1,1)=9, (0,2,1)=5, (1,2,1)=11.
+    let f_in = NpyArray {
+        dtype: .I64,
+        shape: [2, 3, 2],
+        fortran_order: true,
+        data: .I64([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]),
+    }
+    let f_bytes = encode_npy(f_in)?
+    // Verify wire order of first 4 elements after header
+    let hdr_len = (f_bytes[8].to_u64() | (f_bytes[9].to_u64() << 8))
+    let data_off = 10u64 + hdr_len
+    assert bml.core.read_u64_le(f_bytes, data_off + 0u64) == 0u64
+    assert bml.core.read_u64_le(f_bytes, data_off + 8u64) == 6u64
+    assert bml.core.read_u64_le(f_bytes, data_off + 16u64) == 2u64
+    assert bml.core.read_u64_le(f_bytes, data_off + 24u64) == 8u64
+
+    let f_back = decode_npy(f_bytes)?
+    assert f_back.fortran_order == true
+    assert f_back == f_in
+}
+
+test "npz round-trips multiple arrays and rejects corrupted CRC or truncated ZIP" {
+    let entries: Vec<NpzEntry> = [
+        NpzEntry {
+            name: "weights",
+            array: NpyArray { dtype: .F64, shape: [2, 2], fortran_order: false, data: .F64([1.0, 2.0, 3.0, 4.0]) },
+        },
+        NpzEntry {
+            name: "labels",
+            array: NpyArray { dtype: .I64, shape: [3], fortran_order: false, data: .I64([10, -20, 30]) },
+        },
+        NpzEntry {
+            name: "mask",
+            array: NpyArray { dtype: .Bool, shape: [2], fortran_order: false, data: .Bool([true, false]) },
+        },
+    ]
+    let zbytes = encode_npz(entries)?
+    let decoded = decode_npz(zbytes)?
+    assert decoded.len() == 3u64
+    assert decoded[0].name == "weights"
+    assert decoded[0].array == entries[0].array
+    assert decoded[1].name == "labels"
+    assert decoded[1].array == entries[1].array
+    assert decoded[2].name == "mask"
+    assert decoded[2].array == entries[2].array
+
+    // Corrupt a payload byte -> must fail ChecksumMismatch
+    let bad_crc = zbytes.clone()
+    bad_crc[45] ^= 0xffu8
+    let got_crc_err = try { let _ = decode_npz(bad_crc)?; false } catch {
+        bml.core.Error.ChecksumMismatch => true
+        _ => ?
+    }
+    assert got_crc_err
+
+    // Truncated archive -> must fail InvalidFormat
+    let trunc = zbytes[0..(zbytes.len() - 10u64)].to_vec()
+    let got_trunc = try { let _ = decode_npz(trunc)?; false } catch {
+        bml.core.Error.InvalidFormat => true
+        _ => ?
+    }
+    assert got_trunc
+}
+
+test "npy decoder rejects bad magic, version, truncation, and unsupported dtypes" {
+    let valid = NdArray.from_f64([2], [1.0, 2.0])?.to_npy()?
+    let bad_magic = valid.clone()
+    bad_magic[0] = 0x00u8
+    let e1 = try { let _ = decode_npy(bad_magic)?; false } catch {
+        bml.core.Error.InvalidFormat => true
+        _ => ?
+    }
+    assert e1
+
+    let bad_ver = valid.clone()
+    bad_ver[6] = 3u8
+    let e2 = try { let _ = decode_npy(bad_ver)?; false } catch {
+        bml.core.Error.InvalidFormat => true
+        _ => ?
+    }
+    assert e2
+
+    let trunc = valid[0..(valid.len() - 1u64)].to_vec()
+    let e3 = try { let _ = decode_npy(trunc)?; false } catch {
+        bml.core.Error.InvalidFormat => true
+        _ => ?
+    }
+    assert e3
+
+    // Big-endian dtype rejected
+    let be_bad = try { let _ = NpyDType.from_descr(">f8")?; false } catch {
+        bml.core.Error.InvalidFormat => true
+        _ => ?
+    }
+    assert be_bad
+}
