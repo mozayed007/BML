@@ -1,0 +1,80 @@
+namespace bml.ptx
+
+priv fn llm_contains(haystack: str, needle: str) -> bool {
+    let hb = std.bytes.of_str(haystack)
+    let nb = std.bytes.of_str(needle)
+    if nb.len() == 0u64 { return true }
+    if hb.len() < nb.len() { return false }
+    let limit = hb.len() - nb.len()
+    let i: u64 = 0u64
+    while i <= limit {
+        let ok = true
+        for j in 0..nb.len() {
+            if hb[i + j] != nb[j] {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+        i += 1u64
+    }
+    false
+}
+
+test "build_sm70_llm_module verifies cleanly, targets PTX 7.0 sm_70, and emits all 4 LLM kernels" {
+    let ir = build_sm70_llm_ir()
+    verify_module(ir)?
+    assert ir.version == PTX_V7_0
+    assert ir.arch == .Sm70
+    assert ir.address_size == 64u32
+    assert ir.kernels.len() == 4u64
+
+    let ptx = build_sm70_llm_module()?
+    assert llm_contains(ptx, ".version 7.0")
+    assert llm_contains(ptx, ".target sm_70")
+    assert llm_contains(ptx, ".address_size 64")
+
+    // All 4 kernels declared as visible entries
+    assert llm_contains(ptx, ".visible .entry rmsnorm_f32(")
+    assert llm_contains(ptx, ".visible .entry rope_f32(")
+    assert llm_contains(ptx, ".visible .entry swiglu_f32(")
+    assert llm_contains(ptx, ".visible .entry dequant_gemv_q4_0_f32(")
+
+    // Key instructions emitted cleanly without local memory or sm_80+ ops
+    assert llm_contains(ptx, "shfl.sync.down.b32")
+    assert llm_contains(ptx, "shfl.sync.idx.b32")
+    assert llm_contains(ptx, "sqrt.rn.f32")
+    assert llm_contains(ptx, "rcp.rn.f32")
+    assert llm_contains(ptx, "ex2.approx.f32")
+    assert llm_contains(ptx, "fma.rn.f32")
+    assert llm_contains(ptx, "cvt.f32.f16")
+    assert llm_contains(ptx, "ld.global.u8")
+    assert llm_contains(ptx, "ld.global.b16")
+    assert !llm_contains(ptx, ".local")
+    assert !llm_contains(ptx, "mma.sync")
+}
+
+test "build_sm70_llm_module is byte-for-byte deterministic across repeated calls" {
+    let a = build_sm70_llm_module()?
+    let b = build_sm70_llm_module()?
+    assert a == b
+    assert std.bytes.of_str(a).len() > 2000u64
+}
+
+test "LLM kernel IR metadata has zero static shared allocations and valid parameter arities" {
+    let ir = build_sm70_llm_ir()
+    for k in ir.kernels {
+        assert k.shared.len() == 0u64
+        if k.name == KERNEL_RMSNORM_F32 {
+            assert k.params.len() == 6u64
+        } else if k.name == KERNEL_ROPE_F32 {
+            assert k.params.len() == 7u64
+        } else if k.name == KERNEL_SWIGLU_F32 {
+            assert k.params.len() == 4u64
+        } else if k.name == KERNEL_DEQUANT_GEMV_Q4_0_F32 {
+            assert k.params.len() == 5u64
+        } else {
+            assert false
+        }
+    }
+}

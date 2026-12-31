@@ -1,0 +1,331 @@
+/// `pkg/verify` seeded fiber scheduler determinism tests proving bit-exact
+/// SHA-256 / IEEE-754 invariance of `bml.parallel` (`matmul_par`, `matmul_nt_par`,
+/// `fit_hist_gbdt_regressor_par`, `fit_hist_gbdt_classifier_par`) across
+/// randomized task interleavings.
+namespace bml.parallel
+
+priv fn digest_f64_bits(xs: [f64]) -> [u8; 32] {
+    let h = std.crypto.Sha256.new()
+    let raw = std.Vec.with_capacity<u8>(xs.len() * 8u64)
+    for v in xs {
+        bml.core.push_u64_le(mut raw, std.f64.to_bits(v))
+    }
+    h.update(raw.view_of())
+    h.finish()
+}
+
+priv fn digest_f32_bits(xs: [f32]) -> [u8; 32] {
+    let h = std.crypto.Sha256.new()
+    let raw = std.Vec.with_capacity<u8>(xs.len() * 4u64)
+    for v in xs {
+        bml.core.push_u32_le(mut raw, std.f32.to_bits(v))
+    }
+    h.update(raw.view_of())
+    h.finish()
+}
+
+priv fn digests_equal(a: [u8; 32], b: [u8; 32]) -> bool {
+    for i in 0..32u64 {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn f64_slices_bit_exact(a: [f64], b: [f64]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if std.f64.to_bits(a[i]) != std.f64.to_bits(b[i]) { return false }
+    }
+    true
+}
+
+priv fn f32_slices_bit_exact(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if std.f32.to_bits(a[i]) != std.f32.to_bits(b[i]) { return false }
+    }
+    true
+}
+
+priv fn make_det_matrix_f64(rows: u64, cols: u64, seed: u64) -> bml.array.Array fails { bml.core.Error } {
+    let rng = bml.core.SplitMix64.new(seed)
+    let vals = std.Vec.with_capacity<f64>(rows * cols)
+    for _ in 0..(rows * cols) {
+        vals.push(rng.next_f64() * 4.0 - 2.0)
+    }
+    bml.array.Array.from_vec_f64(rows, cols, move vals)?
+}
+
+priv fn make_det_matrix_f32(rows: u64, cols: u64, seed: u64) -> bml.array.Array fails { bml.core.Error } {
+    let rng = bml.core.SplitMix64.new(seed)
+    let vals = std.Vec.with_capacity<f32>(rows * cols)
+    for _ in 0..(rows * cols) {
+        vals.push((rng.next_f64() * 4.0 - 2.0).to_f32())
+    }
+    bml.array.Array.from_vec_f32(rows, cols, move vals)?
+}
+
+priv fn make_det_hgb_reg(n: u64, p: u64, seed: u64) -> (bml.array.Array, bml.array.Vector) fails { bml.core.Error } {
+    let rng = bml.core.SplitMix64.new(seed)
+    let xv = std.Vec.with_capacity<f64>(n * p)
+    let yv = std.Vec.with_capacity<f64>(n)
+    for _ in 0..n {
+        let acc = 0.0
+        for j in 0..p {
+            let x = rng.next_f64() * 4.0 - 2.0
+            xv.push(x)
+            let w = if (j & 1u64) == 0u64 { 1.25 / (j + 1u64).to_f64() } else { -0.9 / (j + 1u64).to_f64() }
+            acc += w * x + 0.15 * x * x
+        }
+        yv.push(acc)
+    }
+    (bml.array.Array.from_vec_f64(n, p, move xv)?, bml.array.Vector.from_vec_f64(move yv))
+}
+
+priv fn make_det_hgb_cls(n: u64, p: u64, n_classes: u64, seed: u64) -> (bml.array.Array, bml.array.Vector) fails { bml.core.Error } {
+    let rng = bml.core.SplitMix64.new(seed)
+    let xv = std.Vec.with_capacity<f64>(n * p)
+    let yv = std.Vec.with_capacity<f64>(n)
+    for _ in 0..n {
+        let score = 0.0
+        for j in 0..p {
+            let x = rng.next_f64() * 4.0 - 2.0
+            xv.push(x)
+            let w = if (j & 1u64) == 0u64 { 1.1 } else { -0.85 }
+            score += w * x / (j + 1u64).to_f64()
+        }
+        if n_classes == 2u64 {
+            yv.push(if score >= 0.0 { 1.0 } else { 0.0 })
+        } else {
+            yv.push(if score < -0.5 { 0.0 } else if score < 0.5 { 1.0 } else { 2.0 })
+        }
+    }
+    (bml.array.Array.from_vec_f64(n, p, move xv)?, bml.array.Vector.from_vec_f64(move yv))
+}
+
+test "pkg/verify proves bit-exact SHA-256 invariance of matmul_par and matmul_nt_par across seeded fiber schedules" {
+    verify.property(
+        .{ name: "parallel_matmul_sha256_det", seed: 0x5041_524D_4154_0001u64, trials: 24u64, shrink_replays: 64u64 },
+        |mut t| {
+            // Span multiple GEMM_PAR_ROW_BLOCK (24-row) boundaries including uneven tails.
+            let m = t.uint_span(1u64, 78u64)
+            let k = t.uint_span(1u64, 48u64)
+            let n = t.uint_span(1u64, 72u64)
+            let data_seed = t.pick_any() | 1u64
+            let sched_seed_a = t.pick_any() | 1u64
+            let sched_seed_b = t.pick_any() | 1u64
+            let use_f32 = t.bool()
+
+            let res: Result<bool, bml.core.Error> = try {
+                if use_f32 {
+                    let a = make_det_matrix_f32(m, k, data_seed)?
+                    let b = make_det_matrix_f32(k, n, data_seed ^ 0x9E37_79B9u64)?
+                    let bt = b.transpose()
+
+                    let base = provide { std.tasks.Tasks.Deterministic } { matmul_par(a, b)? }
+                    let base_v = base.to_f32_vec()
+                    let base_sha = digest_f32_bits(base_v.view_of())
+
+                    std.tasks.fiber_seed(sched_seed_a)
+                    let par_a = provide { std.tasks.PoolTasks } { matmul_par(a, b)? }
+                    let pa_v = par_a.to_f32_vec()
+                    if !digests_equal(base_sha, digest_f32_bits(pa_v.view_of())) { return false }
+                    if !f32_slices_bit_exact(base_v.view_of(), pa_v.view_of()) { return false }
+
+                    std.tasks.fiber_seed(sched_seed_b)
+                    let par_b = provide { std.tasks.PoolTasks } { matmul_par(a, b)? }
+                    let pb_v = par_b.to_f32_vec()
+                    if !digests_equal(base_sha, digest_f32_bits(pb_v.view_of())) { return false }
+
+                    let nt_base = provide { std.tasks.Tasks.Deterministic } { matmul_nt_par(a, bt)? }
+                    let nt_sha = digest_f32_bits(nt_base.to_f32_vec().view_of())
+                    std.tasks.fiber_seed(sched_seed_a ^ sched_seed_b)
+                    let nt_par = provide { std.tasks.PoolTasks } { matmul_nt_par(a, bt)? }
+                    Result.Ok(digests_equal(nt_sha, digest_f32_bits(nt_par.to_f32_vec().view_of())))
+                } else {
+                    let a = make_det_matrix_f64(m, k, data_seed)?
+                    let b = make_det_matrix_f64(k, n, data_seed ^ 0x9E37_79B9u64)?
+                    let bt = b.transpose()
+
+                    let base = provide { std.tasks.Tasks.Deterministic } { matmul_par(a, b)? }
+                    let base_v = base.to_f64_vec()
+                    let base_sha = digest_f64_bits(base_v.view_of())
+
+                    std.tasks.fiber_seed(sched_seed_a)
+                    let par_a = provide { std.tasks.PoolTasks } { matmul_par(a, b)? }
+                    let pa_v = par_a.to_f64_vec()
+                    if !digests_equal(base_sha, digest_f64_bits(pa_v.view_of())) { return false }
+                    if !f64_slices_bit_exact(base_v.view_of(), pa_v.view_of()) { return false }
+
+                    std.tasks.fiber_seed(sched_seed_b)
+                    let par_b = provide { std.tasks.PoolTasks } { matmul_par(a, b)? }
+                    let pb_v = par_b.to_f64_vec()
+                    if !digests_equal(base_sha, digest_f64_bits(pb_v.view_of())) { return false }
+
+                    let nt_base = provide { std.tasks.Tasks.Deterministic } { matmul_nt_par(a, bt)? }
+                    let nt_sha = digest_f64_bits(nt_base.to_f64_vec().view_of())
+                    std.tasks.fiber_seed(sched_seed_a ^ sched_seed_b)
+                    let nt_par = provide { std.tasks.PoolTasks } { matmul_nt_par(a, bt)? }
+                    Result.Ok(digests_equal(nt_sha, digest_f64_bits(nt_par.to_f64_vec().view_of())))
+                }
+            } catch {
+                e => Result.Err(e),
+            }
+            match res { .Ok(v) => v, .Err(_) => false }
+        },
+    )
+}
+
+test "pkg/verify proves bit-exact SHA-256 invariance of hist_gbdt parallel regressor and classifier fits across fiber seeds" {
+    verify.property(
+        .{ name: "parallel_hist_gbdt_sha256_det", seed: 0x4847_4244_5450_0002u64, trials: 12u64, shrink_replays: 32u64 },
+        |mut t| {
+            let is_cls = t.bool()
+            let n = t.uint_span(48u64, 96u64)
+            let p = t.uint_span(3u64, 7u64)
+            let n_est = t.uint_span(4u64, 10u64)
+            let max_depth = t.uint_span(2u64, 4u64)
+            let data_seed = t.pick_any() | 1u64
+            let fit_seed = t.uint_span(1u64, 10_000u64)
+            let sched_seed_1 = t.pick_any() | 1u64
+            let sched_seed_2 = t.pick_any() | 1u64
+
+            let res: Result<bool, bml.core.Error> = try {
+                if !is_cls {
+                    let (x, y) = make_det_hgb_reg(n, p, data_seed)?
+                    let cfg = bml.ml.HistGradientBoostingRegressor {
+                        loss: .SquaredError
+                        n_estimators: n_est
+                        learning_rate: 0.15
+                        max_leaves: 11
+                        max_depth: max_depth
+                        min_samples_leaf: 4
+                        l2_regularization: 1.0
+                        subsample: 0.85
+                        colsample_bytree: 0.8
+                        seed: fit_seed
+                    }
+                    let m_seq = cfg.fit(x, y)?
+                    let seq_pred = m_seq.predict(x)?.to_f64_vec()
+                    let seq_imp = m_seq.feature_importances().to_f64_vec()
+                    let sha_pred = digest_f64_bits(seq_pred.view_of())
+                    let sha_imp = digest_f64_bits(seq_imp.view_of())
+
+                    let m_det = provide { std.tasks.Tasks.Deterministic } { fit_hist_gbdt_regressor_par(cfg, x, y)? }
+                    if !digests_equal(sha_pred, digest_f64_bits(m_det.predict(x)?.to_f64_vec().view_of())) { return false }
+                    if !digests_equal(sha_imp, digest_f64_bits(m_det.feature_importances().to_f64_vec().view_of())) { return false }
+
+                    std.tasks.fiber_seed(sched_seed_1)
+                    let m_p1 = provide { std.tasks.PoolTasks } { fit_hist_gbdt_regressor_par(cfg, x, y)? }
+                    if !digests_equal(sha_pred, digest_f64_bits(m_p1.predict(x)?.to_f64_vec().view_of())) { return false }
+                    if !digests_equal(sha_imp, digest_f64_bits(m_p1.feature_importances().to_f64_vec().view_of())) { return false }
+
+                    std.tasks.fiber_seed(sched_seed_2)
+                    let m_p2 = provide { std.tasks.PoolTasks } { fit_hist_gbdt_regressor_par(cfg, x, y)? }
+                    let p2_pred = m_p2.predict(x)?.to_f64_vec()
+                    Result.Ok(
+                        digests_equal(sha_pred, digest_f64_bits(p2_pred.view_of()))
+                            && f64_slices_bit_exact(seq_pred.view_of(), p2_pred.view_of())
+                    )
+                } else {
+                    let n_classes = if t.bool() { 2u64 } else { 3u64 }
+                    let (x, y) = make_det_hgb_cls(n, p, n_classes, data_seed)?
+                    let cfg = bml.ml.HistGradientBoostingClassifier {
+                        n_estimators: n_est
+                        learning_rate: 0.15
+                        max_leaves: 11
+                        max_depth: max_depth
+                        min_samples_leaf: 4
+                        l2_regularization: 1.0
+                        subsample: 0.85
+                        colsample_bytree: 0.8
+                        seed: fit_seed
+                    }
+                    let m_seq = cfg.fit(x, y)?
+                    let seq_prob = m_seq.predict_proba(x)?.to_f64_vec()
+                    let sha_prob = digest_f64_bits(seq_prob.view_of())
+
+                    let m_det = provide { std.tasks.Tasks.Deterministic } { fit_hist_gbdt_classifier_par(cfg, x, y)? }
+                    if !digests_equal(sha_prob, digest_f64_bits(m_det.predict_proba(x)?.to_f64_vec().view_of())) { return false }
+
+                    std.tasks.fiber_seed(sched_seed_1)
+                    let m_p1 = provide { std.tasks.PoolTasks } { fit_hist_gbdt_classifier_par(cfg, x, y)? }
+                    if !digests_equal(sha_prob, digest_f64_bits(m_p1.predict_proba(x)?.to_f64_vec().view_of())) { return false }
+
+                    std.tasks.fiber_seed(sched_seed_2)
+                    let m_p2 = provide { std.tasks.PoolTasks } { fit_hist_gbdt_classifier_par(cfg, x, y)? }
+                    let p2_prob = m_p2.predict_proba(x)?.to_f64_vec()
+                    Result.Ok(
+                        digests_equal(sha_prob, digest_f64_bits(p2_prob.view_of()))
+                            && f64_slices_bit_exact(seq_prob.view_of(), p2_prob.view_of())
+                    )
+                }
+            } catch {
+                e => Result.Err(e),
+            }
+            match res { .Ok(v) => v, .Err(_) => false }
+        },
+    )
+}
+
+test "pkg/verify check catches planted 1-ULP nondeterminism and emits replayable bt1_ counterexample" {
+    let proof = verify.check(
+        .{ name: "planted_ulp_drift", seed: 0xBAAD_F00Du64, trials: 64u64, shrink_replays: 128u64 },
+        |mut t| {
+            let m = t.uint_span(2u64, 16u64)
+            let k = t.uint_span(2u64, 16u64)
+            let n = t.uint_span(2u64, 16u64)
+            let drift = t.bool()
+            let res: Result<bool, bml.core.Error> = try {
+                let a = make_det_matrix_f64(m, k, 77u64)?
+                let b = make_det_matrix_f64(k, n, 88u64)?
+                let c1 = provide { std.tasks.Tasks.Deterministic } { matmul_par(a, b)? }.to_f64_vec()
+                let c2 = provide { std.tasks.PoolTasks } { matmul_par(a, b)? }.to_f64_vec()
+                if drift && c2.len() > 0u64 {
+                    // Plant 1-ULP bit flip to verify SHA-256 bit-exact detector fires and shrinks
+                    c2[0] = std.f64.from_bits(std.f64.to_bits(c2[0]) ^ 1u64)
+                }
+                Result.Ok(digests_equal(digest_f64_bits(c1.view_of()), digest_f64_bits(c2.view_of())))
+            } catch {
+                e => Result.Err(e),
+            }
+            match res { .Ok(v) => v, .Err(_) => false }
+        },
+    )
+    match proof {
+        verify.Proof.Violated { witness: verify.Witness.Tape { witness: tw }, .. } => {
+            let verify.WitnessOrigin.Trial { token: .Some(tok), .. } = tw.origin else {
+                assert false
+                return
+            }
+            assert tok.len() > 4u64
+            let tb = std.bytes.of_str(tok)
+            assert tb[0] == 98u8 && tb[1] == 116u8 && tb[2] == 49u8 && tb[3] == 95u8 // "bt1_"
+            // Strict replay of shrunk token must deterministically reproduce Violation
+            let replay_proof = verify.check(
+                .{ name: "planted_ulp_drift", replay: tok },
+                |mut t| {
+                    let m = t.uint_span(2u64, 16u64)
+                    let k = t.uint_span(2u64, 16u64)
+                    let n = t.uint_span(2u64, 16u64)
+                    let drift = t.bool()
+                    let res: Result<bool, bml.core.Error> = try {
+                        let a = make_det_matrix_f64(m, k, 77u64)?
+                        let b = make_det_matrix_f64(k, n, 88u64)?
+                        let c1 = provide { std.tasks.Tasks.Deterministic } { matmul_par(a, b)? }.to_f64_vec()
+                        let c2 = provide { std.tasks.PoolTasks } { matmul_par(a, b)? }.to_f64_vec()
+                        if drift && c2.len() > 0u64 {
+                            c2[0] = std.f64.from_bits(std.f64.to_bits(c2[0]) ^ 1u64)
+                        }
+                        Result.Ok(digests_equal(digest_f64_bits(c1.view_of()), digest_f64_bits(c2.view_of())))
+                    } catch {
+                        e => Result.Err(e),
+                    }
+                    match res { .Ok(v) => v, .Err(_) => false }
+                },
+            )
+            assert replay_proof is verify.Proof.Violated { .. }
+        }
+        _ => assert false,
+    }
+}

@@ -1,0 +1,468 @@
+/// Internal `GpuComputeDriver` service interface unifying raw GPU device memory,
+/// PTX kernel loading, and dispatch across:
+/// - `CudaDriverAdapter`: wraps `CudaDriver` / `cuda_shim.c` (`libcuda.so.1`)
+/// - `SimDriverAdapter`: deterministic pure-Blood in-memory executor (zero FFI)
+namespace bml.gpu
+
+/// Opaque device byte-buffer handle issued by `GpuComputeDriver`.
+@derive(Copy, Eq, Show)
+priv struct DriverBuffer {
+    priv id: u64
+    priv cap: u64
+}
+
+priv fn driver_buf_bytes(b: DriverBuffer) -> u64 { b.cap }
+
+/// Opaque compiled PTX kernel handle issued by `GpuComputeDriver`.
+@derive(Copy, Eq, Show)
+priv struct DriverKernel {
+    priv id: u64
+}
+
+/// Typed launch configuration for `GpuComputeDriver.launch_kernel`.
+@derive(Copy, Eq, Show)
+priv enum KernelLaunch {
+    Unary { x: DriverBuffer, out: DriverBuffer, count: u64 }
+    Binary { a: DriverBuffer, b: DriverBuffer, out: DriverBuffer, count: u64 }
+    RowBinary { a: DriverBuffer, b: DriverBuffer, out: DriverBuffer, rows: u64, cols: u64 }
+    RowBinaryF32 { a: DriverBuffer, b: DriverBuffer, out: DriverBuffer, rows: u64, cols: u64, param: f32 }
+    RowTernaryF32 { a: DriverBuffer, b: DriverBuffer, c: DriverBuffer, out: DriverBuffer, rows: u64, cols: u64, param: f32 }
+}
+
+/// Internal low-level compute driver service decoupling callers from raw CUDA FFI.
+priv service GpuComputeDriver {
+    fn device_name() -> str;
+    fn alloc_bytes(nbytes: u64) -> DriverBuffer fails { bml.core.Error };
+    fn free_bytes(buf: DriverBuffer);
+    fn upload_bytes(buf: DriverBuffer, src: [u8]) -> () fails { bml.core.Error };
+    fn download_bytes(buf: DriverBuffer, mut dst: [u8]) -> () fails { bml.core.Error };
+    fn load_ptx_kernel(ptx: [u8], kernel_name: str) -> DriverKernel fails { bml.core.Error };
+    fn launch_kernel(kernel: DriverKernel, spec: KernelLaunch) -> () fails { bml.core.Error };
+    fn sync() -> () fails { bml.core.Error };
+}
+
+// ---------------------------------------------------------------------------
+// 1. CudaDriverAdapter wrapping existing CudaDriver / cuda_shim.c
+// ---------------------------------------------------------------------------
+
+priv fn resolve_known_kernel_cstr(name: str) -> Option<std.ffi.CStr> {
+    if name == bml.ptx.KERNEL_RMSNORM_F32 { return .Some(c"rmsnorm_f32") }
+    if name == bml.ptx.KERNEL_ROPE_F32 { return .Some(c"rope_f32") }
+    if name == bml.ptx.KERNEL_SWIGLU_F32 { return .Some(c"swiglu_f32") }
+    if name == bml.ptx.KERNEL_DEQUANT_GEMV_Q4_0_F32 { return .Some(c"dequant_gemv_q4_0_f32") }
+    if name == "vec_relu_f32" { return .Some(c"vec_relu_f32") }
+    if name == "vec_add_f32" { return .Some(c"vec_add_f32") }
+    if name == "vec_mul_f32" { return .Some(c"vec_mul_f32") }
+    .None
+}
+
+priv struct CudaAdapterState {
+    priv dev_name: str
+    priv stream: StreamHandle
+    priv bufs: Vec<Option<DeviceBuffer>>
+    priv kernels: Vec<Option<KernelSlot>>
+}
+
+priv fn make_cuda_adapter_store() -> std.sync.Shared<std.sync.Mutex<CudaAdapterState>> needs { CudaDriver } fails { bml.core.Error } {
+    let info = CudaDriver.probe_device()
+    if !info.available {
+        fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE }
+    }
+    let stream = CudaDriver.stream_create()?
+    std.sync.Shared.new_mutex(CudaAdapterState {
+        dev_name: move info.device_name,
+        stream,
+        bufs: [],
+        kernels: [],
+    })
+}
+
+priv fn release_cuda_adapter_store(
+    move store: std.sync.Shared<std.sync.Mutex<CudaAdapterState>>,
+) needs { CudaDriver } {
+    std.sync.Shared.release_mutex_with(move store) { move st =>
+        let _ : Result<(), bml.core.Error> = try {
+            CudaDriver.stream_sync(st.stream)?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e),
+        }
+        for item in st.bufs {
+            if item is .Some(db) {
+                CudaDriver.free_device(db)
+            }
+        }
+        for kitem in st.kernels {
+            if kitem is .Some(slot) {
+                CudaDriver.cache_evict_kernel(slot)
+            }
+        }
+        CudaDriver.stream_destroy(st.stream)
+    }
+}
+
+priv fn cuda_get_buf(st: CudaAdapterState, b: DriverBuffer) -> DeviceBuffer fails { bml.core.Error } {
+    if b.id == 0u64 || b.id > st.bufs.len() {
+        fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER }
+    }
+    match st.bufs[b.id - 1u64] {
+        .Some(db) => db,
+        .None => fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER },
+    }
+}
+
+priv fn cuda_get_kernel(st: CudaAdapterState, k: DriverKernel) -> KernelSlot fails { bml.core.Error } {
+    if k.id == 0u64 || k.id > st.kernels.len() {
+        fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER }
+    }
+    match st.kernels[k.id - 1u64] {
+        .Some(slot) => slot,
+        .None => fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER },
+    }
+}
+
+/// Live CUDA `GpuComputeDriver` adapter delegating directly to `CudaDriver` / `cuda_shim.c`.
+priv layer CudaDriverAdapter: GpuComputeDriver needs { CudaDriver } fails { bml.core.Error } {
+    let store: std.sync.Shared<std.sync.Mutex<CudaAdapterState>> = make_cuda_adapter_store()?
+    defer release_cuda_adapter_store(move store)
+
+    fn device_name() -> str {
+        std.sync.Shared.with_mutex(store) { st => st.dev_name.clone() }
+    }
+
+    fn alloc_bytes(nbytes: u64) -> DriverBuffer fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            let db = if nbytes == 0u64 {
+                DeviceBuffer.null()
+            } else {
+                CudaDriver.alloc_device(nbytes)?
+            }
+            st.bufs.push(.Some(db))
+            DriverBuffer { id: st.bufs.len(), cap: nbytes }
+        }
+    }
+
+    fn free_bytes(buf: DriverBuffer) {
+        std.sync.Shared.with_mutex(store) { st =>
+            if buf.id >= 1u64 && buf.id <= st.bufs.len() {
+                match std.mem.replace(mut st.bufs[buf.id - 1u64], .None) {
+                    .Some(db) => CudaDriver.free_device(db),
+                    .None => {}
+                }
+            }
+        }
+    }
+
+    fn upload_bytes(buf: DriverBuffer, src: [u8]) -> () fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            let db = cuda_get_buf(st, buf)?
+            if src.len() > buf.cap {
+                fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER }
+            }
+            if src.len() == 0u64 { return }
+            CudaDriver.upload_u8_async(db, src, st.stream, PinnedBuffer.null(), 0u64)?
+        }
+    }
+
+    fn download_bytes(buf: DriverBuffer, mut dst: [u8]) -> () fails { bml.core.Error } {
+        if dst.len() > buf.cap {
+            fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER }
+        }
+        let (db, stream) = std.sync.Shared.with_mutex(store) { st =>
+            (cuda_get_buf(st, buf)?, st.stream)
+        }
+        if dst.len() == 0u64 { return }
+        CudaDriver.download_u8_sync(mut dst, db, stream)?
+    }
+
+    fn load_ptx_kernel(ptx: [u8], kernel_name: str) -> DriverKernel fails { bml.core.Error } {
+        let .Some(cstr) = resolve_known_kernel_cstr(kernel_name) else {
+            fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER }
+        }
+        let key = gpu.CacheKey.hash_bytes(ptx)
+        std.sync.Shared.with_mutex(store) { st =>
+            let slot = CudaDriver.cache_compile_kernel(ptx, cstr, key.lo, key.hi)?
+            st.kernels.push(.Some(slot))
+            DriverKernel { id: st.kernels.len() }
+        }
+    }
+
+    fn launch_kernel(kernel: DriverKernel, spec: KernelLaunch) -> () fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            let slot = cuda_get_kernel(st, kernel)?
+            match spec {
+                .Unary { x, out, count } => {
+                    let dx = cuda_get_buf(st, x)?
+                    let dout = cuda_get_buf(st, out)?
+                    CudaDriver.launch_unary(slot, st.stream, dx, dout, count)?
+                }
+                .Binary { a, b, out, count } => {
+                    let da = cuda_get_buf(st, a)?
+                    let db = cuda_get_buf(st, b)?
+                    let dout = cuda_get_buf(st, out)?
+                    CudaDriver.launch_binary(slot, st.stream, da, db, dout, count)?
+                }
+                .RowBinary { a, b, out, rows, cols } => {
+                    let da = cuda_get_buf(st, a)?
+                    let db = cuda_get_buf(st, b)?
+                    let dout = cuda_get_buf(st, out)?
+                    CudaDriver.launch_row_binary(slot, st.stream, da, db, dout, rows, cols)?
+                }
+                .RowBinaryF32 { a, b, out, rows, cols, param } => {
+                    let da = cuda_get_buf(st, a)?
+                    let db = cuda_get_buf(st, b)?
+                    let dout = cuda_get_buf(st, out)?
+                    CudaDriver.launch_row_binary_f32_param(slot, st.stream, da, db, dout, rows, cols, param)?
+                }
+                .RowTernaryF32 { a, b, c, out, rows, cols, param } => {
+                    let da = cuda_get_buf(st, a)?
+                    let db = cuda_get_buf(st, b)?
+                    let dc = cuda_get_buf(st, c)?
+                    let dout = cuda_get_buf(st, out)?
+                    CudaDriver.launch_layernorm_affine_fwd(slot, st.stream, da, db, dc, dout, rows, cols, param)?
+                }
+            }
+        }
+    }
+
+    fn sync() -> () fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            CudaDriver.stream_sync(st.stream)?
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. SimDriverAdapter: deterministic pure-Blood in-memory executor (zero FFI)
+// ---------------------------------------------------------------------------
+
+priv struct SimAdapterState {
+    priv bufs: Vec<Option<Vec<u8>>>
+    priv kernels: Vec<Option<str>>
+}
+
+priv fn sim_bytes_contains(haystack: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0u64 { return true }
+    if haystack.len() < needle.len() { return false }
+    let limit = haystack.len() - needle.len()
+    let i: u64 = 0u64
+    while i <= limit {
+        let ok = for j in 0..needle.len() {
+            if haystack[i + j] != needle[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn sim_read_f32_le(bs: [u8], idx: u64) -> f32 fails { bml.core.Error } {
+    let off = idx * 4u64
+    if off + 4u64 > bs.len() {
+        fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER }
+    }
+    std.f32.from_bits(std.bytes.load_u32_le(bs, off))
+}
+
+priv fn sim_write_f32_le(mut bs: [u8], idx: u64, val: f32) -> () fails { bml.core.Error } {
+    let off = idx * 4u64
+    if off + 4u64 > bs.len() {
+        fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER }
+    }
+    let bits = std.f32.to_bits(val)
+    bs[off] = (bits & 0xFFu32).to_u8()
+    bs[off + 1u64] = ((bits >> 8u32) & 0xFFu32).to_u8()
+    bs[off + 2u64] = ((bits >> 16u32) & 0xFFu32).to_u8()
+    bs[off + 3u64] = ((bits >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn sim_get_buf_copy(st: SimAdapterState, b: DriverBuffer) -> Vec<u8> fails { bml.core.Error } {
+    if b.id == 0u64 || b.id > st.bufs.len() {
+        fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER }
+    }
+    match st.bufs[b.id - 1u64] {
+        .Some(ref_v) => ref_v.clone(),
+        .None => fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER },
+    }
+}
+
+priv fn sim_put_buf(mut st: SimAdapterState, b: DriverBuffer, move data: Vec<u8>) -> () fails { bml.core.Error } {
+    if b.id == 0u64 || b.id > st.bufs.len() {
+        fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER }
+    }
+    if st.bufs[b.id - 1u64] is .None {
+        fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER }
+    }
+    st.bufs[b.id - 1u64] = .Some(move data)
+}
+
+/// Pure-Blood deterministic `GpuComputeDriver` adapter for CPU-only / `BML_CUDA_DISABLE=1` tests.
+priv layer SimDriverAdapter: GpuComputeDriver {
+    let store: std.sync.Shared<std.sync.Mutex<SimAdapterState>> = std.sync.Shared.new_mutex(SimAdapterState {
+        bufs: [],
+        kernels: [],
+    })
+
+    fn device_name() -> str {
+        "bml.gpu.SimDriver"
+    }
+
+    fn alloc_bytes(nbytes: u64) -> DriverBuffer fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            st.bufs.push(.Some(std.Vec.filled<u8>(nbytes, 0u8)))
+            DriverBuffer { id: st.bufs.len(), cap: nbytes }
+        }
+    }
+
+    fn free_bytes(buf: DriverBuffer) {
+        std.sync.Shared.with_mutex(store) { st =>
+            if buf.id >= 1u64 && buf.id <= st.bufs.len() {
+                st.bufs[buf.id - 1u64] = .None
+            }
+        }
+    }
+
+    fn upload_bytes(buf: DriverBuffer, src: [u8]) -> () fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            if buf.id == 0u64 || buf.id > st.bufs.len() || src.len() > buf.cap {
+                fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER }
+            }
+            let cur = sim_get_buf_copy(st, buf)?
+            for i in 0..src.len() {
+                cur[i] = src[i]
+            }
+            sim_put_buf(mut st, buf, move cur)?
+        }
+    }
+
+    fn download_bytes(buf: DriverBuffer, mut dst: [u8]) -> () fails { bml.core.Error } {
+        if dst.len() > buf.cap {
+            fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER }
+        }
+        let cur = std.sync.Shared.with_mutex(store) { st =>
+            sim_get_buf_copy(st, buf)?
+        }
+        for i in 0..dst.len() {
+            dst[i] = cur[i]
+        }
+    }
+
+    fn load_ptx_kernel(ptx: [u8], kernel_name: str) -> DriverKernel fails { bml.core.Error } {
+        let sig = ".visible .entry ${kernel_name}("
+        if !sim_bytes_contains(ptx, std.bytes.of_str(sig)) {
+            fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER }
+        }
+        std.sync.Shared.with_mutex(store) { st =>
+            st.kernels.push(.Some(kernel_name.clone()))
+            DriverKernel { id: st.kernels.len() }
+        }
+    }
+
+    fn launch_kernel(kernel: DriverKernel, spec: KernelLaunch) -> () fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            if kernel.id == 0u64 || kernel.id > st.kernels.len() {
+                fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER }
+            }
+            let .Some(kname) = st.kernels[kernel.id - 1u64] else {
+                fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER }
+            }
+            if kname == bml.ptx.KERNEL_RMSNORM_F32 {
+                let KernelLaunch.RowBinaryF32 { a, b, out, rows, cols, param } = spec else {
+                    fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER }
+                }
+                let xb = sim_get_buf_copy(st, a)?
+                let wb = sim_get_buf_copy(st, b)?
+                let ob = sim_get_buf_copy(st, out)?
+                for r in 0..rows {
+                    let sum_sq = 0.0
+                    for c in 0..cols {
+                        let v = sim_read_f32_le(xb.view_of(), r * cols + c)?.to_f64()
+                        sum_sq += v * v
+                    }
+                    let inv_rms = 1.0 / (sum_sq / cols.to_f64() + param.to_f64()).sqrt()
+                    for c in 0..cols {
+                        let v = sim_read_f32_le(xb.view_of(), r * cols + c)?.to_f64()
+                        let w = sim_read_f32_le(wb.view_of(), c)?.to_f64()
+                        sim_write_f32_le(mut ob.view_of_mut(), r * cols + c, (v * inv_rms * w).to_f32())?
+                    }
+                }
+                sim_put_buf(mut st, out, move ob)?
+            } else if kname == bml.ptx.KERNEL_ROPE_F32 {
+                let KernelLaunch.RowTernaryF32 { a, b, c, out, rows, cols, param } = spec else {
+                    fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER }
+                }
+                let xb = sim_get_buf_copy(st, a)?
+                let cb = sim_get_buf_copy(st, b)?
+                let sb = sim_get_buf_copy(st, c)?
+                let ob = sim_get_buf_copy(st, out)?
+                let half = cols / 2u64
+                for r in 0..rows {
+                    for j in 0..half {
+                        let x0 = sim_read_f32_le(xb.view_of(), r * cols + j)?.to_f64()
+                        let x1 = sim_read_f32_le(xb.view_of(), r * cols + half + j)?.to_f64()
+                        let cv = sim_read_f32_le(cb.view_of(), r * half + j)?.to_f64()
+                        let sv = sim_read_f32_le(sb.view_of(), r * half + j)?.to_f64() * param.to_f64()
+                        sim_write_f32_le(mut ob.view_of_mut(), r * cols + j, (x0 * cv - x1 * sv).to_f32())?
+                        sim_write_f32_le(mut ob.view_of_mut(), r * cols + half + j, (x1 * cv + x0 * sv).to_f32())?
+                    }
+                }
+                sim_put_buf(mut st, out, move ob)?
+            } else if kname == bml.ptx.KERNEL_SWIGLU_F32 {
+                let KernelLaunch.Binary { a, b, out, count } = spec else {
+                    fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER }
+                }
+                let gb = sim_get_buf_copy(st, a)?
+                let ub = sim_get_buf_copy(st, b)?
+                let ob = sim_get_buf_copy(st, out)?
+                for i in 0..count {
+                    let g = sim_read_f32_le(gb.view_of(), i)?.to_f64()
+                    let u = sim_read_f32_le(ub.view_of(), i)?.to_f64()
+                    let sig = if g >= 0.0 {
+                        1.0 / (1.0 + (-g).exp())
+                    } else {
+                        let eg = g.exp()
+                        eg / (1.0 + eg)
+                    }
+                    sim_write_f32_le(mut ob.view_of_mut(), i, (g * sig * u).to_f32())?
+                }
+                sim_put_buf(mut st, out, move ob)?
+            } else if kname == bml.ptx.KERNEL_DEQUANT_GEMV_Q4_0_F32 {
+                let KernelLaunch.RowBinary { a, b, out, rows, cols } = spec else {
+                    fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER }
+                }
+                let wb = sim_get_buf_copy(st, a)?
+                let xb = sim_get_buf_copy(st, b)?
+                let ob = sim_get_buf_copy(st, out)?
+                let n_blocks = cols
+                for r in 0..rows {
+                    let acc = 0.0
+                    for blk in 0..n_blocks {
+                        let base = (r * n_blocks + blk) * 18u64
+                        if base + 18u64 > wb.len() {
+                            fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER }
+                        }
+                        let d = bml.ptx.f16_bits_to_f32(std.bytes.load_u16_le(wb.view_of(), base)).to_f64()
+                        for j in 0..16u64 {
+                            let packed = wb[base + 2u64 + j]
+                            let lo = ((packed & 0x0Fu8).to_i32() - 8i32).to_f64()
+                            let hi = (((packed >> 4u8) & 0x0Fu8).to_i32() - 8i32).to_f64()
+                            let x_lo = sim_read_f32_le(xb.view_of(), blk * 32u64 + j)?.to_f64()
+                            let x_hi = sim_read_f32_le(xb.view_of(), blk * 32u64 + 16u64 + j)?.to_f64()
+                            acc += (d * lo) * x_lo + (d * hi) * x_hi
+                        }
+                    }
+                    sim_write_f32_le(mut ob.view_of_mut(), r, acc.to_f32())?
+                }
+                sim_put_buf(mut st, out, move ob)?
+            } else {
+                fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER }
+            }
+        }
+    }
+
+    fn sync() -> () fails { bml.core.Error } {}
+}

@@ -1,0 +1,591 @@
+/// Shrinkable `std.Tape` + `std.Draw` invariant test suite for `bml.frame`:
+/// 1. `inner_join` / `left_join` cardinality, ordering, and key preservation (`I64` & `Str`, nullable keys)
+/// 2. `groupby_agg` (`Sum`, `Mean`, `Count`) sorting, key uniqueness, and exact aggregate invariants
+/// 3. Large-offset (`1e9..1e16`) + masked `NaN`/`Inf` local-anchor Welford/Neumaier rolling & expanding windows
+/// 4. Apache Parquet round-trip value & re-encoded byte identity across Snappy/uncompressed/multi-row-group/projection
+/// 5. Negative shrink test proving `std.tape.ShrinkCursor` reduces a planted violation to a replayable `bt1_` token
+///
+/// Uses only `std.Tape` / `std.Draw` / `std.tape.ShrinkCursor` from `std` (zero edits to `packages/frame/package.blood`).
+namespace bml.frame
+
+priv fn frame_derive_seed(base: u64, attempt: u64) -> u64 {
+    std.rand.splitmix_word(std.rand.splitmix_mix(base), attempt)
+}
+
+/// Pure-`std` shrinkable property runner over `std.Tape` + `std.tape.ShrinkCursor`.
+/// Returns `.None` if all `trials` pass, or `.Some((draws_before, draws_after, bt1_token))` on violation.
+priv fn frame_prop_check(
+    name: str,
+    seed: u64,
+    trials: u64,
+    max_shrink: u64,
+    prop: |mut std.Tape| -> bool,
+) -> Option<(u64, u64, str)> {
+    for attempt in 0..trials {
+        let s = frame_derive_seed(seed, attempt)
+        let t = std.tape.fresh(s)
+        let ok = prop(mut t)
+        if !ok {
+            let draws_before = t.used_draws().len()
+            let cursor = std.tape.ShrinkCursor.new(move t, max_shrink)
+            loop {
+                let .Some(cand) = cursor.next_candidate() else { break }
+                let cand_ok = prop(mut cand)
+                if !cand_ok {
+                    let _ = cursor.record_tape(move cand)
+                } else {
+                    cursor.record_reject()
+                }
+            }
+            let best_draws = cursor.best().used_draws()
+            let draws_after = best_draws.len()
+            let tok = std.tape.replay_token(name, s, best_draws)
+            return .Some((draws_before, draws_after, move tok))
+        }
+    }
+    .None
+}
+
+priv fn frame_assert_prop(
+    name: str,
+    seed: u64,
+    trials: u64,
+    max_shrink: u64,
+    prop: |mut std.Tape| -> bool,
+) {
+    let res = frame_prop_check(name, seed, trials, max_shrink, prop)
+    assert res is .None
+}
+
+priv fn frame_str_key(k: i64) -> str {
+    "k_${k}"
+}
+
+priv fn frame_abs_f64(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+priv fn frame_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn frame_df_bit_equal(a: DataFrame, b: DataFrame) -> bool fails { bml.core.Error } {
+    if a.nrows() != b.nrows() || a.ncols() != b.ncols() { return false }
+    let an = a.columns()
+    let bn = b.columns()
+    for c in 0..a.ncols() {
+        if an[c] != bn[c] { return false }
+        let ca = a.column_at(c)?
+        let cb = b.column_at(c)?
+        if ca.dtype() != cb.dtype() { return false }
+        for r in 0..a.nrows() {
+            let na = ca.is_null(r)?
+            let nb = cb.is_null(r)?
+            if na != nb { return false }
+            if !na {
+                match ca.dtype() {
+                    .F64 => {
+                        let va = ca.get_f64(r)?
+                        let vb = cb.get_f64(r)?
+                        if va.is_nan() && vb.is_nan() {
+                            // Both NaN
+                        } else if std.f64.to_bits(va) != std.f64.to_bits(vb) {
+                            return false
+                        }
+                    }
+                    .F32 => {
+                        let va = ca.get_f32(r)?
+                        let vb = cb.get_f32(r)?
+                        if va.is_nan() && vb.is_nan() {
+                            // Both NaN
+                        } else if std.f32.to_bits(va) != std.f32.to_bits(vb) {
+                            return false
+                        }
+                    }
+                    .I64 => {
+                        if ca.get_i64(r)? != cb.get_i64(r)? { return false }
+                    }
+                    .Bool => {
+                        if ca.get_bool(r)? != cb.get_bool(r)? { return false }
+                    }
+                    .Str => {
+                        if ca.get_str(r)? != cb.get_str(r)? { return false }
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// 1. inner_join and left_join cardinality & key preservation (I64 & Str)
+// ---------------------------------------------------------------------------
+
+test "std.Tape property: inner_join and left_join preserve exact cardinality, row order, and keys" {
+    frame_assert_prop("frame_join_invariants", 0x4A4F_494E_0001u64, 48u64, 128u64) { mut t =>
+        let use_str = t.bool()
+        let nl = t.uint_span(0u64, 14u64)
+        let nr = t.uint_span(0u64, 14u64)
+        let key_dom = t.uint_span(1u64, 6u64)
+
+        let lk_vals: Vec<i64> = []
+        let lk_valid: Vec<bool> = []
+        let lv_vals: Vec<i64> = []
+        for i in 0..nl {
+            let is_v = t.uint_span(0u64, 4u64) != 0u64
+            let k = t.uint_span(0u64, key_dom - 1u64).to_i64()
+            lk_vals.push(k)
+            lk_valid.push(is_v)
+            lv_vals.push((i * 10u64 + 1u64).to_i64())
+        }
+
+        let rk_vals: Vec<i64> = []
+        let rk_valid: Vec<bool> = []
+        let rv_vals: Vec<i64> = []
+        for j in 0..nr {
+            let is_v = t.uint_span(0u64, 4u64) != 0u64
+            let k = t.uint_span(0u64, key_dom - 1u64).to_i64()
+            rk_vals.push(k)
+            rk_valid.push(is_v)
+            rv_vals.push((j * 100u64 + 7u64).to_i64())
+        }
+
+        // Exact reference counts per right key
+        let r_counts = std.Vec.filled<u64>(key_dom, 0u64)
+        for j in 0..nr {
+            if rk_valid[j] {
+                r_counts[rk_vals[j].to_u64()] += 1u64
+            }
+        }
+        let exp_inner: u64 = 0u64
+        let exp_left: u64 = 0u64
+        for i in 0..nl {
+            if lk_valid[i] {
+                let rc = r_counts[lk_vals[i].to_u64()]
+                exp_inner += rc
+                exp_left += if rc == 0u64 { 1u64 } else { rc }
+            } else {
+                exp_left += 1u64
+            }
+        }
+
+        let res: Result<bool, bml.core.Error> = try {
+            let left_df = if use_str {
+                let ls: Vec<str> = []
+                for k in lk_vals { ls.push(frame_str_key(k)) }
+                DataFrame.new([
+                    Column.from_str_masked("k", ls, lk_valid)?,
+                    Column.from_i64("lv", lv_vals),
+                ])?
+            } else {
+                DataFrame.new([
+                    Column.from_i64_masked("k", lk_vals, lk_valid)?,
+                    Column.from_i64("lv", lv_vals),
+                ])?
+            }
+            let right_df = if use_str {
+                let rs: Vec<str> = []
+                for k in rk_vals { rs.push(frame_str_key(k)) }
+                DataFrame.new([
+                    Column.from_str_masked("k", rs, rk_valid)?,
+                    Column.from_i64("rv", rv_vals),
+                ])?
+            } else {
+                DataFrame.new([
+                    Column.from_i64_masked("k", rk_vals, rk_valid)?,
+                    Column.from_i64("rv", rv_vals),
+                ])?
+            }
+
+            let ij = inner_join(left_df, right_df, "k")?
+            if ij.nrows() != exp_inner { return false }
+            let ij_k = ij.column("k")?
+            let ij_lv = ij.column("lv")?
+            let ij_rv = ij.column("rv")?
+            let pos_i: u64 = 0u64
+            for i in 0..nl {
+                if !lk_valid[i] { continue }
+                for j in 0..nr {
+                    if rk_valid[j] && rk_vals[j] == lk_vals[i] {
+                        if ij_k.is_null(pos_i)? { return false }
+                        if ij_lv.get_i64(pos_i)? != lv_vals[i] { return false }
+                        if ij_rv.get_i64(pos_i)? != rv_vals[j] { return false }
+                        if use_str {
+                            if ij_k.get_str(pos_i)? != frame_str_key(lk_vals[i]) { return false }
+                        } else {
+                            if ij_k.get_i64(pos_i)? != lk_vals[i] { return false }
+                        }
+                        pos_i += 1u64
+                    }
+                }
+            }
+            if pos_i != exp_inner { return false }
+
+            let lj = left_join(left_df, right_df, "k")?
+            if lj.nrows() != exp_left { return false }
+            let lj_k = lj.column("k")?
+            let lj_lv = lj.column("lv")?
+            let lj_rv = lj.column("rv")?
+            let pos_l: u64 = 0u64
+            for i in 0..nl {
+                let matched = false
+                if lk_valid[i] {
+                    for j in 0..nr {
+                        if rk_valid[j] && rk_vals[j] == lk_vals[i] {
+                            if lj_k.is_null(pos_l)? { return false }
+                            if lj_lv.get_i64(pos_l)? != lv_vals[i] { return false }
+                            if lj_rv.is_null(pos_l)? || lj_rv.get_i64(pos_l)? != rv_vals[j] { return false }
+                            pos_l += 1u64
+                            matched = true
+                        }
+                    }
+                }
+                if !matched {
+                    if lj_k.is_null(pos_l)? != !lk_valid[i] { return false }
+                    if lj_lv.get_i64(pos_l)? != lv_vals[i] { return false }
+                    if !lj_rv.is_null(pos_l)? { return false }
+                    pos_l += 1u64
+                }
+            }
+            Result.Ok(pos_l == exp_left)
+        } catch {
+            e => Result.Err(e),
+        }
+        match res { .Ok(v) => v, .Err(_) => false }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. groupby_agg invariants (Sum, Mean, Count; I64 & Str; nulls in key & val)
+// ---------------------------------------------------------------------------
+
+test "std.Tape property: groupby_agg preserves sorted unique keys and exact Sum/Mean/Count" {
+    frame_assert_prop("frame_groupby_invariants", 0x4752_5042_0002u64, 48u64, 128u64) { mut t =>
+        let use_str = t.bool()
+        let n = t.uint_span(0u64, 20u64)
+        let dom = t.uint_span(1u64, 6u64)
+
+        let k_vals: Vec<i64> = []
+        let k_valid: Vec<bool> = []
+        let v_vals: Vec<f64> = []
+        let v_valid: Vec<bool> = []
+
+        let ref_present = std.Vec.filled<bool>(dom, false)
+        let ref_cnt = std.Vec.filled<u64>(dom, 0u64)
+        let ref_sum = std.Vec.filled<f64>(dom, 0.0)
+
+        for _ in 0..n {
+            let kv_ok = t.uint_span(0u64, 4u64) != 0u64
+            let k = t.uint_span(0u64, dom - 1u64).to_i64()
+            let vv_ok = t.uint_span(0u64, 4u64) != 0u64
+            let raw_v = t.int_span(-40i64, 40i64).to_f64() * 0.25
+            k_vals.push(k)
+            k_valid.push(kv_ok)
+            v_vals.push(raw_v)
+            v_valid.push(vv_ok)
+            if kv_ok {
+                let idx = k.to_u64()
+                ref_present[idx] = true
+                if vv_ok {
+                    ref_cnt[idx] += 1u64
+                    ref_sum[idx] += raw_v
+                }
+            }
+        }
+
+        let exp_groups: Vec<u64> = []
+        for g in 0..dom {
+            if ref_present[g] { exp_groups.push(g) }
+        }
+
+        let res: Result<bool, bml.core.Error> = try {
+            let df = if use_str {
+                let ks: Vec<str> = []
+                for k in k_vals { ks.push(frame_str_key(k)) }
+                DataFrame.new([
+                    Column.from_str_masked("k", ks, k_valid)?,
+                    Column.from_f64_masked("v", v_vals, v_valid)?,
+                ])?
+            } else {
+                DataFrame.new([
+                    Column.from_i64_masked("k", k_vals, k_valid)?,
+                    Column.from_f64_masked("v", v_vals, v_valid)?,
+                ])?
+            }
+
+            let g_sum = df.groupby_agg("k", "v", .Sum)?
+            let g_mean = df.groupby_agg("k", "v", .Mean)?
+            let g_cnt = df.groupby_agg("k", "v", .Count)?
+
+            if g_sum.nrows() != exp_groups.len() { return false }
+            if g_mean.nrows() != exp_groups.len() { return false }
+            if g_cnt.nrows() != exp_groups.len() { return false }
+
+            let sc = g_sum.column("v_sum")?
+            let mc = g_mean.column("v_mean")?
+            let cc = g_cnt.column("v_count")?
+            let kc = g_sum.column("k")?
+
+            for row in 0..exp_groups.len() {
+                let g = exp_groups[row]
+                if kc.is_null(row)? { return false }
+                if use_str {
+                    if kc.get_str(row)? != frame_str_key(g.to_i64()) { return false }
+                } else {
+                    if kc.get_i64(row)? != g.to_i64() { return false }
+                }
+                if cc.get_i64(row)? != ref_cnt[g].to_i64() { return false }
+                if frame_abs_f64(sc.get_f64(row)? - ref_sum[g]) > 1.0e-11 { return false }
+                if ref_cnt[g] == 0u64 {
+                    if !mc.is_null(row)? { return false }
+                } else {
+                    if mc.is_null(row)? { return false }
+                    let exp_m = ref_sum[g] / ref_cnt[g].to_f64()
+                    if frame_abs_f64(mc.get_f64(row)? - exp_m) > 1.0e-11 { return false }
+                }
+            }
+            Result.Ok(true)
+        } catch {
+            e => Result.Err(e),
+        }
+        match res { .Ok(v) => v, .Err(_) => false }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Large-offset + masked NaN/Inf local-anchor Welford/Neumaier windows
+// ---------------------------------------------------------------------------
+
+test "std.Tape property: local-anchor Welford/Neumaier rolling windows stay exact at 1e16 offset with masked NaNs" {
+    frame_assert_prop("frame_anchored_windows", 0x5749_4E44_0003u64, 48u64, 128u64) { mut t =>
+        let n = t.uint_span(2u64, 18u64)
+        let w = t.uint_span(1u64, n + 3u64)
+        let min_p = t.uint_span(1u64, if w < 4u64 { w } else { 4u64 })
+        let base_idx = t.uint_span(0u64, 3u64)
+        let base = if base_idx == 0u64 {
+            0.0
+        } else if base_idx == 1u64 {
+            1.0e9
+        } else if base_idx == 2u64 {
+            1.0e14
+        } else {
+            1.0e16
+        }
+        // Step = 2.0 ensures base + step*k is exact in IEEE-754 f64 even at base = 1e16 (ulp = 2.0)!
+        let step = if base_idx == 3u64 { 2.0 } else { 0.5 }
+
+        let deltas: Vec<f64> = []
+        let vals: Vec<f64> = []
+        let mask: Vec<bool> = []
+        for _ in 0..n {
+            let valid = t.uint_span(0u64, 3u64) != 0u64
+            let d = t.int_span(-4i64, 4i64).to_f64() * step
+            deltas.push(d)
+            mask.push(valid)
+            if valid {
+                vals.push(base + d)
+            } else {
+                // Deliberately inject non-finite garbage into null slots to verify normalization
+                let poison_kind = t.uint_span(0u64, 2u64)
+                if poison_kind == 0u64 {
+                    vals.push(std.f64.NAN)
+                } else if poison_kind == 1u64 {
+                    vals.push(std.f64.INFINITY)
+                } else {
+                    vals.push(-std.f64.INFINITY)
+                }
+            }
+        }
+
+        let res: Result<bool, bml.core.Error> = try {
+            let col = Column.from_f64_masked("x", vals, mask)?
+            let rsum = col.rolling_sum(w, min_p)?
+            let rmean = col.rolling_mean(w, min_p)?
+            let rstd = col.rolling_std(w, min_p)?
+
+            for i in 0..n {
+                let start: u64 = if i + 1u64 >= w { i + 1u64 - w } else { 0u64 }
+                let cnt: u64 = 0u64
+                let d_sum = 0.0
+                for k in start..(i + 1u64) {
+                    if mask[k] {
+                        cnt += 1u64
+                        d_sum += deltas[k]
+                    }
+                }
+                if cnt < min_p {
+                    if !rsum.is_null(i)? || !rmean.is_null(i)? || !rstd.is_null(i)? {
+                        return false
+                    }
+                } else {
+                    if rsum.is_null(i)? || rmean.is_null(i)? { return false }
+                    let exp_sum = base * cnt.to_f64() + d_sum
+                    let exp_mean = base + d_sum / cnt.to_f64()
+                    let sum_tol = 1.0e-11 * (1.0 + frame_abs_f64(exp_sum))
+                    let mean_tol = 1.0e-11 * (1.0 + frame_abs_f64(exp_mean))
+                    if !rsum.get_f64(i)?.is_finite() || frame_abs_f64(rsum.get_f64(i)? - exp_sum) > sum_tol {
+                        return false
+                    }
+                    if !rmean.get_f64(i)?.is_finite() || frame_abs_f64(rmean.get_f64(i)? - exp_mean) > mean_tol {
+                        return false
+                    }
+                    if cnt < 2u64 {
+                        if !rstd.is_null(i)? { return false }
+                    } else {
+                        if rstd.is_null(i)? { return false }
+                        let d_mean = d_sum / cnt.to_f64()
+                        let ss = 0.0
+                        for k in start..(i + 1u64) {
+                            if mask[k] {
+                                let diff = deltas[k] - d_mean
+                                ss += diff * diff
+                            }
+                        }
+                        let exp_std = (ss / (cnt - 1u64).to_f64()).sqrt()
+                        let got_std = rstd.get_f64(i)?
+                        if !got_std.is_finite() || frame_abs_f64(got_std - exp_std) > 1.0e-10 {
+                            return false
+                        }
+                    }
+                }
+            }
+            Result.Ok(true)
+        } catch {
+            e => Result.Err(e),
+        }
+        match res { .Ok(v) => v, .Err(_) => false }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Parquet round-trip value & re-encoded byte identity
+// ---------------------------------------------------------------------------
+
+test "std.Tape property: Parquet round-trip preserves values, null masks, projection, and canonical bytes" {
+    frame_assert_prop("frame_parquet_roundtrip", 0x5041_5251_0004u64, 32u64, 64u64) { mut t =>
+        let n = t.uint_span(0u64, 18u64)
+        let compress = t.bool()
+        let rpg = t.uint_span(1u64, 8u64)
+
+        let f64_v: Vec<f64> = []
+        let f64_m: Vec<bool> = []
+        let f32_v: Vec<f32> = []
+        let f32_m: Vec<bool> = []
+        let i64_v: Vec<i64> = []
+        let i64_m: Vec<bool> = []
+        let b_v: Vec<bool> = []
+        let b_m: Vec<bool> = []
+        let s_v: Vec<str> = []
+        let s_m: Vec<bool> = []
+
+        let vocab: [str; 5] = ["alpha", "beta", "", "gamma,delta", "omega"]
+
+        for _ in 0..n {
+            let m0 = t.uint_span(0u64, 4u64) != 0u64
+            f64_m.push(m0)
+            let f_kind = t.uint_span(0u64, 6u64)
+            if f_kind == 0u64 {
+                f64_v.push(-0.0)
+            } else if f_kind == 1u64 {
+                f64_v.push(std.f64.NAN)
+            } else {
+                f64_v.push(t.int_span(-100i64, 100i64).to_f64() * 0.125)
+            }
+
+            let m1 = t.uint_span(0u64, 4u64) != 0u64
+            f32_m.push(m1)
+            f32_v.push((t.int_span(-50i64, 50i64).to_f64() * 0.25).to_f32())
+
+            let m2 = t.uint_span(0u64, 4u64) != 0u64
+            i64_m.push(m2)
+            i64_v.push(t.int_span(-1_000_000i64, 1_000_000i64))
+
+            let m3 = t.uint_span(0u64, 4u64) != 0u64
+            b_m.push(m3)
+            b_v.push(t.bool())
+
+            let m4 = t.uint_span(0u64, 4u64) != 0u64
+            s_m.push(m4)
+            let vi = t.uint_span(0u64, 4u64)
+            s_v.push(vocab[vi].clone())
+        }
+
+        let res: Result<bool, bml.core.Error> = try {
+            let df = DataFrame.new([
+                Column.from_f64_masked("c_f64", f64_v, f64_m)?,
+                Column.from_f32_masked("c_f32", f32_v, f32_m)?,
+                Column.from_i64_masked("c_i64", i64_v, i64_m)?,
+                Column.from_bool_masked("c_bool", b_v, b_m)?,
+                Column.from_str_masked("c_str", s_v, s_m)?,
+            ])?
+            let pq1 = df.to_parquet_row_groups(compress, rpg)?
+            let decoded = DataFrame.from_parquet(pq1.view_of())?
+            if !frame_df_bit_equal(df, decoded)? { return false }
+
+            // Re-encoding the decoded frame must produce byte-for-byte identical Parquet output
+            let pq2 = decoded.to_parquet_row_groups(compress, rpg)?
+            if !frame_bytes_eq(pq1.view_of(), pq2.view_of()) { return false }
+
+            // Column projection in reversed order matches select()
+            let proj = DataFrame.from_parquet_columns(pq1.view_of(), ["c_str", "c_i64", "c_f32"])?
+            let want_proj = df.select(["c_str", "c_i64", "c_f32"])?
+            Result.Ok(frame_df_bit_equal(want_proj, proj)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        match res { .Ok(v) => v, .Err(_) => false }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Negative test: ShrinkCursor reduces planted join violation to bt1_ token
+// ---------------------------------------------------------------------------
+
+test "std.tape.ShrinkCursor shrinks a planted frame invariant failure to a replayable bt1_ token" {
+    let hit = frame_prop_check("planted_join_card_bug", 0xCAFE_F00Du64, 64u64, 256u64) { mut t =>
+        let nl = t.uint_span(1u64, 12u64)
+        let nr = t.uint_span(1u64, 12u64)
+        let k_vals: Vec<i64> = []
+        for _ in 0..nl { k_vals.push(t.uint_span(0u64, 3u64).to_i64()) }
+        let r_vals: Vec<i64> = []
+        for _ in 0..nr { r_vals.push(t.uint_span(0u64, 3u64).to_i64()) }
+        let res: Result<bool, bml.core.Error> = try {
+            let ldf = DataFrame.new([Column.from_i64("k", k_vals)])?
+            let rdf = DataFrame.new([Column.from_i64("k", r_vals), Column.from_i64("v", std.Vec.filled<i64>(nr, 1i64))])?
+            let ij = inner_join(ldf, rdf, "k")?
+            // Deliberately false claim: inner_join never exceeds left row count (fails on duplicate right keys)
+            Result.Ok(ij.nrows() <= ldf.nrows())
+        } catch {
+            e => Result.Err(e),
+        }
+        match res { .Ok(v) => v, .Err(_) => false }
+    }
+    match hit {
+        .Some((before, after, tok)) => {
+            assert before >= after
+            let tb = std.bytes.of_str(tok)
+            assert tb.len() > 4u64
+            assert tb[0] == 98u8 && tb[1] == 116u8 && tb[2] == 49u8 && tb[3] == 95u8 // "bt1_"
+            // Strict replay of decoded bt1_ token must deterministically reproduce the failure
+            let decoded = std.tape.decode_token(tok)?
+            let rt = std.Tape.replaying_strict(decoded.draws)
+            let nl = rt.uint_span(1u64, 12u64)
+            let nr = rt.uint_span(1u64, 12u64)
+            let k_vals: Vec<i64> = []
+            for _ in 0..nl { k_vals.push(rt.uint_span(0u64, 3u64).to_i64()) }
+            let r_vals: Vec<i64> = []
+            for _ in 0..nr { r_vals.push(rt.uint_span(0u64, 3u64).to_i64()) }
+            let ldf = DataFrame.new([Column.from_i64("k", k_vals)])?
+            let rdf = DataFrame.new([Column.from_i64("k", r_vals), Column.from_i64("v", std.Vec.filled<i64>(nr, 1i64))])?
+            let ij = inner_join(ldf, rdf, "k")?
+            assert ij.nrows() > ldf.nrows()
+            assert std.tape.check_exact(rt) is .None
+        }
+        .None => assert false,
+    }
+}
