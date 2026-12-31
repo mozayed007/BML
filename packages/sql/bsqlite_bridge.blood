@@ -1,0 +1,424 @@
+namespace bml.sql
+
+/// Invalid SQLite table or column identifier (empty, NUL/control byte, or reserved `sqlite_` table prefix).
+pub const ERR_SQL_INVALID_IDENT: u64 = 1001
+/// SQL syntax error reported by `bsqlite`.
+pub const ERR_SQL_SYNTAX: u64 = 1002
+/// Runtime SQL execution or schema error reported by `bsqlite`.
+pub const ERR_SQL_EXEC: u64 = 1003
+/// Query result contained an unsupported SQLite value (such as `BLOB` or non-UTF-8 `TEXT`).
+pub const ERR_SQL_UNSUPPORTED_TYPE: u64 = 1004
+/// Duplicate table name supplied to `query_dataframes_sql`.
+pub const ERR_SQL_DUPLICATE_TABLE: u64 = 1005
+/// Empty SQL query string.
+pub const ERR_SQL_EMPTY_QUERY: u64 = 1006
+
+priv fn map_bsqlite_error(e: bsqlite.Error) -> bml.core.Error {
+    match e {
+        .Sql { at: _ } => bml.core.Error.InvalidConfig { code: ERR_SQL_SYNTAX }
+        .NotFound => bml.core.Error.InvalidConfig { code: bml.frame.ERR_COLUMN_NOT_FOUND }
+        .Ambiguous => bml.core.Error.InvalidConfig { code: bml.frame.ERR_DUPLICATE_COLUMN }
+        _ => bml.core.Error.InvalidConfig { code: ERR_SQL_EXEC }
+    }
+}
+
+priv fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+}
+
+priv fn ascii_eq_ci(a: str, upper_lit: str) -> bool {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(upper_lit)
+    if ab.len() != bb.len() { return false }
+    for i in 0..ab.len() {
+        if ascii_upper_byte(ab[i]) != bb[i] { return false }
+    }
+    true
+}
+
+priv fn starts_with_sqlite_reserved(raw: [u8]) -> bool {
+    if raw.len() < 7 { return false }
+    let pref = std.bytes.of_str("SQLITE_")
+    for i in 0..7 {
+        if ascii_upper_byte(raw[i]) != pref[i] { return false }
+    }
+    true
+}
+
+/// Validate and double-quote a SQLite identifier, doubling any embedded `"`.
+/// Rejects empty identifiers, NUL bytes, ASCII control bytes (`< 0x20` or `0x7F`),
+/// and reserved `sqlite_` prefixes on table names.
+priv fn quote_sqlite_ident(name: str, is_table: bool) -> str fails { bml.core.Error } {
+    let raw = std.bytes.of_str(name)
+    if raw.len() == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_SQL_INVALID_IDENT }
+    }
+    if is_table && starts_with_sqlite_reserved(raw) {
+        fail bml.core.Error.InvalidConfig { code: ERR_SQL_INVALID_IDENT }
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 2)
+    out.push_byte(34u8)
+    for b in raw {
+        if b == 0u8 || b < 32u8 || b == 127u8 {
+            fail bml.core.Error.InvalidConfig { code: ERR_SQL_INVALID_IDENT }
+        }
+        if b == 34u8 {
+            out.push_byte(34u8)
+            out.push_byte(34u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+    try { out.to_str()? } catch { std.Malformed { .. } => fail bml.core.Error.InvalidFormat }
+}
+
+priv fn sql_decl_for_dtype(dt: bml.frame.DType) -> str {
+    match dt {
+        .F64 => "DOUBLE"
+        .F32 => "FLOAT32"
+        .I64 => "INTEGER"
+        .Bool => "BOOLEAN"
+        .Str => "TEXT"
+    }
+}
+
+priv fn declared_dtype_hint(spec: bsqlite.ColSpec) -> Option<bml.frame.DType> {
+    let decl = spec.decl
+    if decl.len() > 0 {
+        if ascii_eq_ci(decl, "BOOLEAN") || ascii_eq_ci(decl, "BOOL") {
+            return .Some(.Bool)
+        }
+        if ascii_eq_ci(decl, "FLOAT32") || ascii_eq_ci(decl, "F32") {
+            return .Some(.F32)
+        }
+        if ascii_eq_ci(decl, "DOUBLE") || ascii_eq_ci(decl, "REAL") || ascii_eq_ci(decl, "FLOAT") || ascii_eq_ci(decl, "FLOAT64") {
+            return .Some(.F64)
+        }
+        if ascii_eq_ci(decl, "INTEGER") || ascii_eq_ci(decl, "INT") || ascii_eq_ci(decl, "BIGINT") || ascii_eq_ci(decl, "INT64") {
+            return .Some(.I64)
+        }
+        if ascii_eq_ci(decl, "TEXT") || ascii_eq_ci(decl, "VARCHAR") || ascii_eq_ci(decl, "CHAR") || ascii_eq_ci(decl, "CLOB") {
+            return .Some(.Str)
+        }
+    }
+    match spec.affinity {
+        .Text => .Some(.Str)
+        .Integer => .Some(.I64)
+        .Real => .Some(.F64)
+        _ => .None
+    }
+}
+
+priv fn col_cell_to_owned_val(col: bml.frame.Column, row: u64) -> bsqlite.OwnedVal fails { bml.core.Error } {
+    if col.is_null(row)? {
+        return bsqlite.OwnedVal.Null
+    }
+    match col.dtype() {
+        .F64 => bsqlite.OwnedVal.Real(col.get_f64(row)?)
+        .F32 => bsqlite.OwnedVal.Real(col.get_f32(row)?.to_f64())
+        .I64 => bsqlite.OwnedVal.Int(col.get_i64(row)?)
+        .Bool => bsqlite.OwnedVal.bool(col.get_bool(row)?)
+        .Str => bsqlite.OwnedVal.text(col.get_str(row)?)
+    }
+}
+
+priv fn infer_result_column_dtype(rows: bsqlite.RowSet, col_idx: u64) -> bml.frame.DType fails { bml.core.Error } {
+    let has_int = false
+    let has_real = false
+    let has_text = false
+    let all_bool_ints = true
+    let nrows = rows.len()
+    for r in 0..nrows {
+        match rows.rows[r].vals[col_idx] {
+            .Null => {}
+            .Int(v) => {
+                has_int = true
+                if v != 0 && v != 1 {
+                    all_bool_ints = false
+                }
+            }
+            .Real(_) => {
+                has_real = true
+            }
+            .Text(_) => {
+                has_text = true
+            }
+            .Blob(_) => {
+                fail bml.core.Error.InvalidConfig { code: ERR_SQL_UNSUPPORTED_TYPE }
+            }
+        }
+    }
+    let hint = declared_dtype_hint(rows.columns[col_idx])
+    if has_text {
+        return .Str
+    }
+    if has_real {
+        return match hint {
+            .Some(.F32) => .F32
+            _ => .F64
+        }
+    }
+    if has_int {
+        return match hint {
+            .Some(.Bool) => if all_bool_ints { .Bool } else { .I64 }
+            .Some(.F32) => .F32
+            .Some(.F64) => .F64
+            _ => .I64
+        }
+    }
+    match hint {
+        .Some(dt) => dt
+        .None => .F64
+    }
+}
+
+priv fn owned_val_to_str(v: bsqlite.OwnedVal) -> str fails { bml.core.Error } {
+    match v {
+        .Null => ""
+        .Int(i) => {
+            let s = ""
+            std.text.push_i64(mut s, i)
+            s
+        }
+        .Real(f) => {
+            let s = ""
+            std.text.push_f64_shortest(mut s, f)
+            s
+        }
+        .Text(b) => {
+            try { std.bytes.to_str(b.view_of())? } catch {
+                std.Malformed { .. } => fail bml.core.Error.InvalidConfig { code: ERR_SQL_UNSUPPORTED_TYPE }
+            }
+        }
+        .Blob(_) => fail bml.core.Error.InvalidConfig { code: ERR_SQL_UNSUPPORTED_TYPE }
+    }
+}
+
+priv fn rowset_to_dataframe(rows: bsqlite.RowSet) -> bml.frame.DataFrame fails { bml.core.Error } {
+    let ncols = rows.columns.len()
+    let nrows = rows.len()
+    if ncols == 0 {
+        return bml.frame.DataFrame.empty()
+    }
+    let cols = std.Vec.with_capacity<bml.frame.Column>(ncols)
+    for c in 0..ncols {
+        let name = rows.columns[c].name.clone()
+        let dt = infer_result_column_dtype(rows, c)?
+        let col = match dt {
+            .F64 => {
+                let vals = std.Vec.with_capacity<f64>(nrows)
+                let valid = std.Vec.with_capacity<bool>(nrows)
+                for r in 0..nrows {
+                    match rows.rows[r].vals[c] {
+                        .Null => { vals.push(0.0); valid.push(false) }
+                        .Real(f) => { vals.push(f); valid.push(true) }
+                        .Int(i) => { vals.push(i.to_f64()); valid.push(true) }
+                        _ => fail bml.core.Error.InvalidConfig { code: ERR_SQL_UNSUPPORTED_TYPE }
+                    }
+                }
+                bml.frame.Column.from_f64_masked_vecs(name, move vals, move valid)?
+            }
+            .F32 => {
+                let vals = std.Vec.with_capacity<f32>(nrows)
+                let valid = std.Vec.with_capacity<bool>(nrows)
+                for r in 0..nrows {
+                    match rows.rows[r].vals[c] {
+                        .Null => { vals.push(0.0f32); valid.push(false) }
+                        .Real(f) => { vals.push(f.to_f32()); valid.push(true) }
+                        .Int(i) => { vals.push(i.to_f32()); valid.push(true) }
+                        _ => fail bml.core.Error.InvalidConfig { code: ERR_SQL_UNSUPPORTED_TYPE }
+                    }
+                }
+                bml.frame.Column.from_f32_masked_vecs(name, move vals, move valid)?
+            }
+            .I64 => {
+                let vals = std.Vec.with_capacity<i64>(nrows)
+                let valid = std.Vec.with_capacity<bool>(nrows)
+                for r in 0..nrows {
+                    match rows.rows[r].vals[c] {
+                        .Null => { vals.push(0i64); valid.push(false) }
+                        .Int(i) => { vals.push(i); valid.push(true) }
+                        _ => fail bml.core.Error.InvalidConfig { code: ERR_SQL_UNSUPPORTED_TYPE }
+                    }
+                }
+                bml.frame.Column.from_i64_masked_vecs(name, move vals, move valid)?
+            }
+            .Bool => {
+                let vals = std.Vec.with_capacity<bool>(nrows)
+                let valid = std.Vec.with_capacity<bool>(nrows)
+                for r in 0..nrows {
+                    match rows.rows[r].vals[c] {
+                        .Null => { vals.push(false); valid.push(false) }
+                        .Int(i) => { vals.push(i != 0); valid.push(true) }
+                        _ => fail bml.core.Error.InvalidConfig { code: ERR_SQL_UNSUPPORTED_TYPE }
+                    }
+                }
+                bml.frame.Column.from_bool_masked_vecs(name, move vals, move valid)?
+            }
+            .Str => {
+                let vals = std.Vec.with_capacity<str>(nrows)
+                let valid = std.Vec.with_capacity<bool>(nrows)
+                for r in 0..nrows {
+                    if rows.rows[r].vals[c].is_null() {
+                        vals.push("")
+                        valid.push(false)
+                    } else {
+                        vals.push(owned_val_to_str(rows.rows[r].vals[c])?)
+                        valid.push(true)
+                    }
+                }
+                bml.frame.Column.from_str_masked_vecs(name, move vals, move valid)?
+            }
+        }
+        cols.push(move col)
+    }
+    bml.frame.DataFrame.new(cols)?
+}
+
+priv fn exec_create_and_insert(
+    mut db: bsqlite.Database,
+    create_sql: str,
+    insert_sql: str,
+    rows: [Vec<bsqlite.OwnedVal>],
+) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec(create_sql)?
+    for r in 0..rows.len() {
+        let _ = db.exec_params(insert_sql, rows[r].view_of())?
+    }
+}
+
+/// Create a SQLite table named `table_name` in `db` and populate it with all rows and
+/// exact NULL masks from `df`. Supports `F64`, `F32`, `I64`, `Bool`, and `Str` columns.
+pub fn dataframe_to_sqlite_table(
+    mut db: bsqlite.Database,
+    df: bml.frame.DataFrame,
+    table_name: str,
+) -> () needs { std.sys.Fs } fails { bml.core.Error } {
+    let ncols = df.ncols()
+    if ncols == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let q_table = quote_sqlite_ident(table_name, true)?
+
+    let create_sql = "CREATE TABLE "
+    create_sql.push(q_table)
+    create_sql.push(" (")
+
+    let insert_sql = "INSERT INTO "
+    insert_sql.push(q_table)
+    insert_sql.push(" (")
+
+    let placeholders = ""
+    let cols = std.Vec.with_capacity<bml.frame.Column>(ncols)
+    for c in 0..ncols {
+        let col = df.column_at(c)?
+        let q_col = quote_sqlite_ident(col.name(), false)?
+        if c > 0 {
+            create_sql.push(", ")
+            insert_sql.push(", ")
+            placeholders.push(", ")
+        }
+        create_sql.push(q_col)
+        create_sql.push(" ")
+        create_sql.push(sql_decl_for_dtype(col.dtype()))
+        insert_sql.push(q_col)
+        placeholders.push("?")
+        cols.push(move col)
+    }
+    create_sql.push(")")
+    insert_sql.push(") VALUES (")
+    insert_sql.push(placeholders)
+    insert_sql.push(")")
+
+    let nrows = df.nrows()
+    let rows = std.Vec.with_capacity<Vec<bsqlite.OwnedVal>>(nrows)
+    for r in 0..nrows {
+        let params = std.Vec.with_capacity<bsqlite.OwnedVal>(ncols)
+        for c in 0..ncols {
+            params.push(col_cell_to_owned_val(cols[c], r)?)
+        }
+        rows.push(move params)
+    }
+
+    if db.is_in_transaction() {
+        try {
+            exec_create_and_insert(mut db, create_sql, insert_sql, rows.view_of())?
+        } catch {
+            e => fail map_bsqlite_error(e)
+        }
+    } else {
+        try {
+            db.transaction(|mut tx_db| {
+                exec_create_and_insert(mut tx_db, create_sql, insert_sql, rows.view_of())?
+            })?
+        } catch {
+            e => fail map_bsqlite_error(e)
+        }
+    }
+}
+
+/// Execute `sql` against `db` and materialize the resulting rows into a typed `DataFrame`.
+pub fn dataframe_from_sqlite_query(
+    mut db: bsqlite.Database,
+    sql: str,
+) -> bml.frame.DataFrame needs { std.sys.Fs } fails { bml.core.Error } {
+    dataframe_from_sqlite_query_params(mut db, sql, [])?
+}
+
+/// Execute parameterized `sql` against `db` and materialize the resulting rows into a typed `DataFrame`.
+pub fn dataframe_from_sqlite_query_params(
+    mut db: bsqlite.Database,
+    sql: str,
+    params: [bsqlite.OwnedVal],
+) -> bml.frame.DataFrame needs { std.sys.Fs } fails { bml.core.Error } {
+    if sql.len() == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_SQL_EMPTY_QUERY }
+    }
+    let rows = try { db.query_params(sql, params)? } catch { e => fail map_bsqlite_error(e) }
+    rowset_to_dataframe(rows)?
+}
+
+/// Run a SQL query over a single `DataFrame` registered as `table_name` in an isolated
+/// `:memory:` `bsqlite` database.
+pub fn query_dataframe_sql(
+    df: bml.frame.DataFrame,
+    table_name: str,
+    sql: str,
+) -> bml.frame.DataFrame fails { bml.core.Error } {
+    provide { std.sys.MemFs } {
+        let db = try { bsqlite.Database.open_memory_rw()? } catch { e => fail map_bsqlite_error(e) }
+        defer { db.close() }
+        dataframe_to_sqlite_table(mut db, df, table_name)?
+        dataframe_from_sqlite_query(mut db, sql)?
+    }
+}
+
+/// Run a SQL query over multiple named `(table_name, DataFrame)` pairs registered in an
+/// isolated `:memory:` `bsqlite` database (supporting `JOIN`, `UNION`, subqueries, and CTEs).
+pub fn query_dataframes_sql(
+    tables: [(str, bml.frame.DataFrame)],
+    sql: str,
+) -> bml.frame.DataFrame fails { bml.core.Error } {
+    if tables.len() == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    for i in 0..tables.len() {
+        let (ni, _) = tables[i]
+        for j in 0..i {
+            let (nj, _) = tables[j]
+            if ni == nj {
+                fail bml.core.Error.InvalidConfig { code: ERR_SQL_DUPLICATE_TABLE }
+            }
+        }
+    }
+    provide { std.sys.MemFs } {
+        let db = try { bsqlite.Database.open_memory_rw()? } catch { e => fail map_bsqlite_error(e) }
+        defer { db.close() }
+        for i in 0..tables.len() {
+            let (tname, frame) = tables[i]
+            dataframe_to_sqlite_table(mut db, frame, tname)?
+        }
+        dataframe_from_sqlite_query(mut db, sql)?
+    }
+}

@@ -199,3 +199,372 @@ test "linprog_mip solves binary knapsack, pure integer, and mixed-integer LPs" {
     assert (rm.x.get(1)? - 1.5).abs() < 1e-10
     assert (rm.fun - (-21.0)).abs() < 1e-10
 }
+
+priv fn lp_pow10(exp: i64) -> f64 {
+    let val: f64 = 1.0
+    if exp >= 0 {
+        for _ in 0..exp.to_u64() { val *= 10.0 }
+    } else {
+        for _ in 0..(-exp).to_u64() { val *= 0.1 }
+    }
+    val
+}
+
+test "linprog_ipm matches SciPy HiGHS on 50x100 mixed-bounds LP and agrees with Simplex" {
+    // 50 constraints (35 ub + 15 eq), 100 variables mixing negative-lb, finite box,
+    // lower-only (+inf), upper-only (-inf reflected), free (-inf..+inf), and fixed bounds.
+    // SciPy 1.16.3 HiGHS oracle: fun = -225.2292860613065
+    let n: u64 = 100
+    let m_ub: u64 = 35
+    let m_eq: u64 = 15
+
+    let c_vals = std.Vec.filled<f64>(n, 0.0)
+    let lb_vals = std.Vec.filled<f64>(n, 0.0)
+    let ub_vals = std.Vec.filled<f64>(n, std.f64.INFINITY)
+    let x_ref = std.Vec.filled<f64>(n, 0.0)
+    for j in 0..n {
+        if j == 99 {
+            lb_vals[j] = 1.5
+            ub_vals[j] = 1.5
+            x_ref[j] = 1.5
+            c_vals[j] = 1.0
+        } else if j % 10 == 4 {
+            lb_vals[j] = std.f64.NEG_INFINITY
+            ub_vals[j] = std.f64.INFINITY
+            x_ref[j] = 0.5
+            c_vals[j] = if (j / 10) % 2 == 0 { -0.5 } else { 0.75 }
+        } else if j % 5 == 0 {
+            lb_vals[j] = -2.0
+            ub_vals[j] = 4.0
+            x_ref[j] = 0.5
+            c_vals[j] = -1.5 + ((j * 7) % 11).to_f64() * 0.3
+        } else if j % 5 == 1 {
+            lb_vals[j] = 0.0
+            ub_vals[j] = 3.0
+            x_ref[j] = 1.0
+            c_vals[j] = -2.0 + ((j * 5) % 13).to_f64() * 0.25
+        } else if j % 5 == 2 {
+            lb_vals[j] = 0.0
+            ub_vals[j] = std.f64.INFINITY
+            x_ref[j] = 1.0
+            c_vals[j] = -1.8 + ((j * 3) % 9).to_f64() * 0.35
+        } else {
+            lb_vals[j] = std.f64.NEG_INFINITY
+            ub_vals[j] = 5.0
+            x_ref[j] = 1.0
+            c_vals[j] = -0.8 - ((j * 3) % 5).to_f64() * 0.25
+        }
+    }
+
+    let aub_vals = std.Vec.filled<f64>(m_ub * n, 0.0)
+    for i in 0..m_ub {
+        for k in 0..10u64 {
+            let col = (i * 3 + k * 11) % n
+            aub_vals[i * n + col] = aub_vals[i * n + col] + 1.0 + ((i + k) % 5).to_f64() * 0.4
+        }
+    }
+    for j in 0..n {
+        if ub_vals[j] == std.f64.INFINITY && lb_vals[j] >= 0.0 {
+            let r = j % m_ub
+            aub_vals[r * n + j] = aub_vals[r * n + j] + 1.0
+        }
+    }
+    let bub_vals = std.Vec.filled<f64>(m_ub, 0.0)
+    for i in 0..m_ub {
+        let acc: f64 = 0.0
+        for j in 0..n { acc += aub_vals[i * n + j] * x_ref[j] }
+        bub_vals[i] = acc + 3.0 + (i % 7).to_f64() * 0.5
+    }
+
+    let aeq_vals = std.Vec.filled<f64>(m_eq * n, 0.0)
+    for g in 0..10u64 {
+        aeq_vals[g * n + (10 * g + 4)] = 1.0
+        aeq_vals[g * n + (10 * g + 0)] = 0.5
+        aeq_vals[g * n + (10 * g + 1)] = -0.75
+        aeq_vals[g * n + (10 * g + 2)] = 0.25
+    }
+    for g in 10..m_eq {
+        let base = (g - 10) * 10
+        for k in 0..4u64 {
+            aeq_vals[g * n + (base + k)] = 1.0
+        }
+    }
+    let beq_vals = std.Vec.filled<f64>(m_eq, 0.0)
+    for i in 0..m_eq {
+        let acc: f64 = 0.0
+        for j in 0..n { acc += aeq_vals[i * n + j] * x_ref[j] }
+        beq_vals[i] = acc
+    }
+
+    let c = bml.array.Vector.from_vec_f64(move c_vals)
+    let a_ub = bml.array.Array.from_vec_f64(m_ub, n, move aub_vals)?
+    let b_ub = bml.array.Vector.from_vec_f64(move bub_vals)
+    let a_eq = bml.array.Array.from_vec_f64(m_eq, n, move aeq_vals)?
+    let b_eq = bml.array.Vector.from_vec_f64(move beq_vals)
+    let lb = bml.array.Vector.from_vec_f64(lb_vals.clone())
+    let ub = bml.array.Vector.from_vec_f64(ub_vals.clone())
+
+    let highs_fun: f64 = -225.2292860613065
+    let r_ipm = linprog_ipm(
+        c, .Some(a_ub.clone()), .Some(b_ub.clone()),
+        .Some(a_eq.clone()), .Some(b_eq.clone()), .Some(lb.clone()), .Some(ub.clone()),
+        200, 1.0e-9,
+    )?
+    let r_prim = linprog(
+        c, .Some(a_ub.clone()), .Some(b_ub.clone()),
+        .Some(a_eq.clone()), .Some(b_eq.clone()), .Some(lb), .Some(ub),
+        4000,
+    )?
+    assert r_ipm.success && r_ipm.status == .Optimal && r_ipm.nit <= 60
+    assert r_prim.success && r_prim.status == .Optimal
+    assert (r_ipm.fun - highs_fun).abs() <= 1.0e-7 * (1.0 + highs_fun.abs())
+    assert (r_prim.fun - highs_fun).abs() <= 1.0e-7 * (1.0 + highs_fun.abs())
+    assert (r_ipm.fun - r_prim.fun).abs() <= 1.0e-7 * (1.0 + highs_fun.abs())
+
+    for j in 0..n {
+        let xj = r_ipm.x.get(j)?
+        if std.f64.is_finite(lb_vals[j]) { assert xj >= lb_vals[j] - 1.0e-7 }
+        if std.f64.is_finite(ub_vals[j]) { assert xj <= ub_vals[j] + 1.0e-7 }
+    }
+    let ax_ub = a_ub.matvec(r_ipm.x)?
+    for i in 0..m_ub { assert ax_ub.get(i)? <= b_ub.get(i)? + 1.0e-7 }
+    let ax_eq = a_eq.matvec(r_ipm.x)?
+    for i in 0..m_eq { assert (ax_eq.get(i)? - b_eq.get(i)?).abs() <= 1.0e-7 }
+}
+
+test "linprog_ipm matches SciPy HiGHS on 100x200 coupled LP within 1e-7 objective parity" {
+    // 100 constraints (70 ub + 30 eq), 200 variables with mixed finite and infinite bounds.
+    // SciPy 1.16.3 HiGHS oracle: fun = -1388.406378059283
+    let n: u64 = 200
+    let m_ub: u64 = 70
+    let m_eq: u64 = 30
+
+    let c_vals = std.Vec.with_capacity<f64>(n)
+    let lb_vals = std.Vec.with_capacity<f64>(n)
+    let ub_vals = std.Vec.with_capacity<f64>(n)
+    for j in 0..n {
+        c_vals.push(-3.0 - ((j * 13 + 7) % 17).to_f64() * 0.25 + (j % 6).to_f64() * 0.55)
+        lb_vals.push(if j < 180 { 0.0 } else { -1.0 })
+        ub_vals.push(if j < 140 { 4.0 } else if j < 180 { std.f64.INFINITY } else { 3.0 })
+    }
+
+    let aub_vals = std.Vec.filled<f64>(m_ub * n, 0.0)
+    for i in 0..m_ub {
+        for k in 0..12u64 {
+            let col = (i * 3 + k * 17) % n
+            aub_vals[i * n + col] = aub_vals[i * n + col] + 1.0 + ((i + k) % 4).to_f64() * 0.35
+        }
+    }
+    for j in 140..180u64 {
+        let r = j % m_ub
+        aub_vals[r * n + j] = aub_vals[r * n + j] + 1.2
+    }
+    let bub_vals = std.Vec.filled<f64>(m_ub, 0.0)
+    for i in 0..m_ub {
+        let acc: f64 = 0.0
+        for j in 0..n { acc += aub_vals[i * n + j] * 1.25 }
+        bub_vals[i] = acc + 4.0 + (i % 8).to_f64() * 0.75
+    }
+
+    let aeq_vals = std.Vec.filled<f64>(m_eq * n, 0.0)
+    let beq_vals = std.Vec.filled<f64>(m_eq, 0.0)
+    for g in 0..m_eq {
+        let acc: f64 = 0.0
+        for off in 0..6u64 {
+            let coef = 1.0 + (off % 2).to_f64() * 0.5
+            aeq_vals[g * n + (g * 6 + off)] = coef
+            acc += coef * 1.25
+        }
+        beq_vals[g] = acc
+    }
+
+    let c = bml.array.Vector.from_vec_f64(move c_vals)
+    let a_ub = bml.array.Array.from_vec_f64(m_ub, n, move aub_vals)?
+    let b_ub = bml.array.Vector.from_vec_f64(move bub_vals)
+    let a_eq = bml.array.Array.from_vec_f64(m_eq, n, move aeq_vals)?
+    let b_eq = bml.array.Vector.from_vec_f64(move beq_vals)
+    let lb = bml.array.Vector.from_vec_f64(lb_vals.clone())
+    let ub = bml.array.Vector.from_vec_f64(ub_vals.clone())
+
+    let highs_fun: f64 = -1388.406378059283
+    let r = linprog_ipm(
+        c, .Some(a_ub.clone()), .Some(b_ub.clone()),
+        .Some(a_eq.clone()), .Some(b_eq.clone()), .Some(lb), .Some(ub),
+        200, 1.0e-9,
+    )?
+    assert r.success && r.status == .Optimal && r.nit <= 60
+    assert (r.fun - highs_fun).abs() <= 1.0e-7 * (1.0 + highs_fun.abs())
+
+    for j in 0..n {
+        let xj = r.x.get(j)?
+        assert xj >= lb_vals[j] - 1.0e-7
+        if std.f64.is_finite(ub_vals[j]) { assert xj <= ub_vals[j] + 1.0e-7 }
+    }
+    let ax_ub = a_ub.matvec(r.x)?
+    for i in 0..m_ub { assert ax_ub.get(i)? <= b_ub.get(i)? + 1.0e-7 }
+    let ax_eq = a_eq.matvec(r.x)?
+    for i in 0..m_eq { assert (ax_eq.get(i)? - b_eq.get(i)?).abs() <= 1.0e-7 }
+}
+
+test "linprog methods agree on degenerate 8x8 assignment LP and 1e8 poorly scaled LP" {
+    // Degenerate 8x8 assignment LP: 64 vars, 16 equalities (1 redundant), [0, 1] bounds.
+    // SciPy HiGHS oracle: fun = 38.0
+    let k: u64 = 8
+    let n3 = k * k
+    let c3_vals = std.Vec.with_capacity<f64>(n3)
+    for i in 0..k {
+        for j in 0..k {
+            c3_vals.push(((i * 7 + j * 13 + i * j) % 19).to_f64() + 1.0)
+        }
+    }
+    let aeq3_vals = std.Vec.filled<f64>((2 * k) * n3, 0.0)
+    for i in 0..k {
+        for j in 0..k {
+            aeq3_vals[i * n3 + (i * k + j)] = 1.0
+            aeq3_vals[(k + j) * n3 + (i * k + j)] = 1.0
+        }
+    }
+    let c3 = bml.array.Vector.from_vec_f64(move c3_vals)
+    let a_eq3 = bml.array.Array.from_vec_f64(2 * k, n3, move aeq3_vals)?
+    let b_eq3 = bml.array.Vector.from_vec_f64(std.Vec.filled<f64>(2 * k, 1.0))
+    let lb3 = bml.array.Vector.from_vec_f64(std.Vec.filled<f64>(n3, 0.0))
+    let ub3 = bml.array.Vector.from_vec_f64(std.Vec.filled<f64>(n3, 1.0))
+
+    for m in [LinprogMethod.PrimalSimplex, LinprogMethod.DualSimplex, LinprogMethod.InteriorPoint] {
+        let r3 = linprog_with_method(
+            c3, .None, .None, .Some(a_eq3.clone()), .Some(b_eq3.clone()),
+            .Some(lb3.clone()), .Some(ub3.clone()), m, 2000,
+        )?
+        assert r3.success && r3.status == .Optimal
+        assert (r3.fun - 38.0).abs() <= 1.0e-7
+    }
+
+    // Poorly scaled 30x60 LP: row scales 1e-4..1e4, col scales 1e-3..1e3.
+    // SciPy HiGHS oracle: fun = -87.0234375
+    let n4: u64 = 60
+    let m_ub4: u64 = 20
+    let m_eq4: u64 = 10
+    let col_s = std.Vec.with_capacity<f64>(n4)
+    for j in 0..n4 { col_s.push(lp_pow10((j % 7).to_i64() - 3)) }
+
+    let c4_vals = std.Vec.with_capacity<f64>(n4)
+    let ub4_vals = std.Vec.with_capacity<f64>(n4)
+    for j in 0..n4 {
+        let cb = -2.0 + ((j * 5 + 1) % 11).to_f64() * 0.35
+        c4_vals.push(cb * col_s[j])
+        ub4_vals.push(3.0 / col_s[j])
+    }
+    let aub4_vals = std.Vec.filled<f64>(m_ub4 * n4, 0.0)
+    let bub4_vals = std.Vec.filled<f64>(m_ub4, 0.0)
+    for i in 0..m_ub4 {
+        let rs = lp_pow10((i % 9).to_i64() - 4)
+        let row_sum: f64 = 0.0
+        for t in 0..8u64 {
+            let col = (i * 3 + t * 7) % n4
+            let add = 1.0 + ((i + t) % 3).to_f64() * 0.5
+            aub4_vals[i * n4 + col] = aub4_vals[i * n4 + col] + add
+            row_sum += add
+        }
+        for j in 0..n4 {
+            aub4_vals[i * n4 + j] = aub4_vals[i * n4 + j] * rs * col_s[j]
+        }
+        bub4_vals[i] = rs * (row_sum + 2.0)
+    }
+    let aeq4_vals = std.Vec.filled<f64>(m_eq4 * n4, 0.0)
+    let beq4_vals = std.Vec.filled<f64>(m_eq4, 0.0)
+    for g in 0..m_eq4 {
+        let rs = lp_pow10((g % 9).to_i64() - 4)
+        for off in 0..6u64 {
+            let col = g * 6 + off
+            aeq4_vals[g * n4 + col] = rs * col_s[col]
+        }
+        beq4_vals[g] = rs * 6.0
+    }
+    let c4 = bml.array.Vector.from_vec_f64(move c4_vals)
+    let a_ub4 = bml.array.Array.from_vec_f64(m_ub4, n4, move aub4_vals)?
+    let b_ub4 = bml.array.Vector.from_vec_f64(move bub4_vals)
+    let a_eq4 = bml.array.Array.from_vec_f64(m_eq4, n4, move aeq4_vals)?
+    let b_eq4 = bml.array.Vector.from_vec_f64(move beq4_vals)
+    let lb4 = bml.array.Vector.from_vec_f64(std.Vec.filled<f64>(n4, 0.0))
+    let ub4 = bml.array.Vector.from_vec_f64(move ub4_vals)
+
+    let r4 = linprog_ipm(
+        c4, .Some(a_ub4), .Some(b_ub4), .Some(a_eq4), .Some(b_eq4),
+        .Some(lb4), .Some(ub4), 200, 1.0e-9,
+    )?
+    assert r4.success && r4.status == .Optimal
+    assert (r4.fun - (-87.0234375)).abs() <= 1.0e-7 * (1.0 + 87.0234375)
+}
+
+test "linprog_ipm detects large 60x120 infeasible, unbounded, and primal+dual infeasible LPs" {
+    // LP5: 60x120 primal infeasible (conflicting inequalities)
+    let n5: u64 = 120
+    let m5: u64 = 60
+    let c5_vals = std.Vec.with_capacity<f64>(n5)
+    for j in 0..n5 { c5_vals.push(-1.0 - (j % 5).to_f64() * 0.2) }
+    let a5_vals = std.Vec.filled<f64>(m5 * n5, 0.0)
+    let b5_vals = std.Vec.filled<f64>(m5, 0.0)
+    for i in 0..(m5 - 2) {
+        for k in 0..6u64 {
+            let col = (i * 2 + k * 11) % n5
+            a5_vals[i * n5 + col] = a5_vals[i * n5 + col] + 1.0
+        }
+        b5_vals[i] = 10.0
+    }
+    for j in 0..n5 {
+        a5_vals[(m5 - 2) * n5 + j] = 1.0
+        a5_vals[(m5 - 1) * n5 + j] = -1.0
+    }
+    b5_vals[m5 - 2] = 5.0
+    b5_vals[m5 - 1] = -12.0
+    let r5 = linprog_ipm(
+        bml.array.Vector.from_vec_f64(move c5_vals),
+        .Some(bml.array.Array.from_vec_f64(m5, n5, move a5_vals)?),
+        .Some(bml.array.Vector.from_vec_f64(move b5_vals)),
+        .None, .None,
+        .Some(bml.array.Vector.from_vec_f64(std.Vec.filled<f64>(n5, 0.0))),
+        .Some(bml.array.Vector.from_vec_f64(std.Vec.filled<f64>(n5, 2.0))),
+        150, 1.0e-9,
+    )?
+    assert !r5.success && r5.status == .Infeasible
+
+    // LP6: 60x120 unbounded (feasible primal + unbounded ray x_118 = x_119 -> +inf)
+    let n6: u64 = 120
+    let m6: u64 = 60
+    let c6_vals = std.Vec.with_capacity<f64>(n6)
+    for j in 0..n6 { c6_vals.push(-1.0 - (j % 7).to_f64() * 0.3) }
+    let a6_vals = std.Vec.filled<f64>(m6 * n6, 0.0)
+    for i in 0..m6 {
+        for k in 0..6u64 {
+            let col = (i * 2 + k * 13) % 118
+            a6_vals[i * n6 + col] = a6_vals[i * n6 + col] + 1.0
+        }
+        a6_vals[i * n6 + 118] = 1.0
+        a6_vals[i * n6 + 119] = -1.0
+    }
+    let r6 = linprog_ipm(
+        bml.array.Vector.from_vec_f64(move c6_vals),
+        .Some(bml.array.Array.from_vec_f64(m6, n6, move a6_vals)?),
+        .Some(bml.array.Vector.from_vec_f64(std.Vec.filled<f64>(m6, 10.0))),
+        .None, .None, .None, .None,
+        150, 1.0e-9,
+    )?
+    assert !r6.success && r6.status == .Unbounded
+
+    // LP7: Both primal infeasible and dual infeasible -> must report Infeasible (matching HiGHS status=2)
+    let c7 = bml.array.Vector.from_f64([1.0, -1.0])
+    let a7 = bml.array.Array.from_f64(2, 2, [1.0, 0.0, -1.0, 0.0])?
+    let b7 = bml.array.Vector.from_f64([1.0, -2.0])
+    for m in [LinprogMethod.PrimalSimplex, LinprogMethod.DualSimplex, LinprogMethod.InteriorPoint] {
+        let r7 = linprog_with_method(c7, .Some(a7.clone()), .Some(b7.clone()), .None, .None, .None, .None, m, 200)?
+        assert !r7.success && r7.status == .Infeasible
+    }
+
+    // Box-only LP (no A_ub, no A_eq): direct O(n) path for both optimal and unbounded
+    let c_box = bml.array.Vector.from_f64([2.0, -3.0, 0.0])
+    let lb_box = bml.array.Vector.from_f64([-1.0, 0.0, 2.0])
+    let ub_box = bml.array.Vector.from_f64([5.0, 4.0, 6.0])
+    let r_box = linprog_ipm(c_box, .None, .None, .None, .None, .Some(lb_box), .Some(ub_box), 50, 1.0e-9)?
+    assert r_box.success && r_box.status == .Optimal && r_box.nit == 0
+    assert (r_box.fun - (-14.0)).abs() < 1e-12
+}

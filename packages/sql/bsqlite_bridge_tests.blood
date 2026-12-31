@@ -1,0 +1,313 @@
+namespace bml.sql
+
+priv fn make_typed_frame() -> bml.frame.DataFrame fails { bml.core.Error } {
+    let c_f64 = bml.frame.Column.from_f64_masked("f64", [1.5, -2.25, 0.0, 3.125], [true, true, false, true])?
+    let c_f32 = bml.frame.Column.from_f32_masked("f32", [0.5f32, 0.0f32, -1.5f32, 2.25f32], [true, false, true, true])?
+    let c_i64 = bml.frame.Column.from_i64_masked("i64", [10i64, -20i64, 30i64, 0i64], [true, true, true, false])?
+    let c_bool = bml.frame.Column.from_bool_masked("flag", [true, false, true, false], [true, false, true, true])?
+    let c_str = bml.frame.Column.from_str_masked("label", ["alpha", "beta \"quoted\"", "", "delta"], [true, true, false, true])?
+    bml.frame.DataFrame.new([c_f64, c_f32, c_i64, c_bool, c_str])?
+}
+
+priv fn assert_frames_equal(a: bml.frame.DataFrame, b: bml.frame.DataFrame) -> () fails { bml.core.Error } {
+    assert a.nrows() == b.nrows()
+    assert a.ncols() == b.ncols()
+    for j in 0..a.ncols() {
+        let ca = a.column_at(j)?
+        let cb = b.column_at(j)?
+        assert ca.name() == cb.name()
+        assert ca.dtype() == cb.dtype()
+        for i in 0..a.nrows() {
+            assert ca.is_null(i)? == cb.is_null(i)?
+            if !ca.is_null(i)? {
+                match ca.dtype() {
+                    .F64 => assert std.f64.to_bits(ca.get_f64(i)?) == std.f64.to_bits(cb.get_f64(i)?)
+                    .F32 => assert std.f32.to_bits(ca.get_f32(i)?) == std.f32.to_bits(cb.get_f32(i)?)
+                    .I64 => assert ca.get_i64(i)? == cb.get_i64(i)?
+                    .Bool => assert ca.get_bool(i)? == cb.get_bool(i)?
+                    .Str => assert ca.get_str(i)? == cb.get_str(i)?
+                }
+            }
+        }
+    }
+}
+
+test "bml.sql round-trips all five dtypes, NULL masks, empty tables, and all-null columns" {
+    let df = make_typed_frame()?
+    let back = query_dataframe_sql(df, "items", "SELECT f64, f32, i64, flag, label FROM items")?
+    assert_frames_equal(df, back)?
+
+    // Direct Database bridge round-trip + parameterized query
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer { db.close() }
+        dataframe_to_sqlite_table(mut db, df, "items")?
+        let filtered = dataframe_from_sqlite_query_params(
+            mut db,
+            "SELECT i64, label FROM items WHERE i64 >= ? ORDER BY i64 ASC",
+            [bsqlite.OwnedVal.Int(10)],
+        )?
+        assert filtered.nrows() == 2
+        assert filtered.column("i64")?.get_i64(0)? == 10
+        assert filtered.column("label")?.get_str(0)? == "alpha"
+        assert filtered.column("i64")?.get_i64(1)? == 30
+        assert filtered.column("label")?.is_null(1)?
+    }
+
+    // Empty 0-row DataFrame preserves all 5 dtypes
+    let empty_df = bml.frame.DataFrame.new([
+        bml.frame.Column.empty("a", .F64),
+        bml.frame.Column.empty("b", .F32),
+        bml.frame.Column.empty("c", .I64),
+        bml.frame.Column.empty("d", .Bool),
+        bml.frame.Column.empty("e", .Str),
+    ])?
+    let empty_back = query_dataframe_sql(empty_df, "empty_tbl", "SELECT * FROM empty_tbl")?
+    assert_frames_equal(empty_df, empty_back)?
+
+    // All-null columns preserve exact dtypes and null masks
+    let all_null = bml.frame.DataFrame.new([
+        bml.frame.Column.nulls("nf", .F64, 2),
+        bml.frame.Column.nulls("nf32", .F32, 2),
+        bml.frame.Column.nulls("ni", .I64, 2),
+        bml.frame.Column.nulls("nb", .Bool, 2),
+        bml.frame.Column.nulls("ns", .Str, 2),
+    ])?
+    let null_back = query_dataframe_sql(all_null, "nulls_tbl", "SELECT * FROM nulls_tbl")?
+    assert_frames_equal(all_null, null_back)?
+}
+
+test "bml.sql executes WHERE, GROUP BY, HAVING, and ORDER BY matching SQLite semantics" {
+    let sales = bml.frame.DataFrame.new([
+        bml.frame.Column.from_str("dept", ["eng", "eng", "eng", "ops", "ops", "sales"]),
+        bml.frame.Column.from_f64_masked("amount", [100.0, 250.5, 0.0, 80.0, 120.0, 40.0], [true, true, false, true, true, true])?,
+        bml.frame.Column.from_bool("active", [true, true, true, true, false, true]),
+    ])?
+    let res = query_dataframe_sql(
+        sales,
+        "sales",
+        "SELECT dept, COUNT(*) AS cnt, COUNT(amount) AS non_null_cnt, SUM(amount) AS total, AVG(amount) AS avg_amt FROM sales WHERE active = 1 GROUP BY dept HAVING SUM(amount) >= 80.0 ORDER BY total DESC",
+    )?
+    assert res.nrows() == 2
+    assert res.column("dept")?.get_str(0)? == "eng"
+    assert res.column("cnt")?.get_i64(0)? == 3
+    assert res.column("non_null_cnt")?.get_i64(0)? == 2
+    assert (res.column("total")?.get_f64(0)? - 350.5).abs() < 1e-12
+    assert (res.column("avg_amt")?.get_f64(0)? - 175.25).abs() < 1e-12
+
+    assert res.column("dept")?.get_str(1)? == "ops"
+    assert res.column("cnt")?.get_i64(1)? == 1
+    assert res.column("non_null_cnt")?.get_i64(1)? == 1
+    assert (res.column("total")?.get_f64(1)? - 80.0).abs() < 1e-12
+    assert (res.column("avg_amt")?.get_f64(1)? - 80.0).abs() < 1e-12
+}
+
+test "bml.sql executes multi-table INNER JOIN and LEFT JOIN via query_dataframes_sql" {
+    let users = bml.frame.DataFrame.new([
+        bml.frame.Column.from_i64("id", [1, 2, 3]),
+        bml.frame.Column.from_str("name", ["Alice", "Bob", "Carol"]),
+    ])?
+    let orders = bml.frame.DataFrame.new([
+        bml.frame.Column.from_i64("order_id", [101, 102, 103]),
+        bml.frame.Column.from_i64("user_id", [1, 1, 2]),
+        bml.frame.Column.from_f64("price", [12.5, 7.5, 30.0]),
+    ])?
+
+    let joined = query_dataframes_sql(
+        [("users", users.clone()), ("orders", orders.clone())],
+        "SELECT u.id AS user_id, u.name AS user_name, SUM(o.price) AS spent, COUNT(o.order_id) AS n_orders FROM users u LEFT JOIN orders o ON u.id = o.user_id GROUP BY u.id, u.name ORDER BY u.id ASC",
+    )?
+    assert joined.nrows() == 3
+    assert joined.column("user_id")?.get_i64(0)? == 1
+    assert joined.column("user_name")?.get_str(0)? == "Alice"
+    assert (joined.column("spent")?.get_f64(0)? - 20.0).abs() < 1e-12
+    assert joined.column("n_orders")?.get_i64(0)? == 2
+
+    assert joined.column("user_id")?.get_i64(1)? == 2
+    assert (joined.column("spent")?.get_f64(1)? - 30.0).abs() < 1e-12
+    assert joined.column("n_orders")?.get_i64(1)? == 1
+
+    assert joined.column("user_id")?.get_i64(2)? == 3
+    assert joined.column("spent")?.is_null(2)?
+    assert joined.column("n_orders")?.get_i64(2)? == 0
+}
+
+test "bml.sql executes SQL window functions OVER (PARTITION BY ... ORDER BY ...)" {
+    let df = bml.frame.DataFrame.new([
+        bml.frame.Column.from_str("grp", ["A", "A", "A", "B", "B"]),
+        bml.frame.Column.from_i64("day", [1, 2, 3, 1, 2]),
+        bml.frame.Column.from_f64("val", [10.0, 20.0, 5.0, 4.0, 6.0]),
+    ])?
+    let res = query_dataframe_sql(
+        df,
+        "metrics",
+        "SELECT grp, day, val, ROW_NUMBER() OVER (PARTITION BY grp ORDER BY day ASC) AS rn, SUM(val) OVER (PARTITION BY grp ORDER BY day ASC) AS cum_sum, LAG(val) OVER (PARTITION BY grp ORDER BY day ASC) AS prev_val FROM metrics ORDER BY grp ASC, day ASC",
+    )?
+    assert res.nrows() == 5
+
+    // Group A: vals [10, 20, 5] -> rn [1, 2, 3], cum_sum [10, 30, 35], prev_val [NULL, 10, 20]
+    assert res.column("rn")?.get_i64(0)? == 1
+    assert (res.column("cum_sum")?.get_f64(0)? - 10.0).abs() < 1e-12
+    assert res.column("prev_val")?.is_null(0)?
+
+    assert res.column("rn")?.get_i64(1)? == 2
+    assert (res.column("cum_sum")?.get_f64(1)? - 30.0).abs() < 1e-12
+    assert (res.column("prev_val")?.get_f64(1)? - 10.0).abs() < 1e-12
+
+    assert res.column("rn")?.get_i64(2)? == 3
+    assert (res.column("cum_sum")?.get_f64(2)? - 35.0).abs() < 1e-12
+    assert (res.column("prev_val")?.get_f64(2)? - 20.0).abs() < 1e-12
+
+    // Group B: vals [4, 6] -> rn [1, 2], cum_sum [4, 10], prev_val [NULL, 4]
+    assert res.column("rn")?.get_i64(3)? == 1
+    assert (res.column("cum_sum")?.get_f64(3)? - 4.0).abs() < 1e-12
+    assert res.column("prev_val")?.is_null(3)?
+
+    assert res.column("rn")?.get_i64(4)? == 2
+    assert (res.column("cum_sum")?.get_f64(4)? - 10.0).abs() < 1e-12
+    assert (res.column("prev_val")?.get_f64(4)? - 4.0).abs() < 1e-12
+}
+
+test "bml.sql enforces strict identifier quoting/escaping and rejects invalid names and errors" {
+    // Valid SQL keywords, spaces, and embedded double-quotes must round-trip cleanly
+    let tricky = bml.frame.DataFrame.new([
+        bml.frame.Column.from_i64("select", [1, 2]),
+        bml.frame.Column.from_f64("a \"quoted\" col", [1.5, 2.5]),
+    ])?
+    let res = query_dataframe_sql(
+        tricky,
+        "order \"table\"",
+        "SELECT \"select\", \"a \"\"quoted\"\" col\" FROM \"order \"\"table\"\"\" ORDER BY \"select\" DESC",
+    )?
+    assert res.nrows() == 2
+    assert res.column("select")?.get_i64(0)? == 2
+    assert (res.column("a \"quoted\" col")?.get_f64(0)? - 2.5).abs() < 1e-12
+
+    let simple = bml.frame.DataFrame.new([bml.frame.Column.from_i64("x", [1])])?
+
+    // Reject empty table name
+    let r_empty_tbl = try {
+        let _ = query_dataframe_sql(simple, "", "SELECT 1")?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: ERR_SQL_INVALID_IDENT } => true
+        _ => ?
+    }
+    assert r_empty_tbl
+
+    // Reject NUL byte in table name
+    let nul_bytes: Vec<u8> = [97u8, 0u8, 98u8]
+    let nul_name = std.bytes.to_str(nul_bytes.view_of())?
+    let r_nul_tbl = try {
+        let _ = query_dataframe_sql(simple, nul_name, "SELECT 1")?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: ERR_SQL_INVALID_IDENT } => true
+        _ => ?
+    }
+    assert r_nul_tbl
+
+    // Reject NUL byte in column name
+    let bad_col_df = bml.frame.DataFrame.new([bml.frame.Column.from_i64(nul_name, [1])])?
+    let r_nul_col = try {
+        let _ = query_dataframe_sql(bad_col_df, "ok_tbl", "SELECT 1")?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: ERR_SQL_INVALID_IDENT } => true
+        _ => ?
+    }
+    assert r_nul_col
+
+    // Reject control character in identifier
+    let r_ctrl = try {
+        let _ = query_dataframe_sql(simple, "bad\nname", "SELECT 1")?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: ERR_SQL_INVALID_IDENT } => true
+        _ => ?
+    }
+    assert r_ctrl
+
+    // Reject reserved sqlite_ prefix on table names
+    let r_reserved = try {
+        let _ = query_dataframe_sql(simple, "sqlite_custom", "SELECT 1")?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: ERR_SQL_INVALID_IDENT } => true
+        _ => ?
+    }
+    assert r_reserved
+
+    // Reject duplicate table names in query_dataframes_sql
+    let r_dup = try {
+        let _ = query_dataframes_sql([("t", simple.clone()), ("t", simple.clone())], "SELECT * FROM t")?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: ERR_SQL_DUPLICATE_TABLE } => true
+        _ => ?
+    }
+    assert r_dup
+
+    // Reject BLOB output
+    let r_blob = try {
+        let _ = query_dataframe_sql(simple, "t", "SELECT X'DEADBEEF' AS b FROM t")?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: ERR_SQL_UNSUPPORTED_TYPE } => true
+        _ => ?
+    }
+    assert r_blob
+
+    // Reject SQL syntax error
+    let r_syn = try {
+        let _ = query_dataframe_sql(simple, "t", "SELEC FROM t")?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: ERR_SQL_SYNTAX } => true
+        _ => ?
+    }
+    assert r_syn
+
+    // Reject 0-column DataFrame
+    let r_empty_df = try {
+        let _ = query_dataframe_sql(bml.frame.DataFrame.empty(), "t", "SELECT 1")?
+        false
+    } catch {
+        bml.core.Error.EmptyInput => true
+        _ => ?
+    }
+    assert r_empty_df
+}
+
+test "bml.sql handles CTEs, INNER JOIN, RANK window, COALESCE, and mixed numeric widening" {
+    let accounts = bml.frame.DataFrame.new([
+        bml.frame.Column.from_i64("acct_id", [1, 2, 3]),
+        bml.frame.Column.from_str("tier", ["pro", "pro", "free"]),
+    ])?
+    let ledger = bml.frame.DataFrame.new([
+        bml.frame.Column.from_i64("acct_id", [1, 1, 2, 3]),
+        bml.frame.Column.from_f64_masked("delta", [50.0, 25.0, 75.0, 0.0], [true, true, true, false])?,
+    ])?
+    let res = query_dataframes_sql(
+        [("accounts", accounts), ("ledger", ledger)],
+        "WITH totals AS (SELECT a.acct_id, a.tier, COALESCE(SUM(l.delta), 0.0) AS bal FROM accounts a INNER JOIN ledger l ON a.acct_id = l.acct_id GROUP BY a.acct_id, a.tier) SELECT acct_id, tier, bal, RANK() OVER (ORDER BY bal DESC) AS rnk FROM totals ORDER BY acct_id ASC",
+    )?
+    assert res.nrows() == 3
+    assert res.column("bal")?.dtype() == .F64
+    assert (res.column("bal")?.get_f64(0)? - 75.0).abs() < 1e-12
+    assert res.column("rnk")?.get_i64(0)? == 1
+    assert (res.column("bal")?.get_f64(1)? - 75.0).abs() < 1e-12
+    assert res.column("rnk")?.get_i64(1)? == 1
+    assert res.column("bal")?.get_f64(2)?.abs() < 1e-12
+    assert res.column("rnk")?.get_i64(2)? == 3
+
+    // Mixed SQLite Int + Real column promotes cleanly to F64
+    let mixed = query_dataframe_sql(
+        bml.frame.DataFrame.new([bml.frame.Column.from_i64("k", [1, 2])])?,
+        "t",
+        "SELECT CASE WHEN k = 1 THEN 10 ELSE 2.5 END AS val FROM t ORDER BY k ASC",
+    )?
+    assert mixed.column("val")?.dtype() == .F64
+    assert (mixed.column("val")?.get_f64(0)? - 10.0).abs() < 1e-12
+    assert (mixed.column("val")?.get_f64(1)? - 2.5).abs() < 1e-12
+}
