@@ -1,0 +1,13 @@
+Package {
+    name: "bml.llm"
+    version: "0.1.0"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "bml.core" }
+        Dep { name: "bml.array" }
+        Dep { name: "bml.linalg" }
+        Dep { name: "bml.torch" }
+        Dep { name: "gguf", source: .Blood }
+    ]
+}

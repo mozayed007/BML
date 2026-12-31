@@ -1,0 +1,775 @@
+namespace bml.llm
+
+priv fn max_abs_diff(a: [f64], b: [f64]) -> f64 {
+    assert a.len() == b.len()
+    let mx: f64 = 0.0
+    let i: u64 = 0
+    while i < a.len() {
+        let d = (a[i] - b[i]).abs()
+        if d > mx {
+            mx = d
+        }
+        i += 1
+    }
+    mx
+}
+
+priv fn push_gguf_str(mut out: Vec<u8>, s: str) {
+    let b = std.bytes.of_str(s)
+    bml.core.push_u64_le(mut out, b.len())
+    out.push_bytes(b)
+}
+
+priv fn push_gguf_kv_str(mut out: Vec<u8>, k: str, v: str) {
+    push_gguf_str(mut out, k)
+    bml.core.push_u32_le(mut out, 8u32)
+    push_gguf_str(mut out, v)
+}
+
+priv fn push_gguf_kv_u32(mut out: Vec<u8>, k: str, v: u32) {
+    push_gguf_str(mut out, k)
+    bml.core.push_u32_le(mut out, 4u32)
+    bml.core.push_u32_le(mut out, v)
+}
+
+priv fn push_gguf_kv_f32(mut out: Vec<u8>, k: str, v: f32) {
+    push_gguf_str(mut out, k)
+    bml.core.push_u32_le(mut out, 6u32)
+    bml.core.push_u32_le(mut out, std.f32.to_bits(v))
+}
+
+priv fn gguf_align_up(mut out: Vec<u8>, alignment: u64) {
+    let rem = out.len() % alignment
+    if rem != 0 {
+        let pad = alignment - rem
+        let i: u64 = 0
+        while i < pad {
+            out.push(0u8)
+            i += 1
+        }
+    }
+}
+
+priv struct GgufTensorSpec {
+    name: str
+    dims_inner_first: Vec<u64>
+    values: Vec<f64>
+}
+
+priv fn build_gguf_v3_f32(
+    arch: str,
+    n_layers: u64,
+    hidden_size: u64,
+    intermediate_size: u64,
+    n_heads: u64,
+    n_kv_heads: u64,
+    max_seq_len: u64,
+    rms_norm_eps: f32,
+    rope_theta: f32,
+    tensors: Vec<GgufTensorSpec>,
+) -> Vec<u8> {
+    let buf: Vec<u8> = []
+    buf.push('G')
+    buf.push('G')
+    buf.push('U')
+    buf.push('F')
+    bml.core.push_u32_le(mut buf, 3u32)
+    bml.core.push_u64_le(mut buf, tensors.len())
+    bml.core.push_u64_le(mut buf, 9u64)
+
+    push_gguf_kv_str(mut buf, "general.architecture", arch)
+    push_gguf_kv_u32(mut buf, make_arch_key(arch, "block_count"), n_layers.to_u32())
+    push_gguf_kv_u32(mut buf, make_arch_key(arch, "embedding_length"), hidden_size.to_u32())
+    push_gguf_kv_u32(mut buf, make_arch_key(arch, "feed_forward_length"), intermediate_size.to_u32())
+    push_gguf_kv_u32(mut buf, make_arch_key(arch, "attention.head_count"), n_heads.to_u32())
+    push_gguf_kv_u32(mut buf, make_arch_key(arch, "attention.head_count_kv"), n_kv_heads.to_u32())
+    push_gguf_kv_u32(mut buf, make_arch_key(arch, "context_length"), max_seq_len.to_u32())
+    push_gguf_kv_f32(mut buf, make_arch_key(arch, "attention.layer_norm_rms_epsilon"), rms_norm_eps)
+    push_gguf_kv_f32(mut buf, make_arch_key(arch, "rope.freq_base"), rope_theta)
+
+    let offset: u64 = 0
+    let ti: u64 = 0
+    while ti < tensors.len() {
+        let t = tensors[ti]
+        push_gguf_str(mut buf, t.name)
+        bml.core.push_u32_le(mut buf, t.dims_inner_first.len().to_u32())
+        let d: u64 = 0
+        while d < t.dims_inner_first.len() {
+            bml.core.push_u64_le(mut buf, t.dims_inner_first[d])
+            d += 1
+        }
+        bml.core.push_u32_le(mut buf, bml.torch.GGUF_TYPE_F32)
+        bml.core.push_u64_le(mut buf, offset)
+        let nbytes = t.values.len() * 4
+        let aligned = ((nbytes + 31) / 32) * 32
+        offset += aligned
+        ti += 1
+    }
+
+    gguf_align_up(mut buf, 32u64)
+
+    let dj: u64 = 0
+    while dj < tensors.len() {
+        let t = tensors[dj]
+        let k: u64 = 0
+        while k < t.values.len() {
+            bml.core.push_u32_le(mut buf, std.f32.to_bits(t.values[k].to_f32()))
+            k += 1
+        }
+        gguf_align_up(mut buf, 32u64)
+        dj += 1
+    }
+    buf
+}
+
+priv fn serialize_model_to_gguf(model: LlamaModel) -> Vec<u8> {
+    let cfg = model.config
+    let q_dim = cfg.n_heads * cfg.head_dim
+    let kv_dim = cfg.n_kv_heads * cfg.head_dim
+    let specs: Vec<GgufTensorSpec> = []
+
+    specs.push(GgufTensorSpec {
+        name: "token_embd.weight",
+        dims_inner_first: [cfg.hidden_size, cfg.vocab_size],
+        values: model.token_embeddings.clone(),
+    })
+    specs.push(GgufTensorSpec {
+        name: "output_norm.weight",
+        dims_inner_first: [cfg.hidden_size],
+        values: model.output_norm.weight.clone(),
+    })
+    if model.lm_head is .Some(w) {
+        specs.push(GgufTensorSpec {
+            name: "output.weight",
+            dims_inner_first: [cfg.hidden_size, cfg.vocab_size],
+            values: w.clone(),
+        })
+    }
+
+    let i: u64 = 0
+    while i < model.layers.len() {
+        let l = model.layers[i]
+        specs.push(GgufTensorSpec {
+            name: make_blk_key(i, "attn_norm.weight"),
+            dims_inner_first: [cfg.hidden_size],
+            values: l.attn_norm.weight.clone(),
+        })
+        specs.push(GgufTensorSpec {
+            name: make_blk_key(i, "attn_q.weight"),
+            dims_inner_first: [cfg.hidden_size, q_dim],
+            values: l.attn.w_q.clone(),
+        })
+        specs.push(GgufTensorSpec {
+            name: make_blk_key(i, "attn_k.weight"),
+            dims_inner_first: [cfg.hidden_size, kv_dim],
+            values: l.attn.w_k.clone(),
+        })
+        specs.push(GgufTensorSpec {
+            name: make_blk_key(i, "attn_v.weight"),
+            dims_inner_first: [cfg.hidden_size, kv_dim],
+            values: l.attn.w_v.clone(),
+        })
+        specs.push(GgufTensorSpec {
+            name: make_blk_key(i, "attn_output.weight"),
+            dims_inner_first: [q_dim, cfg.hidden_size],
+            values: l.attn.w_o.clone(),
+        })
+        if l.attn.b_q is .Some(bq) {
+            specs.push(GgufTensorSpec {
+                name: make_blk_key(i, "attn_q.bias"),
+                dims_inner_first: [q_dim],
+                values: bq.clone(),
+            })
+        }
+        if l.attn.b_k is .Some(bk) {
+            specs.push(GgufTensorSpec {
+                name: make_blk_key(i, "attn_k.bias"),
+                dims_inner_first: [kv_dim],
+                values: bk.clone(),
+            })
+        }
+        if l.attn.b_v is .Some(bv) {
+            specs.push(GgufTensorSpec {
+                name: make_blk_key(i, "attn_v.bias"),
+                dims_inner_first: [kv_dim],
+                values: bv.clone(),
+            })
+        }
+        specs.push(GgufTensorSpec {
+            name: make_blk_key(i, "ffn_norm.weight"),
+            dims_inner_first: [cfg.hidden_size],
+            values: l.ffn_norm.weight.clone(),
+        })
+        specs.push(GgufTensorSpec {
+            name: make_blk_key(i, "ffn_gate.weight"),
+            dims_inner_first: [cfg.hidden_size, cfg.intermediate_size],
+            values: l.mlp.w_gate.clone(),
+        })
+        specs.push(GgufTensorSpec {
+            name: make_blk_key(i, "ffn_up.weight"),
+            dims_inner_first: [cfg.hidden_size, cfg.intermediate_size],
+            values: l.mlp.w_up.clone(),
+        })
+        specs.push(GgufTensorSpec {
+            name: make_blk_key(i, "ffn_down.weight"),
+            dims_inner_first: [cfg.intermediate_size, cfg.hidden_size],
+            values: l.mlp.w_down.clone(),
+        })
+        i += 1
+    }
+
+    build_gguf_v3_f32(
+        cfg.architecture,
+        cfg.n_layers,
+        cfg.hidden_size,
+        cfg.intermediate_size,
+        cfg.n_heads,
+        cfg.n_kv_heads,
+        cfg.max_seq_len,
+        cfg.rms_norm_eps.to_f32(),
+        cfg.rope_theta.to_f32(),
+        specs,
+    )
+}
+
+test "RmsNorm forward, analytic backward vs finite differences, and TensorBackend parity" {
+    let w: Vec<f64> = [0.85, -1.2, 0.5, 1.75, 0.3, -0.6]
+    let eps = 1.0e-5
+    let norm = RmsNorm.from_weights(w, eps)?
+    let x: Vec<f64> = [
+        1.2, -0.4, 0.7, 2.1, -1.5, 0.25,
+        -0.8, 0.9, -1.1, 0.4, 1.3, -0.6,
+    ]
+    let dy: Vec<f64> = [
+        0.5, -0.3, 1.1, -0.7, 0.2, 0.9,
+        -0.4, 0.8, 0.1, -1.2, 0.6, -0.5,
+    ]
+
+    let y = RmsNorm.forward(norm, x.view_of(), 2)?
+    let (dx, dw) = RmsNorm.backward(norm, x.view_of(), dy.view_of(), 2)?
+
+    // Central finite differences check for dx and dw
+    let h = 1.0e-6
+    let i: u64 = 0
+    while i < x.len() {
+        let xp = x.clone()
+        let xm = x.clone()
+        xp[i] += h
+        xm[i] -= h
+        let yp = RmsNorm.forward(norm, xp.view_of(), 2)?
+        let ym = RmsNorm.forward(norm, xm.view_of(), 2)?
+        let lp = bml.array.dot_f64_slices(yp.view_of(), dy.view_of())
+        let lm = bml.array.dot_f64_slices(ym.view_of(), dy.view_of())
+        let fd = (lp - lm) / (2.0 * h)
+        assert (dx[i] - fd).abs() < 1.0e-7
+        i += 1
+    }
+    let j: u64 = 0
+    while j < w.len() {
+        let wp = w.clone()
+        let wm = w.clone()
+        wp[j] += h
+        wm[j] -= h
+        let np = RmsNorm.from_weights(wp, eps)?
+        let nm = RmsNorm.from_weights(wm, eps)?
+        let yp = RmsNorm.forward(np, x.view_of(), 2)?
+        let ym = RmsNorm.forward(nm, x.view_of(), 2)?
+        let lp = bml.array.dot_f64_slices(yp.view_of(), dy.view_of())
+        let lm = bml.array.dot_f64_slices(ym.view_of(), dy.view_of())
+        let fd = (lp - lm) / (2.0 * h)
+        assert (dw[j] - fd).abs() < 1.0e-7
+        j += 1
+    }
+
+    // Verify exact forward AND backward parity on CpuTensorBackend (zero PCIe ops)
+    provide { bml.torch.CpuTensorBackend(bml.torch.MixedPrecisionConfig.fp32()) } {
+        let bn = BackendRmsNorm.from_weights(w.view_of(), eps)?
+        let x_id = bml.torch.TensorBackend.param_nd(bml.torch.TensorShape.d2(2, 6)?, x.view_of())?
+        let dy_id = bml.torch.TensorBackend.input_nd(bml.torch.TensorShape.d2(2, 6)?, dy.view_of())?
+        let y_id = BackendRmsNorm.forward(bn, x_id)?
+        let y_be = bml.torch.TensorBackend.read_f64_vec(y_id)?
+        assert max_abs_diff(y.view_of(), y_be.view_of()) < 1.0e-12
+
+        // Scalar loss L = mean(y * dy) * 12 = sum(y * dy)
+        let prod = bml.torch.TensorBackend.mul(y_id, dy_id)?
+        let flat = bml.torch.TensorBackend.reshape_nd(prod, bml.torch.TensorShape.d2(1, 12)?)?
+        let mean_id = bml.torch.TensorBackend.mean_cols(flat)?
+        let loss_id = bml.torch.TensorBackend.scale_const(mean_id, 12.0)?
+        bml.torch.TensorBackend.backward(loss_id)?
+        let dx_be = bml.torch.TensorBackend.grad_f64_vec(x_id)?
+        let dw_be = bml.torch.TensorBackend.grad_f64_vec(bn.weight)?
+        assert max_abs_diff(dx.view_of(), dx_be.view_of()) < 1.0e-11
+        assert max_abs_diff(dw.view_of(), dw_be.view_of()) < 1.0e-11
+        assert bml.torch.TensorBackend.pci_step_transfers() == 0
+    }
+}
+
+test "RotaryEmbedding NeoX and Interleaved preserve norms and relative dot products" {
+    let modes: [RopeMode; 2] = [.NeoX, .Interleaved]
+    let m: u64 = 0
+    while m < 2 {
+        let rope = RotaryEmbedding.new(8, 32, 500000.0, modes[m])?
+        let q: Vec<f64> = [0.3, -0.7, 1.1, 0.2, -0.5, 0.8, -0.4, 0.6]
+        let k: Vec<f64> = [-0.2, 0.9, -0.6, 0.4, 0.7, -0.3, 1.2, -0.5]
+
+        let q_norm0 = bml.array.dot_f64_slices(q.view_of(), q.view_of())
+        let q_rot0 = RotaryEmbedding.apply(rope, q.view_of(), 1, 1, 0)?
+        assert max_abs_diff(q.view_of(), q_rot0.view_of()) < 1.0e-14
+
+        let q_p5 = RotaryEmbedding.apply(rope, q.view_of(), 1, 1, 5)?
+        let k_p2 = RotaryEmbedding.apply(rope, k.view_of(), 1, 1, 2)?
+        let q_p17 = RotaryEmbedding.apply(rope, q.view_of(), 1, 1, 17)?
+        let k_p14 = RotaryEmbedding.apply(rope, k.view_of(), 1, 1, 14)?
+
+        let q_norm5 = bml.array.dot_f64_slices(q_p5.view_of(), q_p5.view_of())
+        assert (q_norm5 - q_norm0).abs() < 1.0e-12
+
+        // Relative distance (5 - 2) == (17 - 14) == 3 must give identical dot product
+        let dot_a = bml.array.dot_f64_slices(q_p5.view_of(), k_p2.view_of())
+        let dot_b = bml.array.dot_f64_slices(q_p17.view_of(), k_p14.view_of())
+        assert (dot_a - dot_b).abs() < 1.0e-12
+        m += 1
+    }
+}
+
+test "SwiGluMlp matches reference formula and single-vs-batched rows" {
+    let mlp = SwiGluMlp.new(101, 4, 6)?
+    let x: Vec<f64> = [
+        0.5, -0.3, 0.8, -0.2,
+        -0.7, 0.4, 0.1, 0.9,
+        0.2, 0.6, -0.5, -0.4,
+    ]
+    let y_batch = SwiGluMlp.forward(mlp, x.view_of(), 3)?
+    let r: u64 = 0
+    while r < 3 {
+        let y_one = SwiGluMlp.forward(mlp, x[(r * 4)..((r + 1) * 4)], 1)?
+        assert max_abs_diff(y_batch[(r * 4)..((r + 1) * 4)], y_one.view_of()) < 1.0e-13
+        r += 1
+    }
+}
+
+test "KvCache O(1) append, cursor, reset, and overflow bounds" {
+    let cache = KvCache.new(3, 2, 4)?
+    assert cache.pos() == 0
+    assert cache.remaining() == 3
+
+    let k0: [f64; 8] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+    let v0: [f64; 8] = [-1.0, -2.0, -3.0, -4.0, -5.0, -6.0, -7.0, -8.0]
+    assert KvCache.append(mut cache, k0, v0)? == 0
+    assert cache.pos() == 1
+    assert cache.remaining() == 2
+    assert KvCache.k_at(cache, 1, 0)? == [5.0, 6.0, 7.0, 8.0]
+    assert KvCache.v_at(cache, 0, 0)? == [-1.0, -2.0, -3.0, -4.0]
+
+    assert KvCache.append(mut cache, k0, v0)? == 1
+    assert KvCache.append(mut cache, k0, v0)? == 2
+    assert cache.remaining() == 0
+
+    let overflowed = try {
+        let _ = KvCache.append(mut cache, k0, v0)?
+        false
+    } catch {
+        bml.core.Error.IndexOutOfBounds { .. } => true
+        _ => ?
+    }
+    assert overflowed
+
+    KvCache.reset(mut cache)
+    assert cache.pos() == 0
+    assert cache.remaining() == 3
+}
+
+test "KV-cached token-by-token decode matches full-sequence prefill to < 1e-5 (Llama + Qwen2)" {
+    // 1. Untied Llama-style GQA (n_heads=4, n_kv_heads=2, head_dim=4, n_layers=2)
+    let llama_cfg = LlamaConfig {
+        architecture: "llama",
+        vocab_size: 32,
+        hidden_size: 16,
+        intermediate_size: 24,
+        n_layers: 2,
+        n_heads: 4,
+        n_kv_heads: 2,
+        head_dim: 4,
+        max_seq_len: 16,
+        rms_norm_eps: 1.0e-5,
+        rope_theta: 500000.0,
+        rope_mode: .NeoX,
+        tie_word_embeddings: false,
+        attention_bias: false,
+    }
+    let llama = LlamaModel.new(llama_cfg, 2026)?
+    let tokens: [u64; 6] = [1, 7, 13, 4, 29, 9]
+    let full_logits = LlamaModel.forward_prefill(llama, tokens)?
+
+    let cache = LlamaModel.new_kv_cache(llama)?
+    let max_err_step: f64 = 0.0
+    let t: u64 = 0
+    while t < tokens.len() {
+        let step_logits = LlamaModel.forward_step(llama, tokens[t], mut cache)?
+        assert cache.pos() == t + 1
+        let off = t * 32
+        let err = max_abs_diff(full_logits[off..(off + 32)], step_logits.view_of())
+        if err > max_err_step {
+            max_err_step = err
+        }
+        t += 1
+    }
+    assert max_err_step < 1.0e-12
+
+    // Also test prompt prefill + continuation step equivalence and cache reset
+    ModelKvCache.reset(mut cache)
+    assert cache.pos() == 0
+    let pre_logits = LlamaModel.forward_prefill_cached(llama, tokens[0..3], mut cache)?
+    assert cache.pos() == 3
+    assert max_abs_diff(full_logits[0..(3 * 32)], pre_logits.view_of()) < 1.0e-12
+    let t2: u64 = 3
+    while t2 < tokens.len() {
+        let step_logits = LlamaModel.forward_step(llama, tokens[t2], mut cache)?
+        let off = t2 * 32
+        assert max_abs_diff(full_logits[off..(off + 32)], step_logits.view_of()) < 1.0e-12
+        t2 += 1
+    }
+
+    // 2. Tied Qwen2-style GQA with QKV biases and Interleaved RoPE
+    let qwen_cfg = LlamaConfig {
+        architecture: "qwen2",
+        vocab_size: 24,
+        hidden_size: 12,
+        intermediate_size: 18,
+        n_layers: 2,
+        n_heads: 3,
+        n_kv_heads: 1,
+        head_dim: 4,
+        max_seq_len: 16,
+        rms_norm_eps: 1.0e-6,
+        rope_theta: 1000000.0,
+        rope_mode: .Interleaved,
+        tie_word_embeddings: true,
+        attention_bias: true,
+    }
+    let qwen = LlamaModel.new(qwen_cfg, 777)?
+    let q_tokens: [u64; 5] = [2, 11, 0, 19, 5]
+    let q_full = LlamaModel.forward_prefill(qwen, q_tokens)?
+    let q_cache = LlamaModel.new_kv_cache(qwen)?
+    let qt: u64 = 0
+    while qt < q_tokens.len() {
+        let sl = LlamaModel.forward_step(qwen, q_tokens[qt], mut q_cache)?
+        let off = qt * 24
+        assert max_abs_diff(q_full[off..(off + 24)], sl.view_of()) < 1.0e-12
+        qt += 1
+    }
+}
+
+test "GGUF v3 Llama and Qwen2 round-trip load and forward parity" {
+    // Untied Llama GGUF v3
+    let lcfg = LlamaConfig {
+        architecture: "llama",
+        vocab_size: 16,
+        hidden_size: 8,
+        intermediate_size: 12,
+        n_layers: 2,
+        n_heads: 4,
+        n_kv_heads: 2,
+        head_dim: 2,
+        max_seq_len: 16,
+        rms_norm_eps: 1.0e-5,
+        rope_theta: 500000.0,
+        rope_mode: .NeoX,
+        tie_word_embeddings: false,
+        attention_bias: false,
+    }
+    let orig_llama = LlamaModel.new(lcfg, 42)?
+    let llama_bytes = serialize_model_to_gguf(orig_llama)
+    let loaded_llama = LlamaModel.from_gguf(llama_bytes.view_of())?
+    assert loaded_llama.config.architecture == "llama"
+    assert loaded_llama.config.n_layers == 2
+    assert loaded_llama.config.n_heads == 4
+    assert loaded_llama.config.n_kv_heads == 2
+    assert !loaded_llama.config.tie_word_embeddings
+    assert !loaded_llama.config.attention_bias
+
+    let toks: [u64; 4] = [3, 1, 14, 7]
+    let y_orig = LlamaModel.forward_prefill(orig_llama, toks)?
+    let y_load = LlamaModel.forward_prefill(loaded_llama, toks)?
+    // F32 GGUF quantization difference vs f64 weights is ~1e-7
+    assert max_abs_diff(y_orig.view_of(), y_load.view_of()) < 1.0e-5
+
+    // Tied Qwen2 GGUF v3 with attention biases
+    let qcfg = LlamaConfig {
+        architecture: "qwen2",
+        vocab_size: 16,
+        hidden_size: 8,
+        intermediate_size: 12,
+        n_layers: 1,
+        n_heads: 4,
+        n_kv_heads: 2,
+        head_dim: 2,
+        max_seq_len: 16,
+        rms_norm_eps: 1.0e-6,
+        rope_theta: 1000000.0,
+        rope_mode: .NeoX,
+        tie_word_embeddings: true,
+        attention_bias: true,
+    }
+    let orig_qwen = LlamaModel.new(qcfg, 99)?
+    let qwen_bytes = serialize_model_to_gguf(orig_qwen)
+    let loaded_qwen = LlamaModel.from_gguf(qwen_bytes.view_of())?
+    assert loaded_qwen.config.architecture == "qwen2"
+    assert loaded_qwen.config.tie_word_embeddings
+    assert loaded_qwen.config.attention_bias
+    let q_orig = LlamaModel.forward_prefill(orig_qwen, toks)?
+    let q_load = LlamaModel.forward_prefill(loaded_qwen, toks)?
+    assert max_abs_diff(q_orig.view_of(), q_load.view_of()) < 1.0e-5
+
+    // Exact PyTorch 2.14.1+cu130 reference logits on Colab bml-gpu for both GGUF models
+    let pt_llama: [f64; 64] = [
+        0.464082360, 0.197585180, 0.166325927, -0.345995873, -0.586521208, 0.312148631, -0.228776038, -0.057412867,
+        0.284073651, 0.241984084, -0.090579979, -0.295242697, -0.238038898, -0.510624051, 0.821701646, 0.567624688,
+        -0.116904169, -0.583948910, 0.086278908, -0.526576817, 0.023770023, -0.122327097, 0.213046104, -0.062342633,
+        0.213328734, 0.122929357, -0.367510378, -0.275488049, -0.644173622, -0.431463897, 0.961805105, 0.173367351,
+        -0.266247243, 0.158637136, 0.482097864, -0.109300494, -0.382828683, -0.808789015, 0.503268480, -0.758509219,
+        0.538125992, 0.603560388, -0.695389211, 0.305069298, -0.125913844, 0.061038930, 0.466098785, -0.070257425,
+        0.879933715, -0.106556796, -0.234170943, -0.823559999, 0.150667235, -0.555355489, 0.192500800, -0.290208638,
+        0.257943571, -0.338494509, -0.178887397, 0.018171173, -0.638950408, -0.040227685, 0.837706983, -0.418215066,
+    ]
+    let pt_qwen2: [f64; 64] = [
+        -0.496555746, 0.051719885, -0.101532251, 1.044610381, -0.005543215, -0.314541489, 0.546110451, -0.018751880,
+        -0.177827731, 0.143917874, -0.527752042, -0.940791547, 0.279741287, -0.023925323, -0.410946518, -0.135766357,
+        -0.134097442, 0.349550903, 0.277439237, -0.497080415, -0.475364715, 0.336718053, 0.193436727, 0.292927712,
+        0.191437766, -0.015382548, -0.223914653, -0.027077645, -0.152916908, -0.099416152, -0.170267209, 0.138802931,
+        0.699907660, 0.097235247, 0.144896716, -0.115584150, -0.107381523, -0.211644545, -0.190259859, -0.075306684,
+        0.270285159, -0.130767986, -0.043662105, -0.102924809, -0.397095710, 0.214081019, 0.714796126, -0.355997831,
+        0.007601562, 0.477277935, -0.234419465, -0.173003390, 0.329046667, 0.041619137, 0.241766468, 0.645312607,
+        0.176019087, 0.442627609, -0.200650752, -0.012087036, -0.202272624, 0.010616834, -0.517890394, -0.100425340,
+    ]
+    assert max_abs_diff(y_load.view_of(), pt_llama) < 1.0e-5
+    assert max_abs_diff(q_load.view_of(), pt_qwen2) < 1.0e-5
+
+    // Verify KV-cached step decode on loaded GGUF models also matches PyTorch reference
+    let lcache = LlamaModel.new_kv_cache(loaded_llama)?
+    let qcache = LlamaModel.new_kv_cache(loaded_qwen)?
+    let t: u64 = 0
+    while t < toks.len() {
+        let ls = LlamaModel.forward_step(loaded_llama, toks[t], mut lcache)?
+        let qs = LlamaModel.forward_step(loaded_qwen, toks[t], mut qcache)?
+        let off = t * 16
+        assert max_abs_diff(ls.view_of(), pt_llama[off..(off + 16)]) < 1.0e-5
+        assert max_abs_diff(qs.view_of(), pt_qwen2[off..(off + 16)]) < 1.0e-5
+        t += 1
+    }
+}
+
+test "Sampling greedy, SplitMix64 stochastic >= 1.0, and generate_tokens" {
+    assert greedy([-1.0, 2.5, 2.5, 0.3])? == 1
+    let bad_t = try {
+        let _ = SamplingConfig.stochastic(0.5)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { .. } => true
+        _ => ?
+    }
+    assert bad_t
+
+    let logits: [f64; 4] = [0.2, 1.5, -0.4, 0.9]
+    let rng1 = bml.core.SplitMix64.new(1234)
+    let rng2 = bml.core.SplitMix64.new(1234)
+    let cfg = SamplingConfig.stochastic(1.0)?
+    let k: u64 = 0
+    while k < 16 {
+        let a = sample_token(logits, cfg, mut rng1)?
+        let b = sample_token(logits, cfg, mut rng2)?
+        assert a == b && a < 4
+        k += 1
+    }
+
+    let mcfg = LlamaConfig {
+        architecture: "smollm2",
+        vocab_size: 16,
+        hidden_size: 8,
+        intermediate_size: 16,
+        n_layers: 1,
+        n_heads: 2,
+        n_kv_heads: 2,
+        head_dim: 4,
+        max_seq_len: 16,
+        rms_norm_eps: 1.0e-5,
+        rope_theta: 10000.0,
+        rope_mode: .NeoX,
+        tie_word_embeddings: true,
+        attention_bias: false,
+    }
+    let model = LlamaModel.new(mcfg, 55)?
+    let prompt: [u64; 3] = [1, 4, 2]
+    let g1 = LlamaModel.generate_tokens(model, prompt, 5, SamplingConfig.greedy(), 0, .None)?
+    let g2 = LlamaModel.generate_tokens(model, prompt, 5, SamplingConfig.greedy(), 0, .None)?
+    assert g1.len() == 5
+    assert g1 == g2
+
+    // Verify EOS early stopping stops on first match of eos_tok
+    let eos_tok = g1[1]
+    let expected_len: u64 = 1
+    while expected_len < g1.len() && g1[expected_len - 1] != eos_tok {
+        expected_len += 1
+    }
+    let g_eos = LlamaModel.generate_tokens(model, prompt, 5, SamplingConfig.greedy(), 0, .Some(eos_tok))?
+    assert g_eos.len() == expected_len
+    assert g_eos[g_eos.len() - 1] == eos_tok
+    let ei: u64 = 0
+    while ei < g_eos.len() {
+        assert g_eos[ei] == g1[ei]
+        ei += 1
+    }
+
+    // Stochastic generation with temperature = 1.2 is deterministic for a fixed seed
+    let scfg = SamplingConfig.stochastic(1.2)?
+    let s1 = LlamaModel.generate_tokens(model, prompt, 4, scfg, 999, .None)?
+    let s2 = LlamaModel.generate_tokens(model, prompt, 4, scfg, 999, .None)?
+    assert s1.len() == 4
+    assert s1 == s2
+}
+
+test "LoraAdapter monotonic CE loss reduction, frozen base, merge_into_base < 1e-9, and BMLR CRC-32 save/load" {
+    provide { bml.torch.CpuTensorBackend(bml.torch.MixedPrecisionConfig.fp32()) } {
+        // Synthetic 4-class classification task with frozen 2-layer base + LoRA adapter
+        let n_samples: u64 = 8
+        let d_in: u64 = 8
+        let d_hid: u64 = 8
+        let n_cls: u64 = 4
+
+        let xs = std.Vec.filled<f64>(n_samples * d_in, 0.0)
+        let ys = std.Vec.filled<f64>(n_samples * n_cls, 0.0)
+        let s_idx: u64 = 0
+        while s_idx < n_samples {
+            let cls = s_idx % n_cls
+            ys[s_idx * n_cls + cls] = 1.0
+            let f: u64 = 0
+            while f < d_in {
+                let active = (f / 2) == cls
+                xs[s_idx * d_in + f] = if active { 1.0 } else { -0.25 }
+                f += 1
+            }
+            s_idx += 1
+        }
+        let x_id = bml.torch.TensorBackend.input_nd(bml.torch.TensorShape.d2(n_samples, d_in)?, xs.view_of())?
+        let y_id = bml.torch.TensorBackend.input_nd(bml.torch.TensorShape.d2(n_samples, n_cls)?, ys.view_of())?
+
+        let base1 = bml.torch.BackendLinear.new(11, d_in, d_hid)?
+        let base2 = bml.torch.BackendLinear.new(22, d_hid, n_cls)?
+        let base1_w_before = bml.torch.TensorBackend.read_f64_vec(base1.weight)?
+        let base2_w_before = bml.torch.TensorBackend.read_f64_vec(base2.weight)?
+
+        let lora_cfg = LoraConfig.new(2, 4.0)?
+        let adapter = LoraAdapter.new(lora_cfg)?
+        let l0 = LoraAdapter.add_wrapped_linear(mut adapter, "blk.0.fc1", base1, 101)?
+        let l1 = LoraAdapter.add_wrapped_linear(mut adapter, "blk.0.fc2", base2, 202)?
+        assert adapter.len() == 2
+        assert adapter.trainable_param_count() == (2 * (8 + 8) + 2 * (8 + 4))
+        assert adapter.frozen_param_count() == (8 * 8 + 8 * 4)
+
+        let mark = bml.torch.TensorBackend.mark_tape()
+
+        // Step 0: lora_b == 0 so adapted forward equals frozen base forward identically
+        let base_h = bml.torch.TensorBackend.silu(bml.torch.BackendLinear.forward(base1, x_id)?)?
+        let base_logits_id = bml.torch.BackendLinear.forward(base2, base_h)?
+        let base_logits = bml.torch.TensorBackend.read_f64_vec(base_logits_id)?
+
+        let ada_h0 = bml.torch.TensorBackend.silu(LoraAdapter.forward_layer(adapter, l0, x_id, .Eval, 0)?)?
+        let ada_logits0_id = LoraAdapter.forward_layer(adapter, l1, ada_h0, .Eval, 0)?
+        let ada_logits0 = bml.torch.TensorBackend.read_f64_vec(ada_logits0_id)?
+        assert max_abs_diff(base_logits.view_of(), ada_logits0.view_of()) < 1.0e-12
+        bml.torch.TensorBackend.truncate_tape(mark)
+
+        // Fine-tune ONLY LoRA parameters for 20 steps and verify strictly monotonic CE loss decrease
+        let params = LoraAdapter.parameters(adapter)
+        let prev_loss: f64 = 1.0e9
+        let first_loss: f64 = 0.0
+        let last_loss: f64 = 0.0
+        bml.torch.TensorBackend.reset_pci_counters()
+
+        let step: u64 = 0
+        while step < 20 {
+            let h = bml.torch.TensorBackend.silu(LoraAdapter.forward_layer(adapter, l0, x_id, .Train, step)?)?
+            let logits = LoraAdapter.forward_layer(adapter, l1, h, .Train, step)?
+            let loss_id = bml.torch.TensorBackend.cross_entropy_logits(logits, y_id, 0.0)?
+            let loss_val = bml.torch.TensorBackend.read_f64_vec(loss_id)?[0]
+            if step == 0 {
+                first_loss = loss_val
+            } else {
+                assert loss_val < prev_loss
+            }
+            prev_loss = loss_val
+            last_loss = loss_val
+
+            bml.torch.TensorBackend.backward(loss_id)?
+            let _ = bml.torch.TensorBackend.clip_grad_norm(params.view_of(), 5.0)?
+            bml.torch.TensorBackend.adamw_step_group(params.view_of(), 0.05, 0.9, 0.999, 1.0e-8, 0.0)?
+            bml.torch.TensorBackend.truncate_tape(mark)
+            step += 1
+        }
+        assert bml.torch.TensorBackend.pci_step_transfers() == 0
+        assert last_loss < first_loss * 0.25
+
+        // Verify frozen base weights did not change by a single bit during LoRA fine-tuning
+        let base1_w_after = bml.torch.TensorBackend.read_f64_vec(base1.weight)?
+        let base2_w_after = bml.torch.TensorBackend.read_f64_vec(base2.weight)?
+        assert base1_w_before == base1_w_after
+        assert base2_w_before == base2_w_after
+
+        // Capture unmerged logits after fine-tuning
+        let h_unm = bml.torch.TensorBackend.silu(LoraAdapter.forward_layer(adapter, l0, x_id, .Eval, 0)?)?
+        let logits_unm_id = LoraAdapter.forward_layer(adapter, l1, h_unm, .Eval, 0)?
+        let logits_unm = bml.torch.TensorBackend.read_f64_vec(logits_unm_id)?
+        bml.torch.TensorBackend.truncate_tape(mark)
+
+        // Save CRC-32 sealed BMLR adapter bytes before merging
+        let saved = LoraAdapter.save_bytes(adapter)?
+        let snap = decode_lora_bytes(saved.view_of())?
+        assert snap.layers.len() == 2
+        assert snap.layers[0].name == "blk.0.fc1"
+        assert snap.layers[1].name == "blk.0.fc2"
+
+        // Merge into base weights and prove merged forward matches unmerged to < 1e-9
+        LoraAdapter.merge_into_base(mut adapter)?
+        assert adapter.is_merged()
+        let h_mrg = bml.torch.TensorBackend.silu(LoraAdapter.forward_layer(adapter, l0, x_id, .Eval, 0)?)?
+        let logits_mrg_id = LoraAdapter.forward_layer(adapter, l1, h_mrg, .Eval, 0)?
+        let logits_mrg = bml.torch.TensorBackend.read_f64_vec(logits_mrg_id)?
+        assert max_abs_diff(logits_unm.view_of(), logits_mrg.view_of()) < 1.0e-9
+
+        // Direct base BackendLinear forward (bypassing LoraLinear entirely) also matches < 1e-9
+        let h_direct = bml.torch.TensorBackend.silu(bml.torch.BackendLinear.forward(base1, x_id)?)?
+        let logits_direct_id = bml.torch.BackendLinear.forward(base2, h_direct)?
+        let logits_direct = bml.torch.TensorBackend.read_f64_vec(logits_direct_id)?
+        assert max_abs_diff(logits_unm.view_of(), logits_direct.view_of()) < 1.0e-9
+        bml.torch.TensorBackend.truncate_tape(mark)
+
+        // Unmerge restores base weights and BMLR load restores trained LoRA weights into fresh adapter
+        LoraAdapter.unmerge_from_base(mut adapter)?
+        assert !adapter.is_merged()
+        let restored_w1 = bml.torch.TensorBackend.read_f64_vec(base1.weight)?
+        assert max_abs_diff(base1_w_before.view_of(), restored_w1.view_of()) < 1.0e-12
+
+        let fresh_b1 = bml.torch.BackendLinear.new(11, d_in, d_hid)?
+        let fresh_b2 = bml.torch.BackendLinear.new(22, d_hid, n_cls)?
+        let fresh = LoraAdapter.new(lora_cfg)?
+        let fl0 = LoraAdapter.add_wrapped_linear(mut fresh, "blk.0.fc1", fresh_b1, 777)?
+        let fl1 = LoraAdapter.add_wrapped_linear(mut fresh, "blk.0.fc2", fresh_b2, 888)?
+        LoraAdapter.load_bytes(mut fresh, saved.view_of())?
+        let hf = bml.torch.TensorBackend.silu(LoraAdapter.forward_layer(fresh, fl0, x_id, .Eval, 0)?)?
+        let lf_id = LoraAdapter.forward_layer(fresh, fl1, hf, .Eval, 0)?
+        let lf = bml.torch.TensorBackend.read_f64_vec(lf_id)?
+        assert max_abs_diff(logits_unm.view_of(), lf.view_of()) < 1.0e-12
+
+        // Corrupted BMLR envelope must fail with ChecksumMismatch
+        let corrupted = saved.clone()
+        corrupted[corrupted.len() - 1] ^= 0x55u8
+        let got_crc_err = try {
+            let _ = decode_lora_bytes(corrupted.view_of())?
+            false
+        } catch {
+            bml.core.Error.ChecksumMismatch => true
+            _ => ?
+        }
+        assert got_crc_err
+    }
+}

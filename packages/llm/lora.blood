@@ -1,0 +1,737 @@
+namespace bml.llm
+
+// Low-Rank Adaptation (LoRA) wired directly onto `bml.torch.TensorBackend`:
+// - `LoraConfig` (rank, alpha, optional dropout)
+// - `LoraLinear`: `x @ W_frozen (+ bias) + (alpha / rank) * ((x @ A) @ B)`
+//   (equivalent to `W_frozen + (alpha / rank) * B @ A` in column-vector notation)
+// - `LoraAdapter`: collection of named `LoraLinear` modules executing identically
+//   on `CpuTensorBackend` and `GpuTensorBackend` with `pci_step_transfers() == 0`
+// - `merge_into_base` / `unmerge_from_base` with `< 1e-9` forward equivalence
+// - CRC-32 sealed `BMLR` binary save/load wrapped in `bml.core.seal`
+
+priv const ERR_LORA_CONFIG: u64 = 7401
+priv const ERR_LORA_DUPLICATE_NAME: u64 = 7402
+priv const LORA_CODEC_VERSION: u32 = 1u32
+
+/// Hyperparameters for Low-Rank Adaptation (`W_eff = W_frozen + (alpha / rank) * B @ A`).
+@derive(Copy)
+pub struct LoraConfig {
+    pub rank: u64 = 4
+    pub alpha: f64 = 8.0
+    pub dropout_p: f64 = 0.0
+}
+
+/// Construct a validated `LoraConfig` with zero dropout.
+pub fn LoraConfig.new(rank: u64, alpha: f64) -> LoraConfig fails { bml.core.Error } {
+    if rank == 0 || !alpha.is_finite() || alpha <= 0.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_LORA_CONFIG }
+    }
+    LoraConfig {
+        rank,
+        alpha,
+        dropout_p: 0.0,
+    }
+}
+
+/// Return a copy of `config` with validated input dropout probability in `[0.0, 1.0)`.
+pub fn LoraConfig.with_dropout(config: LoraConfig, dropout_p: f64) -> LoraConfig fails { bml.core.Error } {
+    if !dropout_p.is_finite() || dropout_p < 0.0 || dropout_p >= 1.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_LORA_CONFIG }
+    }
+    LoraConfig {
+        rank: config.rank,
+        alpha: config.alpha,
+        dropout_p,
+    }
+}
+
+/// Scaling factor `alpha / rank`.
+pub fn LoraConfig.scale(config: LoraConfig) -> f64 {
+    config.alpha / config.rank.to_f64()
+}
+
+priv fn validate_lora_config(cfg: LoraConfig) -> () fails { bml.core.Error } {
+    if cfg.rank == 0 || !cfg.alpha.is_finite() || cfg.alpha <= 0.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_LORA_CONFIG }
+    }
+    if !cfg.dropout_p.is_finite() || cfg.dropout_p < 0.0 || cfg.dropout_p >= 1.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_LORA_CONFIG }
+    }
+}
+
+/// Backend-agnostic LoRA-augmented linear projection on `bml.torch.TensorBackend`.
+/// `base_weight` (`[in_features, out_features]`) and optional `base_bias`
+/// (`[1, out_features]`) remain frozen (omitted from `parameters()`); only
+/// `lora_a` (`[in_features, rank]`) and `lora_b` (`[rank, out_features]`) are
+/// trainable. Initialized with Kaiming uniform `lora_a` and zero `lora_b` so
+/// initial adapted outputs equal base outputs identically.
+pub struct LoraLinear {
+    pub name: str
+    pub base_weight: u64
+    pub base_bias: Option<u64>
+    pub lora_a: u64
+    pub lora_b: u64
+    pub in_features: u64
+    pub out_features: u64
+    pub rank: u64
+    pub alpha: f64
+    pub scale: f64
+    pub dropout_p: f64
+    pub merged: bool
+}
+
+priv fn init_lora_factors(
+    in_features: u64,
+    out_features: u64,
+    cfg: LoraConfig,
+    seed: u64,
+) -> (u64, u64) needs { bml.torch.TensorBackend } fails { bml.core.Error } {
+    let rng = bml.core.SplitMix64.new(seed)
+    let bound = 1.0 / in_features.to_f64().sqrt()
+    let a_count = in_features * cfg.rank
+    let a_vals = std.Vec.with_capacity<f64>(a_count)
+    let i: u64 = 0
+    while i < a_count {
+        a_vals.push((2.0 * rng.next_f64() - 1.0) * bound)
+        i += 1
+    }
+    let b_vals = std.Vec.filled<f64>(cfg.rank * out_features, 0.0)
+    let lora_a = bml.torch.TensorBackend.param_nd(
+        bml.torch.TensorShape.d2(in_features, cfg.rank)?,
+        a_vals.view_of(),
+    )?
+    let lora_b = bml.torch.TensorBackend.param_nd(
+        bml.torch.TensorShape.d2(cfg.rank, out_features)?,
+        b_vals.view_of(),
+    )?
+    (lora_a, lora_b)
+}
+
+/// Create a `LoraLinear` on the active `TensorBackend` from explicit frozen
+/// base weights `[in_features, out_features]` and optional `[out_features]` bias.
+pub fn LoraLinear.new(
+    name: str,
+    base_weights: [f64],
+    base_bias: Option<[f64]>,
+    in_features: u64,
+    out_features: u64,
+    config: LoraConfig,
+    seed: u64,
+) -> LoraLinear needs { bml.torch.TensorBackend } fails { bml.core.Error } {
+    if name.is_empty() || in_features == 0 || out_features == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_LORA_CONFIG }
+    }
+    validate_lora_config(config)?
+    if base_weights.len() != in_features * out_features {
+        fail bml.core.Error.DimensionMismatch { lhs: base_weights.len(), rhs: in_features * out_features }
+    }
+    validate_finite_slice(base_weights)?
+    let base_weight = bml.torch.TensorBackend.param_nd(
+        bml.torch.TensorShape.d2(in_features, out_features)?,
+        base_weights,
+    )?
+    let bias_id: Option<u64> = match base_bias {
+        .Some(b) => {
+            if b.len() != out_features {
+                fail bml.core.Error.DimensionMismatch { lhs: b.len(), rhs: out_features }
+            }
+            validate_finite_slice(b)?
+            .Some(bml.torch.TensorBackend.param_nd(bml.torch.TensorShape.d2(1, out_features)?, b)?)
+        }
+        .None => .None,
+    }
+    let (lora_a, lora_b) = init_lora_factors(in_features, out_features, config, seed)?
+    LoraLinear {
+        name: name.clone(),
+        base_weight,
+        base_bias: bias_id,
+        lora_a,
+        lora_b,
+        in_features,
+        out_features,
+        rank: config.rank,
+        alpha: config.alpha,
+        scale: LoraConfig.scale(config),
+        dropout_p: config.dropout_p,
+        merged: false,
+    }
+}
+
+/// Wrap an existing `bml.torch.BackendLinear` with a trainable LoRA branch.
+pub fn LoraLinear.wrap_linear(
+    name: str,
+    base: bml.torch.BackendLinear,
+    config: LoraConfig,
+    seed: u64,
+) -> LoraLinear needs { bml.torch.TensorBackend } fails { bml.core.Error } {
+    if name.is_empty() {
+        fail bml.core.Error.InvalidConfig { code: ERR_LORA_CONFIG }
+    }
+    validate_lora_config(config)?
+    let (lora_a, lora_b) = init_lora_factors(base.in_features, base.out_features, config, seed)?
+    LoraLinear {
+        name: name.clone(),
+        base_weight: base.weight,
+        base_bias: .Some(base.bias),
+        lora_a,
+        lora_b,
+        in_features: base.in_features,
+        out_features: base.out_features,
+        rank: config.rank,
+        alpha: config.alpha,
+        scale: LoraConfig.scale(config),
+        dropout_p: config.dropout_p,
+        merged: false,
+    }
+}
+
+/// Trainable parameter IDs `[lora_a, lora_b]` (base weight and bias stay frozen).
+pub fn LoraLinear.parameters(layer: LoraLinear) -> Vec<u64> {
+    [layer.lora_a, layer.lora_b]
+}
+
+/// Parameter names `[name.lora_a, name.lora_b]`.
+pub fn LoraLinear.param_names(layer: LoraLinear) -> Vec<str> {
+    let na = layer.name.clone()
+    na.push(".lora_a")
+    let nb = layer.name.clone()
+    nb.push(".lora_b")
+    [na, nb]
+}
+
+/// Zero-PCIe forward pass over 2D `(rows, in_features)` or 3D `(b, s, in_features)`
+/// tensors resident on `TensorBackend`.
+pub fn LoraLinear.forward(
+    layer: LoraLinear,
+    x_id: u64,
+    mode: bml.torch.TrainMode,
+    seed: u64,
+) -> u64 needs { bml.torch.TensorBackend } fails { bml.core.Error } {
+    let x_sh = bml.torch.TensorBackend.shape_nd(x_id)?
+    let rank = x_sh.ndim()
+    if rank != 2 && rank != 3 {
+        fail bml.core.Error.InvalidConfig { code: ERR_LORA_CONFIG }
+    }
+    let rows: u64 = if rank == 3 { x_sh.dims[0] * x_sh.dims[1] } else { x_sh.dims[0] }
+    let d_in: u64 = if rank == 3 { x_sh.dims[2] } else { x_sh.dims[1] }
+    if d_in != layer.in_features {
+        fail bml.core.Error.DimensionMismatch { lhs: d_in, rhs: layer.in_features }
+    }
+    let x_2d = if rank == 3 {
+        bml.torch.TensorBackend.reshape_nd(x_id, bml.torch.TensorShape.d2(rows, layer.in_features)?)?
+    } else {
+        x_id
+    }
+
+    let base_out = match layer.base_bias {
+        .Some(b_id) => bml.torch.TensorBackend.linear(x_2d, layer.base_weight, b_id)?,
+        .None => bml.torch.TensorBackend.matmul(x_2d, layer.base_weight)?,
+    }
+    let out_2d = if layer.merged {
+        base_out
+    } else {
+        let x_lora = if layer.dropout_p > 0.0 && mode.is_train() {
+            bml.torch.TensorBackend.dropout(x_2d, layer.dropout_p, mode, seed)?
+        } else {
+            x_2d
+        }
+        let h = bml.torch.TensorBackend.matmul(x_lora, layer.lora_a)?
+        let ab = bml.torch.TensorBackend.matmul(h, layer.lora_b)?
+        let delta = bml.torch.TensorBackend.scale_const(ab, layer.scale)?
+        bml.torch.TensorBackend.add(base_out, delta)?
+    }
+    if rank == 3 {
+        bml.torch.TensorBackend.reshape_nd(
+            out_2d,
+            bml.torch.TensorShape.d3(x_sh.dims[0], x_sh.dims[1], layer.out_features)?,
+        )?
+    } else {
+        out_2d
+    }
+}
+
+/// Merge `(alpha / rank) * A @ B` directly into `base_weight` on `TensorBackend`.
+/// Once merged, `LoraLinear.forward` runs only the single base projection and
+/// matches unmerged forward to machine precision (`< 1e-9`).
+@overflow(wrap)
+pub fn LoraLinear.merge_into_base(
+    mut layer: LoraLinear,
+) -> () needs { bml.torch.TensorBackend } fails { bml.core.Error } {
+    if layer.merged {
+        return
+    }
+    let w = bml.torch.TensorBackend.read_f64_vec(layer.base_weight)?
+    let a = bml.torch.TensorBackend.read_f64_vec(layer.lora_a)?
+    let b = bml.torch.TensorBackend.read_f64_vec(layer.lora_b)?
+    let total = layer.in_features * layer.out_features
+    let delta = std.Vec.filled<f64>(total, 0.0)
+    bml.array.gemm_f64_into(
+        a.view_of(),
+        b.view_of(),
+        mut delta.view_of_mut(),
+        layer.in_features,
+        layer.rank,
+        layer.out_features,
+    )
+    let ws = w.view_of_mut()
+    let ds = delta.view_of()
+    let k: u64 = 0
+    while k < total {
+        ws[k] += layer.scale * ds[k]
+        k += 1
+    }
+    bml.torch.TensorBackend.set_param_nd(
+        layer.base_weight,
+        bml.torch.TensorShape.d2(layer.in_features, layer.out_features)?,
+        w.view_of(),
+    )?
+    layer.merged = true
+}
+
+/// Reverse `merge_into_base`, restoring the original frozen `base_weight`.
+@overflow(wrap)
+pub fn LoraLinear.unmerge_from_base(
+    mut layer: LoraLinear,
+) -> () needs { bml.torch.TensorBackend } fails { bml.core.Error } {
+    if !layer.merged {
+        return
+    }
+    let w = bml.torch.TensorBackend.read_f64_vec(layer.base_weight)?
+    let a = bml.torch.TensorBackend.read_f64_vec(layer.lora_a)?
+    let b = bml.torch.TensorBackend.read_f64_vec(layer.lora_b)?
+    let total = layer.in_features * layer.out_features
+    let delta = std.Vec.filled<f64>(total, 0.0)
+    bml.array.gemm_f64_into(
+        a.view_of(),
+        b.view_of(),
+        mut delta.view_of_mut(),
+        layer.in_features,
+        layer.rank,
+        layer.out_features,
+    )
+    let ws = w.view_of_mut()
+    let ds = delta.view_of()
+    let k: u64 = 0
+    while k < total {
+        ws[k] -= layer.scale * ds[k]
+        k += 1
+    }
+    bml.torch.TensorBackend.set_param_nd(
+        layer.base_weight,
+        bml.torch.TensorShape.d2(layer.in_features, layer.out_features)?,
+        w.view_of(),
+    )?
+    layer.merged = false
+}
+
+// ============================================================================
+// LoraAdapter + CRC-32 sealed BMLR save/load
+// ============================================================================
+
+/// Multi-layer LoRA adapter managing a set of named `LoraLinear` layers on
+/// `bml.torch.TensorBackend` with unified parameter collection, in-place base
+/// merging, and CRC-32 sealed `BMLR` serialization.
+pub struct LoraAdapter {
+    pub config: LoraConfig
+    pub layers: Vec<LoraLinear>
+}
+
+pub fn LoraAdapter.new(config: LoraConfig) -> LoraAdapter fails { bml.core.Error } {
+    validate_lora_config(config)?
+    LoraAdapter {
+        config,
+        layers: [],
+    }
+}
+
+priv fn ensure_unique_lora_name(adapter: LoraAdapter, name: str) -> () fails { bml.core.Error } {
+    let i: u64 = 0
+    while i < adapter.layers.len() {
+        if adapter.layers[i].name == name {
+            fail bml.core.Error.InvalidConfig { code: ERR_LORA_DUPLICATE_NAME }
+        }
+        i += 1
+    }
+}
+
+/// Register a new `LoraLinear` layer on the active `TensorBackend` and return its index.
+pub fn LoraAdapter.add_linear(
+    mut adapter: LoraAdapter,
+    name: str,
+    base_weights: [f64],
+    base_bias: Option<[f64]>,
+    in_features: u64,
+    out_features: u64,
+    seed: u64,
+) -> u64 needs { bml.torch.TensorBackend } fails { bml.core.Error } {
+    ensure_unique_lora_name(adapter, name)?
+    let layer = LoraLinear.new(name, base_weights, base_bias, in_features, out_features, adapter.config, seed)?
+    let idx = adapter.layers.len()
+    adapter.layers.push(move layer)
+    idx
+}
+
+/// Wrap an existing `bml.torch.BackendLinear` into the adapter and return its index.
+pub fn LoraAdapter.add_wrapped_linear(
+    mut adapter: LoraAdapter,
+    name: str,
+    base: bml.torch.BackendLinear,
+    seed: u64,
+) -> u64 needs { bml.torch.TensorBackend } fails { bml.core.Error } {
+    ensure_unique_lora_name(adapter, name)?
+    let layer = LoraLinear.wrap_linear(name, base, adapter.config, seed)?
+    let idx = adapter.layers.len()
+    adapter.layers.push(move layer)
+    idx
+}
+
+pub fn LoraAdapter.len(adapter: LoraAdapter) -> u64 {
+    adapter.layers.len()
+}
+
+pub fn LoraAdapter.forward_layer(
+    adapter: LoraAdapter,
+    index: u64,
+    x_id: u64,
+    mode: bml.torch.TrainMode,
+    seed: u64,
+) -> u64 needs { bml.torch.TensorBackend } fails { bml.core.Error } {
+    if index >= adapter.layers.len() {
+        fail bml.core.Error.IndexOutOfBounds { index, len: adapter.layers.len() }
+    }
+    LoraLinear.forward(adapter.layers[index], x_id, mode, seed)?
+}
+
+/// All trainable LoRA parameter IDs across all layers (base weights excluded).
+pub fn LoraAdapter.parameters(adapter: LoraAdapter) -> Vec<u64> {
+    let out = std.Vec.with_capacity<u64>(adapter.layers.len() * 2)
+    let i: u64 = 0
+    while i < adapter.layers.len() {
+        out.push(adapter.layers[i].lora_a)
+        out.push(adapter.layers[i].lora_b)
+        i += 1
+    }
+    out
+}
+
+/// Parameter names matching `LoraAdapter.parameters` order.
+pub fn LoraAdapter.param_names(adapter: LoraAdapter) -> Vec<str> {
+    let out = std.Vec.with_capacity<str>(adapter.layers.len() * 2)
+    let i: u64 = 0
+    while i < adapter.layers.len() {
+        let names = LoraLinear.param_names(adapter.layers[i])
+        out.push(names[0].clone())
+        out.push(names[1].clone())
+        i += 1
+    }
+    out
+}
+
+/// Total trainable scalar parameter count (`sum_i rank * (in_i + out_i)`).
+pub fn LoraAdapter.trainable_param_count(adapter: LoraAdapter) -> u64 {
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < adapter.layers.len() {
+        let l = adapter.layers[i]
+        total += l.rank * (l.in_features + l.out_features)
+        i += 1
+    }
+    total
+}
+
+/// Total frozen base weight scalar count (`sum_i in_i * out_i`).
+pub fn LoraAdapter.frozen_param_count(adapter: LoraAdapter) -> u64 {
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < adapter.layers.len() {
+        let l = adapter.layers[i]
+        total += l.in_features * l.out_features
+        i += 1
+    }
+    total
+}
+
+/// Merge every `LoraLinear` layer in `adapter` into its frozen base weight.
+pub fn LoraAdapter.merge_into_base(
+    mut adapter: LoraAdapter,
+) -> () needs { bml.torch.TensorBackend } fails { bml.core.Error } {
+    let i: u64 = 0
+    while i < adapter.layers.len() {
+        LoraLinear.merge_into_base(mut adapter.layers[i])?
+        i += 1
+    }
+}
+
+/// Unmerge every merged `LoraLinear` layer in `adapter`, restoring base weights.
+pub fn LoraAdapter.unmerge_from_base(
+    mut adapter: LoraAdapter,
+) -> () needs { bml.torch.TensorBackend } fails { bml.core.Error } {
+    let i: u64 = 0
+    while i < adapter.layers.len() {
+        LoraLinear.unmerge_from_base(mut adapter.layers[i])?
+        i += 1
+    }
+}
+
+/// Whether all layers in `adapter` are currently merged into their base weights.
+pub fn LoraAdapter.is_merged(adapter: LoraAdapter) -> bool {
+    if adapter.layers.is_empty() {
+        return false
+    }
+    let i: u64 = 0
+    while i < adapter.layers.len() {
+        if !adapter.layers[i].merged {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Decoded snapshot of a single layer inside a `BMLR` adapter payload.
+pub struct LoraLayerSnapshot {
+    pub name: str
+    pub in_features: u64
+    pub out_features: u64
+    pub rank: u64
+    pub alpha: f64
+    pub lora_a: Vec<f64>
+    pub lora_b: Vec<f64>
+}
+
+/// Decoded snapshot of a complete `BMLR` adapter payload.
+pub struct LoraAdapterSnapshot {
+    pub config: LoraConfig
+    pub layers: Vec<LoraLayerSnapshot>
+}
+
+priv fn lora_need_bytes(bytes: [u8], at: u64, n: u64) -> () fails { bml.core.Error } {
+    let len = bytes.len()
+    if at > len || n > len - at {
+        fail bml.core.Error.InvalidFormat
+    }
+}
+
+priv fn lora_write_str(mut out: Vec<u8>, s: str) {
+    let raw = std.bytes.of_str(s)
+    bml.core.push_u64_le(mut out, raw.len())
+    out.push_bytes(raw)
+}
+
+priv fn lora_read_str(bytes: [u8], start: u64) -> (str, u64) fails { bml.core.Error } {
+    lora_need_bytes(bytes, start, 8)?
+    let slen = bml.core.read_u64_le(bytes, start)
+    let body = start + 8
+    lora_need_bytes(bytes, body, slen)?
+    let text = try {
+        std.text.from_utf8_slice(bytes[body..(body + slen)])?
+    } catch {
+        std.Malformed { .. } => fail bml.core.Error.InvalidFormat
+    }
+    if text.is_empty() {
+        fail bml.core.Error.InvalidFormat
+    }
+    (text, body + slen)
+}
+
+priv fn lora_read_f64_vec(bytes: [u8], start: u64, count: u64) -> (Vec<f64>, u64) fails { bml.core.Error } {
+    let byte_len = count.checked_mul(8) ?? 0
+    if count != 0 && byte_len / count != 8 {
+        fail bml.core.Error.InvalidFormat
+    }
+    lora_need_bytes(bytes, start, byte_len)?
+    let vals = std.Vec.with_capacity<f64>(count)
+    let i: u64 = 0
+    while i < count {
+        let v = std.f64.from_bits(bml.core.read_u64_le(bytes, start + i * 8))
+        if !v.is_finite() {
+            fail bml.core.Error.InvalidFormat
+        }
+        vals.push(v)
+        i += 1
+    }
+    (vals, start + byte_len)
+}
+
+/// Encode a `LoraAdapter` into a CRC-32 sealed `"BMLR"` byte buffer.
+/// Inner payload layout (wrapped by `bml.core.seal`):
+///   `"BMLR"` | version u32 (= 1) | rank u64 | alpha f64-bits | dropout_p f64-bits |
+///   layer_count u64 |
+///   layer_count * (name_str | in_features u64 | out_features u64 | rank u64 |
+///                  alpha f64-bits | lora_a f64-bits | lora_b f64-bits).
+pub fn LoraAdapter.save_bytes(
+    adapter: LoraAdapter,
+) -> Vec<u8> needs { bml.torch.TensorBackend } fails { bml.core.Error } {
+    let payload: Vec<u8> = []
+    payload.push('B')
+    payload.push('M')
+    payload.push('L')
+    payload.push('R')
+    bml.core.push_u32_le(mut payload, LORA_CODEC_VERSION)
+    bml.core.push_u64_le(mut payload, adapter.config.rank)
+    bml.core.push_u64_le(mut payload, std.f64.to_bits(adapter.config.alpha))
+    bml.core.push_u64_le(mut payload, std.f64.to_bits(adapter.config.dropout_p))
+    bml.core.push_u64_le(mut payload, adapter.layers.len())
+
+    let i: u64 = 0
+    while i < adapter.layers.len() {
+        let l = adapter.layers[i]
+        let a_vals = bml.torch.TensorBackend.read_f64_vec(l.lora_a)?
+        let b_vals = bml.torch.TensorBackend.read_f64_vec(l.lora_b)?
+        if a_vals.len() != l.in_features * l.rank {
+            fail bml.core.Error.DimensionMismatch { lhs: a_vals.len(), rhs: l.in_features * l.rank }
+        }
+        if b_vals.len() != l.rank * l.out_features {
+            fail bml.core.Error.DimensionMismatch { lhs: b_vals.len(), rhs: l.rank * l.out_features }
+        }
+        validate_finite_slice(a_vals.view_of())?
+        validate_finite_slice(b_vals.view_of())?
+        lora_write_str(mut payload, l.name)
+        bml.core.push_u64_le(mut payload, l.in_features)
+        bml.core.push_u64_le(mut payload, l.out_features)
+        bml.core.push_u64_le(mut payload, l.rank)
+        bml.core.push_u64_le(mut payload, std.f64.to_bits(l.alpha))
+        let k: u64 = 0
+        while k < a_vals.len() {
+            bml.core.push_u64_le(mut payload, std.f64.to_bits(a_vals[k]))
+            k += 1
+        }
+        let m: u64 = 0
+        while m < b_vals.len() {
+            bml.core.push_u64_le(mut payload, std.f64.to_bits(b_vals[m]))
+            m += 1
+        }
+        i += 1
+    }
+
+    let sealed: Vec<u8> = []
+    bml.core.seal(payload.view_of(), mut sealed)
+    sealed
+}
+
+/// Unseal, verify CRC-32, and decode a `"BMLR"` adapter byte buffer into a snapshot.
+pub fn decode_lora_bytes(bytes: [u8]) -> LoraAdapterSnapshot fails { bml.core.Error } {
+    let payload = bml.core.unseal(bytes)?
+    if payload.len() < 40 {
+        fail bml.core.Error.InvalidFormat
+    }
+    if payload[0] != 'B' || payload[1] != 'M' || payload[2] != 'L' || payload[3] != 'R' {
+        fail bml.core.Error.InvalidFormat
+    }
+    if bml.core.read_u32_le(payload.view_of(), 4) != LORA_CODEC_VERSION {
+        fail bml.core.Error.InvalidFormat
+    }
+    let cfg_rank = bml.core.read_u64_le(payload.view_of(), 8)
+    let cfg_alpha = std.f64.from_bits(bml.core.read_u64_le(payload.view_of(), 16))
+    let cfg_dropout = std.f64.from_bits(bml.core.read_u64_le(payload.view_of(), 24))
+    let count = bml.core.read_u64_le(payload.view_of(), 32)
+    let config = LoraConfig {
+        rank: cfg_rank,
+        alpha: cfg_alpha,
+        dropout_p: cfg_dropout,
+    }
+    validate_lora_config(config)?
+
+    let at: u64 = 40
+    let layers: Vec<LoraLayerSnapshot> = []
+    let seen_names: Vec<str> = []
+    let idx: u64 = 0
+    while idx < count {
+        let (name, next_at) = lora_read_str(payload.view_of(), at)?
+        at = next_at
+        let p: u64 = 0
+        while p < seen_names.len() {
+            if seen_names[p] == name {
+                fail bml.core.Error.InvalidFormat
+            }
+            p += 1
+        }
+        seen_names.push(name.clone())
+
+        lora_need_bytes(payload.view_of(), at, 32)?
+        let in_f = bml.core.read_u64_le(payload.view_of(), at)
+        let out_f = bml.core.read_u64_le(payload.view_of(), at + 8)
+        let r = bml.core.read_u64_le(payload.view_of(), at + 16)
+        let alpha = std.f64.from_bits(bml.core.read_u64_le(payload.view_of(), at + 24))
+        at += 32
+        if in_f == 0 || out_f == 0 || r == 0 || !alpha.is_finite() || alpha <= 0.0 {
+            fail bml.core.Error.InvalidFormat
+        }
+        let a_cnt = in_f.checked_mul(r) ?? 0
+        if a_cnt / in_f != r {
+            fail bml.core.Error.InvalidFormat
+        }
+        let b_cnt = r.checked_mul(out_f) ?? 0
+        if b_cnt / r != out_f {
+            fail bml.core.Error.InvalidFormat
+        }
+        let (lora_a, at2) = lora_read_f64_vec(payload.view_of(), at, a_cnt)?
+        let (lora_b, at3) = lora_read_f64_vec(payload.view_of(), at2, b_cnt)?
+        at = at3
+        layers.push(LoraLayerSnapshot {
+            name,
+            in_features: in_f,
+            out_features: out_f,
+            rank: r,
+            alpha,
+            lora_a: move lora_a,
+            lora_b: move lora_b,
+        })
+        idx += 1
+    }
+    if at != payload.len() {
+        fail bml.core.Error.InvalidFormat
+    }
+    LoraAdapterSnapshot {
+        config,
+        layers: move layers,
+    }
+}
+
+/// Atomically validate and load a CRC-32 sealed `"BMLR"` adapter buffer into
+/// `adapter` on the active `TensorBackend`. All checksums, names, shapes, and
+/// finite values are verified before any parameter is modified.
+pub fn LoraAdapter.load_bytes(
+    mut adapter: LoraAdapter,
+    bytes: [u8],
+) -> () needs { bml.torch.TensorBackend } fails { bml.core.Error } {
+    let snap = decode_lora_bytes(bytes)?
+    if snap.layers.len() != adapter.layers.len() {
+        fail bml.core.Error.DimensionMismatch { lhs: adapter.layers.len(), rhs: snap.layers.len() }
+    }
+    let i: u64 = 0
+    while i < adapter.layers.len() {
+        let l = adapter.layers[i]
+        let s = snap.layers[i]
+        if l.name != s.name
+            || l.in_features != s.in_features
+            || l.out_features != s.out_features
+            || l.rank != s.rank {
+            fail bml.core.Error.InvalidFormat
+        }
+        i += 1
+    }
+
+    // Ensure base weights are unmerged before overwriting LoRA factors.
+    LoraAdapter.unmerge_from_base(mut adapter)?
+
+    let j: u64 = 0
+    while j < adapter.layers.len() {
+        let l = adapter.layers[j]
+        let s = snap.layers[j]
+        bml.torch.TensorBackend.set_param_nd(
+            l.lora_a,
+            bml.torch.TensorShape.d2(l.in_features, l.rank)?,
+            s.lora_a.view_of(),
+        )?
+        bml.torch.TensorBackend.set_param_nd(
+            l.lora_b,
+            bml.torch.TensorShape.d2(l.rank, l.out_features)?,
+            s.lora_b.view_of(),
+        )?
+        adapter.layers[j].alpha = s.alpha
+        adapter.layers[j].scale = s.alpha / s.rank.to_f64()
+        j += 1
+    }
+    adapter.config = snap.config
+}

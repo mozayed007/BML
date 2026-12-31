@@ -1,0 +1,925 @@
+namespace bml.llm
+
+// Core Transformer decoder building blocks in pure Blood (`caps: []`):
+// - `RmsNorm` (pure-Blood SIMD forward, exact analytic backward, and zero-PCIe `TensorBackend` helper)
+// - `RotaryEmbedding` (RoPE with configurable `rope_theta`, NeoX half-split and Interleaved modes)
+// - `SwiGluMlp` (`(silu(x @ W_gate^T) * (x @ W_up^T)) @ W_down^T`)
+// - `GroupedQueryAttention` (GQA with `n_heads`, `n_kv_heads`, `head_dim`, optional Qwen2 biases,
+//   causal prefill, and exact KV-cached incremental decode)
+
+priv const ERR_LLM_LAYER_CONFIG: u64 = 7001
+
+priv fn validate_finite_slice(xs: [f64]) -> () fails { bml.core.Error } {
+    let i: u64 = 0
+    while i < xs.len() {
+        if !xs[i].is_finite() {
+            fail bml.core.Error.NonFinite { index: i }
+        }
+        i += 1
+    }
+}
+
+priv fn validate_eps(eps: f64) -> () fails { bml.core.Error } {
+    if !eps.is_finite() || eps <= 0.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_LLM_LAYER_CONFIG }
+    }
+}
+
+priv fn init_xavier_weights(mut rng: bml.core.SplitMix64, rows: u64, cols: u64) -> Vec<f64> {
+    let count = rows * cols
+    let limit = (6.0 / (rows.to_f64() + cols.to_f64())).sqrt() * 0.5
+    let out = std.Vec.with_capacity<f64>(count)
+    let i: u64 = 0
+    while i < count {
+        out.push((2.0 * rng.next_f64() - 1.0) * limit)
+        i += 1
+    }
+    out
+}
+
+/// Linear projection `out = x @ W^T (+ bias)` where `x` is `[rows, in_dim]` and
+/// `w` is `[out_dim, in_dim]` row-major (matching GGUF and PyTorch `nn.Linear`).
+@overflow(wrap)
+priv fn linear_nt_into(
+    x: [f64],
+    w: [f64],
+    bias: Option<Vec<f64>>,
+    mut out: [f64],
+    rows: u64,
+    in_dim: u64,
+    out_dim: u64,
+) {
+    if rows == 1 {
+        bml.array.matvec_f64_into(w, x, mut out, out_dim, in_dim)
+    } else {
+        bml.array.gemm_f64_nt_into(x, w, mut out, rows, in_dim, out_dim, false)
+    }
+    if bias is .Some(b) {
+        let bs = b.view_of()
+        let r: u64 = 0
+        while r < rows {
+            let base = r * out_dim
+            let j: u64 = 0
+            while j + 4 <= out_dim {
+                let vo = std.simd.f64x4.load_slice(out, base + j)
+                let vb = std.simd.f64x4.load_slice(bs, j)
+                std.simd.f64x4.store_slice(std.simd.f64x4.add(vo, vb), mut out, base + j)
+                j += 4
+            }
+            while j < out_dim {
+                out[base + j] += bs[j]
+                j += 1
+            }
+            r += 1
+        }
+    }
+}
+
+// ============================================================================
+// RmsNorm (pure-Blood forward + analytic backward + TensorBackend helper)
+// ============================================================================
+
+/// Root Mean Square Layer Normalization:
+/// `y[r, j] = x[r, j] / sqrt(mean_k(x[r, k]^2) + eps) * weight[j]`.
+pub struct RmsNorm {
+    pub weight: Vec<f64>
+    pub dim: u64
+    pub eps: f64
+}
+
+/// Construct an `RmsNorm` layer with unit weights (`1.0`).
+pub fn RmsNorm.new(dim: u64, eps: f64) -> RmsNorm fails { bml.core.Error } {
+    if dim == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_LLM_LAYER_CONFIG }
+    }
+    validate_eps(eps)?
+    RmsNorm {
+        weight: std.Vec.filled<f64>(dim, 1.0),
+        dim,
+        eps,
+    }
+}
+
+/// Construct an `RmsNorm` layer from an explicit weight vector of length `dim`.
+pub fn RmsNorm.from_weights(weight: Vec<f64>, eps: f64) -> RmsNorm fails { bml.core.Error } {
+    if weight.is_empty() {
+        fail bml.core.Error.EmptyInput
+    }
+    validate_eps(eps)?
+    validate_finite_slice(weight.view_of())?
+    let dim = weight.len()
+    RmsNorm {
+        weight: weight.clone(),
+        dim,
+        eps,
+    }
+}
+
+/// Pure-Blood SIMD `RmsNorm` forward into a caller-provided output buffer.
+@overflow(wrap)
+pub fn RmsNorm.forward_into(
+    norm: RmsNorm,
+    x: [f64],
+    rows: u64,
+    mut out: [f64],
+) -> () fails { bml.core.Error } {
+    if rows == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let dim = norm.dim
+    let expected = rows * dim
+    if x.len() != expected {
+        fail bml.core.Error.DimensionMismatch { lhs: x.len(), rhs: expected }
+    }
+    if out.len() != expected {
+        fail bml.core.Error.DimensionMismatch { lhs: out.len(), rhs: expected }
+    }
+    validate_finite_slice(x)?
+    let w = norm.weight.view_of()
+    let inv_d = 1.0 / dim.to_f64()
+    let r: u64 = 0
+    while r < rows {
+        let base = r * dim
+        let sum_sq = bml.array.dot_f64_offset(x, base, x, base, dim)
+        let inv_rms = 1.0 / (sum_sq * inv_d + norm.eps).sqrt()
+        let s4 = std.simd.f64x4.splat(inv_rms)
+        let j: u64 = 0
+        while j + 4 <= dim {
+            let vx = std.simd.f64x4.load_slice(x, base + j)
+            let vw = std.simd.f64x4.load_slice(w, j)
+            let vy = std.simd.f64x4.mul(std.simd.f64x4.mul(vx, s4), vw)
+            std.simd.f64x4.store_slice(vy, mut out, base + j)
+            j += 4
+        }
+        while j < dim {
+            out[base + j] = x[base + j] * inv_rms * w[j]
+            j += 1
+        }
+        r += 1
+    }
+}
+
+/// Pure-Blood `RmsNorm` forward returning a newly allocated `[rows, dim]` vector.
+pub fn RmsNorm.forward(norm: RmsNorm, x: [f64], rows: u64) -> Vec<f64> fails { bml.core.Error } {
+    if rows == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let out = std.Vec.filled<f64>(rows * norm.dim, 0.0)
+    RmsNorm.forward_into(norm, x, rows, mut out.view_of_mut())?
+    out
+}
+
+/// Exact differentiable `RmsNorm` backward pass returning `(dx, dweight)`:
+/// - `dweight[j] = sum_r (dy[r, j] * x_hat[r, j])`
+/// - `dx[r, j] = inv_rms[r] * (dy[r, j] * weight[j] - x_hat[r, j] * mean_k(dy[r, k] * weight[k] * x_hat[r, k]))`.
+@overflow(wrap)
+pub fn RmsNorm.backward(
+    norm: RmsNorm,
+    x: [f64],
+    dy: [f64],
+    rows: u64,
+) -> (Vec<f64>, Vec<f64>) fails { bml.core.Error } {
+    if rows == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let dim = norm.dim
+    let expected = rows * dim
+    if x.len() != expected {
+        fail bml.core.Error.DimensionMismatch { lhs: x.len(), rhs: expected }
+    }
+    if dy.len() != expected {
+        fail bml.core.Error.DimensionMismatch { lhs: dy.len(), rhs: expected }
+    }
+    validate_finite_slice(x)?
+    validate_finite_slice(dy)?
+    let w = norm.weight.view_of()
+    let dx = std.Vec.filled<f64>(expected, 0.0)
+    let dw = std.Vec.filled<f64>(dim, 0.0)
+    let dxs = dx.view_of_mut()
+    let dws = dw.view_of_mut()
+    let inv_d = 1.0 / dim.to_f64()
+
+    let r: u64 = 0
+    while r < rows {
+        let base = r * dim
+        let sum_sq = bml.array.dot_f64_offset(x, base, x, base, dim)
+        let inv_rms = 1.0 / (sum_sq * inv_d + norm.eps).sqrt()
+        let dot_dy_w_xhat: f64 = 0.0
+        let j: u64 = 0
+        while j < dim {
+            let xhat = x[base + j] * inv_rms
+            let dy_j = dy[base + j]
+            dws[j] += dy_j * xhat
+            dot_dy_w_xhat += dy_j * w[j] * xhat
+            j += 1
+        }
+        let coeff = dot_dy_w_xhat * inv_d
+        let k: u64 = 0
+        while k < dim {
+            let xhat = x[base + k] * inv_rms
+            dxs[base + k] = inv_rms * (dy[base + k] * w[k] - xhat * coeff)
+            k += 1
+        }
+        r += 1
+    }
+    (dx, dw)
+}
+
+/// Differentiable, zero-PCIe `RmsNorm` on `bml.torch.TensorBackend`.
+/// Uses the exact antisymmetric identity: concatenating `[x, -x]` forces the
+/// row mean to zero and the row variance to `mean(x^2)`, so `layer_norm([x, -x], eps)`
+/// sliced to `[0..dim]` produces the exact `RmsNorm` forward AND exact analytic
+/// backward on both `CpuTensorBackend` and `GpuTensorBackend`.
+pub fn rms_norm_backend(
+    x_id: u64,
+    weight_id: u64,
+    eps: f64,
+) -> u64 needs { bml.torch.TensorBackend } fails { bml.core.Error } {
+    validate_eps(eps)?
+    let x_sh = bml.torch.TensorBackend.shape_nd(x_id)?
+    let rank = x_sh.ndim()
+    if rank != 2 && rank != 3 {
+        fail bml.core.Error.InvalidConfig { code: ERR_LLM_LAYER_CONFIG }
+    }
+    let rows: u64 = if rank == 3 { x_sh.dims[0] * x_sh.dims[1] } else { x_sh.dims[0] }
+    let dim: u64 = if rank == 3 { x_sh.dims[2] } else { x_sh.dims[1] }
+
+    let w_sh = bml.torch.TensorBackend.shape_nd(weight_id)?
+    if w_sh.numel() != dim {
+        fail bml.core.Error.DimensionMismatch { lhs: w_sh.numel(), rhs: dim }
+    }
+    let w_row = bml.torch.TensorBackend.reshape_nd(weight_id, bml.torch.TensorShape.d2(1, dim)?)?
+    let x_2d = if rank == 3 {
+        bml.torch.TensorBackend.reshape_nd(x_id, bml.torch.TensorShape.d2(rows, dim)?)?
+    } else {
+        x_id
+    }
+
+    let neg_x = bml.torch.TensorBackend.scale_const(x_2d, -1.0)?
+    let sym_x = bml.torch.TensorBackend.concat_cols(x_2d, neg_x)?
+    let normed_sym = bml.torch.TensorBackend.layer_norm(sym_x, eps)?
+    let x_hat = bml.torch.TensorBackend.slice_cols(normed_sym, 0, dim)?
+    let w_mat = if rows == 1 {
+        w_row
+    } else {
+        bml.torch.TensorBackend.repeat_rows(w_row, rows)?
+    }
+    let y_2d = bml.torch.TensorBackend.mul(x_hat, w_mat)?
+    if rank == 3 {
+        bml.torch.TensorBackend.reshape_nd(y_2d, x_sh)?
+    } else {
+        y_2d
+    }
+}
+
+/// Backend-agnostic trainable `RmsNorm` module over `bml.torch.TensorBackend`.
+@derive(Copy)
+pub struct BackendRmsNorm {
+    pub weight: u64
+    pub dim: u64
+    pub eps: f64
+}
+
+pub fn BackendRmsNorm.new(
+    dim: u64,
+    eps: f64,
+) -> BackendRmsNorm needs { bml.torch.TensorBackend } fails { bml.core.Error } {
+    if dim == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_LLM_LAYER_CONFIG }
+    }
+    validate_eps(eps)?
+    let ones = std.Vec.filled<f64>(dim, 1.0)
+    let weight = bml.torch.TensorBackend.param_nd(bml.torch.TensorShape.d2(1, dim)?, ones.view_of())?
+    BackendRmsNorm { weight, dim, eps }
+}
+
+pub fn BackendRmsNorm.from_weights(
+    weight: [f64],
+    eps: f64,
+) -> BackendRmsNorm needs { bml.torch.TensorBackend } fails { bml.core.Error } {
+    if weight.is_empty() {
+        fail bml.core.Error.EmptyInput
+    }
+    validate_eps(eps)?
+    validate_finite_slice(weight)?
+    let dim = weight.len()
+    let w_id = bml.torch.TensorBackend.param_nd(bml.torch.TensorShape.d2(1, dim)?, weight)?
+    BackendRmsNorm { weight: w_id, dim, eps }
+}
+
+pub fn BackendRmsNorm.parameters(norm: BackendRmsNorm) -> Vec<u64> {
+    [norm.weight]
+}
+
+pub fn BackendRmsNorm.forward(
+    norm: BackendRmsNorm,
+    x_id: u64,
+) -> u64 needs { bml.torch.TensorBackend } fails { bml.core.Error } {
+    rms_norm_backend(x_id, norm.weight, norm.eps)?
+}
+
+// ============================================================================
+// RotaryEmbedding (RoPE: NeoX half-split and Interleaved modes)
+// ============================================================================
+
+/// Rotary position embedding pairing layout.
+/// - `NeoX`: half-split pairs `(x[i], x[i + head_dim / 2])` (HuggingFace Llama/Qwen2/SmolLM2).
+/// - `Interleaved`: adjacent pairs `(x[2 * i], x[2 * i + 1])` (GGML/Meta interleaved layout).
+@derive(Copy, Eq, Show)
+pub enum RopeMode {
+    NeoX
+    Interleaved
+}
+
+/// Precomputed rotary position embedding tables for configurable `rope_theta`,
+/// supporting both `NeoX` and `Interleaved` layouts.
+pub struct RotaryEmbedding {
+    pub head_dim: u64
+    pub max_seq_len: u64
+    pub rope_theta: f64
+    pub mode: RopeMode
+    priv cos_table: Vec<f64>
+    priv sin_table: Vec<f64>
+}
+
+/// Precompute `cos` and `sin` tables for `max_seq_len` positions and `head_dim`.
+@overflow(wrap)
+pub fn RotaryEmbedding.new(
+    head_dim: u64,
+    max_seq_len: u64,
+    rope_theta: f64,
+    mode: RopeMode,
+) -> RotaryEmbedding fails { bml.core.Error } {
+    if head_dim < 2 || head_dim % 2 != 0 || max_seq_len == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_LLM_LAYER_CONFIG }
+    }
+    if !rope_theta.is_finite() || rope_theta <= 0.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_LLM_LAYER_CONFIG }
+    }
+    let half = head_dim / 2
+    let inv_freq = std.Vec.with_capacity<f64>(half)
+    let hd_f = head_dim.to_f64()
+    let i: u64 = 0
+    while i < half {
+        let exponent = (2 * i).to_f64() / hd_f
+        inv_freq.push(1.0 / rope_theta.pow(exponent))
+        i += 1
+    }
+    let table_len = max_seq_len * half
+    let cos_table = std.Vec.with_capacity<f64>(table_len)
+    let sin_table = std.Vec.with_capacity<f64>(table_len)
+    let pos: u64 = 0
+    while pos < max_seq_len {
+        let pf = pos.to_f64()
+        let j: u64 = 0
+        while j < half {
+            let angle = pf * inv_freq[j]
+            cos_table.push(angle.cos())
+            sin_table.push(angle.sin())
+            j += 1
+        }
+        pos += 1
+    }
+    RotaryEmbedding {
+        head_dim,
+        max_seq_len,
+        rope_theta,
+        mode,
+        cos_table: move cos_table,
+        sin_table: move sin_table,
+    }
+}
+
+/// Apply rotary embeddings in place to a row-major `[seq_len, n_heads, head_dim]`
+/// slice starting at absolute sequence position `start_pos`.
+@overflow(wrap)
+pub fn RotaryEmbedding.apply_in_place(
+    rope: RotaryEmbedding,
+    mut x: [f64],
+    seq_len: u64,
+    n_heads: u64,
+    start_pos: u64,
+) -> () fails { bml.core.Error } {
+    if seq_len == 0 || n_heads == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let hd = rope.head_dim
+    let expected = seq_len * n_heads * hd
+    if x.len() != expected {
+        fail bml.core.Error.DimensionMismatch { lhs: x.len(), rhs: expected }
+    }
+    if start_pos > rope.max_seq_len || seq_len > rope.max_seq_len - start_pos {
+        fail bml.core.Error.IndexOutOfBounds { index: start_pos + seq_len - 1, len: rope.max_seq_len }
+    }
+    let half = hd / 2
+    let cos_s = rope.cos_table.view_of()
+    let sin_s = rope.sin_table.view_of()
+    let t: u64 = 0
+    while t < seq_len {
+        let tbl_off = (start_pos + t) * half
+        let tok_off = t * n_heads * hd
+        let h: u64 = 0
+        while h < n_heads {
+            let base = tok_off + h * hd
+            match rope.mode {
+                .NeoX => {
+                    let j: u64 = 0
+                    while j < half {
+                        let x0 = x[base + j]
+                        let x1 = x[base + half + j]
+                        let c = cos_s[tbl_off + j]
+                        let s = sin_s[tbl_off + j]
+                        x[base + j] = x0 * c - x1 * s
+                        x[base + half + j] = x0 * s + x1 * c
+                        j += 1
+                    }
+                }
+                .Interleaved => {
+                    let j: u64 = 0
+                    while j < half {
+                        let i0 = base + 2 * j
+                        let x0 = x[i0]
+                        let x1 = x[i0 + 1]
+                        let c = cos_s[tbl_off + j]
+                        let s = sin_s[tbl_off + j]
+                        x[i0] = x0 * c - x1 * s
+                        x[i0 + 1] = x0 * s + x1 * c
+                        j += 1
+                    }
+                }
+            }
+            h += 1
+        }
+        t += 1
+    }
+}
+
+/// Out-of-place rotary embedding over a `[seq_len, n_heads, head_dim]` slice.
+pub fn RotaryEmbedding.apply(
+    rope: RotaryEmbedding,
+    x: [f64],
+    seq_len: u64,
+    n_heads: u64,
+    start_pos: u64,
+) -> Vec<f64> fails { bml.core.Error } {
+    let out = x.to_vec()
+    RotaryEmbedding.apply_in_place(rope, mut out.view_of_mut(), seq_len, n_heads, start_pos)?
+    out
+}
+
+// ============================================================================
+// SwiGluMlp: (silu(x @ W_gate^T) * (x @ W_up^T)) @ W_down^T
+// ============================================================================
+
+/// Gated SwiGLU feed-forward network used by Llama 2/3, SmolLM2, and Qwen2.
+/// Weight storage follows GGUF and PyTorch `nn.Linear` row-major `(out_features, in_features)`:
+/// - `w_gate`: `[intermediate_size, hidden_size]`
+/// - `w_up`: `[intermediate_size, hidden_size]`
+/// - `w_down`: `[hidden_size, intermediate_size]`.
+pub struct SwiGluMlp {
+    pub hidden_size: u64
+    pub intermediate_size: u64
+    pub w_gate: Vec<f64>
+    pub w_up: Vec<f64>
+    pub w_down: Vec<f64>
+}
+
+/// Initialize a `SwiGluMlp` with deterministic Xavier weights via `SplitMix64`.
+pub fn SwiGluMlp.new(
+    seed: u64,
+    hidden_size: u64,
+    intermediate_size: u64,
+) -> SwiGluMlp fails { bml.core.Error } {
+    if hidden_size == 0 || intermediate_size == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_LLM_LAYER_CONFIG }
+    }
+    let rng = bml.core.SplitMix64.new(seed)
+    let w_gate = init_xavier_weights(mut rng, intermediate_size, hidden_size)
+    let w_up = init_xavier_weights(mut rng, intermediate_size, hidden_size)
+    let w_down = init_xavier_weights(mut rng, hidden_size, intermediate_size)
+    SwiGluMlp {
+        hidden_size,
+        intermediate_size,
+        w_gate: w_gate.clone(),
+        w_up: w_up.clone(),
+        w_down: w_down.clone(),
+    }
+}
+
+/// Construct a validated `SwiGluMlp` from explicit `(out_features, in_features)` weights.
+pub fn SwiGluMlp.from_weights(
+    hidden_size: u64,
+    intermediate_size: u64,
+    w_gate: Vec<f64>,
+    w_up: Vec<f64>,
+    w_down: Vec<f64>,
+) -> SwiGluMlp fails { bml.core.Error } {
+    if hidden_size == 0 || intermediate_size == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_LLM_LAYER_CONFIG }
+    }
+    let gi_len = intermediate_size * hidden_size
+    if w_gate.len() != gi_len {
+        fail bml.core.Error.DimensionMismatch { lhs: w_gate.len(), rhs: gi_len }
+    }
+    if w_up.len() != gi_len {
+        fail bml.core.Error.DimensionMismatch { lhs: w_up.len(), rhs: gi_len }
+    }
+    if w_down.len() != gi_len {
+        fail bml.core.Error.DimensionMismatch { lhs: w_down.len(), rhs: gi_len }
+    }
+    validate_finite_slice(w_gate.view_of())?
+    validate_finite_slice(w_up.view_of())?
+    validate_finite_slice(w_down.view_of())?
+    SwiGluMlp {
+        hidden_size,
+        intermediate_size,
+        w_gate: w_gate.clone(),
+        w_up: w_up.clone(),
+        w_down: w_down.clone(),
+    }
+}
+
+priv fn silu_scalar(x: f64) -> f64 {
+    if x >= 0.0 {
+        x / (1.0 + (-x).exp())
+    } else {
+        let e = x.exp()
+        x * e / (1.0 + e)
+    }
+}
+
+/// Forward pass over `[seq_len, hidden_size]` returning `[seq_len, hidden_size]`.
+@overflow(wrap)
+pub fn SwiGluMlp.forward(
+    mlp: SwiGluMlp,
+    x: [f64],
+    seq_len: u64,
+) -> Vec<f64> fails { bml.core.Error } {
+    if seq_len == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let h = mlp.hidden_size
+    let inter = mlp.intermediate_size
+    if x.len() != seq_len * h {
+        fail bml.core.Error.DimensionMismatch { lhs: x.len(), rhs: seq_len * h }
+    }
+    let n_inter = seq_len * inter
+    let gate = std.Vec.filled<f64>(n_inter, 0.0)
+    let up = std.Vec.filled<f64>(n_inter, 0.0)
+    linear_nt_into(x, mlp.w_gate.view_of(), .None, mut gate.view_of_mut(), seq_len, h, inter)
+    linear_nt_into(x, mlp.w_up.view_of(), .None, mut up.view_of_mut(), seq_len, h, inter)
+    let gs = gate.view_of_mut()
+    let us = up.view_of()
+    let i: u64 = 0
+    while i < n_inter {
+        gs[i] = silu_scalar(gs[i]) * us[i]
+        i += 1
+    }
+    let out = std.Vec.filled<f64>(seq_len * h, 0.0)
+    linear_nt_into(gate.view_of(), mlp.w_down.view_of(), .None, mut out.view_of_mut(), seq_len, inter, h)
+    out
+}
+
+// ============================================================================
+// GroupedQueryAttention (GQA with RoPE, causal mask, optional Qwen2 biases,
+// and exact KV-cached decode)
+// ============================================================================
+
+/// Grouped-Query Attention supporting MHA (`n_kv_heads == n_heads`), GQA
+/// (`n_heads % n_kv_heads == 0`), MQA (`n_kv_heads == 1`), optional Qwen2 QKV/O
+/// biases, rotary position embeddings, and pre-allocated static `KvCache`.
+/// Projection weights use row-major `(out_features, in_features)` layout.
+pub struct GroupedQueryAttention {
+    pub hidden_size: u64
+    pub n_heads: u64
+    pub n_kv_heads: u64
+    pub head_dim: u64
+    pub w_q: Vec<f64>
+    pub w_k: Vec<f64>
+    pub w_v: Vec<f64>
+    pub w_o: Vec<f64>
+    pub b_q: Option<Vec<f64>>
+    pub b_k: Option<Vec<f64>>
+    pub b_v: Option<Vec<f64>>
+    pub b_o: Option<Vec<f64>>
+}
+
+priv fn validate_gqa_dims(
+    hidden_size: u64,
+    n_heads: u64,
+    n_kv_heads: u64,
+    head_dim: u64,
+) -> () fails { bml.core.Error } {
+    if hidden_size == 0 || n_heads == 0 || n_kv_heads == 0 || head_dim < 2 || head_dim % 2 != 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_LLM_LAYER_CONFIG }
+    }
+    if n_heads % n_kv_heads != 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_LLM_LAYER_CONFIG }
+    }
+}
+
+priv fn validate_optional_bias(bias: Option<Vec<f64>>, expected_len: u64) -> () fails { bml.core.Error } {
+    if bias is .Some(b) {
+        if b.len() != expected_len {
+            fail bml.core.Error.DimensionMismatch { lhs: b.len(), rhs: expected_len }
+        }
+        validate_finite_slice(b.view_of())?
+    }
+}
+
+/// Construct a deterministic Xavier-initialized `GroupedQueryAttention` layer.
+pub fn GroupedQueryAttention.new(
+    seed: u64,
+    hidden_size: u64,
+    n_heads: u64,
+    n_kv_heads: u64,
+    head_dim: u64,
+    with_qkv_bias: bool,
+) -> GroupedQueryAttention fails { bml.core.Error } {
+    validate_gqa_dims(hidden_size, n_heads, n_kv_heads, head_dim)?
+    let q_dim = n_heads * head_dim
+    let kv_dim = n_kv_heads * head_dim
+    let rng = bml.core.SplitMix64.new(seed)
+    let w_q = init_xavier_weights(mut rng, q_dim, hidden_size)
+    let w_k = init_xavier_weights(mut rng, kv_dim, hidden_size)
+    let w_v = init_xavier_weights(mut rng, kv_dim, hidden_size)
+    let w_o = init_xavier_weights(mut rng, hidden_size, q_dim)
+    let b_q: Option<Vec<f64>> = if with_qkv_bias {
+        .Some(init_xavier_weights(mut rng, 1, q_dim))
+    } else {
+        .None
+    }
+    let b_k: Option<Vec<f64>> = if with_qkv_bias {
+        .Some(init_xavier_weights(mut rng, 1, kv_dim))
+    } else {
+        .None
+    }
+    let b_v: Option<Vec<f64>> = if with_qkv_bias {
+        .Some(init_xavier_weights(mut rng, 1, kv_dim))
+    } else {
+        .None
+    }
+    GroupedQueryAttention {
+        hidden_size,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        w_q: move w_q,
+        w_k: move w_k,
+        w_v: move w_v,
+        w_o: move w_o,
+        b_q: move b_q,
+        b_k: move b_k,
+        b_v: move b_v,
+        b_o: .None,
+    }
+}
+
+/// Construct a validated `GroupedQueryAttention` layer from explicit weights
+/// and optional Qwen2-style biases.
+pub fn GroupedQueryAttention.from_weights(
+    hidden_size: u64,
+    n_heads: u64,
+    n_kv_heads: u64,
+    head_dim: u64,
+    w_q: Vec<f64>,
+    w_k: Vec<f64>,
+    w_v: Vec<f64>,
+    w_o: Vec<f64>,
+    b_q: Option<Vec<f64>>,
+    b_k: Option<Vec<f64>>,
+    b_v: Option<Vec<f64>>,
+    b_o: Option<Vec<f64>>,
+) -> GroupedQueryAttention fails { bml.core.Error } {
+    validate_gqa_dims(hidden_size, n_heads, n_kv_heads, head_dim)?
+    let q_dim = n_heads * head_dim
+    let kv_dim = n_kv_heads * head_dim
+    if w_q.len() != q_dim * hidden_size {
+        fail bml.core.Error.DimensionMismatch { lhs: w_q.len(), rhs: q_dim * hidden_size }
+    }
+    if w_k.len() != kv_dim * hidden_size {
+        fail bml.core.Error.DimensionMismatch { lhs: w_k.len(), rhs: kv_dim * hidden_size }
+    }
+    if w_v.len() != kv_dim * hidden_size {
+        fail bml.core.Error.DimensionMismatch { lhs: w_v.len(), rhs: kv_dim * hidden_size }
+    }
+    if w_o.len() != hidden_size * q_dim {
+        fail bml.core.Error.DimensionMismatch { lhs: w_o.len(), rhs: hidden_size * q_dim }
+    }
+    validate_finite_slice(w_q.view_of())?
+    validate_finite_slice(w_k.view_of())?
+    validate_finite_slice(w_v.view_of())?
+    validate_finite_slice(w_o.view_of())?
+    validate_optional_bias(b_q, q_dim)?
+    validate_optional_bias(b_k, kv_dim)?
+    validate_optional_bias(b_v, kv_dim)?
+    validate_optional_bias(b_o, hidden_size)?
+    GroupedQueryAttention {
+        hidden_size,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        w_q: w_q.clone(),
+        w_k: w_k.clone(),
+        w_v: w_v.clone(),
+        w_o: w_o.clone(),
+        b_q: b_q.clone(),
+        b_k: b_k.clone(),
+        b_v: b_v.clone(),
+        b_o: b_o.clone(),
+    }
+}
+
+/// Full-sequence causal (or unmasked) GQA forward pass without a KV cache.
+/// Input `x` has shape `[seq_len, hidden_size]`; returns `[seq_len, hidden_size]`.
+@overflow(wrap)
+pub fn GroupedQueryAttention.forward_prefill(
+    attn: GroupedQueryAttention,
+    x: [f64],
+    seq_len: u64,
+    rope: RotaryEmbedding,
+    start_pos: u64,
+    causal: bool,
+) -> Vec<f64> fails { bml.core.Error } {
+    if seq_len == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    if rope.head_dim != attn.head_dim {
+        fail bml.core.Error.DimensionMismatch { lhs: rope.head_dim, rhs: attn.head_dim }
+    }
+    let h_dim = attn.hidden_size
+    if x.len() != seq_len * h_dim {
+        fail bml.core.Error.DimensionMismatch { lhs: x.len(), rhs: seq_len * h_dim }
+    }
+    let q_dim = attn.n_heads * attn.head_dim
+    let kv_dim = attn.n_kv_heads * attn.head_dim
+    let hd = attn.head_dim
+
+    let q = std.Vec.filled<f64>(seq_len * q_dim, 0.0)
+    let k = std.Vec.filled<f64>(seq_len * kv_dim, 0.0)
+    let v = std.Vec.filled<f64>(seq_len * kv_dim, 0.0)
+
+    linear_nt_into(x, attn.w_q.view_of(), attn.b_q.clone(), mut q.view_of_mut(), seq_len, h_dim, q_dim)
+    linear_nt_into(x, attn.w_k.view_of(), attn.b_k.clone(), mut k.view_of_mut(), seq_len, h_dim, kv_dim)
+    linear_nt_into(x, attn.w_v.view_of(), attn.b_v.clone(), mut v.view_of_mut(), seq_len, h_dim, kv_dim)
+
+    RotaryEmbedding.apply_in_place(rope, mut q.view_of_mut(), seq_len, attn.n_heads, start_pos)?
+    RotaryEmbedding.apply_in_place(rope, mut k.view_of_mut(), seq_len, attn.n_kv_heads, start_pos)?
+
+    let context = std.Vec.filled<f64>(seq_len * q_dim, 0.0)
+    let scores = std.Vec.filled<f64>(seq_len, 0.0)
+    let qs = q.view_of()
+    let ks = k.view_of()
+    let vs = v.view_of()
+    let ctx_m = context.view_of_mut()
+    let sc_m = scores.view_of_mut()
+
+    let scale = 1.0 / hd.to_f64().sqrt()
+    let group_size = attn.n_heads / attn.n_kv_heads
+
+    let t: u64 = 0
+    while t < seq_len {
+        let valid_k = if causal { t + 1 } else { seq_len }
+        let h: u64 = 0
+        while h < attn.n_heads {
+            let kv_h = h / group_size
+            let q_off = t * q_dim + h * hd
+            let mx: f64 = 0.0
+            let j: u64 = 0
+            while j < valid_k {
+                let k_off = j * kv_dim + kv_h * hd
+                let s = bml.array.dot_f64_offset(qs, q_off, ks, k_off, hd) * scale
+                sc_m[j] = s
+                if j == 0 || s > mx {
+                    mx = s
+                }
+                j += 1
+            }
+            let sum_exp: f64 = 0.0
+            let j2: u64 = 0
+            while j2 < valid_k {
+                let e = (sc_m[j2] - mx).exp()
+                sc_m[j2] = e
+                sum_exp += e
+                j2 += 1
+            }
+            let inv_sum = 1.0 / sum_exp
+            let out_off = t * q_dim + h * hd
+            let j3: u64 = 0
+            while j3 < valid_k {
+                let p = sc_m[j3] * inv_sum
+                let v_off = j3 * kv_dim + kv_h * hd
+                bml.array.axpy_f64_offset(mut ctx_m, out_off, vs, v_off, p, hd)
+                j3 += 1
+            }
+            h += 1
+        }
+        t += 1
+    }
+
+    let out = std.Vec.filled<f64>(seq_len * h_dim, 0.0)
+    linear_nt_into(context.view_of(), attn.w_o.view_of(), attn.b_o.clone(), mut out.view_of_mut(), seq_len, q_dim, h_dim)
+    out
+}
+
+/// Causal GQA forward pass backed by a pre-allocated static `KvCache`.
+/// Handles both multi-token prompt prefill (`seq_len > 1`) and single-token
+/// autoregressive decode (`seq_len == 1`), appending rotated K and V directly
+/// into `cache` and computing attention strictly over cached `[0..=abs_pos]`.
+@overflow(wrap)
+pub fn GroupedQueryAttention.forward_cached(
+    attn: GroupedQueryAttention,
+    x: [f64],
+    seq_len: u64,
+    rope: RotaryEmbedding,
+    mut cache: KvCache,
+) -> Vec<f64> fails { bml.core.Error } {
+    if seq_len == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    if rope.head_dim != attn.head_dim {
+        fail bml.core.Error.DimensionMismatch { lhs: rope.head_dim, rhs: attn.head_dim }
+    }
+    if cache.n_kv_heads != attn.n_kv_heads || cache.head_dim != attn.head_dim {
+        fail bml.core.Error.InvalidConfig { code: ERR_LLM_LAYER_CONFIG }
+    }
+    let h_dim = attn.hidden_size
+    if x.len() != seq_len * h_dim {
+        fail bml.core.Error.DimensionMismatch { lhs: x.len(), rhs: seq_len * h_dim }
+    }
+    let start_pos = cache.pos()
+    let q_dim = attn.n_heads * attn.head_dim
+    let kv_dim = attn.n_kv_heads * attn.head_dim
+    let hd = attn.head_dim
+
+    let q = std.Vec.filled<f64>(seq_len * q_dim, 0.0)
+    let k = std.Vec.filled<f64>(seq_len * kv_dim, 0.0)
+    let v = std.Vec.filled<f64>(seq_len * kv_dim, 0.0)
+
+    linear_nt_into(x, attn.w_q.view_of(), attn.b_q.clone(), mut q.view_of_mut(), seq_len, h_dim, q_dim)
+    linear_nt_into(x, attn.w_k.view_of(), attn.b_k.clone(), mut k.view_of_mut(), seq_len, h_dim, kv_dim)
+    linear_nt_into(x, attn.w_v.view_of(), attn.b_v.clone(), mut v.view_of_mut(), seq_len, h_dim, kv_dim)
+
+    RotaryEmbedding.apply_in_place(rope, mut q.view_of_mut(), seq_len, attn.n_heads, start_pos)?
+    RotaryEmbedding.apply_in_place(rope, mut k.view_of_mut(), seq_len, attn.n_kv_heads, start_pos)?
+
+    if seq_len == 1 {
+        let _ = KvCache.append(mut cache, k.view_of(), v.view_of())?
+    } else {
+        let _ = KvCache.append_seq(mut cache, k.view_of(), v.view_of(), seq_len)?
+    }
+
+    let total_len = cache.pos()
+    let context = std.Vec.filled<f64>(seq_len * q_dim, 0.0)
+    let scores = std.Vec.filled<f64>(total_len, 0.0)
+    let qs = q.view_of()
+    let ctx_m = context.view_of_mut()
+    let sc_m = scores.view_of_mut()
+
+    let scale = 1.0 / hd.to_f64().sqrt()
+    let group_size = attn.n_heads / attn.n_kv_heads
+
+    let h: u64 = 0
+    while h < attn.n_heads {
+        let kv_h = h / group_size
+        let k_view = KvCache.k_head_view(cache, kv_h)?
+        let v_view = KvCache.v_head_view(cache, kv_h)?
+        let t: u64 = 0
+        while t < seq_len {
+            let valid_k = start_pos + t + 1
+            let q_off = t * q_dim + h * hd
+            let mx: f64 = 0.0
+            let j: u64 = 0
+            while j < valid_k {
+                let s = bml.array.dot_f64_offset(qs, q_off, k_view, j * hd, hd) * scale
+                sc_m[j] = s
+                if j == 0 || s > mx {
+                    mx = s
+                }
+                j += 1
+            }
+            let sum_exp: f64 = 0.0
+            let j2: u64 = 0
+            while j2 < valid_k {
+                let e = (sc_m[j2] - mx).exp()
+                sc_m[j2] = e
+                sum_exp += e
+                j2 += 1
+            }
+            let inv_sum = 1.0 / sum_exp
+            let out_off = t * q_dim + h * hd
+            let j3: u64 = 0
+            while j3 < valid_k {
+                let p = sc_m[j3] * inv_sum
+                bml.array.axpy_f64_offset(mut ctx_m, out_off, v_view, j3 * hd, p, hd)
+                j3 += 1
+            }
+            t += 1
+        }
+        h += 1
+    }
+
+    let out = std.Vec.filled<f64>(seq_len * h_dim, 0.0)
+    linear_nt_into(context.view_of(), attn.w_o.view_of(), attn.b_o.clone(), mut out.view_of_mut(), seq_len, q_dim, h_dim)
+    out
+}

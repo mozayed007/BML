@@ -1,0 +1,156 @@
+namespace bml.llm
+
+// Deterministic greedy argmax and SplitMix64 stochastic categorical sampling
+// over next-token logit vectors. Default stochastic temperature is `>= 1.0`.
+
+priv const ERR_SAMPLING_CONFIG: u64 = 7201
+
+/// Next-token selection mode.
+@derive(Copy, Eq, Show)
+pub enum SamplingMode {
+    Greedy
+    Stochastic
+}
+
+/// Token sampling configuration. Defaults to stochastic sampling with
+/// `temperature = 1.0` (never sharpens below `1.0` by default).
+@derive(Copy)
+pub struct SamplingConfig {
+    pub mode: SamplingMode = SamplingMode.Stochastic
+    pub temperature: f64 = 1.0
+}
+
+/// Greedy argmax configuration.
+pub fn SamplingConfig.greedy() -> SamplingConfig {
+    SamplingConfig {
+        mode: .Greedy,
+        temperature: 1.0,
+    }
+}
+
+/// Validated stochastic sampling configuration with explicit `temperature >= 1.0`.
+pub fn SamplingConfig.stochastic(temperature: f64) -> SamplingConfig fails { bml.core.Error } {
+    if !temperature.is_finite() || temperature < 1.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_SAMPLING_CONFIG }
+    }
+    SamplingConfig {
+        mode: .Stochastic,
+        temperature,
+    }
+}
+
+/// Deterministic argmax over `logits`, breaking ties toward the lowest index.
+/// Fails on empty input or any non-finite logit.
+@overflow(wrap)
+pub fn greedy(logits: [f64]) -> u64 fails { bml.core.Error } {
+    if logits.is_empty() {
+        fail bml.core.Error.EmptyInput
+    }
+    let best_idx: u64 = 0
+    let best_val = logits[0]
+    if !best_val.is_finite() {
+        fail bml.core.Error.NonFinite { index: 0 }
+    }
+    let i: u64 = 1
+    while i < logits.len() {
+        let v = logits[i]
+        if !v.is_finite() {
+            fail bml.core.Error.NonFinite { index: i }
+        }
+        if v > best_val {
+            best_val = v
+            best_idx = i
+        }
+        i += 1
+    }
+    best_idx
+}
+
+/// Numerically stable temperature-scaled softmax `softmax(logits / temperature)`.
+@overflow(wrap)
+pub fn softmax_temperature(logits: [f64], temperature: f64) -> Vec<f64> fails { bml.core.Error } {
+    if logits.is_empty() {
+        fail bml.core.Error.EmptyInput
+    }
+    if !temperature.is_finite() || temperature <= 0.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_SAMPLING_CONFIG }
+    }
+    let inv_t = 1.0 / temperature
+    let n = logits.len()
+    let max_scaled = logits[0] * inv_t
+    if !logits[0].is_finite() || !max_scaled.is_finite() {
+        fail bml.core.Error.NonFinite { index: 0 }
+    }
+    let i: u64 = 1
+    while i < n {
+        let v = logits[i]
+        if !v.is_finite() {
+            fail bml.core.Error.NonFinite { index: i }
+        }
+        let s = v * inv_t
+        if !s.is_finite() {
+            fail bml.core.Error.NonFinite { index: i }
+        }
+        if s > max_scaled {
+            max_scaled = s
+        }
+        i += 1
+    }
+    let probs = std.Vec.filled<f64>(n, 0.0)
+    let dst = probs.view_of_mut()
+    let sum: f64 = 0.0
+    let j: u64 = 0
+    while j < n {
+        let e = (logits[j] * inv_t - max_scaled).exp()
+        dst[j] = e
+        sum += e
+        j += 1
+    }
+    if !sum.is_finite() || sum <= 0.0 {
+        fail bml.core.Error.NonFinite { index: 0 }
+    }
+    let inv_sum = 1.0 / sum
+    let k: u64 = 0
+    while k < n {
+        dst[k] *= inv_sum
+        k += 1
+    }
+    probs
+}
+
+/// Draw one token index from `softmax(logits / temperature)` using `SplitMix64`.
+@overflow(wrap)
+pub fn sample_categorical(
+    logits: [f64],
+    temperature: f64,
+    mut rng: bml.core.SplitMix64,
+) -> u64 fails { bml.core.Error } {
+    if !temperature.is_finite() || temperature < 1.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_SAMPLING_CONFIG }
+    }
+    let probs = softmax_temperature(logits, temperature)?
+    let u = rng.next_f64()
+    let cdf: f64 = 0.0
+    let n = probs.len()
+    let i: u64 = 0
+    while i < n {
+        cdf += probs[i]
+        if u < cdf {
+            return i
+        }
+        i += 1
+    }
+    n - 1
+}
+
+/// Sample or greedily select a token according to `config`.
+pub fn sample_token(
+    logits: [f64],
+    config: SamplingConfig,
+    mut rng: bml.core.SplitMix64,
+) -> u64 fails { bml.core.Error } {
+    match config.mode {
+        .Greedy => greedy(logits)?,
+        .Stochastic => sample_categorical(logits, config.temperature, mut rng)?,
+    }
+}

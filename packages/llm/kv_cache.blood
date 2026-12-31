@@ -1,0 +1,236 @@
+namespace bml.llm
+
+// Pre-allocated static key-value caches for autoregressive Transformer decoding.
+// Layout per layer: `[n_kv_heads, max_seq_len, head_dim]` row-major `f64`,
+// enabling O(1) zero-allocation token append and contiguous per-head key/value
+// scans during grouped-query attention.
+
+priv const ERR_KV_CONFIG: u64 = 7101
+
+/// Per-layer pre-allocated static key-value cache with O(1) append and
+/// position cursor tracking.
+pub struct KvCache {
+    pub max_seq_len: u64
+    pub n_kv_heads: u64
+    pub head_dim: u64
+    priv cur_len: u64
+    priv k_buf: Vec<f64>
+    priv v_buf: Vec<f64>
+}
+
+priv fn checked_kv_total(max_seq_len: u64, n_kv_heads: u64, head_dim: u64) -> u64 fails { bml.core.Error } {
+    if max_seq_len == 0 || n_kv_heads == 0 || head_dim == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_KV_CONFIG }
+    }
+    let sh = max_seq_len.checked_mul(head_dim) ?? 0
+    if sh / max_seq_len != head_dim {
+        fail bml.core.Error.InvalidShape { rows: max_seq_len, cols: head_dim }
+    }
+    let total = n_kv_heads.checked_mul(sh) ?? 0
+    if total / n_kv_heads != sh {
+        fail bml.core.Error.InvalidShape { rows: n_kv_heads, cols: sh }
+    }
+    total
+}
+
+/// Allocate a static `KvCache` sized for `max_seq_len` positions, `n_kv_heads`
+/// key/value heads, and `head_dim` elements per head.
+pub fn KvCache.new(max_seq_len: u64, n_kv_heads: u64, head_dim: u64) -> KvCache fails { bml.core.Error } {
+    let total = checked_kv_total(max_seq_len, n_kv_heads, head_dim)?
+    KvCache {
+        max_seq_len,
+        n_kv_heads,
+        head_dim,
+        cur_len: 0,
+        k_buf: std.Vec.filled<f64>(total, 0.0),
+        v_buf: std.Vec.filled<f64>(total, 0.0),
+    }
+}
+
+/// Current number of cached token positions (write cursor).
+pub fn KvCache.pos(cache: KvCache) -> u64 {
+    cache.cur_len
+}
+
+/// Number of free token positions remaining in the pre-allocated buffer.
+pub fn KvCache.remaining(cache: KvCache) -> u64 {
+    cache.max_seq_len - cache.cur_len
+}
+
+/// Reset the position cursor to `0` in O(1) without reallocating storage.
+pub fn KvCache.reset(mut cache: KvCache) {
+    cache.cur_len = 0
+}
+
+/// Append one token's key and value vectors (each of length
+/// `n_kv_heads * head_dim`) in O(1) with zero allocation. Returns the position
+/// index written.
+@overflow(wrap)
+pub fn KvCache.append(mut cache: KvCache, k_token: [f64], v_token: [f64]) -> u64 fails { bml.core.Error } {
+    let kv_dim = cache.n_kv_heads * cache.head_dim
+    if k_token.len() != kv_dim {
+        fail bml.core.Error.DimensionMismatch { lhs: k_token.len(), rhs: kv_dim }
+    }
+    if v_token.len() != kv_dim {
+        fail bml.core.Error.DimensionMismatch { lhs: v_token.len(), rhs: kv_dim }
+    }
+    if cache.cur_len >= cache.max_seq_len {
+        fail bml.core.Error.IndexOutOfBounds { index: cache.cur_len, len: cache.max_seq_len }
+    }
+    let write_pos = cache.cur_len
+    let head_stride = cache.max_seq_len * cache.head_dim
+    let hd = cache.head_dim
+    let ks = cache.k_buf.view_of_mut()
+    let vs = cache.v_buf.view_of_mut()
+    let h: u64 = 0
+    while h < cache.n_kv_heads {
+        let src_off = h * hd
+        let dst_off = h * head_stride + write_pos * hd
+        let _ = std.slice.copy_from<f64>(mut ks[dst_off..(dst_off + hd)], k_token[src_off..(src_off + hd)])
+        let _ = std.slice.copy_from<f64>(mut vs[dst_off..(dst_off + hd)], v_token[src_off..(src_off + hd)])
+        h += 1
+    }
+    cache.cur_len = write_pos + 1
+    write_pos
+}
+
+/// Append `seq_len` consecutive tokens from row-major `[seq_len, n_kv_heads, head_dim]`
+/// slices without reallocating. Returns the starting position written.
+@overflow(wrap)
+pub fn KvCache.append_seq(
+    mut cache: KvCache,
+    k_seq: [f64],
+    v_seq: [f64],
+    seq_len: u64,
+) -> u64 fails { bml.core.Error } {
+    if seq_len == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let kv_dim = cache.n_kv_heads * cache.head_dim
+    let expected = seq_len * kv_dim
+    if k_seq.len() != expected {
+        fail bml.core.Error.DimensionMismatch { lhs: k_seq.len(), rhs: expected }
+    }
+    if v_seq.len() != expected {
+        fail bml.core.Error.DimensionMismatch { lhs: v_seq.len(), rhs: expected }
+    }
+    if seq_len > cache.max_seq_len - cache.cur_len {
+        fail bml.core.Error.IndexOutOfBounds { index: cache.cur_len + seq_len - 1, len: cache.max_seq_len }
+    }
+    let start_pos = cache.cur_len
+    let head_stride = cache.max_seq_len * cache.head_dim
+    let hd = cache.head_dim
+    let ks = cache.k_buf.view_of_mut()
+    let vs = cache.v_buf.view_of_mut()
+    let t: u64 = 0
+    while t < seq_len {
+        let tok_off = t * kv_dim
+        let dst_pos = start_pos + t
+        let h: u64 = 0
+        while h < cache.n_kv_heads {
+            let src_off = tok_off + h * hd
+            let dst_off = h * head_stride + dst_pos * hd
+            let _ = std.slice.copy_from<f64>(mut ks[dst_off..(dst_off + hd)], k_seq[src_off..(src_off + hd)])
+            let _ = std.slice.copy_from<f64>(mut vs[dst_off..(dst_off + hd)], v_seq[src_off..(src_off + hd)])
+            h += 1
+        }
+        t += 1
+    }
+    cache.cur_len = start_pos + seq_len
+    start_pos
+}
+
+/// Borrow the contiguous cached keys `[cur_len, head_dim]` for `kv_head`.
+pub fn KvCache.k_head_view(cache: KvCache, kv_head: u64) -> [f64] from { cache } fails { bml.core.Error } {
+    if kv_head >= cache.n_kv_heads {
+        fail bml.core.Error.IndexOutOfBounds { index: kv_head, len: cache.n_kv_heads }
+    }
+    let head_stride = cache.max_seq_len * cache.head_dim
+    let base = kv_head * head_stride
+    let len = cache.cur_len * cache.head_dim
+    cache.k_buf[base..(base + len)]
+}
+
+/// Borrow the contiguous cached values `[cur_len, head_dim]` for `kv_head`.
+pub fn KvCache.v_head_view(cache: KvCache, kv_head: u64) -> [f64] from { cache } fails { bml.core.Error } {
+    if kv_head >= cache.n_kv_heads {
+        fail bml.core.Error.IndexOutOfBounds { index: kv_head, len: cache.n_kv_heads }
+    }
+    let head_stride = cache.max_seq_len * cache.head_dim
+    let base = kv_head * head_stride
+    let len = cache.cur_len * cache.head_dim
+    cache.v_buf[base..(base + len)]
+}
+
+/// Borrow a single cached key vector `[head_dim]` for `(kv_head, pos)`.
+pub fn KvCache.k_at(cache: KvCache, kv_head: u64, pos: u64) -> [f64] from { cache } fails { bml.core.Error } {
+    if kv_head >= cache.n_kv_heads {
+        fail bml.core.Error.IndexOutOfBounds { index: kv_head, len: cache.n_kv_heads }
+    }
+    if pos >= cache.cur_len {
+        fail bml.core.Error.IndexOutOfBounds { index: pos, len: cache.cur_len }
+    }
+    let off = (kv_head * cache.max_seq_len + pos) * cache.head_dim
+    cache.k_buf[off..(off + cache.head_dim)]
+}
+
+/// Borrow a single cached value vector `[head_dim]` for `(kv_head, pos)`.
+pub fn KvCache.v_at(cache: KvCache, kv_head: u64, pos: u64) -> [f64] from { cache } fails { bml.core.Error } {
+    if kv_head >= cache.n_kv_heads {
+        fail bml.core.Error.IndexOutOfBounds { index: kv_head, len: cache.n_kv_heads }
+    }
+    if pos >= cache.cur_len {
+        fail bml.core.Error.IndexOutOfBounds { index: pos, len: cache.cur_len }
+    }
+    let off = (kv_head * cache.max_seq_len + pos) * cache.head_dim
+    cache.v_buf[off..(off + cache.head_dim)]
+}
+
+/// Full-model collection of pre-allocated per-layer `KvCache` instances.
+pub struct ModelKvCache {
+    pub layers: Vec<KvCache>
+    pub max_seq_len: u64
+    pub n_kv_heads: u64
+    pub head_dim: u64
+}
+
+/// Pre-allocate `n_layers` static `KvCache` instances.
+pub fn ModelKvCache.new(
+    n_layers: u64,
+    max_seq_len: u64,
+    n_kv_heads: u64,
+    head_dim: u64,
+) -> ModelKvCache fails { bml.core.Error } {
+    if n_layers == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_KV_CONFIG }
+    }
+    let layers = std.Vec.with_capacity<KvCache>(n_layers)
+    for _ in 0..n_layers {
+        layers.push(KvCache.new(max_seq_len, n_kv_heads, head_dim)?)
+    }
+    ModelKvCache {
+        layers: move layers,
+        max_seq_len,
+        n_kv_heads,
+        head_dim,
+    }
+}
+
+/// Number of layers stored in the cache.
+pub fn ModelKvCache.layer_count(cache: ModelKvCache) -> u64 {
+    cache.layers.len()
+}
+
+/// Current sequence cursor (position of layer 0).
+pub fn ModelKvCache.pos(cache: ModelKvCache) -> u64 {
+    if cache.layers.is_empty() { 0 } else { cache.layers[0].pos() }
+}
+
+/// Reset all per-layer KV caches to position `0` in O(n_layers).
+pub fn ModelKvCache.reset(mut cache: ModelKvCache) {
+    let i: u64 = 0
+    while i < cache.layers.len() {
+        KvCache.reset(mut cache.layers[i])
+        i += 1
+    }
+}
