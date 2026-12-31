@@ -1,0 +1,293 @@
+namespace bml.frame
+
+priv fn assert_close(actual: f64, expected: f64, tol: f64) {
+    assert std.f64.is_finite(actual)
+    let diff = (actual - expected).abs()
+    assert diff <= tol
+}
+
+priv fn assert_rel_close(actual: f64, expected: f64, rtol: f64) {
+    assert std.f64.is_finite(actual)
+    let scale = if expected.abs() > 1.0 { expected.abs() } else { 1.0 }
+    assert (actual - expected).abs() <= rtol * scale
+}
+
+test "anchored welford large-offset std precision" {
+    // 1e16 + 1.0 rounds to 1e16 in f64 (ulp(1e16) == 2.0), so unanchored Welford
+    // loses the mean shift and computes std([1e16, 1e16 + 2.0]) == 2.0 instead of sqrt(2.0).
+    let base = 1.0e16
+    let c = Column.from_f64("big", [base, base + 2.0, base, base + 2.0, base])
+
+    let estd = c.expanding_std()?
+    assert estd.is_null(0)?
+    assert_close(estd.get_f64(1)?, 2.0f64.sqrt(), 1e-12)
+    assert_close(estd.get_f64(2)?, (4.0f64 / 3.0f64).sqrt(), 1e-12)
+    assert_close(estd.get_f64(3)?, (4.0f64 / 3.0f64).sqrt(), 1e-12)
+    assert_close(estd.get_f64(4)?, 1.2f64.sqrt(), 1e-12)
+
+    let emean = c.expanding_mean()?
+    assert emean.get_f64(0)? == base
+    assert emean.get_f64(1)? == base
+    assert emean.get_f64(2)? == base
+
+    // Rolling window = 3 crosses block boundary at i=3 ([1e16+2, 1e16, 1e16+2]) and i=4 ([1e16, 1e16+2, 1e16]).
+    let rstd3 = c.rolling_std(3, 1)?
+    assert rstd3.is_null(0)?
+    assert_close(rstd3.get_f64(1)?, 2.0f64.sqrt(), 1e-12)
+    assert_close(rstd3.get_f64(2)?, (4.0f64 / 3.0f64).sqrt(), 1e-12)
+    assert_close(rstd3.get_f64(3)?, (4.0f64 / 3.0f64).sqrt(), 1e-12)
+    assert_close(rstd3.get_f64(4)?, (4.0f64 / 3.0f64).sqrt(), 1e-12)
+
+    // Rolling window = 2 across multiple block boundaries.
+    let rstd2 = c.rolling_std(2, 1)?
+    assert rstd2.is_null(0)?
+    assert_close(rstd2.get_f64(1)?, 2.0f64.sqrt(), 1e-12)
+    assert_close(rstd2.get_f64(2)?, 2.0f64.sqrt(), 1e-12)
+    assert_close(rstd2.get_f64(3)?, 2.0f64.sqrt(), 1e-12)
+    assert_close(rstd2.get_f64(4)?, 2.0f64.sqrt(), 1e-12)
+
+    let rmean3 = c.rolling_mean(3, 1)?
+    assert rmean3.get_f64(2)? == base
+    assert rmean3.get_f64(3)? == base + 2.0
+    assert rmean3.get_f64(4)? == base
+}
+
+test "anchored welford extreme finite values never overflow mean or std" {
+    let pos = Column.from_f64("pos", [1.0e308, 1.0e308, 1.0e308])
+    let em = pos.expanding_mean()?
+    assert em.get_f64(0)? == 1.0e308
+    assert em.get_f64(1)? == 1.0e308
+    assert em.get_f64(2)? == 1.0e308
+
+    let es = pos.expanding_std()?
+    assert es.is_null(0)?
+    assert es.get_f64(1)? == 0.0
+    assert es.get_f64(2)? == 0.0
+
+    let rm = pos.rolling_mean(2, 1)?
+    assert rm.get_f64(0)? == 1.0e308
+    assert rm.get_f64(1)? == 1.0e308
+    assert rm.get_f64(2)? == 1.0e308
+
+    let rs = pos.rolling_std(2, 1)?
+    assert rs.is_null(0)?
+    assert rs.get_f64(1)? == 0.0
+    assert rs.get_f64(2)? == 0.0
+
+    // Overflowing finite sum stays +Inf (never NaN).
+    let rsum_ovf = Column.from_f64("ovf", [1.0e308, 1.0e308, 1.0]).rolling_sum(3, 1)?
+    assert rsum_ovf.get_f64(0)? == 1.0e308
+    assert rsum_ovf.get_f64(1)? == std.f64.INFINITY
+    assert rsum_ovf.get_f64(2)? == std.f64.INFINITY
+
+    let neg = Column.from_f64("neg", [-1.0e308, -1.0e308])
+    assert neg.expanding_mean()?.get_f64(1)? == -1.0e308
+    assert neg.rolling_mean(2, 1)?.get_f64(1)? == -1.0e308
+    assert neg.rolling_std(2, 1)?.get_f64(1)? == 0.0
+}
+
+test "cancelling extreme inputs stay finite zero without NaN" {
+    // Window = 4 at i=5 merges suffix [1e308, 1e308] and prefix [-1e308, -1e308].
+    let c = Column.from_f64("cancel", [0.0, 0.0, 1.0e308, 1.0e308, -1.0e308, -1.0e308])
+
+    let rm = c.rolling_mean(4, 1)?
+    assert rm.get_f64(0)? == 0.0
+    assert rm.get_f64(1)? == 0.0
+    assert_rel_close(rm.get_f64(2)?, 1.0e308 / 3.0, 1e-12)
+    assert_rel_close(rm.get_f64(3)?, 5.0e307, 1e-12)
+    assert_rel_close(rm.get_f64(4)?, 2.5e307, 1e-12)
+    assert rm.get_f64(5)? == 0.0
+
+    let rsum = c.rolling_sum(4, 1)?
+    assert rsum.get_f64(0)? == 0.0
+    assert rsum.get_f64(2)? == 1.0e308
+    assert rsum.get_f64(3)? == std.f64.INFINITY
+    assert_rel_close(rsum.get_f64(4)?, 1.0e308, 1e-12)
+    assert rsum.get_f64(5)? == 0.0
+
+    let rstd = c.rolling_std(4, 1)?
+    assert rstd.is_null(0)?
+    assert rstd.get_f64(1)? == 0.0
+    assert_rel_close(rstd.get_f64(5)?, 1.0e308 * (4.0f64 / 3.0f64).sqrt(), 1e-12)
+
+    // Expanding across cancelling extremes starting at both 0.0 and +1e308.
+    let em = c.expanding_mean()?
+    assert em.get_f64(5)? == 0.0
+    let esum = c.expanding_sum()?
+    assert esum.get_f64(5)? == 0.0
+    let estd = c.expanding_std()?
+    assert_rel_close(estd.get_f64(5)?, 1.0e308 * (4.0f64 / 5.0f64).sqrt(), 1e-12)
+
+    let c2 = Column.from_f64("cancel2", [1.0e308, 1.0e308, -1.0e308, -1.0e308])
+    let em2 = c2.expanding_mean()?
+    assert em2.get_f64(1)? == 1.0e308
+    assert_rel_close(em2.get_f64(2)?, 1.0e308 / 3.0, 1e-12)
+    assert em2.get_f64(3)? == 0.0
+    assert c2.expanding_sum()?.get_f64(3)? == 0.0
+    assert_rel_close(c2.expanding_std()?.get_f64(3)?, 1.0e308 * (4.0f64 / 3.0f64).sqrt(), 1e-12)
+}
+
+test "spike exit suffers zero subtractive corruption" {
+    let c = Column.from_f64("spike", [1.0e16, 1.0, 2.0, 3.0, 4.0])
+    let rs = c.rolling_sum(3, 1)?
+    let rm = c.rolling_mean(3, 1)?
+    let rstd = c.rolling_std(3, 1)?
+
+    // Once 1e16 exits (i=3 -> [1, 2, 3], i=4 -> [2, 3, 4]), results are exact.
+    assert rs.get_f64(3)? == 6.0
+    assert rs.get_f64(4)? == 9.0
+    assert rm.get_f64(3)? == 2.0
+    assert rm.get_f64(4)? == 3.0
+    assert_close(rstd.get_f64(3)?, 1.0, 1e-15)
+    assert_close(rstd.get_f64(4)?, 1.0, 1e-15)
+
+    // Extreme 1e100 spike exit is also exact.
+    let big_spike = Column.from_f64("big_spike", [1.0e100, 1.0, 2.0, 3.0, 4.0])
+    assert big_spike.rolling_sum(3, 1)?.get_f64(3)? == 6.0
+    assert big_spike.rolling_mean(3, 1)?.get_f64(3)? == 2.0
+    assert_close(big_spike.rolling_std(3, 1)?.get_f64(3)?, 1.0, 1e-15)
+    assert big_spike.rolling_sum(3, 1)?.get_f64(4)? == 9.0
+    assert big_spike.rolling_mean(3, 1)?.get_f64(4)? == 3.0
+    assert_close(big_spike.rolling_std(3, 1)?.get_f64(4)?, 1.0, 1e-15)
+}
+
+test "neumaier compensated rolling and expanding sum across chunk splits" {
+    // [1.0, 1e16, 1.0, -1e16] loses 1.0 under naive summation and Kahan, exact 2.0 under Neumaier.
+    let c0 = Column.from_f64("n0", [1.0, 1.0e16, 1.0, -1.0e16])
+    assert c0.expanding_sum()?.get_f64(3)? == 2.0
+    assert c0.rolling_sum(4, 1)?.get_f64(3)? == 2.0
+
+    // Test all 3 chunk-split alignments for window = 4.
+    let c1 = Column.from_f64("n1", [0.0, 1.0, 1.0e16, 1.0, -1.0e16])
+    assert c1.rolling_sum(4, 1)?.get_f64(4)? == 2.0
+
+    let c2 = Column.from_f64("n2", [0.0, 0.0, 1.0, 1.0e16, 1.0, -1.0e16])
+    assert c2.rolling_sum(4, 1)?.get_f64(5)? == 2.0
+
+    let c3 = Column.from_f64("n3", [0.0, 0.0, 0.0, 1.0, 1.0e16, 1.0, -1.0e16])
+    assert c3.rolling_sum(4, 1)?.get_f64(6)? == 2.0
+}
+
+test "non-finite public rejection and internal neumaier inf guards" {
+    // Public API rejects valid NaN, +Inf, -Inf via NonFinite { index }.
+    let nan_col = Column.from_f64("nan", [1.0, std.f64.NAN, 2.0])
+    let inf_col = Column.from_f64("inf", [1.0, std.f64.INFINITY, 2.0])
+    let ninf_col = Column.from_f64("ninf", [1.0, 2.0, -std.f64.INFINITY])
+
+    let e_nan = try { nan_col.rolling_sum(2, 1)?; false } catch { bml.core.Error.NonFinite { index } => index == 1, _ => ? }
+    assert e_nan
+    let e_inf = try { inf_col.rolling_sum(2, 1)?; false } catch { bml.core.Error.NonFinite { index } => index == 1, _ => ? }
+    assert e_inf
+    let e_ninf = try { ninf_col.expanding_std()?; false } catch { bml.core.Error.NonFinite { index } => index == 2, _ => ? }
+    assert e_ninf
+
+    // Masked (null) slots containing non-finite placeholders are normalized and skipped cleanly.
+    let masked = Column.from_f64_masked(
+        "m",
+        [1.0, std.f64.NAN, std.f64.INFINITY, 3.0, -std.f64.INFINITY, 5.0],
+        [true, false, false, true, false, true],
+    )?
+    let msum = masked.rolling_sum(4, 1)?
+    assert msum.get_f64(0)? == 1.0
+    assert msum.get_f64(3)? == 4.0
+    assert msum.get_f64(5)? == 8.0
+
+    // Internal Neumaier + Welford guards preserve +Inf / -Inf (never turning [+Inf, 1.0] into NaN).
+    let (s_pos, c_pos) = neumaier_add(std.f64.INFINITY, 0.0, 1.0)
+    assert s_pos == std.f64.INFINITY && c_pos == 0.0
+    let (s_neg, c_neg) = neumaier_add(-std.f64.INFINITY, 0.0, 1.0)
+    assert s_neg == -std.f64.INFINITY && c_neg == 0.0
+    let (s_nan, _) = neumaier_add(std.f64.INFINITY, 0.0, -std.f64.INFINITY)
+    assert s_nan.is_nan()
+
+    let m_inf = welford_combine(welford_single(std.f64.INFINITY, true), welford_single(1.0, true))
+    assert welford_sum(m_inf) == std.f64.INFINITY
+    assert welford_mean(m_inf) == std.f64.INFINITY
+    assert welford_std(m_inf).is_nan()
+
+    let m_nan = welford_combine(welford_single(std.f64.NAN, true), welford_single(1.0, true))
+    assert welford_sum(m_nan).is_nan()
+    assert welford_mean(m_nan).is_nan()
+    assert welford_std(m_nan).is_nan()
+}
+
+test "rolling scratch bounds window_eq_1 window_gt_n and multi-block nulls" {
+    let vals: Vec<f64> = [2.0, 0.0, 4.0, 6.0, 0.0, 0.0, 8.0, 10.0, 0.0, 12.0, 14.0]
+    let mask: Vec<bool> = [true, false, true, true, false, false, true, true, false, true, true]
+    let c = Column.from_f64_masked("w", vals.clone(), mask.clone())?
+
+    // window == 1
+    let r1_sum = c.rolling_sum(1, 1)?
+    let r1_mean = c.rolling_mean(1, 1)?
+    let r1_std = c.rolling_std(1, 1)?
+    for i in 0..vals.len() {
+        assert r1_std.is_null(i)?
+        if mask[i] {
+            assert r1_sum.get_f64(i)? == vals[i]
+            assert r1_mean.get_f64(i)? == vals[i]
+        } else {
+            assert r1_sum.is_null(i)?
+            assert r1_mean.is_null(i)?
+        }
+    }
+
+    // window > n (huge window proves O(min(window, n)) scratch does not allocate O(window))
+    let huge_w: u64 = 1_000_000_000
+    let rh_sum = c.rolling_sum(huge_w, 1)?
+    let rh_mean = c.rolling_mean(huge_w, 1)?
+    let rh_std = c.rolling_std(huge_w, 1)?
+    let e_sum = c.expanding_sum()?
+    let e_mean = c.expanding_mean()?
+    let e_std = c.expanding_std()?
+    for i in 0..vals.len() {
+        assert rh_sum.is_null(i)? == e_sum.is_null(i)?
+        if !rh_sum.is_null(i)? {
+            assert_close(rh_sum.get_f64(i)?, e_sum.get_f64(i)?, 1e-12)
+            assert_close(rh_mean.get_f64(i)?, e_mean.get_f64(i)?, 1e-12)
+        }
+        assert rh_std.is_null(i)? == e_std.is_null(i)?
+        if !rh_std.is_null(i)? {
+            assert_close(rh_std.get_f64(i)?, e_std.get_f64(i)?, 1e-12)
+        }
+    }
+
+    // Cross-check window = 3 across 4 blocks (including all-null span and partial tail)
+    // against direct per-window brute force.
+    let w: u64 = 3
+    let r3_sum = c.rolling_sum(w, 1)?
+    let r3_mean = c.rolling_mean(w, 1)?
+    let r3_std = c.rolling_std(w, 1)?
+    for i in 0..vals.len() {
+        let start: u64 = if i + 1 >= w { i + 1 - w } else { 0 }
+        let cnt: u64 = 0
+        let s: f64 = 0.0
+        for k in start..(i + 1) {
+            if mask[k] {
+                cnt += 1
+                s += vals[k]
+            }
+        }
+        if cnt == 0 {
+            assert r3_sum.is_null(i)?
+            assert r3_mean.is_null(i)?
+            assert r3_std.is_null(i)?
+        } else {
+            let m = s / cnt.to_f64()
+            assert_close(r3_sum.get_f64(i)?, s, 1e-12)
+            assert_close(r3_mean.get_f64(i)?, m, 1e-12)
+            if cnt < 2 {
+                assert r3_std.is_null(i)?
+            } else {
+                let ss: f64 = 0.0
+                for k in start..(i + 1) {
+                    if mask[k] {
+                        let d = vals[k] - m
+                        ss += d * d
+                    }
+                }
+                let expected_std = (ss / (cnt - 1).to_f64()).sqrt()
+                assert_close(r3_std.get_f64(i)?, expected_std, 1e-12)
+            }
+        }
+    }
+}

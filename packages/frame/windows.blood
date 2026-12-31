@@ -4,10 +4,12 @@ namespace bml.frame
 // over numeric columns (`F64`, `F32`, `I64`), returning `F64` columns.
 //
 // Algorithmic guarantees:
-// - `expanding_{sum,mean,std,min,max}`: single-pass O(N) Welford + Kahan compensated prefix state.
+// - `expanding_{sum,mean,std,min,max}`: single-pass O(N) local-anchor Welford + Neumaier compensated
+//   prefix state with overflow-safe scaling.
 // - `rolling_{min,max}`: single-pass O(N) monotonic index deque (each row pushed and evicted <= 1 time).
-// - `rolling_{sum,mean,std}`: O(N) subtraction-free Chan-Golub-LeVeque chunked prefix/suffix Welford
-//   monoid queue (`<= 3` associative combines per row, zero downdate cancellation!).
+// - `rolling_{sum,mean,std}`: O(N) time, O(min(window, n)) scratch memory subtraction-free
+//   Van Herk / Gil-Werman chunked local-anchor Chan-Golub-LeVeque Welford + Neumaier monoid
+//   (`<= 2` associative combines per row, zero downdate cancellation!).
 
 @derive(Copy, Eq)
 priv enum WinStat {
@@ -22,25 +24,142 @@ priv enum WinStat {
 priv struct WelfordMonoid {
     count: u64
     sum: f64
-    mean: f64
+    sum_comp: f64
+    anchor: f64
+    mean_delta: f64
     m2: f64
+    m2_scale: f64
 }
 
 @inline(always)
 priv fn welford_empty() -> WelfordMonoid {
-    WelfordMonoid { count: 0, sum: 0.0, mean: 0.0, m2: 0.0 }
+    WelfordMonoid {
+        count: 0,
+        sum: 0.0,
+        sum_comp: 0.0,
+        anchor: 0.0,
+        mean_delta: 0.0,
+        m2: 0.0,
+        m2_scale: 1.0,
+    }
 }
 
 @inline(always)
 priv fn welford_single(x: f64, valid: bool) -> WelfordMonoid {
     if valid {
-        WelfordMonoid { count: 1, sum: x, mean: x, m2: 0.0 }
+        WelfordMonoid {
+            count: 1,
+            sum: x,
+            sum_comp: 0.0,
+            anchor: x,
+            mean_delta: 0.0,
+            m2: 0.0,
+            m2_scale: 1.0,
+        }
     } else {
         welford_empty()
     }
 }
 
-/// Associative, subtraction-free Chan-Golub-LeVeque (1979) parallel Welford combine.
+/// Finite-guarded Neumaier (1974) compensated addition: preserves `[1.0, 1e16, 1.0, -1e16] == 2.0`
+/// without turning `[+Inf, 1.0]` or `[1e308, 1e308]` into `NaN`.
+@inline(always)
+priv fn neumaier_add(sum: f64, comp: f64, x: f64) -> (f64, f64) {
+    let next = sum + x
+    if !std.f64.is_finite(next) {
+        return (next, 0.0)
+    }
+    let next_comp = if sum.abs() >= x.abs() {
+        comp + ((sum - next) + x)
+    } else {
+        comp + ((x - next) + sum)
+    }
+    (next, next_comp)
+}
+
+/// Associative Neumaier compensated sum merge.
+@inline(always)
+priv fn neumaier_combine(a_sum: f64, a_comp: f64, b_sum: f64, b_comp: f64) -> (f64, f64) {
+    let (s1, c1) = neumaier_add(a_sum, a_comp, b_sum)
+    if !std.f64.is_finite(s1) {
+        return (s1, 0.0)
+    }
+    if b_comp == 0.0 {
+        return (s1, c1)
+    }
+    neumaier_add(s1, c1, b_comp)
+}
+
+@inline(always)
+priv fn welford_mean(agg: WelfordMonoid) -> f64 {
+    agg.anchor + agg.mean_delta
+}
+
+@inline(always)
+priv fn welford_sum(agg: WelfordMonoid) -> f64 {
+    let s = agg.sum + agg.sum_comp
+    if std.f64.is_finite(s) {
+        return s
+    }
+    let m = welford_mean(agg)
+    if std.f64.is_finite(m) {
+        return m * agg.count.to_f64()
+    }
+    s
+}
+
+@inline(always)
+priv fn welford_std(agg: WelfordMonoid) -> f64 {
+    if agg.m2.is_nan() {
+        return std.f64.NAN
+    }
+    let var_scaled = if agg.m2 > 0.0 { agg.m2 / (agg.count - 1).to_f64() } else { 0.0 }
+    agg.m2_scale * var_scaled.sqrt()
+}
+
+/// Overflow-safe Chan-Golub-LeVeque `M2` combine with dynamic scale fallback (`M2 = m2_scale^2 * m2`).
+@inline(always)
+priv fn welford_combine_m2(
+    a: WelfordMonoid,
+    b: WelfordMonoid,
+    delta: f64,
+    a_mean: f64,
+    b_mean: f64,
+    weight: f64,
+) -> (f64, f64) {
+    if a.m2_scale == 1.0 && b.m2_scale == 1.0 && std.f64.is_finite(delta) && delta.abs() < 1e150 {
+        let m2_fast = a.m2 + b.m2 + (delta * delta) * weight
+        if std.f64.is_finite(m2_fast) {
+            return (m2_fast, 1.0)
+        }
+    }
+    if !std.f64.is_finite(a_mean) || !std.f64.is_finite(b_mean) {
+        return (std.f64.NAN, 1.0)
+    }
+    let base_scale = if a.m2_scale >= b.m2_scale { a.m2_scale } else { b.m2_scale }
+    if std.f64.is_finite(delta) {
+        let da = delta.abs()
+        let s0 = if da > base_scale { da } else { base_scale }
+        let s = if s0 < 1e154 && (a.m2 > 1e300 || b.m2 > 1e300) { 1e154 } else { s0 }
+        let ra = a.m2_scale / s
+        let rb = b.m2_scale / s
+        let rd = delta / s
+        let m2_scaled = (a.m2 * ra) * ra + (b.m2 * rb) * rb + (rd * rd) * weight
+        return (m2_scaled, s)
+    }
+    // `b_mean - a_mean` overflowed while both means are finite: scale by half-difference.
+    let half_delta = (b_mean * 0.5) - (a_mean * 0.5)
+    let ha = half_delta.abs()
+    let s = if ha > base_scale { ha } else { base_scale }
+    let ra = a.m2_scale / s
+    let rb = b.m2_scale / s
+    let rd = 2.0 * (half_delta / s)
+    let m2_scaled = (a.m2 * ra) * ra + (b.m2 * rb) * rb + (rd * rd) * weight
+    (m2_scaled, s)
+}
+
+/// Associative, subtraction-free local-anchor Chan-Golub-LeVeque (1979) parallel Welford combine
+/// with Neumaier compensated sum and overflow-safe convex mean / scaled `M2` fallback.
 @inline(always)
 priv fn welford_combine(a: WelfordMonoid, b: WelfordMonoid) -> WelfordMonoid {
     if a.count == 0 { return b }
@@ -49,14 +168,39 @@ priv fn welford_combine(a: WelfordMonoid, b: WelfordMonoid) -> WelfordMonoid {
     let nf = n.to_f64()
     let af = a.count.to_f64()
     let bf = b.count.to_f64()
-    let delta = b.mean - a.mean
-    let mean = a.mean + delta * (bf / nf)
-    let m2 = a.m2 + b.m2 + (delta * delta) * (af * bf / nf)
+    let wb = bf / nf
+    let weight = af * wb
+
+    let (sum, sum_comp) = neumaier_combine(a.sum, a.sum_comp, b.sum, b.sum_comp)
+
+    let anchor_diff = b.anchor - a.anchor
+    let delta = anchor_diff + (b.mean_delta - a.mean_delta)
+    let cand_mean_delta = a.mean_delta + delta * wb
+    let cand_mean = a.anchor + cand_mean_delta
+
+    let out_anchor: f64 = a.anchor
+    let out_mean_delta: f64 = cand_mean_delta
+    let a_mean = welford_mean(a)
+    let b_mean = welford_mean(b)
+    if !std.f64.is_finite(anchor_diff)
+        || !std.f64.is_finite(delta)
+        || !std.f64.is_finite(cand_mean_delta)
+        || !std.f64.is_finite(cand_mean)
+    {
+        let wa = af / nf
+        out_anchor = 0.0
+        out_mean_delta = a_mean * wa + b_mean * wb
+    }
+
+    let (m2, m2_scale) = welford_combine_m2(a, b, delta, a_mean, b_mean, weight)
     WelfordMonoid {
         count: n,
-        sum: a.sum + b.sum,
-        mean,
+        sum,
+        sum_comp,
+        anchor: out_anchor,
+        mean_delta: out_mean_delta,
         m2,
+        m2_scale,
     }
 }
 
@@ -72,7 +216,7 @@ priv fn validate_expanding_params(min_periods: u64) -> () fails { bml.core.Error
     }
 }
 
-/// `O(N)` single-pass Welford + Kahan expanding statistics (`Sum`, `Mean`, `Std`, `Min`, `Max`).
+/// `O(N)` single-pass local-anchor Welford + Neumaier expanding statistics (`Sum`, `Mean`, `Std`, `Min`, `Max`).
 priv fn expanding_welford_compute(
     c: Column,
     min_periods: u64,
@@ -84,29 +228,15 @@ priv fn expanding_welford_compute(
     let out = std.Vec.with_capacity<f64>(n)
     let out_valid = std.Vec.with_capacity<bool>(n)
 
-    let count: u64 = 0
-    let sum: f64 = 0.0
-    let kahan_c: f64 = 0.0
-    let mean: f64 = 0.0
-    let m2: f64 = 0.0
+    let acc = welford_empty()
     let lo: f64 = 0.0
     let hi: f64 = 0.0
 
     for i in 0..n {
         if mask[i] {
             let x = vals[i]
-            count += 1
-            let yk = x - kahan_c
-            let tk = sum + yk
-            kahan_c = (tk - sum) - yk
-            sum = tk
-
-            let delta = x - mean
-            mean += delta / count.to_f64()
-            let delta2 = x - mean
-            m2 += delta * delta2
-
-            if count == 1 {
+            acc = welford_combine(acc, welford_single(x, true))
+            if acc.count == 1 {
                 lo = x
                 hi = x
             } else {
@@ -115,17 +245,17 @@ priv fn expanding_welford_compute(
             }
         }
 
-        if count < min_periods || count == 0 {
+        if acc.count < min_periods || acc.count == 0 {
             out.push(0.0)
             out_valid.push(false)
         } else {
             match stat {
                 .Sum => {
-                    out.push(sum)
+                    out.push(welford_sum(acc))
                     out_valid.push(true)
                 }
                 .Mean => {
-                    out.push(mean)
+                    out.push(welford_mean(acc))
                     out_valid.push(true)
                 }
                 .Min => {
@@ -137,12 +267,11 @@ priv fn expanding_welford_compute(
                     out_valid.push(true)
                 }
                 .Std => {
-                    if count < 2 {
+                    if acc.count < 2 {
                         out.push(0.0)
                         out_valid.push(false)
                     } else {
-                        let var = if m2 > 0.0 { m2 / (count - 1).to_f64() } else { 0.0 }
-                        out.push(var.sqrt())
+                        out.push(welford_std(acc))
                         out_valid.push(true)
                     }
                 }
@@ -207,7 +336,8 @@ priv fn rolling_extremum_deque(
     Column.from_f64_masked_vecs(out_name, move out, move out_valid)?
 }
 
-/// `O(N)` subtraction-free Van Herk / Gil-Werman chunked Welford rolling moments (`Sum`, `Mean`, `Std`).
+/// `O(N)` time, `O(min(window, n))` scratch subtraction-free Van Herk / Gil-Werman chunked
+/// local-anchor Welford + Neumaier rolling moments (`Sum`, `Mean`, `Std`).
 priv fn rolling_welford_compute(
     c: Column,
     window: u64,
@@ -221,71 +351,67 @@ priv fn rolling_welford_compute(
         return Column.empty(out_name, .F64)
     }
 
-    let prefix = std.Vec.filled<WelfordMonoid>(n, welford_empty())
-    let suffix = std.Vec.filled<WelfordMonoid>(n, welford_empty())
-
-    let b_start: u64 = 0
-    while b_start < n {
-        let b_end = if b_start + window < n { b_start + window } else { n }
-        let acc_p = welford_empty()
-        for i in b_start..b_end {
-            acc_p = welford_combine(acc_p, welford_single(vals[i], mask[i]))
-            prefix[i] = acc_p
-        }
-        let acc_s = welford_empty()
-        let len_b = b_end - b_start
-        for step in 0..len_b {
-            let idx = b_end - 1 - step
-            acc_s = welford_combine(welford_single(vals[idx], mask[idx]), acc_s)
-            suffix[idx] = acc_s
-        }
-        b_start = b_end
-    }
-
+    let suffix_len: u64 = if window < n { window } else { 0 }
+    let suffix = std.Vec.filled<WelfordMonoid>(suffix_len, welford_empty())
     let out = std.Vec.with_capacity<f64>(n)
     let out_valid = std.Vec.with_capacity<bool>(n)
 
-    for i in 0..n {
-        let agg = if i < window {
-            prefix[i]
-        } else {
-            let start = i + 1 - window
-            if start % window == 0 {
-                prefix[i]
+    let b_start: u64 = 0
+    while b_start < n {
+        let rem = n - b_start
+        let len_b = if window < rem { window } else { rem }
+        let b_end = b_start + len_b
+
+        let acc_p = welford_empty()
+        for j in 0..len_b {
+            let idx = b_start + j
+            acc_p = welford_combine(acc_p, welford_single(vals[idx], mask[idx]))
+            let agg = if b_start == 0 || j + 1 == window {
+                acc_p
             } else {
-                welford_combine(suffix[start], prefix[i])
+                welford_combine(suffix[j + 1], acc_p)
+            }
+
+            if agg.count < min_periods || agg.count == 0 {
+                out.push(0.0)
+                out_valid.push(false)
+            } else {
+                match stat {
+                    .Sum => {
+                        out.push(welford_sum(agg))
+                        out_valid.push(true)
+                    }
+                    .Mean => {
+                        out.push(welford_mean(agg))
+                        out_valid.push(true)
+                    }
+                    .Std => {
+                        if agg.count < 2 {
+                            out.push(0.0)
+                            out_valid.push(false)
+                        } else {
+                            out.push(welford_std(agg))
+                            out_valid.push(true)
+                        }
+                    }
+                    _ => {
+                        out.push(0.0)
+                        out_valid.push(false)
+                    }
+                }
             }
         }
 
-        if agg.count < min_periods || agg.count == 0 {
-            out.push(0.0)
-            out_valid.push(false)
-        } else {
-            match stat {
-                .Sum => {
-                    out.push(agg.sum)
-                    out_valid.push(true)
-                }
-                .Mean => {
-                    out.push(agg.mean)
-                    out_valid.push(true)
-                }
-                .Std => {
-                    if agg.count < 2 {
-                        out.push(0.0)
-                        out_valid.push(false)
-                    } else {
-                        let var = if agg.m2 > 0.0 { agg.m2 / (agg.count - 1).to_f64() } else { 0.0 }
-                        out.push(var.sqrt())
-                        out_valid.push(true)
-                    }
-                }
-                _ => {
-                    out.push(0.0)
-                    out_valid.push(false)
-                }
+        if b_end < n {
+            let acc_s = welford_empty()
+            for step in 0..len_b {
+                let local = len_b - 1 - step
+                let idx = b_start + local
+                acc_s = welford_combine(welford_single(vals[idx], mask[idx]), acc_s)
+                suffix[local] = acc_s
             }
         }
+        b_start = b_end
     }
 
     Column.from_f64_masked_vecs(out_name, move out, move out_valid)?
