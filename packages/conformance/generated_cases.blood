@@ -604,12 +604,12 @@ pub fn check_rf_oob_and_perm(
 ) -> (u64, u64, u64, u64) fails { bml.core.Error } {
     let m_clf = bml.ml.RandomForestClassifier { n_estimators, max_depth, seed, oob_score: true }
     let f_clf = m_clf.fit(x, y_clf)?
-    let f_clf_par = provide { std.tasks.Tasks.Deterministic } { m_clf.fit_par(x, y_clf)? }
+    let f_clf_par = provide { std.tasks.Tasks.Deterministic } { bml.parallel.fit_random_forest_classifier_par(m_clf, x, y_clf)? }
     let oob_c = f_clf.oob_score()?
     let oob_c_par = f_clf_par.oob_score()?
     let m_reg = bml.ml.RandomForestRegressor { n_estimators, max_depth, seed, oob_score: true }
     let f_reg = m_reg.fit(x, y_reg)?
-    let f_reg_par = provide { std.tasks.Tasks.Deterministic } { m_reg.fit_par(x, y_reg)? }
+    let f_reg_par = provide { std.tasks.Tasks.Deterministic } { bml.parallel.fit_random_forest_regressor_par(m_reg, x, y_reg)? }
     let oob_r = f_reg.oob_score()?
     let oob_r_par = f_reg_par.oob_score()?
 
@@ -1746,7 +1746,7 @@ priv fn case_cf1868f7_array_gemm_transpose_blis_65x73() -> str fails { bml.core.
     let a32 = array_to_f32(a64)?
     let b32 = array_to_f32(b64)?
     let c64 = a64.matmul(b64)?
-    let c64_par = provide { std.tasks.Tasks.Deterministic } { a64.matmul_par(b64)? }
+    let c64_par = provide { std.tasks.Tasks.Deterministic } { bml.parallel.matmul_par(a64, b64)? }
     assert_arrays_bits_eq(c64, c64_par)?
     let c32_raw = a32.matmul(b32)?
     let c32 = array_to_f64(c32_raw)?
@@ -1794,7 +1794,7 @@ priv fn case_be9a194b_array_gemm_transpose_panel_97x259() -> str fails { bml.cor
     let a32 = array_to_f32(a64)?
     let b32 = array_to_f32(b64)?
     let c64 = a64.matmul(b64)?
-    let c64_par = provide { std.tasks.Tasks.Deterministic } { a64.matmul_par(b64)? }
+    let c64_par = provide { std.tasks.Tasks.Deterministic } { bml.parallel.matmul_par(a64, b64)? }
     assert_arrays_bits_eq(c64, c64_par)?
     let c32_raw = a32.matmul(b32)?
     let c32 = array_to_f64(c32_raw)?
@@ -9148,7 +9148,7 @@ priv fn case_7edf0493_ml_hist_gbdt_classifier_binary_nan() -> str fails { bml.co
     let in_3_y_eval = bml.array.Vector.from_f64([0.0f64, 1.0f64, 0.0f64, 1.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 0.0f64, 1.0f64, 0.0f64, 1.0f64, 0.0f64, 1.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64])
     let model = bml.ml.HistGradientBoostingClassifier { n_estimators: 20u64, learning_rate: 0.1f64, max_leaves: 6u64, max_depth: 3u64, max_bins: 255u64, l2_regularization: 0.5f64, min_samples_leaf: 8u64, seed: 0u64 }
     let fitted0 = model.fit(in_0_x_train, in_1_y_train)?
-    let fitted_par = provide { std.tasks.Tasks.Deterministic } { model.fit_par(in_0_x_train, in_1_y_train)? }
+    let fitted_par = provide { std.tasks.Tasks.Deterministic } { bml.parallel.fit_hist_gbdt_classifier_par(model, in_0_x_train, in_1_y_train)? }
     let proba0 = fitted0.predict_proba(in_2_x_eval)?
     let proba_par = fitted_par.predict_proba(in_2_x_eval)?
     assert_arrays_bits_eq(proba0, proba_par)?
@@ -9188,7 +9188,7 @@ priv fn case_1b6bbc0f_ml_hist_gbdt_regressor_nan_routing() -> str fails { bml.co
     let in_3_y_eval = bml.array.Vector.from_f64([-9.451576564f64, 5.4162099999999995f64, 2.705229256f64, -8.759684600000002f64, -0.936232736f64, -7.083396796000001f64, 8.840530000000001f64, -7.913454855999999f64, -1.368385504f64, -3.917171356f64, -0.9479789000000001f64, 2.69776f64, -3.379321044f64, 2.0382131000000006f64, -0.7513242840000001f64, -0.21272790399999986f64])
     let model = bml.ml.HistGradientBoostingRegressor { n_estimators: 20u64, learning_rate: 0.1f64, max_leaves: 6u64, max_depth: 3u64, max_bins: 255u64, l2_regularization: 0.5f64, min_samples_leaf: 8u64, seed: 0u64 }
     let fitted0 = model.fit(in_0_x_train, in_1_y_train)?
-    let fitted_par = provide { std.tasks.Tasks.Deterministic } { model.fit_par(in_0_x_train, in_1_y_train)? }
+    let fitted_par = provide { std.tasks.Tasks.Deterministic } { bml.parallel.fit_hist_gbdt_regressor_par(model, in_0_x_train, in_1_y_train)? }
     let pred0 = fitted0.predict(in_2_x_eval)?
     let pred_par = fitted_par.predict(in_2_x_eval)?
     assert_vectors_bits_eq(pred0, pred_par)?
@@ -9818,7 +9818,7 @@ priv fn case_cde295a0_ml_random_forest_classifier() -> str fails { bml.core.Erro
     let in_3_y_eval = bml.array.Vector.from_f64([0.0f64, 0.0f64, 1.0f64, 1.0f64, 2.0f64, 2.0f64])
     let model = bml.ml.RandomForestClassifier { n_estimators: 30u64, max_depth: 4u64, seed: 42u64 }
     let fitted = model.fit(in_0_x_train, in_1_y_train)?
-    let fitted_par = provide { std.tasks.Tasks.Deterministic } { model.fit_par(in_0_x_train, in_1_y_train)? }
+    let fitted_par = provide { std.tasks.Tasks.Deterministic } { bml.parallel.fit_random_forest_classifier_par(model, in_0_x_train, in_1_y_train)? }
     let predict = fitted.predict(in_2_x_eval)?
     let predict_par = fitted_par.predict(in_2_x_eval)?
     assert_vectors_bits_eq(predict, predict_par)?
@@ -9854,7 +9854,7 @@ priv fn case_dff1e8c6_ml_random_forest_regressor() -> str fails { bml.core.Error
     let in_3_y_eval = bml.array.Vector.from_f64([-3.0f64, 1.5f64, 4.0f64, 8.5f64])
     let model = bml.ml.RandomForestRegressor { n_estimators: 35u64, max_depth: 4u64, max_features: 2u64, seed: 42u64 }
     let fitted = model.fit(in_0_x_train, in_1_y_train)?
-    let fitted_par = provide { std.tasks.Tasks.Deterministic } { model.fit_par(in_0_x_train, in_1_y_train)? }
+    let fitted_par = provide { std.tasks.Tasks.Deterministic } { bml.parallel.fit_random_forest_regressor_par(model, in_0_x_train, in_1_y_train)? }
     let predict = fitted.predict(in_2_x_eval)?
     let predict_par = fitted_par.predict(in_2_x_eval)?
     assert_vectors_bits_eq(predict, predict_par)?

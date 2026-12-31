@@ -286,73 +286,6 @@ test "AdaBoostClassifier Gini SAMME matches scikit-learn 1.10.0 oracle" {
     assert (ada.score(xe, ye)? - 1.0).abs() < 1e-12
 }
 
-test "RandomForest fit_par is bit-identical across sequential, Deterministic 1T, and PoolTasks" {
-    let rng = bml.core.SplitMix64.new(12345)
-    let n: u64 = 120
-    let p: u64 = 6
-    let x_vals = std.Vec.with_capacity<f64>(n * p)
-    let y_cls_vals = std.Vec.with_capacity<f64>(n)
-    let y_reg_vals = std.Vec.with_capacity<f64>(n)
-    for _ in 0..n {
-        let f0 = rng.next_f64() * 4.0 - 2.0
-        let f1 = rng.next_f64() * 4.0 - 2.0
-        let f2 = rng.next_f64() * 4.0 - 2.0
-        let f3 = rng.next_f64() * 4.0 - 2.0
-        let f4 = rng.next_f64() * 2.0 - 1.0
-        let f5 = rng.next_f64() * 2.0 - 1.0
-        x_vals.push(f0)
-        x_vals.push(f1)
-        x_vals.push(f2)
-        x_vals.push(f3)
-        x_vals.push(f4)
-        x_vals.push(f5)
-        let score = f0 * f1 + 0.5 * f2 - 0.8 * f3
-        y_reg_vals.push(score)
-        y_cls_vals.push(if score < -0.5 { 0.0 } else if score < 0.5 { 1.0 } else { 2.0 })
-    }
-    let x = bml.array.Array.from_vec_f64(n, p, move x_vals)?
-    let y_cls = bml.array.Vector.from_vec_f64(move y_cls_vals)
-    let y_reg = bml.array.Vector.from_vec_f64(move y_reg_vals)
-
-    let rfc_cfg = RandomForestClassifier { n_estimators: 24, max_depth: 6, max_features: 3, seed: 42 }
-    let rfc_seq = rfc_cfg.fit(x, y_cls)?
-    let rfc_1t = provide { std.tasks.Tasks.Deterministic } { rfc_cfg.fit_par(x, y_cls)? }
-    let rfc_mt = provide { std.tasks.PoolTasks } { rfc_cfg.fit_par(x, y_cls)? }
-    let ps = rfc_seq.predict_proba(x)?
-    let p1 = rfc_1t.predict_proba(x)?
-    let pm = rfc_mt.predict_proba(x)?
-    for i in 0..n {
-        for c in 0..3 {
-            let bs = std.f64.to_bits(ps.get(i, c)?)
-            assert bs == std.f64.to_bits(p1.get(i, c)?)
-            assert bs == std.f64.to_bits(pm.get(i, c)?)
-        }
-    }
-    for j in 0..p {
-        let bs = std.f64.to_bits(rfc_seq.feature_importances().get(j)?)
-        assert bs == std.f64.to_bits(rfc_1t.feature_importances().get(j)?)
-        assert bs == std.f64.to_bits(rfc_mt.feature_importances().get(j)?)
-    }
-
-    let rfr_cfg = RandomForestRegressor { n_estimators: 24, max_depth: 6, max_features: 3, seed: 99 }
-    let rfr_seq = rfr_cfg.fit(x, y_reg)?
-    let rfr_1t = provide { std.tasks.Tasks.Deterministic } { rfr_cfg.fit_par(x, y_reg)? }
-    let rfr_mt = provide { std.tasks.PoolTasks } { rfr_cfg.fit_par(x, y_reg)? }
-    let rs = rfr_seq.predict(x)?
-    let r1 = rfr_1t.predict(x)?
-    let rm = rfr_mt.predict(x)?
-    for i in 0..n {
-        let bs = std.f64.to_bits(rs.get(i)?)
-        assert bs == std.f64.to_bits(r1.get(i)?)
-        assert bs == std.f64.to_bits(rm.get(i)?)
-    }
-    for j in 0..p {
-        let bs = std.f64.to_bits(rfr_seq.feature_importances().get(j)?)
-        assert bs == std.f64.to_bits(rfr_1t.feature_importances().get(j)?)
-        assert bs == std.f64.to_bits(rfr_mt.feature_importances().get(j)?)
-    }
-}
-
 test "RandomForest n_estimators=100 default, out-of-bag oob_score, and permutation_importance" {
     let rng = bml.core.SplitMix64.new(54321)
     let n: u64 = 120
@@ -377,22 +310,18 @@ test "RandomForest n_estimators=100 default, out-of-bag oob_score, and permutati
     let y_cls = bml.array.Vector.from_vec_f64(move y_cls_vals)
     let y_reg = bml.array.Vector.from_vec_f64(move y_reg_vals)
 
-    // Default n_estimators == 100 + oob_score == true across fit and fit_par
+    // Default n_estimators == 100 + oob_score == true
     let rfc_cfg = RandomForestClassifier { oob_score: true, seed: 42 }
     let rfc = rfc_cfg.fit(x, y_cls)?
     assert rfc.n_estimators() == 100
     let oob_c = rfc.oob_score()?
     assert oob_c >= 0.85 && oob_c <= 1.0
-    let rfc_par = provide { std.tasks.PoolTasks } { rfc_cfg.fit_par(x, y_cls)? }
-    assert std.f64.to_bits(oob_c) == std.f64.to_bits(rfc_par.oob_score()?)
 
     let rfr_cfg = RandomForestRegressor { oob_score: true, seed: 42 }
     let rfr = rfr_cfg.fit(x, y_reg)?
     assert rfr.n_estimators() == 100
     let oob_r = rfr.oob_score()?
     assert oob_r >= 0.80 && oob_r <= 1.0
-    let rfr_par = provide { std.tasks.PoolTasks } { rfr_cfg.fit_par(x, y_reg)? }
-    assert std.f64.to_bits(oob_r) == std.f64.to_bits(rfr_par.oob_score()?)
 
     // Disabled oob_score fails cleanly with code 44
     let rfc_no_oob = (RandomForestClassifier { n_estimators: 5, seed: 1 }).fit(x, y_cls)?

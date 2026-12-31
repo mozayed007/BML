@@ -722,14 +722,18 @@ priv fn ad_fit_pred_hgb_fold(
     let x_va = gather_rows(tab_all, va_idxs)?
     let y_tr_f = std.Vec.with_capacity<f64>(tr_idxs.len())
     for idx in tr_idxs { y_tr_f.push(labels[idx].to_f64()) }
-    let fit = (bml.ml.HistGradientBoostingClassifier {
-        n_estimators: 90,
-        learning_rate: 0.06,
-        max_leaves: 12,
-        min_samples_leaf: 15,
-        l2_regularization: 2.0,
-        seed: 42,
-    }).fit_par(x_tr, bml.array.Vector.from_vec_f64(move y_tr_f))?
+    let fit = bml.parallel.fit_hist_gbdt_classifier_par(
+        bml.ml.HistGradientBoostingClassifier {
+            n_estimators: 90,
+            learning_rate: 0.06,
+            max_leaves: 12,
+            min_samples_leaf: 15,
+            l2_regularization: 2.0,
+            seed: 42,
+        },
+        x_tr,
+        bml.array.Vector.from_vec_f64(move y_tr_f),
+    )?
     fit.predict_proba(x_va)?
 }
 

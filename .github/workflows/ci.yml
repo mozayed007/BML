@@ -19,11 +19,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Install pinned Blood 0.0.26 compiler
+      - name: Install pinned Blood 0.0.28 compiler
         run: |
           bash tools/bootstrap-blood.sh
           mkdir -p "$HOME/.local/bin"
-          ln -sfn "$HOME/.local/blood-0.0.26/blood" "$HOME/.local/bin/blood"
+          ln -sfn "$HOME/.local/blood-0.0.28/blood" "$HOME/.local/bin/blood"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/blood" --version
 
@@ -79,8 +79,110 @@ jobs:
           set -o pipefail
           blood --db /tmp/bml-ci-db lint 2>&1 | tee /tmp/bml-lint.txt
           grep -qx "ok: 0 lint findings" /tmp/bml-lint.txt
+          blood --db /tmp/bml-ci-db lint packages/parallel 2>&1 | tee /tmp/bml-parallel-lint.txt
+          grep -qx "ok: 0 lint findings" /tmp/bml-parallel-lint.txt
           blood --db /tmp/bml-ci-db lint benchmarks/micro 2>&1 | tee /tmp/bml-micro-lint.txt
           grep -qx "ok: 0 lint findings" /tmp/bml-micro-lint.txt
+
+      - name: Verify external consumer blood pkg add + frozen caps-free check and test
+        env:
+          BLOOD_PKG_ALLOW_LOCAL: "1"
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/bml-ci-ext-src /tmp/bml-ci-ext-consumer
+          git clone --quiet . /tmp/bml-ci-ext-src
+          SHA="$(git -C /tmp/bml-ci-ext-src rev-parse HEAD)"
+
+          # 1. Verify standalone external resolution and caps: [] check for all 11 default libraries.
+          for spec in \
+            "bml.core:packages/core" \
+            "bml.array:packages/array" \
+            "bml.linalg:packages/linalg" \
+            "bml.sci:packages/sci" \
+            "bml.frame:packages/frame" \
+            "bml.statsmodels:packages/statsmodels" \
+            "bml.ml:packages/ml" \
+            "bml.torch:packages/torch" \
+            "bml.vision:packages/vision" \
+            "bml.audio:packages/audio" \
+            "bml.ptx:packages/ptx"
+          do
+            pkg_name="${spec%%:*}"
+            pkg_path="${spec#*:}"
+            dir="/tmp/bml-ci-ext-consumer/solo-${pkg_name}"
+            db="/tmp/bml-ci-ext-consumer/db-solo-${pkg_name}"
+            mkdir -p "$dir"
+            (
+              cd "$dir"
+              printf 'Package { name: "consumer", caps: [] }\n' > package.blood
+              printf 'namespace consumer\ntest "ok" { assert true }\n' > lib.blood
+              blood pkg add "file:///tmp/bml-ci-ext-src" --rev "$SHA" --path "$pkg_path" --name "$pkg_name" >/dev/null
+              blood pkg fetch --offline --frozen >/dev/null
+              blood --db "$db" check --frozen --all-errors >/dev/null
+              blood --db "$db" test >/dev/null
+            )
+            echo "ok: external caps:[] ${pkg_name}"
+          done
+
+          # 2. Execute cross-library pure-Blood consumer smoke test under caps: [].
+          dir="/tmp/bml-ci-ext-consumer/multi-pure"
+          db="/tmp/bml-ci-ext-consumer/db-multi-pure"
+          mkdir -p "$dir"
+          (
+            cd "$dir"
+            printf 'Package { name: "consumer_multi", caps: [] }\n' > package.blood
+            cat > lib.blood <<'EOF_MULTI'
+          namespace consumer_multi
+          test "external pure libraries run under caps: []" {
+              assert bml.array.dot_f64_slices([1.0, 2.0], [1.0, 3.0]) == 7.0
+              let x = bml.array.Array.from_f64(4, 1, [1.0, 2.0, 3.0, 4.0])?
+              let y = bml.array.Vector.from_f64([2.0, 4.0, 6.0, 8.0])
+              let fit = (bml.ml.Ridge { alpha: 0.0, fit_intercept: false }).fit(x, y)?
+              assert (fit.coefficients().get(0)? - 2.0).abs() < 1e-9
+              let v = bml.array.Vector.from_f64([1.0, 2.0, 3.0])
+              assert (bml.sci.median(v)? - 2.0).abs() < 1e-12
+              let col = bml.frame.Column.from_f64("x", [1.0, 2.0, 3.0])
+              assert col.len() == 3
+              let gs = bml.torch.GradScaler.default_fp16()
+              assert gs.is_enabled()
+          }
+          EOF_MULTI
+            for spec in \
+              "bml.array:packages/array" \
+              "bml.ml:packages/ml" \
+              "bml.sci:packages/sci" \
+              "bml.frame:packages/frame" \
+              "bml.torch:packages/torch"
+            do
+              blood pkg add "file:///tmp/bml-ci-ext-src" --rev "$SHA" --path "${spec#*:}" --name "${spec%%:*}" >/dev/null
+            done
+            blood pkg fetch --offline --frozen >/dev/null
+            blood --db "$db" check --frozen --all-errors
+            blood --db "$db" test
+          )
+
+          # 3. Verify opt-in external bml.parallel consumer with explicit .Scheduler cap.
+          dir="/tmp/bml-ci-ext-consumer/optin-parallel"
+          db="/tmp/bml-ci-ext-consumer/db-optin-parallel"
+          mkdir -p "$dir"
+          (
+            cd "$dir"
+            printf 'Package { name: "consumer_par", caps: [.Scheduler], test_caps: [.Scheduler] }\n' > package.blood
+            cat > lib.blood <<'EOF_PAR'
+          namespace consumer_par
+          test "external bml.parallel runs under caps: [.Scheduler]" {
+              let a = bml.array.Array.from_f64(2, 2, [1.0, 2.0, 3.0, 4.0])?
+              let b = bml.array.Array.from_f64(2, 2, [5.0, 6.0, 7.0, 8.0])?
+              let c = provide { std.tasks.PoolTasks } { bml.parallel.matmul_par(a, b)? }
+              assert (c.get(0, 0)? - 19.0).abs() < 1e-12
+          }
+          EOF_PAR
+            blood pkg add "file:///tmp/bml-ci-ext-src" --rev "$SHA" --path packages/array --name bml.array >/dev/null
+            blood pkg add "file:///tmp/bml-ci-ext-src" --rev "$SHA" --path packages/parallel --name bml.parallel --caps Scheduler >/dev/null
+            blood pkg fetch --offline --frozen >/dev/null
+            blood --db "$db" check --frozen --all-errors
+            blood --db "$db" test
+          )
 
       - name: Build and run real-dataset examples
         run: |

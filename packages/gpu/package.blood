@@ -3,10 +3,10 @@ Package {
     version: "0.1.0"
     caps: []
     deps: [
-        Dep { name: "bml.core", source: .Path { path: "../core" } }
-        Dep { name: "bml.array", source: .Path { path: "../array" } }
-        Dep { name: "bml.ptx", source: .Path { path: "../ptx" } }
-        Dep { name: "bml.torch", source: .Path { path: "../torch" } }
+        Dep { name: "bml.core" }
+        Dep { name: "bml.array" }
+        Dep { name: "bml.ptx" }
+        Dep { name: "bml.torch" }
         Dep { name: "gpu", source: .Blood }
     ]
     ffi: Ffi {
@@ -26,7 +26,7 @@ Package {
     }
     test_deps: [
         Dep { name: "verify", source: .Blood }
-        Dep { name: "bml.vision", source: .Path { path: "../vision" } }
-        Dep { name: "bml.audio", source: .Path { path: "../audio" } }
+        Dep { name: "bml.vision" }
+        Dep { name: "bml.audio" }
     ]
 }

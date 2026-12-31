@@ -622,14 +622,18 @@ priv fn mm_fit_predict_4(
     let lr_p = std.Vec.with_capacity<f64>(n_va)
     for i in 0..n_va { lr_p.push(lr_pa.get(i, 1)?) }
 
-    let hgb_fit = (bml.ml.HistGradientBoostingClassifier {
-        n_estimators: 110,
-        learning_rate: 0.035,
-        max_leaves: 5,
-        min_samples_leaf: 50,
-        l2_regularization: 10.0,
-        seed: 42,
-    }).fit_par(x_tr, y_tr)?
+    let hgb_fit = bml.parallel.fit_hist_gbdt_classifier_par(
+        bml.ml.HistGradientBoostingClassifier {
+            n_estimators: 110,
+            learning_rate: 0.035,
+            max_leaves: 5,
+            min_samples_leaf: 50,
+            l2_regularization: 10.0,
+            seed: 42,
+        },
+        x_tr,
+        y_tr,
+    )?
     let hgb_fwd = hgb_fit.predict_proba(x_va)?
     let hgb_rev = hgb_fit.predict_proba(mm_negate_array(x_va)?)?
     let hgb_p = std.Vec.with_capacity<f64>(n_va)
@@ -788,14 +792,18 @@ pub fn march_mania_invariance_sig(data_dir: str) -> f64 needs { std.sys.Fs, std.
     let reg_csv = std.sys.Fs.read_text(join_path(data_dir, "march-mania/MRegularSeasonCompactResults.csv"))?
     let (seeds, tourney, reg) = mm_parse_raw_csvs(seeds_csv, tourn_csv, reg_csv)?
     let d = mm_build_from_raw(seeds, tourney, reg)?
-    let hgb = (bml.ml.HistGradientBoostingClassifier {
-        n_estimators: 110,
-        learning_rate: 0.035,
-        max_leaves: 5,
-        min_samples_leaf: 50,
-        l2_regularization: 10.0,
-        seed: 42,
-    }).fit_par(d.x_tr, d.y_tr)?
+    let hgb = bml.parallel.fit_hist_gbdt_classifier_par(
+        bml.ml.HistGradientBoostingClassifier {
+            n_estimators: 110,
+            learning_rate: 0.035,
+            max_leaves: 5,
+            min_samples_leaf: 50,
+            l2_regularization: 10.0,
+            seed: 42,
+        },
+        d.x_tr,
+        d.y_tr,
+    )?
     d.quality_sum + hgb.predict_proba(d.x_va)?.sum()
 }
 
@@ -854,7 +862,7 @@ pub fn run_march_mania_bench(data_dir: str, warmup: u64, samples: u64) -> MarchM
         let _ = mm_fit_predict_seed_lr(d.x_tr, d.y_tr, d.x_va)?
         let sc = bml.ml.StandardScaler {}.fit(l_tr_all)?
         let _ = (bml.ml.LogisticRegression { C: 0.12, fit_intercept: true, max_iter: 200, tol: 1.0e-9, solver: .NewtonCholesky }).fit(sc.transform(l_tr_all)?, d.y_tr)?
-        let _ = (bml.ml.HistGradientBoostingClassifier { n_estimators: 110, learning_rate: 0.035, max_leaves: 5, min_samples_leaf: 50, l2_regularization: 10.0, seed: 42 }).fit_par(d.x_tr, d.y_tr)?
+        let _ = bml.parallel.fit_hist_gbdt_classifier_par(bml.ml.HistGradientBoostingClassifier { n_estimators: 110, learning_rate: 0.035, max_leaves: 5, min_samples_leaf: 50, l2_regularization: 10.0, seed: 42 }, d.x_tr, d.y_tr)?
     }
     let ml_times: Vec<u64> = []
     let seed_p_last: Vec<f64> = []
@@ -867,7 +875,7 @@ pub fn run_march_mania_bench(data_dir: str, warmup: u64, samples: u64) -> MarchM
         let sc = bml.ml.StandardScaler {}.fit(l_tr_all)?
         let lr_fit = (bml.ml.LogisticRegression { C: 0.12, fit_intercept: true, max_iter: 200, tol: 1.0e-9, solver: .NewtonCholesky }).fit(sc.transform(l_tr_all)?, d.y_tr)?
         let lr_pa = lr_fit.predict_proba(sc.transform(l_va_all)?)?
-        let hgb_fit = (bml.ml.HistGradientBoostingClassifier { n_estimators: 110, learning_rate: 0.035, max_leaves: 5, min_samples_leaf: 50, l2_regularization: 10.0, seed: 42 }).fit_par(d.x_tr, d.y_tr)?
+        let hgb_fit = bml.parallel.fit_hist_gbdt_classifier_par(bml.ml.HistGradientBoostingClassifier { n_estimators: 110, learning_rate: 0.035, max_leaves: 5, min_samples_leaf: 50, l2_regularization: 10.0, seed: 42 }, d.x_tr, d.y_tr)?
         let hf = hgb_fit.predict_proba(d.x_va)?
         let hr = hgb_fit.predict_proba(x_va_neg)?
         let t_b = std.perf.now_ns()

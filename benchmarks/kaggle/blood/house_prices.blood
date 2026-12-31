@@ -514,15 +514,19 @@ priv fn hp_fit_predict_5(
         tol: 1.0e-4,
         fit_scale: true,
     }).fit_mad(x_tr, y_tr)?
-    let m_gbr = (bml.ml.HistGradientBoostingRegressor {
-        loss: .SquaredError,
-        n_estimators: 180,
-        learning_rate: 0.05,
-        max_leaves: 15,
-        min_samples_leaf: 8,
-        l2_regularization: 2.0,
-        seed: 42,
-    }).fit_par(x_tr_tree, y_tr)?
+    let m_gbr = bml.parallel.fit_hist_gbdt_regressor_par(
+        bml.ml.HistGradientBoostingRegressor {
+            loss: .SquaredError,
+            n_estimators: 180,
+            learning_rate: 0.05,
+            max_leaves: 15,
+            min_samples_leaf: 8,
+            l2_regularization: 2.0,
+            seed: 42,
+        },
+        x_tr_tree,
+        y_tr,
+    )?
 
     let pr = m_ridge.predict(x_va)?.to_f64_vec()
     let pl = m_lasso.predict(x_va)?.to_f64_vec()
@@ -805,33 +809,41 @@ pub fn run_house_prices_bench(data_dir: str, warmup: u64, samples: u64) -> House
         let _ = csum
     }
 
-    // Stage 3: 5-fold HistGradientBoostingRegressor (.fit_par)
+    // Stage 3: 5-fold HistGradientBoostingRegressor (bml.parallel)
     for _ in 0..warmup {
         for fi in 0..folds.len() {
-            let _ = (bml.ml.HistGradientBoostingRegressor {
-                loss: .SquaredError,
-                n_estimators: 180,
-                learning_rate: 0.05,
-                max_leaves: 15,
-                min_samples_leaf: 8,
-                l2_regularization: 2.0,
-                seed: 42,
-            }).fit_par(preps[fi].x_tr_tree, preps[fi].y_tr)?
+            let _ = bml.parallel.fit_hist_gbdt_regressor_par(
+                bml.ml.HistGradientBoostingRegressor {
+                    loss: .SquaredError,
+                    n_estimators: 180,
+                    learning_rate: 0.05,
+                    max_leaves: 15,
+                    min_samples_leaf: 8,
+                    l2_regularization: 2.0,
+                    seed: 42,
+                },
+                preps[fi].x_tr_tree,
+                preps[fi].y_tr,
+            )?
         }
     }
     let gbr_times: Vec<u64> = []
     for _ in 0..samples {
         let t0 = std.perf.now_ns()
         for fi in 0..folds.len() {
-            let _ = (bml.ml.HistGradientBoostingRegressor {
-                loss: .SquaredError,
-                n_estimators: 180,
-                learning_rate: 0.05,
-                max_leaves: 15,
-                min_samples_leaf: 8,
-                l2_regularization: 2.0,
-                seed: 42,
-            }).fit_par(preps[fi].x_tr_tree, preps[fi].y_tr)?
+            let _ = bml.parallel.fit_hist_gbdt_regressor_par(
+                bml.ml.HistGradientBoostingRegressor {
+                    loss: .SquaredError,
+                    n_estimators: 180,
+                    learning_rate: 0.05,
+                    max_leaves: 15,
+                    min_samples_leaf: 8,
+                    l2_regularization: 2.0,
+                    seed: 42,
+                },
+                preps[fi].x_tr_tree,
+                preps[fi].y_tr,
+            )?
         }
         let t1 = std.perf.now_ns()
         gbr_times.push(t1 - t0)

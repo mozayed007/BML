@@ -605,66 +605,6 @@ pub fn Array.matmul(a: Array, b: Array) -> Array fails { bml.core.Error } {
     }
 }
 
-/// Deterministic multicore matrix product using `std.tasks` and cache-blocked SIMD GEMM.
-/// Splits output row blocks deterministically so `Tasks.Deterministic` (1T) and `PoolTasks` (multicore)
-/// produce bit-identical IEEE-754 output. Output is f32 only when both operands are f32.
-pub fn Array.matmul_par(a: Array, b: Array) -> Array needs { std.tasks.Tasks } fails { bml.core.Error } {
-    if a.cols != b.rows {
-        fail bml.core.Error.DimensionMismatch { lhs: a.cols, rhs: b.rows }
-    }
-    let m = a.rows
-    let k = a.cols
-    let n = b.cols
-    match (a.data, b.data) {
-        (.F64(av), .F64(bv)) => {
-            let cv = std.Vec.filled<f64>(m * n, 0.0)
-            gemm_f64_par_into(av.view_of(), bv.view_of(), mut cv.view_of_mut(), m, k, n)
-            Array { data: Data.F64(move cv), rows: m, cols: n }
-        }
-        (.F32(av), .F32(bv)) => {
-            let cv = std.Vec.filled<f32>(m * n, 0.0f32)
-            gemm_f32_par_into(av.view_of(), bv.view_of(), mut cv.view_of_mut(), m, k, n)
-            Array { data: Data.F32(move cv), rows: m, cols: n }
-        }
-        _ => {
-            let av = a.to_f64_vec()
-            let bv = b.to_f64_vec()
-            let cv = std.Vec.filled<f64>(m * n, 0.0)
-            gemm_f64_par_into(av.view_of(), bv.view_of(), mut cv.view_of_mut(), m, k, n)
-            Array { data: Data.F64(move cv), rows: m, cols: n }
-        }
-    }
-}
-
-/// Deterministic multicore matrix product `A @ B^T` using `std.tasks` (`1T == 4T` bit-identical).
-pub fn Array.matmul_nt_par(a: Array, b: Array) -> Array needs { std.tasks.Tasks } fails { bml.core.Error } {
-    if a.cols != b.cols {
-        fail bml.core.Error.DimensionMismatch { lhs: a.cols, rhs: b.cols }
-    }
-    let m = a.rows
-    let k = a.cols
-    let n = b.rows
-    match (a.data, b.data) {
-        (.F64(av), .F64(bv)) => {
-            let cv = std.Vec.filled<f64>(m * n, 0.0)
-            gemm_f64_nt_par_into(av.view_of(), bv.view_of(), mut cv.view_of_mut(), m, k, n)
-            Array { data: Data.F64(move cv), rows: m, cols: n }
-        }
-        (.F32(av), .F32(bv)) => {
-            let cv = std.Vec.filled<f32>(m * n, 0.0f32)
-            gemm_f32_nt_par_into(av.view_of(), bv.view_of(), mut cv.view_of_mut(), m, k, n)
-            Array { data: Data.F32(move cv), rows: m, cols: n }
-        }
-        _ => {
-            let av = a.to_f64_vec()
-            let bv = b.to_f64_vec()
-            let cv = std.Vec.filled<f64>(m * n, 0.0)
-            gemm_f64_nt_par_into(av.view_of(), bv.view_of(), mut cv.view_of_mut(), m, k, n)
-            Array { data: Data.F64(move cv), rows: m, cols: n }
-        }
-    }
-}
-
 /// Matrix product `A @ B^T` without allocating a transposed copy of `B`.
 /// Output is f32 only when both operands are f32.
 pub fn Array.matmul_nt(a: Array, b: Array) -> Array fails { bml.core.Error } {

@@ -218,8 +218,8 @@ pub fn run_1t_vs_4t_verification(bug: BugMode) -> Vec<InvarianceItem> needs { st
     // 1. matmul_par 256x256 f64 (65,536 elements)
     let a256_64 = gen_f64_matrix(201, 256, 256, 0.0)?
     let b256_64 = gen_f64_matrix(202, 256, 256, 0.0)?
-    let c256_64_1t = provide { std.tasks.Tasks.Deterministic } { a256_64.matmul_par(b256_64)? }
-    let c256_64_4t = a256_64.matmul_par(b256_64)?
+    let c256_64_1t = provide { std.tasks.Tasks.Deterministic } { bml.parallel.matmul_par(a256_64, b256_64)? }
+    let c256_64_4t = bml.parallel.matmul_par(a256_64, b256_64)?
     let h1_mm64 = sha256_array(c256_64_1t, false)
     let h4_mm64 = sha256_array(c256_64_4t, flip_4t)
     items.push(InvarianceItem {
@@ -233,8 +233,8 @@ pub fn run_1t_vs_4t_verification(bug: BugMode) -> Vec<InvarianceItem> needs { st
     // 2. matmul_par 256x256 f32 (f32x8 SIMD, 65,536 elements)
     let a256_32 = gen_f32_matrix(203, 256, 256)?
     let b256_32 = gen_f32_matrix(204, 256, 256)?
-    let c256_32_1t = provide { std.tasks.Tasks.Deterministic } { a256_32.matmul_par(b256_32)? }
-    let c256_32_4t = a256_32.matmul_par(b256_32)?
+    let c256_32_1t = provide { std.tasks.Tasks.Deterministic } { bml.parallel.matmul_par(a256_32, b256_32)? }
+    let c256_32_4t = bml.parallel.matmul_par(a256_32, b256_32)?
     let h1_mm32 = sha256_array(c256_32_1t, false)
     let h4_mm32 = sha256_array(c256_32_4t, bug == .ThreadDrift)
     items.push(InvarianceItem {
@@ -265,8 +265,8 @@ pub fn run_1t_vs_4t_verification(bug: BugMode) -> Vec<InvarianceItem> needs { st
         tol: 1e-7,
         seed: 42,
     }
-    let fit_1t = provide { std.tasks.Tasks.Deterministic } { hgb_cfg.fit_par(x_hgb, y_hgb)? }
-    let fit_4t = hgb_cfg.fit_par(x_hgb, y_hgb)?
+    let fit_1t = provide { std.tasks.Tasks.Deterministic } { bml.parallel.fit_hist_gbdt_regressor_par(hgb_cfg, x_hgb, y_hgb)? }
+    let fit_4t = bml.parallel.fit_hist_gbdt_regressor_par(hgb_cfg, x_hgb, y_hgb)?
     let pred_1t = fit_1t.predict(x_hgb)?
     let pred_4t = fit_4t.predict(x_hgb)?
     let h1_hgb = sha256_vector(pred_1t, false)
@@ -324,12 +324,12 @@ pub fn run_cross_process_signature(bug: BugMode) -> str needs { std.tasks.Tasks 
     let flip = bug == .HashMismatch
     let a256_64 = gen_f64_matrix(201, 256, 256, 0.0)?
     let b256_64 = gen_f64_matrix(202, 256, 256, 0.0)?
-    let c64 = a256_64.matmul_par(b256_64)?
+    let c64 = bml.parallel.matmul_par(a256_64, b256_64)?
     let h_mm64 = sha256_array(c64, flip)
 
     let a256_32 = gen_f32_matrix(203, 256, 256)?
     let b256_32 = gen_f32_matrix(204, 256, 256)?
-    let c32 = a256_32.matmul_par(b256_32)?
+    let c32 = bml.parallel.matmul_par(a256_32, b256_32)?
     let h_mm32 = sha256_array(c32, false)
 
     let (x_hgb, y_hgb) = gen_hgb_dataset(750, 256, 10)?
@@ -351,7 +351,7 @@ pub fn run_cross_process_signature(bug: BugMode) -> str needs { std.tasks.Tasks 
         tol: 1e-7,
         seed: 42,
     }
-    let fit = hgb_cfg.fit_par(x_hgb, y_hgb)?
+    let fit = bml.parallel.fit_hist_gbdt_regressor_par(hgb_cfg, x_hgb, y_hgb)?
     let pred = fit.predict(x_hgb)?
     let h_hgb = sha256_vector(pred, false)
 

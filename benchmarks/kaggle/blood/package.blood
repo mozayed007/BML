@@ -4,15 +4,16 @@ Package {
     entry: "bml.kaggle_bench.main"
     caps: [.Env, .Fs, .Stdio, .Scheduler]
     deps: [
-        Dep { name: "bml.core", source: .Path { path: "../../../packages/core" } }
-        Dep { name: "bml.array", source: .Path { path: "../../../packages/array" } }
-        Dep { name: "bml.linalg", source: .Path { path: "../../../packages/linalg" } }
-        Dep { name: "bml.sci", source: .Path { path: "../../../packages/sci" } }
-        Dep { name: "bml.frame", source: .Path { path: "../../../packages/frame" } }
-        Dep { name: "bml.statsmodels", source: .Path { path: "../../../packages/statsmodels" } }
-        Dep { name: "bml.ml", source: .Path { path: "../../../packages/ml" } }
-        Dep { name: "bml.torch", source: .Path { path: "../../../packages/torch" } }
-        Dep { name: "bml.vision", source: .Path { path: "../../../packages/vision" } }
-        Dep { name: "bml.audio", source: .Path { path: "../../../packages/audio" } }
+        Dep { name: "bml.core" }
+        Dep { name: "bml.array" }
+        Dep { name: "bml.linalg" }
+        Dep { name: "bml.sci" }
+        Dep { name: "bml.frame" }
+        Dep { name: "bml.statsmodels" }
+        Dep { name: "bml.ml" }
+        Dep { name: "bml.parallel", caps: [.Scheduler] }
+        Dep { name: "bml.torch" }
+        Dep { name: "bml.vision" }
+        Dep { name: "bml.audio" }
     ]
 }

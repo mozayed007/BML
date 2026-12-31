@@ -109,9 +109,9 @@ priv fn bench_matmul_par_mode(
 ) -> Row needs { std.tasks.Tasks } fails { bml.core.Error } {
     for _ in 0..warmup {
         if use_pool {
-            let _ = a.matmul_par(b)?
+            let _ = bml.parallel.matmul_par(a, b)?
         } else {
-            let _ = provide { std.tasks.Tasks.Deterministic } { a.matmul_par(b)? }
+            let _ = provide { std.tasks.Tasks.Deterministic } { bml.parallel.matmul_par(a, b)? }
         }
     }
     let times: Vec<u64> = []
@@ -120,9 +120,9 @@ priv fn bench_matmul_par_mode(
     for i in 0..samples {
         let t0 = std.perf.now_ns()
         let c = if use_pool {
-            a.matmul_par(b)?
+            bml.parallel.matmul_par(a, b)?
         } else {
-            provide { std.tasks.Tasks.Deterministic } { a.matmul_par(b)? }
+            provide { std.tasks.Tasks.Deterministic } { bml.parallel.matmul_par(a, b)? }
         }
         let t1 = std.perf.now_ns()
         times.push(t1 - t0)
@@ -162,9 +162,9 @@ priv fn bench_hgb_par_mode(
     }
     for _ in 0..warmup {
         let fit = if use_pool {
-            model.fit_par(x, y)?
+            bml.parallel.fit_hist_gbdt_regressor_par(model, x, y)?
         } else {
-            provide { std.tasks.Tasks.Deterministic } { model.fit_par(x, y)? }
+            provide { std.tasks.Tasks.Deterministic } { bml.parallel.fit_hist_gbdt_regressor_par(model, x, y)? }
         }
         let _ = fit.predict(x)?
     }
@@ -174,9 +174,9 @@ priv fn bench_hgb_par_mode(
     for i in 0..samples {
         let t0 = std.perf.now_ns()
         let fit = if use_pool {
-            model.fit_par(x, y)?
+            bml.parallel.fit_hist_gbdt_regressor_par(model, x, y)?
         } else {
-            provide { std.tasks.Tasks.Deterministic } { model.fit_par(x, y)? }
+            provide { std.tasks.Tasks.Deterministic } { bml.parallel.fit_hist_gbdt_regressor_par(model, x, y)? }
         }
         let pred = fit.predict(x)?
         let t1 = std.perf.now_ns()

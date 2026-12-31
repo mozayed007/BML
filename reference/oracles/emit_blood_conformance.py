@@ -369,7 +369,7 @@ def emit_case(fx: dict[str, Any]) -> str:
             lines.append("let a32 = array_to_f32(a64)?")
             lines.append("let b32 = array_to_f32(b64)?")
             lines.append("let c64 = a64.matmul(b64)?")
-            lines.append("let c64_par = provide { std.tasks.Tasks.Deterministic } { a64.matmul_par(b64)? }")
+            lines.append("let c64_par = provide { std.tasks.Tasks.Deterministic } { bml.parallel.matmul_par(a64, b64)? }")
             lines.append("assert_arrays_bits_eq(c64, c64_par)?")
             lines.append("let c32_raw = a32.matmul(b32)?")
             lines.append("let c32 = array_to_f64(c32_raw)?")
@@ -3523,7 +3523,7 @@ def emit_case(fx: dict[str, Any]) -> str:
             )
             lines.append(f"let fitted0 = model.fit({v['X_train']}, {v['y_train']})?")
             lines.append(
-                f"let fitted_par = provide {{ std.tasks.Tasks.Deterministic }} {{ model.fit_par({v['X_train']}, {v['y_train']})? }}"
+                f"let fitted_par = provide {{ std.tasks.Tasks.Deterministic }} {{ bml.parallel.fit_hist_gbdt_regressor_par(model, {v['X_train']}, {v['y_train']})? }}"
             )
             lines.append(f"let pred0 = fitted0.predict({v['X_eval']})?")
             lines.append(f"let pred_par = fitted_par.predict({v['X_eval']})?")
@@ -3556,7 +3556,7 @@ def emit_case(fx: dict[str, Any]) -> str:
             else:
                 lines.append(f"let fitted0 = model.fit({v['X_train']}, {v['y_train']})?")
                 lines.append(
-                    f"let fitted_par = provide {{ std.tasks.Tasks.Deterministic }} {{ model.fit_par({v['X_train']}, {v['y_train']})? }}"
+                    f"let fitted_par = provide {{ std.tasks.Tasks.Deterministic }} {{ bml.parallel.fit_hist_gbdt_classifier_par(model, {v['X_train']}, {v['y_train']})? }}"
                 )
                 lines.append(f"let proba0 = fitted0.predict_proba({v['X_eval']})?")
                 lines.append(f"let proba_par = fitted_par.predict_proba({v['X_eval']})?")
@@ -3625,7 +3625,7 @@ def emit_case(fx: dict[str, Any]) -> str:
             )
             lines.append(f"let fitted = model.fit({v['X_train']}, {v['y_train']})?")
             lines.append(
-                f"let fitted_par = provide {{ std.tasks.Tasks.Deterministic }} {{ model.fit_par({v['X_train']}, {v['y_train']})? }}"
+                f"let fitted_par = provide {{ std.tasks.Tasks.Deterministic }} {{ bml.parallel.fit_random_forest_classifier_par(model, {v['X_train']}, {v['y_train']})? }}"
             )
             lines.append(f"let predict = fitted.predict({v['X_eval']})?")
             lines.append(f"let predict_par = fitted_par.predict({v['X_eval']})?")
@@ -3650,7 +3650,7 @@ def emit_case(fx: dict[str, Any]) -> str:
             )
             lines.append(f"let fitted = model.fit({v['X_train']}, {v['y_train']})?")
             lines.append(
-                f"let fitted_par = provide {{ std.tasks.Tasks.Deterministic }} {{ model.fit_par({v['X_train']}, {v['y_train']})? }}"
+                f"let fitted_par = provide {{ std.tasks.Tasks.Deterministic }} {{ bml.parallel.fit_random_forest_regressor_par(model, {v['X_train']}, {v['y_train']})? }}"
             )
             lines.append(f"let predict = fitted.predict({v['X_eval']})?")
             lines.append(f"let predict_par = fitted_par.predict({v['X_eval']})?")
@@ -5431,12 +5431,12 @@ pub fn check_rf_oob_and_perm(
 ) -> (u64, u64, u64, u64) fails { bml.core.Error } {
     let m_clf = bml.ml.RandomForestClassifier { n_estimators, max_depth, seed, oob_score: true }
     let f_clf = m_clf.fit(x, y_clf)?
-    let f_clf_par = provide { std.tasks.Tasks.Deterministic } { m_clf.fit_par(x, y_clf)? }
+    let f_clf_par = provide { std.tasks.Tasks.Deterministic } { bml.parallel.fit_random_forest_classifier_par(m_clf, x, y_clf)? }
     let oob_c = f_clf.oob_score()?
     let oob_c_par = f_clf_par.oob_score()?
     let m_reg = bml.ml.RandomForestRegressor { n_estimators, max_depth, seed, oob_score: true }
     let f_reg = m_reg.fit(x, y_reg)?
-    let f_reg_par = provide { std.tasks.Tasks.Deterministic } { m_reg.fit_par(x, y_reg)? }
+    let f_reg_par = provide { std.tasks.Tasks.Deterministic } { bml.parallel.fit_random_forest_regressor_par(m_reg, x, y_reg)? }
     let oob_r = f_reg.oob_score()?
     let oob_r_par = f_reg_par.oob_score()?
 

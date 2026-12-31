@@ -1,0 +1,273 @@
+namespace bml.parallel
+
+priv fn assert_f64_arrays_bit_identical(a: bml.array.Array, b: bml.array.Array) {
+    assert a.shape() == b.shape()
+    assert a.dtype() == b.dtype()
+    let av = a.to_f64_vec()
+    let bv = b.to_f64_vec()
+    assert av.len() == bv.len()
+    for i in 0..av.len() {
+        assert av[i].to_bits() == bv[i].to_bits()
+    }
+}
+
+priv fn assert_f32_arrays_bit_identical(a: bml.array.Array, b: bml.array.Array) {
+    assert a.shape() == b.shape()
+    assert a.dtype() == b.dtype()
+    let av = a.to_f32_vec()
+    let bv = b.to_f32_vec()
+    assert av.len() == bv.len()
+    for i in 0..av.len() {
+        assert av[i].to_bits() == bv[i].to_bits()
+    }
+}
+
+priv fn make_hgb_reg_dataset(n: u64, seed: u64) -> (bml.array.Array, bml.array.Vector) fails { bml.core.Error } {
+    let rng = bml.core.SplitMix64.new(seed)
+    let p: u64 = 6
+    let xv = std.Vec.with_capacity<f64>(n * p)
+    let yv = std.Vec.with_capacity<f64>(n)
+    for _ in 0..n {
+        let f0 = rng.next_f64() * 4.0 - 2.0
+        let f1 = rng.next_f64() * 4.0 - 2.0
+        let f2 = rng.next_f64() * 4.0 - 2.0
+        let f3 = rng.next_f64() * 4.0 - 2.0
+        let f4 = rng.next_f64() * 2.0 - 1.0
+        let f5 = rng.next_f64() * 2.0 - 1.0
+        xv.push(f0)
+        xv.push(f1)
+        xv.push(f2)
+        xv.push(f3)
+        xv.push(f4)
+        xv.push(f5)
+        yv.push(2.0 * f0 - 1.5 * f1 + 0.75 * f0 * f1 + 0.4 * f2 - 0.3 * f3)
+    }
+    (bml.array.Array.from_vec_f64(n, p, move xv)?, bml.array.Vector.from_vec_f64(move yv))
+}
+
+priv fn make_hgb_cls_dataset(n: u64, n_classes: u64, seed: u64) -> (bml.array.Array, bml.array.Vector) fails { bml.core.Error } {
+    let rng = bml.core.SplitMix64.new(seed)
+    let p: u64 = 4
+    let xv = std.Vec.with_capacity<f64>(n * p)
+    let yv = std.Vec.with_capacity<f64>(n)
+    for _ in 0..n {
+        let f0 = rng.next_f64() * 4.0 - 2.0
+        let f1 = rng.next_f64() * 4.0 - 2.0
+        let f2 = rng.next_f64() * 2.0 - 1.0
+        let f3 = rng.next_f64() * 2.0 - 1.0
+        xv.push(f0)
+        xv.push(f1)
+        xv.push(f2)
+        xv.push(f3)
+        let score = 1.5 * f0 - 1.2 * f1 + 0.4 * f2
+        if n_classes == 2 {
+            yv.push(if score >= 0.0 { 1.0 } else { 0.0 })
+        } else {
+            yv.push(if score < -0.8 { 0.0 } else if score < 0.8 { 1.0 } else { 2.0 })
+        }
+    }
+    (bml.array.Array.from_vec_f64(n, p, move xv)?, bml.array.Vector.from_vec_f64(move yv))
+}
+
+test "matmul_par and matmul_nt_par produce bit-identical IEEE-754 output under Tasks.Deterministic (1T) and PoolTasks (4T)" {
+    let rng = bml.core.SplitMix64.new(0x1444_B17E_CAFE_BEEF)
+
+    let a128_v = std.Vec.with_capacity<f64>(128 * 128)
+    let b128_v = std.Vec.with_capacity<f64>(128 * 128)
+    let a128_f = std.Vec.with_capacity<f32>(128 * 128)
+    let b128_f = std.Vec.with_capacity<f32>(128 * 128)
+    for _ in 0..(128 * 128) {
+        let x = rng.next_f64() * 2.0 - 1.0
+        let y = rng.next_f64() * 2.0 - 1.0
+        a128_v.push(x)
+        b128_v.push(y)
+        a128_f.push(x.to_f32())
+        b128_f.push(y.to_f32())
+    }
+    let a128 = bml.array.Array.from_vec_f64(128, 128, move a128_v)?
+    let b128 = bml.array.Array.from_vec_f64(128, 128, move b128_v)?
+    let a128_32 = bml.array.Array.from_vec_f32(128, 128, move a128_f)?
+    let b128_32 = bml.array.Array.from_vec_f32(128, 128, move b128_f)?
+
+    let c128_1t = provide { std.tasks.Tasks.Deterministic } { matmul_par(a128, b128)? }
+    let c128_4t = provide { std.tasks.PoolTasks } { matmul_par(a128, b128)? }
+    assert_f64_arrays_bit_identical(c128_1t, c128_4t)
+
+    let c128_32_1t = provide { std.tasks.Tasks.Deterministic } { matmul_par(a128_32, b128_32)? }
+    let c128_32_4t = provide { std.tasks.PoolTasks } { matmul_par(a128_32, b128_32)? }
+    assert_f32_arrays_bit_identical(c128_32_1t, c128_32_4t)
+
+    let m2: u64 = 192
+    let k2: u64 = 147
+    let n2: u64 = 160
+    let a192_v = std.Vec.with_capacity<f64>(m2 * k2)
+    let b160_v = std.Vec.with_capacity<f64>(k2 * n2)
+    let a192_f = std.Vec.with_capacity<f32>(m2 * k2)
+    let b160_f = std.Vec.with_capacity<f32>(k2 * n2)
+    for _ in 0..(m2 * k2) {
+        let x = rng.next_f64() * 3.0 - 1.5
+        a192_v.push(x)
+        a192_f.push(x.to_f32())
+    }
+    for _ in 0..(k2 * n2) {
+        let y = rng.next_f64() * 3.0 - 1.5
+        b160_v.push(y)
+        b160_f.push(y.to_f32())
+    }
+    let a192 = bml.array.Array.from_vec_f64(m2, k2, move a192_v)?
+    let b160 = bml.array.Array.from_vec_f64(k2, n2, move b160_v)?
+    let bt160 = b160.transpose()
+    let a192_32 = bml.array.Array.from_vec_f32(m2, k2, move a192_f)?
+    let b160_32 = bml.array.Array.from_vec_f32(k2, n2, move b160_f)?
+    let bt160_32 = b160_32.transpose()
+
+    let c192_1t = provide { std.tasks.Tasks.Deterministic } { matmul_par(a192, b160)? }
+    let c192_4t = provide { std.tasks.PoolTasks } { matmul_par(a192, b160)? }
+    assert_f64_arrays_bit_identical(c192_1t, c192_4t)
+
+    let cnt192_1t = provide { std.tasks.Tasks.Deterministic } { matmul_nt_par(a192, bt160)? }
+    let cnt192_4t = provide { std.tasks.PoolTasks } { matmul_nt_par(a192, bt160)? }
+    assert_f64_arrays_bit_identical(cnt192_1t, cnt192_4t)
+
+    let c192_32_1t = provide { std.tasks.Tasks.Deterministic } { matmul_par(a192_32, b160_32)? }
+    let c192_32_4t = provide { std.tasks.PoolTasks } { matmul_par(a192_32, b160_32)? }
+    assert_f32_arrays_bit_identical(c192_32_1t, c192_32_4t)
+
+    let cnt192_32_1t = provide { std.tasks.Tasks.Deterministic } { matmul_nt_par(a192_32, bt160_32)? }
+    let cnt192_32_4t = provide { std.tasks.PoolTasks } { matmul_nt_par(a192_32, bt160_32)? }
+    assert_f32_arrays_bit_identical(cnt192_32_1t, cnt192_32_4t)
+
+    let c192_seq = a192.matmul(b160)?
+    let seq_v = c192_seq.to_f64_vec()
+    let par_v = c192_4t.to_f64_vec()
+    for i in 0..(m2 * n2) {
+        assert (seq_v[i] - par_v[i]).abs() <= 1e-12
+    }
+}
+
+test "RandomForest fit_par is bit-identical across sequential, Deterministic 1T, and PoolTasks" {
+    let rng = bml.core.SplitMix64.new(12345)
+    let n: u64 = 120
+    let p: u64 = 6
+    let x_vals = std.Vec.with_capacity<f64>(n * p)
+    let y_cls_vals = std.Vec.with_capacity<f64>(n)
+    let y_reg_vals = std.Vec.with_capacity<f64>(n)
+    for _ in 0..n {
+        let f0 = rng.next_f64() * 4.0 - 2.0
+        let f1 = rng.next_f64() * 4.0 - 2.0
+        let f2 = rng.next_f64() * 4.0 - 2.0
+        let f3 = rng.next_f64() * 4.0 - 2.0
+        let f4 = rng.next_f64() * 2.0 - 1.0
+        let f5 = rng.next_f64() * 2.0 - 1.0
+        x_vals.push(f0)
+        x_vals.push(f1)
+        x_vals.push(f2)
+        x_vals.push(f3)
+        x_vals.push(f4)
+        x_vals.push(f5)
+        let score = f0 * f1 + 0.5 * f2 - 0.8 * f3
+        y_reg_vals.push(score)
+        y_cls_vals.push(if score < -0.5 { 0.0 } else if score < 0.5 { 1.0 } else { 2.0 })
+    }
+    let x = bml.array.Array.from_vec_f64(n, p, move x_vals)?
+    let y_cls = bml.array.Vector.from_vec_f64(move y_cls_vals)
+    let y_reg = bml.array.Vector.from_vec_f64(move y_reg_vals)
+
+    let rfc_model = bml.ml.RandomForestClassifier { n_estimators: 24, max_depth: 6, max_features: 3, seed: 42, oob_score: true }
+    let rfc_seq = rfc_model.fit(x, y_cls)?
+    let rfc_1t = provide { std.tasks.Tasks.Deterministic } { fit_random_forest_classifier_par(rfc_model, x, y_cls)? }
+    let rfc_mt = provide { std.tasks.PoolTasks } { fit_random_forest_classifier_par(rfc_model, x, y_cls)? }
+    let ps = rfc_seq.predict_proba(x)?
+    let p1 = rfc_1t.predict_proba(x)?
+    let pm = rfc_mt.predict_proba(x)?
+    for i in 0..n {
+        for c in 0..3 {
+            let bs = std.f64.to_bits(ps.get(i, c)?)
+            assert bs == std.f64.to_bits(p1.get(i, c)?)
+            assert bs == std.f64.to_bits(pm.get(i, c)?)
+        }
+    }
+    for j in 0..p {
+        let bs = std.f64.to_bits(rfc_seq.feature_importances().get(j)?)
+        assert bs == std.f64.to_bits(rfc_1t.feature_importances().get(j)?)
+        assert bs == std.f64.to_bits(rfc_mt.feature_importances().get(j)?)
+    }
+    assert std.f64.to_bits(rfc_seq.oob_score()?) == std.f64.to_bits(rfc_mt.oob_score()?)
+
+    let rfr_model = bml.ml.RandomForestRegressor { n_estimators: 24, max_depth: 6, max_features: 3, seed: 99, oob_score: true }
+    let rfr_seq = rfr_model.fit(x, y_reg)?
+    let rfr_1t = provide { std.tasks.Tasks.Deterministic } { fit_random_forest_regressor_par(rfr_model, x, y_reg)? }
+    let rfr_mt = provide { std.tasks.PoolTasks } { fit_random_forest_regressor_par(rfr_model, x, y_reg)? }
+    let rs = rfr_seq.predict(x)?
+    let r1 = rfr_1t.predict(x)?
+    let rm = rfr_mt.predict(x)?
+    for i in 0..n {
+        let bs = std.f64.to_bits(rs.get(i)?)
+        assert bs == std.f64.to_bits(r1.get(i)?)
+        assert bs == std.f64.to_bits(rm.get(i)?)
+    }
+    for j in 0..p {
+        let bs = std.f64.to_bits(rfr_seq.feature_importances().get(j)?)
+        assert bs == std.f64.to_bits(rfr_1t.feature_importances().get(j)?)
+        assert bs == std.f64.to_bits(rfr_mt.feature_importances().get(j)?)
+    }
+    assert std.f64.to_bits(rfr_seq.oob_score()?) == std.f64.to_bits(rfr_mt.oob_score()?)
+}
+
+test "HistGradientBoosting fit_par is bit-identical across sequential, Deterministic 1T, and PoolTasks" {
+    let (x_reg, y_reg) = make_hgb_reg_dataset(200, 404)?
+    let reg_config = bml.ml.HistGradientBoostingRegressor {
+        loss: .SquaredError
+        n_estimators: 30
+        learning_rate: 0.12
+        max_leaves: 15
+        max_depth: 5
+        min_samples_leaf: 5
+        l2_regularization: 1.0
+        subsample: 0.85
+        colsample_bytree: 0.8
+        seed: 19
+    }
+    let r_seq = reg_config.fit(x_reg, y_reg)?
+    let r_1t = provide { std.tasks.Tasks.Deterministic } { fit_hist_gbdt_regressor_par(reg_config, x_reg, y_reg)? }
+    let r_mt = provide { std.tasks.PoolTasks } { fit_hist_gbdt_regressor_par(reg_config, x_reg, y_reg)? }
+    let pr_seq = r_seq.predict(x_reg)?
+    let pr_1t = r_1t.predict(x_reg)?
+    let pr_mt = r_mt.predict(x_reg)?
+    for i in 0..200 {
+        let bs = std.f64.to_bits(pr_seq.get(i)?)
+        assert bs == std.f64.to_bits(pr_1t.get(i)?)
+        assert bs == std.f64.to_bits(pr_mt.get(i)?)
+    }
+    for j in 0..6 {
+        let bs = std.f64.to_bits(r_seq.feature_importances().get(j)?)
+        assert bs == std.f64.to_bits(r_1t.feature_importances().get(j)?)
+        assert bs == std.f64.to_bits(r_mt.feature_importances().get(j)?)
+    }
+
+    let (x_cls, y_cls) = make_hgb_cls_dataset(180, 3, 505)?
+    let clf_config = bml.ml.HistGradientBoostingClassifier {
+        n_estimators: 20
+        learning_rate: 0.15
+        max_leaves: 15
+        max_depth: 4
+        min_samples_leaf: 5
+        l2_regularization: 1.0
+        subsample: 0.85
+        colsample_bytree: 0.8
+        seed: 29
+    }
+    let c_seq = clf_config.fit(x_cls, y_cls)?
+    let c_1t = provide { std.tasks.Tasks.Deterministic } { fit_hist_gbdt_classifier_par(clf_config, x_cls, y_cls)? }
+    let c_mt = provide { std.tasks.PoolTasks } { fit_hist_gbdt_classifier_par(clf_config, x_cls, y_cls)? }
+    let pc_seq = c_seq.predict_proba(x_cls)?
+    let pc_1t = c_1t.predict_proba(x_cls)?
+    let pc_mt = c_mt.predict_proba(x_cls)?
+    for i in 0..180 {
+        for c in 0..3 {
+            let bs = std.f64.to_bits(pc_seq.get(i, c)?)
+            assert bs == std.f64.to_bits(pc_1t.get(i, c)?)
+            assert bs == std.f64.to_bits(pc_mt.get(i, c)?)
+        }
+    }
+}

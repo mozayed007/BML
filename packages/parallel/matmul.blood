@@ -1,0 +1,171 @@
+namespace bml.parallel
+
+// Opt-in pure-Blood deterministic multicore kernels over `std.tasks.Tasks`.
+// Kept separate from the capability-free (`caps: []`) default libraries so
+// external `caps: []` consumers can import `bml.array` and `bml.ml` without
+// granting `.Scheduler`, while callers opting into `bml.parallel` retain
+// IEEE-754 bit-identical `1T == 4T` parallelism with sole `DT_NEEDED = [libc.so.6]`.
+
+const GEMM_PAR_ROW_BLOCK: u64 = 24
+
+@overflow(wrap)
+priv fn zero_f64_slice_par(mut c: [f64], total: u64) {
+    assert total <= c.len()
+    let i: u64 = 0
+    while i < total {
+        c[i] = 0.0
+        i += 1
+    }
+}
+
+@overflow(wrap)
+priv fn zero_f32_slice_par(mut c: [f32], total: u64) {
+    assert total <= c.len()
+    let i: u64 = 0
+    while i < total {
+        c[i] = 0.0f32
+        i += 1
+    }
+}
+
+/// Deterministic parallel `f64` GEMM `C = A @ B` using `std.tasks`.
+/// Splits `C` into fixed `GEMM_PAR_ROW_BLOCK` (`24`-row) blocks independent of
+/// `Tasks.width()`, guaranteeing IEEE-754 bit-identical output across
+/// `Tasks.Deterministic` (1T) and `PoolTasks` (multicore).
+@overflow(wrap)
+pub fn gemm_f64_par_into(a: [f64], b: [f64], mut c: [f64], m: u64, k: u64, n: u64) needs { std.tasks.Tasks } {
+    if m == 0 || n == 0 { return }
+    assert a.len() >= m * k && b.len() >= k * n && c.len() >= m * n
+    if k == 0 {
+        zero_f64_slice_par(mut c, m * n)
+        return
+    }
+    let elem_chunk = GEMM_PAR_ROW_BLOCK * n
+    std.tasks.par_for_chunks_mut<f64>(mut c[0..(m * n)], elem_chunk, |chunk_idx, mut c_sub| {
+        let r0 = chunk_idx * GEMM_PAR_ROW_BLOCK
+        let rows = c_sub.len() / n
+        let a_sub = a[(r0 * k)..((r0 + rows) * k)]
+        bml.array.gemm_f64_into(a_sub, b, mut c_sub, rows, k, n)
+    })
+}
+
+/// Deterministic parallel `f32` GEMM `C = A @ B` using `std.tasks` and native `f32x8` FMA.
+/// Splits `C` into fixed `GEMM_PAR_ROW_BLOCK` (`24`-row) blocks independent of
+/// `Tasks.width()`, guaranteeing IEEE-754 bit-identical output across
+/// `Tasks.Deterministic` (1T) and `PoolTasks` (multicore).
+@overflow(wrap)
+pub fn gemm_f32_par_into(a: [f32], b: [f32], mut c: [f32], m: u64, k: u64, n: u64) needs { std.tasks.Tasks } {
+    if m == 0 || n == 0 { return }
+    assert a.len() >= m * k && b.len() >= k * n && c.len() >= m * n
+    if k == 0 {
+        zero_f32_slice_par(mut c, m * n)
+        return
+    }
+    let elem_chunk = GEMM_PAR_ROW_BLOCK * n
+    std.tasks.par_for_chunks_mut<f32>(mut c[0..(m * n)], elem_chunk, |chunk_idx, mut c_sub| {
+        let r0 = chunk_idx * GEMM_PAR_ROW_BLOCK
+        let rows = c_sub.len() / n
+        let a_sub = a[(r0 * k)..((r0 + rows) * k)]
+        bml.array.gemm_f32_into(a_sub, b, mut c_sub, rows, k, n)
+    })
+}
+
+/// Deterministic parallel `f64` GEMM `C = A @ B^T` using `std.tasks` (`1T == 4T` bit-identical).
+@overflow(wrap)
+pub fn gemm_f64_nt_par_into(a: [f64], b: [f64], mut c: [f64], m: u64, k: u64, n: u64) needs { std.tasks.Tasks } {
+    if m == 0 || n == 0 { return }
+    assert a.len() >= m * k && b.len() >= n * k && c.len() >= m * n
+    if k == 0 {
+        zero_f64_slice_par(mut c, m * n)
+        return
+    }
+    let elem_chunk = GEMM_PAR_ROW_BLOCK * n
+    std.tasks.par_for_chunks_mut<f64>(mut c[0..(m * n)], elem_chunk, |chunk_idx, mut c_sub| {
+        let r0 = chunk_idx * GEMM_PAR_ROW_BLOCK
+        let rows = c_sub.len() / n
+        let a_sub = a[(r0 * k)..((r0 + rows) * k)]
+        bml.array.gemm_f64_nt_into(a_sub, b, mut c_sub, rows, k, n, false)
+    })
+}
+
+/// Deterministic parallel `f32` GEMM `C = A @ B^T` using `std.tasks` (`1T == 4T` bit-identical).
+@overflow(wrap)
+pub fn gemm_f32_nt_par_into(a: [f32], b: [f32], mut c: [f32], m: u64, k: u64, n: u64) needs { std.tasks.Tasks } {
+    if m == 0 || n == 0 { return }
+    assert a.len() >= m * k && b.len() >= n * k && c.len() >= m * n
+    if k == 0 {
+        zero_f32_slice_par(mut c, m * n)
+        return
+    }
+    let elem_chunk = GEMM_PAR_ROW_BLOCK * n
+    std.tasks.par_for_chunks_mut<f32>(mut c[0..(m * n)], elem_chunk, |chunk_idx, mut c_sub| {
+        let r0 = chunk_idx * GEMM_PAR_ROW_BLOCK
+        let rows = c_sub.len() / n
+        let a_sub = a[(r0 * k)..((r0 + rows) * k)]
+        bml.array.gemm_f32_nt_into(a_sub, b, mut c_sub, rows, k, n, false)
+    })
+}
+
+/// Deterministic multicore matrix product using `std.tasks` and cache-blocked SIMD GEMM.
+/// Splits output row blocks deterministically so `Tasks.Deterministic` (1T) and `PoolTasks` (multicore)
+/// produce bit-identical IEEE-754 output. Output is f32 only when both operands are f32.
+pub fn matmul_par(a: bml.array.Array, b: bml.array.Array) -> bml.array.Array needs { std.tasks.Tasks } fails { bml.core.Error } {
+    let m = a.rows()
+    let k = a.cols()
+    let n = b.cols()
+    if k != b.rows() {
+        fail bml.core.Error.DimensionMismatch { lhs: k, rhs: b.rows() }
+    }
+    match (a.as_f64_slice(), b.as_f64_slice()) {
+        (.Some(av), .Some(bv)) => {
+            let cv = std.Vec.filled<f64>(m * n, 0.0)
+            gemm_f64_par_into(av, bv, mut cv.view_of_mut(), m, k, n)
+            bml.array.Array.from_vec_f64(m, n, move cv)?
+        }
+        _ => match (a.as_f32_slice(), b.as_f32_slice()) {
+            (.Some(av), .Some(bv)) => {
+                let cv = std.Vec.filled<f32>(m * n, 0.0f32)
+                gemm_f32_par_into(av, bv, mut cv.view_of_mut(), m, k, n)
+                bml.array.Array.from_vec_f32(m, n, move cv)?
+            }
+            _ => {
+                let av = a.to_f64_vec()
+                let bv = b.to_f64_vec()
+                let cv = std.Vec.filled<f64>(m * n, 0.0)
+                gemm_f64_par_into(av.view_of(), bv.view_of(), mut cv.view_of_mut(), m, k, n)
+                bml.array.Array.from_vec_f64(m, n, move cv)?
+            }
+        }
+    }
+}
+
+/// Deterministic multicore matrix product `A @ B^T` using `std.tasks` (`1T == 4T` bit-identical).
+pub fn matmul_nt_par(a: bml.array.Array, b: bml.array.Array) -> bml.array.Array needs { std.tasks.Tasks } fails { bml.core.Error } {
+    let m = a.rows()
+    let k = a.cols()
+    let n = b.rows()
+    if k != b.cols() {
+        fail bml.core.Error.DimensionMismatch { lhs: k, rhs: b.cols() }
+    }
+    match (a.as_f64_slice(), b.as_f64_slice()) {
+        (.Some(av), .Some(bv)) => {
+            let cv = std.Vec.filled<f64>(m * n, 0.0)
+            gemm_f64_nt_par_into(av, bv, mut cv.view_of_mut(), m, k, n)
+            bml.array.Array.from_vec_f64(m, n, move cv)?
+        }
+        _ => match (a.as_f32_slice(), b.as_f32_slice()) {
+            (.Some(av), .Some(bv)) => {
+                let cv = std.Vec.filled<f32>(m * n, 0.0f32)
+                gemm_f32_nt_par_into(av, bv, mut cv.view_of_mut(), m, k, n)
+                bml.array.Array.from_vec_f32(m, n, move cv)?
+            }
+            _ => {
+                let av = a.to_f64_vec()
+                let bv = b.to_f64_vec()
+                let cv = std.Vec.filled<f64>(m * n, 0.0)
+                gemm_f64_nt_par_into(av.view_of(), bv.view_of(), mut cv.view_of_mut(), m, k, n)
+                bml.array.Array.from_vec_f64(m, n, move cv)?
+            }
+        }
+    }
+}

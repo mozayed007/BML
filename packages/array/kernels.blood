@@ -18,7 +18,6 @@ const GEMM_NC_F32: u64 = 256
 const GEMM_MR_F32: u64 = 6
 const GEMM_NR_F32: u64 = 16
 
-const GEMM_PAR_ROW_BLOCK: u64 = 24
 const TRANSPOSE_TILE: u64 = 16
 
 /// Dot product of two equal-length f64 slices using 4-wide FMA.
@@ -2361,88 +2360,6 @@ pub fn gemm_f32_tn_into(a: [f32], b: [f32], mut c: [f32], m: u64, k: u64, n: u64
         }
         j_blk += GEMM_NC_F32
     }
-}
-
-// ============================================================================
-// Deterministic Chunked std.tasks Parallel GEMM (1T == 4T Bit-Identical)
-// ============================================================================
-
-/// Deterministic parallel `f64` GEMM `C = A @ B` using `std.tasks`.
-/// Splits `C` into fixed `GEMM_PAR_ROW_BLOCK` (`24`-row) blocks independent of
-/// `Tasks.width()`, guaranteeing IEEE-754 bit-identical output across
-/// `Tasks.Deterministic` (1T) and `PoolTasks` (multicore).
-@overflow(wrap)
-pub fn gemm_f64_par_into(a: [f64], b: [f64], mut c: [f64], m: u64, k: u64, n: u64) needs { std.tasks.Tasks } {
-    if m == 0 || n == 0 { return }
-    assert a.len() >= m * k && b.len() >= k * n && c.len() >= m * n
-    if k == 0 {
-        zero_f64_slice(mut c, m * n)
-        return
-    }
-    let elem_chunk = GEMM_PAR_ROW_BLOCK * n
-    std.tasks.par_for_chunks_mut<f64>(mut c[0..(m * n)], elem_chunk, |chunk_idx, mut c_sub| {
-        let r0 = chunk_idx * GEMM_PAR_ROW_BLOCK
-        let rows = c_sub.len() / n
-        let a_sub = a[(r0 * k)..((r0 + rows) * k)]
-        gemm_f64_into(a_sub, b, mut c_sub, rows, k, n)
-    })
-}
-
-/// Deterministic parallel `f32` GEMM `C = A @ B` using `std.tasks` and native `f32x8` FMA.
-/// Splits `C` into fixed `GEMM_PAR_ROW_BLOCK` (`24`-row) blocks independent of
-/// `Tasks.width()`, guaranteeing IEEE-754 bit-identical output across
-/// `Tasks.Deterministic` (1T) and `PoolTasks` (multicore).
-@overflow(wrap)
-pub fn gemm_f32_par_into(a: [f32], b: [f32], mut c: [f32], m: u64, k: u64, n: u64) needs { std.tasks.Tasks } {
-    if m == 0 || n == 0 { return }
-    assert a.len() >= m * k && b.len() >= k * n && c.len() >= m * n
-    if k == 0 {
-        zero_f32_slice(mut c, m * n)
-        return
-    }
-    let elem_chunk = GEMM_PAR_ROW_BLOCK * n
-    std.tasks.par_for_chunks_mut<f32>(mut c[0..(m * n)], elem_chunk, |chunk_idx, mut c_sub| {
-        let r0 = chunk_idx * GEMM_PAR_ROW_BLOCK
-        let rows = c_sub.len() / n
-        let a_sub = a[(r0 * k)..((r0 + rows) * k)]
-        gemm_f32_into(a_sub, b, mut c_sub, rows, k, n)
-    })
-}
-
-/// Deterministic parallel `f64` GEMM `C = A @ B^T` using `std.tasks` (`1T == 4T` bit-identical).
-@overflow(wrap)
-pub fn gemm_f64_nt_par_into(a: [f64], b: [f64], mut c: [f64], m: u64, k: u64, n: u64) needs { std.tasks.Tasks } {
-    if m == 0 || n == 0 { return }
-    assert a.len() >= m * k && b.len() >= n * k && c.len() >= m * n
-    if k == 0 {
-        zero_f64_slice(mut c, m * n)
-        return
-    }
-    let elem_chunk = GEMM_PAR_ROW_BLOCK * n
-    std.tasks.par_for_chunks_mut<f64>(mut c[0..(m * n)], elem_chunk, |chunk_idx, mut c_sub| {
-        let r0 = chunk_idx * GEMM_PAR_ROW_BLOCK
-        let rows = c_sub.len() / n
-        let a_sub = a[(r0 * k)..((r0 + rows) * k)]
-        gemm_f64_nt_into(a_sub, b, mut c_sub, rows, k, n, false)
-    })
-}
-
-/// Deterministic parallel `f32` GEMM `C = A @ B^T` using `std.tasks` (`1T == 4T` bit-identical).
-@overflow(wrap)
-pub fn gemm_f32_nt_par_into(a: [f32], b: [f32], mut c: [f32], m: u64, k: u64, n: u64) needs { std.tasks.Tasks } {
-    if m == 0 || n == 0 { return }
-    assert a.len() >= m * k && b.len() >= n * k && c.len() >= m * n
-    if k == 0 {
-        zero_f32_slice(mut c, m * n)
-        return
-    }
-    let elem_chunk = GEMM_PAR_ROW_BLOCK * n
-    std.tasks.par_for_chunks_mut<f32>(mut c[0..(m * n)], elem_chunk, |chunk_idx, mut c_sub| {
-        let r0 = chunk_idx * GEMM_PAR_ROW_BLOCK
-        let rows = c_sub.len() / n
-        let a_sub = a[(r0 * k)..((r0 + rows) * k)]
-        gemm_f32_nt_into(a_sub, b, mut c_sub, rows, k, n, false)
-    })
 }
 
 // ============================================================================

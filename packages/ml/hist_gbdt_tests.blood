@@ -249,64 +249,6 @@ test "HistGradientBoosting KLL streaming quantile binning works for N > 2048" {
     assert model.score(x, y)? > 0.90
 }
 
-test "HistGradientBoosting fit_par is bit-identical across sequential, Deterministic 1T, and PoolTasks" {
-    let (x_reg, y_reg) = hgb_make_reg_dataset(200, 404)?
-    let reg_config = HistGradientBoostingRegressor {
-        loss: .SquaredError
-        n_estimators: 30
-        learning_rate: 0.12
-        max_leaves: 15
-        max_depth: 5
-        min_samples_leaf: 5
-        l2_regularization: 1.0
-        subsample: 0.85
-        colsample_bytree: 0.8
-        seed: 19
-    }
-    let r_seq = reg_config.fit(x_reg, y_reg)?
-    let r_1t = provide { std.tasks.Tasks.Deterministic } { reg_config.fit_par(x_reg, y_reg)? }
-    let r_mt = provide { std.tasks.PoolTasks } { reg_config.fit_par(x_reg, y_reg)? }
-    let pr_seq = r_seq.predict(x_reg)?
-    let pr_1t = r_1t.predict(x_reg)?
-    let pr_mt = r_mt.predict(x_reg)?
-    for i in 0..200 {
-        let bs = std.f64.to_bits(pr_seq.get(i)?)
-        assert bs == std.f64.to_bits(pr_1t.get(i)?)
-        assert bs == std.f64.to_bits(pr_mt.get(i)?)
-    }
-    for j in 0..6 {
-        let bs = std.f64.to_bits(r_seq.feature_importances().get(j)?)
-        assert bs == std.f64.to_bits(r_1t.feature_importances().get(j)?)
-        assert bs == std.f64.to_bits(r_mt.feature_importances().get(j)?)
-    }
-
-    let (x_cls, y_cls) = hgb_make_cls_dataset(180, 3, 505)?
-    let clf_config = HistGradientBoostingClassifier {
-        n_estimators: 20
-        learning_rate: 0.15
-        max_leaves: 15
-        max_depth: 4
-        min_samples_leaf: 5
-        l2_regularization: 1.0
-        subsample: 0.85
-        colsample_bytree: 0.8
-        seed: 29
-    }
-    let c_seq = clf_config.fit(x_cls, y_cls)?
-    let c_1t = provide { std.tasks.Tasks.Deterministic } { clf_config.fit_par(x_cls, y_cls)? }
-    let c_mt = provide { std.tasks.PoolTasks } { clf_config.fit_par(x_cls, y_cls)? }
-    let pc_seq = c_seq.predict_proba(x_cls)?
-    let pc_1t = c_1t.predict_proba(x_cls)?
-    let pc_mt = c_mt.predict_proba(x_cls)?
-    for i in 0..180 {
-        for c in 0..3 {
-            let bs = std.f64.to_bits(pc_seq.get(i, c)?)
-            assert bs == std.f64.to_bits(pc_1t.get(i, c)?)
-            assert bs == std.f64.to_bits(pc_mt.get(i, c)?)
-        }
-    }
-}
-
 test "HistGradientBoosting sealed BMW3 persistence round trip and corruption rejection" {
     let (x_reg, y_reg) = hgb_make_reg_dataset(100, 606)?
     let reg = (HistGradientBoostingRegressor {
@@ -433,10 +375,20 @@ test "HistGradientBoosting histogram subtraction matches direct construction and
         min_split_gain: 0.0
     }
     let feats: Vec<u64> = [0, 1, 2, 3, 4, 5]
-    let (p_hist, _) = hist_build_node_seq(x_binned.view_of(), 120, mapper, feats.view_of(), grad.view_of(), hess.view_of(), all_s.view_of(), sum_g, sum_h, 120, tree_config)
-    let (s_hist, _) = hist_build_node_seq(x_binned.view_of(), 120, mapper, feats.view_of(), grad.view_of(), hess.view_of(), small_s.view_of(), small_g, small_h, 40, tree_config)
-    let (sub_hist, sub_best) = hist_subtract_node_seq(mapper, feats.view_of(), p_hist.view_of(), s_hist.view_of(), sum_g - small_g, sum_h - small_h, 80, tree_config)
-    let (dir_hist, dir_best) = hist_build_node_seq(x_binned.view_of(), 120, mapper, feats.view_of(), grad.view_of(), hess.view_of(), large_s.view_of(), sum_g - small_g, sum_h - small_h, 80, tree_config)
+    let p_hist = provide { HistNodeSeq } {
+        HistNodeBuilder.build_node(x_binned.view_of(), 120, mapper, feats.view_of(), grad.view_of(), hess.view_of(), all_s.view_of(), sum_g, sum_h, 120, tree_config)
+    }
+    let s_hist = provide { HistNodeSeq } {
+        HistNodeBuilder.build_node(x_binned.view_of(), 120, mapper, feats.view_of(), grad.view_of(), hess.view_of(), small_s.view_of(), small_g, small_h, 40, tree_config)
+    }
+    let sub_hist = provide { HistNodeSeq } {
+        HistNodeBuilder.subtract_node(mapper, feats.view_of(), p_hist.view_of(), s_hist.view_of(), sum_g - small_g, sum_h - small_h, 80, tree_config)
+    }
+    let sub_best = hist_pick_best_across_features(sub_hist.view_of())
+    let dir_hist = provide { HistNodeSeq } {
+        HistNodeBuilder.build_node(x_binned.view_of(), 120, mapper, feats.view_of(), grad.view_of(), hess.view_of(), large_s.view_of(), sum_g - small_g, sum_h - small_h, 80, tree_config)
+    }
+    let dir_best = hist_pick_best_across_features(dir_hist.view_of())
     for fi in 0..6 {
         for b in 0..256 {
             assert sub_hist[fi].c[b] == dir_hist[fi].c[b]

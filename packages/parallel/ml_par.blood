@@ -1,0 +1,127 @@
+namespace bml.parallel
+
+// Opt-in deterministic parallel ensemble and histogram-GBDT training over
+// `std.tasks.Tasks` (`1T == 4T` IEEE-754 bit-identical).
+
+/// Deterministic parallel `RandomForestClassifier` fit over `std.tasks.Tasks`.
+/// Produces bit-identical IEEE-754 output across `Tasks.Deterministic` (1T),
+/// `PoolTasks` (multi-core), and sequential `RandomForestClassifier.fit`.
+pub fn fit_random_forest_classifier_par(
+    model: bml.ml.RandomForestClassifier,
+    x: bml.array.Array,
+    y: bml.array.Vector,
+) -> bml.ml.FittedRandomForestClassifier needs { std.tasks.Tasks } fails { bml.core.Error } {
+    let plan = model.prepare_fit(x, y)?
+    let n_trees = plan.n_estimators()
+    let tree_ids = std.Vec.with_capacity<u64>(n_trees)
+    for t in 0..n_trees { tree_ids.push(t) }
+    let results = std.tasks.par_map(tree_ids.view_of(), { t => plan.fit_tree(t) })
+    plan.finish(move results, x)?
+}
+
+/// Deterministic parallel `RandomForestRegressor` fit over `std.tasks.Tasks`.
+/// Produces bit-identical IEEE-754 output across `Tasks.Deterministic` (1T),
+/// `PoolTasks` (multi-core), and sequential `RandomForestRegressor.fit`.
+pub fn fit_random_forest_regressor_par(
+    model: bml.ml.RandomForestRegressor,
+    x: bml.array.Array,
+    y: bml.array.Vector,
+) -> bml.ml.FittedRandomForestRegressor needs { std.tasks.Tasks } fails { bml.core.Error } {
+    let plan = model.prepare_fit(x, y)?
+    let n_trees = plan.n_estimators()
+    let tree_ids = std.Vec.with_capacity<u64>(n_trees)
+    for t in 0..n_trees { tree_ids.push(t) }
+    let results = std.tasks.par_map(tree_ids.view_of(), { t => plan.fit_tree(t) })
+    plan.finish(move results, x)?
+}
+
+/// Deterministic multicore `bml.ml.HistNodeBuilder` provider using `std.tasks.par_map`.
+pub layer HistNodePar: bml.ml.HistNodeBuilder needs { std.tasks.Tasks } {
+    fn build_node(
+        x_binned: [u8],
+        n: u64,
+        mapper: bml.ml.HistBinMapper,
+        active_feats: [u64],
+        grad: [f64],
+        hess: [f64],
+        samples: [u64],
+        sum_g: f64,
+        sum_h: f64,
+        count: u64,
+        config: bml.ml.HistTreeConfig,
+    ) -> Vec<bml.ml.HistFeatureBin> {
+        let k_feat = active_feats.len()
+        let feat_slots = std.Vec.with_capacity<u64>(k_feat)
+        for fi in 0..k_feat { feat_slots.push(fi) }
+        std.tasks.par_map(feat_slots.view_of(), { fi =>
+            bml.ml.hist_build_feature_at(
+                x_binned,
+                n,
+                mapper,
+                active_feats,
+                fi,
+                grad,
+                hess,
+                samples,
+                sum_g,
+                sum_h,
+                count,
+                config,
+            )
+        })
+    }
+
+    fn subtract_node(
+        mapper: bml.ml.HistBinMapper,
+        active_feats: [u64],
+        parent_hist: [bml.ml.HistFeatureBin],
+        small_hist: [bml.ml.HistFeatureBin],
+        sum_g: f64,
+        sum_h: f64,
+        count: u64,
+        config: bml.ml.HistTreeConfig,
+    ) -> Vec<bml.ml.HistFeatureBin> {
+        let k_feat = active_feats.len()
+        let feat_slots = std.Vec.with_capacity<u64>(k_feat)
+        for fi in 0..k_feat { feat_slots.push(fi) }
+        std.tasks.par_map(feat_slots.view_of(), { fi =>
+            bml.ml.hist_subtract_feature_at(
+                mapper,
+                active_feats,
+                parent_hist,
+                small_hist,
+                fi,
+                sum_g,
+                sum_h,
+                count,
+                config,
+            )
+        })
+    }
+}
+
+/// Deterministic parallel `HistGradientBoostingRegressor` fit over `std.tasks.Tasks`.
+/// Produces bit-identical IEEE-754 output across `Tasks.Deterministic` (1T),
+/// `PoolTasks` (multi-core), and sequential `HistGradientBoostingRegressor.fit`.
+pub fn fit_hist_gbdt_regressor_par(
+    model: bml.ml.HistGradientBoostingRegressor,
+    x: bml.array.Array,
+    y: bml.array.Vector,
+) -> bml.ml.FittedHistGradientBoostingRegressor needs { std.tasks.Tasks } fails { bml.core.Error } {
+    provide { HistNodePar } {
+        model.fit_with_builder(x, y)?
+    }
+}
+
+/// Deterministic parallel `HistGradientBoostingClassifier` fit over `std.tasks.Tasks`.
+/// Produces bit-identical IEEE-754 output across `Tasks.Deterministic` (1T),
+/// `PoolTasks` (multi-core), and sequential `HistGradientBoostingClassifier.fit`.
+pub fn fit_hist_gbdt_classifier_par(
+    model: bml.ml.HistGradientBoostingClassifier,
+    x: bml.array.Array,
+    y: bml.array.Vector,
+) -> bml.ml.FittedHistGradientBoostingClassifier needs { std.tasks.Tasks } fails { bml.core.Error } {
+    provide { HistNodePar } {
+        model.fit_with_builder(x, y)?
+    }
+}

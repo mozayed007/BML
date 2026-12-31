@@ -636,29 +636,37 @@ priv fn ti_fit_predict_5(
     let p_svm = std.Vec.with_capacity<f64>(n_va)
     for i in 0..n_va { p_svm.push(svm_pa.get(i, 1)?) }
 
-    // 3. RandomForestClassifier (.fit_par)
-    let rf_fit = (bml.ml.RandomForestClassifier {
-        n_estimators: 150,
-        criterion: 0,
-        max_depth: 8,
-        min_samples_split: 6,
-        min_samples_leaf: 3,
-        max_features: 7,
-        seed: 42,
-    }).fit_par(x_tr, y_tr)?
+    // 3. RandomForestClassifier (bml.parallel)
+    let rf_fit = bml.parallel.fit_random_forest_classifier_par(
+        bml.ml.RandomForestClassifier {
+            n_estimators: 150,
+            criterion: 0,
+            max_depth: 8,
+            min_samples_split: 6,
+            min_samples_leaf: 3,
+            max_features: 7,
+            seed: 42,
+        },
+        x_tr,
+        y_tr,
+    )?
     let rf_pa = rf_fit.predict_proba(x_va)?
     let p_rf = std.Vec.with_capacity<f64>(n_va)
     for i in 0..n_va { p_rf.push(rf_pa.get(i, 1)?) }
 
-    // 4. HistGradientBoostingClassifier (.fit_par + BMW3 check)
-    let hgb_fit = (bml.ml.HistGradientBoostingClassifier {
-        n_estimators: 95,
-        learning_rate: 0.04,
-        max_leaves: 5,
-        min_samples_leaf: 20,
-        l2_regularization: 6.0,
-        seed: 42,
-    }).fit_par(x_tr, y_tr)?
+    // 4. HistGradientBoostingClassifier (bml.parallel + BMW3 check)
+    let hgb_fit = bml.parallel.fit_hist_gbdt_classifier_par(
+        bml.ml.HistGradientBoostingClassifier {
+            n_estimators: 95,
+            learning_rate: 0.04,
+            max_leaves: 5,
+            min_samples_leaf: 20,
+            l2_regularization: 6.0,
+            seed: 42,
+        },
+        x_tr,
+        y_tr,
+    )?
     let hgb_pa = hgb_fit.predict_proba(x_va)?
     let p_hgb = std.Vec.with_capacity<f64>(n_va)
     for i in 0..n_va { p_hgb.push(hgb_pa.get(i, 1)?) }
@@ -894,23 +902,31 @@ pub fn titanic_invariance_sig(data_dir: str) -> f64 needs { std.sys.Fs, std.task
     let (raw_rows, y_all, g_all) = ti_parse_raw_csv(csv_text)?
     let folds = (bml.ml.StratifiedGroupKFold { n_splits: 5, shuffle: true, seed: 11 }).split(y_all, g_all)?
     let prep = ti_prepare_fold(raw_rows, folds[0].train_indices, folds[0].test_indices)?
-    let rf_fit = (bml.ml.RandomForestClassifier {
-        n_estimators: 150,
-        criterion: 0,
-        max_depth: 8,
-        min_samples_split: 6,
-        min_samples_leaf: 3,
-        max_features: 6,
-        seed: 42,
-    }).fit_par(prep.x_tr, prep.y_tr)?
-    let hgb_fit = (bml.ml.HistGradientBoostingClassifier {
-        n_estimators: 95,
-        learning_rate: 0.04,
-        max_leaves: 5,
-        min_samples_leaf: 20,
-        l2_regularization: 6.0,
-        seed: 42,
-    }).fit_par(prep.x_tr, prep.y_tr)?
+    let rf_fit = bml.parallel.fit_random_forest_classifier_par(
+        bml.ml.RandomForestClassifier {
+            n_estimators: 150,
+            criterion: 0,
+            max_depth: 8,
+            min_samples_split: 6,
+            min_samples_leaf: 3,
+            max_features: 6,
+            seed: 42,
+        },
+        prep.x_tr,
+        prep.y_tr,
+    )?
+    let hgb_fit = bml.parallel.fit_hist_gbdt_classifier_par(
+        bml.ml.HistGradientBoostingClassifier {
+            n_estimators: 95,
+            learning_rate: 0.04,
+            max_leaves: 5,
+            min_samples_leaf: 20,
+            l2_regularization: 6.0,
+            seed: 42,
+        },
+        prep.x_tr,
+        prep.y_tr,
+    )?
     rf_fit.predict_proba(prep.x_va)?.sum() + hgb_fit.predict_proba(prep.x_va)?.sum()
 }
 
@@ -948,8 +964,8 @@ pub fn run_titanic_bench(data_dir: str, warmup: u64, samples: u64) -> TitanicRes
             let sc = bml.ml.StandardScaler {}.fit(xlr)?
             let xts = sc.transform(xlr)?
             let _ = (bml.ml.LogisticRegression { C: 0.20, fit_intercept: true, max_iter: 200, tol: 1.0e-9, solver: .NewtonCholesky }).fit(xts, preps[fi].y_tr)?
-            let _ = (bml.ml.RandomForestClassifier { n_estimators: 150, criterion: 0, max_depth: 8, min_samples_split: 6, min_samples_leaf: 3, max_features: 7, seed: 42 }).fit_par(preps[fi].x_tr, preps[fi].y_tr)?
-            let _ = (bml.ml.HistGradientBoostingClassifier { n_estimators: 95, learning_rate: 0.04, max_leaves: 5, min_samples_leaf: 20, l2_regularization: 6.0, seed: 42 }).fit_par(preps[fi].x_tr, preps[fi].y_tr)?
+            let _ = bml.parallel.fit_random_forest_classifier_par(bml.ml.RandomForestClassifier { n_estimators: 150, criterion: 0, max_depth: 8, min_samples_split: 6, min_samples_leaf: 3, max_features: 7, seed: 42 }, preps[fi].x_tr, preps[fi].y_tr)?
+            let _ = bml.parallel.fit_hist_gbdt_classifier_par(bml.ml.HistGradientBoostingClassifier { n_estimators: 95, learning_rate: 0.04, max_leaves: 5, min_samples_leaf: 20, l2_regularization: 6.0, seed: 42 }, preps[fi].x_tr, preps[fi].y_tr)?
         }
     }
     let cl_times: Vec<u64> = []
@@ -960,8 +976,8 @@ pub fn run_titanic_bench(data_dir: str, warmup: u64, samples: u64) -> TitanicRes
             let sc = bml.ml.StandardScaler {}.fit(xlr)?
             let xts = sc.transform(xlr)?
             let _ = (bml.ml.LogisticRegression { C: 0.20, fit_intercept: true, max_iter: 200, tol: 1.0e-9, solver: .NewtonCholesky }).fit(xts, preps[fi].y_tr)?
-            let _ = (bml.ml.RandomForestClassifier { n_estimators: 150, criterion: 0, max_depth: 8, min_samples_split: 6, min_samples_leaf: 3, max_features: 7, seed: 42 }).fit_par(preps[fi].x_tr, preps[fi].y_tr)?
-            let _ = (bml.ml.HistGradientBoostingClassifier { n_estimators: 95, learning_rate: 0.04, max_leaves: 5, min_samples_leaf: 20, l2_regularization: 6.0, seed: 42 }).fit_par(preps[fi].x_tr, preps[fi].y_tr)?
+            let _ = bml.parallel.fit_random_forest_classifier_par(bml.ml.RandomForestClassifier { n_estimators: 150, criterion: 0, max_depth: 8, min_samples_split: 6, min_samples_leaf: 3, max_features: 7, seed: 42 }, preps[fi].x_tr, preps[fi].y_tr)?
+            let _ = bml.parallel.fit_hist_gbdt_classifier_par(bml.ml.HistGradientBoostingClassifier { n_estimators: 95, learning_rate: 0.04, max_leaves: 5, min_samples_leaf: 20, l2_regularization: 6.0, seed: 42 }, preps[fi].x_tr, preps[fi].y_tr)?
         }
         let t1 = std.perf.now_ns()
         cl_times.push(t1 - t0)

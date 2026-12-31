@@ -323,22 +323,30 @@ priv fn bk_fit_predict_rf(
     x_va: bml.array.Array,
 ) -> (Vec<f64>, Vec<f64>) needs { std.tasks.Tasks } fails { bml.core.Error } {
     let p = x_tr.cols()
-    let fc = (bml.ml.RandomForestRegressor {
-        n_estimators: 100,
-        max_depth: 12,
-        min_samples_split: 4,
-        min_samples_leaf: 2,
-        max_features: p,
-        seed: 42,
-    }).fit_par(x_tr, y_cas)?
-    let fr = (bml.ml.RandomForestRegressor {
-        n_estimators: 100,
-        max_depth: 12,
-        min_samples_split: 4,
-        min_samples_leaf: 2,
-        max_features: p,
-        seed: 43,
-    }).fit_par(x_tr, y_reg)?
+    let fc = bml.parallel.fit_random_forest_regressor_par(
+        bml.ml.RandomForestRegressor {
+            n_estimators: 100,
+            max_depth: 12,
+            min_samples_split: 4,
+            min_samples_leaf: 2,
+            max_features: p,
+            seed: 42,
+        },
+        x_tr,
+        y_cas,
+    )?
+    let fr = bml.parallel.fit_random_forest_regressor_par(
+        bml.ml.RandomForestRegressor {
+            n_estimators: 100,
+            max_depth: 12,
+            min_samples_split: 4,
+            min_samples_leaf: 2,
+            max_features: p,
+            seed: 43,
+        },
+        x_tr,
+        y_reg,
+    )?
     let pc = fc.predict(x_va)?.to_f64_vec()
     let pr = fr.predict(x_va)?.to_f64_vec()
     let sig: Vec<f64> = []
@@ -353,24 +361,32 @@ priv fn bk_fit_predict_gbr(
     y_reg: bml.array.Vector,
     x_va: bml.array.Array,
 ) -> (Vec<f64>, Vec<f64>) needs { std.tasks.Tasks } fails { bml.core.Error } {
-    let fc = (bml.ml.HistGradientBoostingRegressor {
-        loss: .SquaredError,
-        n_estimators: 200,
-        learning_rate: 0.06,
-        max_leaves: 31,
-        min_samples_leaf: 15,
-        l2_regularization: 1.0,
-        seed: 42,
-    }).fit_par(x_tr, y_cas)?
-    let fr = (bml.ml.HistGradientBoostingRegressor {
-        loss: .SquaredError,
-        n_estimators: 200,
-        learning_rate: 0.06,
-        max_leaves: 31,
-        min_samples_leaf: 15,
-        l2_regularization: 1.0,
-        seed: 43,
-    }).fit_par(x_tr, y_reg)?
+    let fc = bml.parallel.fit_hist_gbdt_regressor_par(
+        bml.ml.HistGradientBoostingRegressor {
+            loss: .SquaredError,
+            n_estimators: 200,
+            learning_rate: 0.06,
+            max_leaves: 31,
+            min_samples_leaf: 15,
+            l2_regularization: 1.0,
+            seed: 42,
+        },
+        x_tr,
+        y_cas,
+    )?
+    let fr = bml.parallel.fit_hist_gbdt_regressor_par(
+        bml.ml.HistGradientBoostingRegressor {
+            loss: .SquaredError,
+            n_estimators: 200,
+            learning_rate: 0.06,
+            max_leaves: 31,
+            min_samples_leaf: 15,
+            l2_regularization: 1.0,
+            seed: 43,
+        },
+        x_tr,
+        y_reg,
+    )?
     let pc = fc.predict(x_va)?.to_f64_vec()
     let pr = fr.predict(x_va)?.to_f64_vec()
     let sig: Vec<f64> = [fc.init_prediction(), fr.init_prediction()]
