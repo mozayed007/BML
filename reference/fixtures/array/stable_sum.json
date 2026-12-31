@@ -1,0 +1,49 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "array/stable_sum",
+  "module": "array",
+  "upstream": {
+    "package": "python",
+    "version": "3.12",
+    "function": "math.fsum"
+  },
+  "operation": "stable_sum",
+  "inputs": {
+    "a": {
+      "dtype": "f64",
+      "shape": [
+        4
+      ],
+      "data": [
+        1e+16,
+        1.0,
+        -1e+16,
+        1.0
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "out": 2.0
+    }
+  },
+  "comparators": {
+    "out": {
+      "kind": "close",
+      "rtol": 0.0,
+      "atol": 0.0
+    }
+  },
+  "tolerance": {
+    "rtol": 0.0,
+    "atol": 0.0
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_array.py",
+    "recipe": "Sum two unit residuals around a cancelling pair with math.fsum.",
+    "notes": "",
+    "generated_on": "2026-12-23"
+  }
+}

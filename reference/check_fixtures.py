@@ -380,6 +380,7 @@ NUMERIC_CORE_IDS = {
     "array/ndarray_views_slice_permute_transpose",
     "array/ndarray_axis_reductions_3d",
     "array/ndarray_nonfinite_masks",
+    "array/stable_sum",
     "array/ndarray_boolean_mask_and_where",
     "array/ndarray_integer_take_and_argsort",
     "linalg/lstsq_overdetermined_and_matrix",
@@ -640,7 +641,12 @@ def validate_fixture(
         pkg, ver, func = upstream["package"], upstream["version"], upstream["function"]
         if not all(isinstance(v, str) and v for v in (pkg, ver, func)):
             errors.append(f"{prefix} upstream package/version/function must be non-empty strings")
-        if pkg in EXTERNAL_VERSIONS:
+        if pkg == "python":
+            # Standard library oracles follow the recorded interpreter's major.minor.
+            recorded = ".".join(map(str, versions["python"]["version_info"][:2]))
+            if ver != recorded:
+                errors.append(f"{prefix} upstream python version {ver!r} != recorded {recorded!r}")
+        elif pkg in EXTERNAL_VERSIONS:
             if ver != EXTERNAL_VERSIONS[pkg]:
                 errors.append(f"{prefix} upstream {pkg} version {ver!r} != recorded external {EXTERNAL_VERSIONS[pkg]!r}")
         else:

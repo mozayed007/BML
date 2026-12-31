@@ -1,0 +1,61 @@
+namespace bml.array
+
+/// Neumaier compensated sum in input order, widening f32 samples to f64.
+/// Use sum() for SIMD throughput. Compensation does not prevent overflow.
+pub fn Vector.stable_sum(v: Vector) -> f64 {
+    let total: f64 = 0.0
+    let correction: f64 = 0.0
+    match v.data {
+        .F64(xs) => {
+            for i in 0..v.len {
+                let x = xs[i]
+                let next = total + x
+                correction += sum_residual(total, x, next)
+                total = next
+            }
+        }
+        .F32(xs) => {
+            for i in 0..v.len {
+                let x = xs[i].to_f64()
+                let next = total + x
+                correction += sum_residual(total, x, next)
+                total = next
+            }
+        }
+    }
+    total + correction
+}
+
+fn sum_residual(total: f64, x: f64, next: f64) -> f64 {
+    if !std.f64.is_finite(next) { return 0.0 }
+    if total.abs() >= x.abs() { (total - next) + x }
+    else { (x - next) + total }
+}
+
+test "stable_sum preserves residuals when the next sample dominates" {
+    assert Vector.from_f64([1.0, 1e16, 1.0, -1e16]).stable_sum() == 2.0
+}
+
+test "stable_sum preserves residuals under repeated cancellation" {
+    let data: Vec<f64> = []
+    for _ in 0..1024 {
+        data.push(1e16)
+        data.push(1.0)
+        data.push(-1e16)
+        data.push(1.0)
+    }
+    assert Vector.from_f64(data).stable_sum() == 2048.0
+    assert Vector.from_f32([1e20f32, 1.0f32, -1e20f32]).stable_sum() == 1.0
+    assert Vector.from_f64([]).stable_sum() == 0.0
+}
+
+test "stable_sum propagates infinities and NaN" {
+    let inf = std.f64.from_bits(0x7ff0_0000_0000_0000u64)
+    assert Vector.from_f64([1.0, inf]).stable_sum() == inf
+    assert Vector.from_f64([-inf, 1.0]).stable_sum() == -inf
+    let nan = std.f64.from_bits(0x7ff8_0000_0000_0000u64)
+    let result = Vector.from_f64([nan, 1.0]).stable_sum()
+    assert result != result
+    let x = Vector.from_f64([inf, -inf]).stable_sum()
+    assert x != x
+}

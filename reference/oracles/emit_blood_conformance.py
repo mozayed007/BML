@@ -191,7 +191,10 @@ def emit_case(fx: dict[str, Any]) -> str:
     outputs: list[tuple[str, str, str]] = []  # (key, expression, helper)
 
     if module == "array":
-        if op == "ndarray_broadcast_3d":
+        if op == "stable_sum":
+            lines.append(f"let out = {v['a']}.stable_sum()")
+            outputs.append(("out", "out", "jf64"))
+        elif op == "ndarray_broadcast_3d":
             sdiv = flit(float(opts["scalar_divisor"]), "f64")
             lines.append(f"let nd_a = {ndarray_expr(inputs['a'])}")
             lines.append(f"let nd_b = {ndarray_expr(inputs['b'])}")

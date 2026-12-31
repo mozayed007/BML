@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import numpy as np
@@ -402,6 +403,19 @@ def _ndarray_fixtures() -> list[dict[str, Any]]:
     return fixtures
 
 
+def stable_sum_fixture() -> dict[str, Any]:
+    values = [1e16, 1.0, -1e16, 1.0]
+    return make_fixture(
+        id="array/stable_sum", operation="stable_sum",
+        upstream_package="python", upstream_version="3.12", upstream_function="math.fsum",
+        inputs={"a": arr(values, "f64")}, options={},
+        outputs={"out": math.fsum(values)},
+        comparators={"out": {"kind": "close", "rtol": 0.0, "atol": 0.0}},
+        tolerance={"rtol": 0.0, "atol": 0.0}, generator=GENERATOR,
+        recipe="Sum two unit residuals around a cancelling pair with math.fsum.",
+    )
+
+
 def build() -> list[dict[str, Any]]:
     fixtures = (
         _binary_fixtures()
@@ -412,6 +426,7 @@ def build() -> list[dict[str, Any]]:
         + _reduction_fixtures()
         + _ndarray_fixtures()
     )
+    fixtures.append(stable_sum_fixture())
     ids = [f["id"] for f in fixtures]
     if len(ids) != len(set(ids)):
         raise AssertionError("duplicate array fixture ids")

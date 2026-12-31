@@ -13,6 +13,7 @@ Shape and dtype are exact. Default numeric tolerances (`f64.default`: `atol=1e-1
 
 | API family | Status | Implementation | Oracle evidence (61 cassettes) |
 | --- | --- | --- | --- |
+| Vector.stable_sum() | adapted | Opt-in Neumaier summation in f64 for cancellation-sensitive data. Intermediate overflow is possible. | array/stable_sum against Python math.fsum and unit tests |
 | 1D f32/f64 `Vector` construction, arithmetic, `exp`, reductions, finiteness | parity | built (`Vector.exp` via Cody-Waite FMA `exp_f64x4` / `exp_f32x8` `<= 2 ULP`) | unit tests + indirect coverage across linalg/sci/ml/statsmodels cassettes |
 | 2D dense f32/f64 `Array` construction, access, `transpose`, `reshape`, `exp`, builders | parity | built (`Array.exp` via `exp_f64_into` / `exp_f32_into`) | `transpose_f64`, `transpose_f32` pass + unit tests |
 | 2D elementwise arithmetic (`add`, `sub`, `mul`, `div`) & broadcasting | adapted | built (f32/f64 + mixed f64/f32 promotion) | 28 cassettes pass (`{add,sub,mul,div}_{f32,f64}_{same,bcast_row,bcast_col}` + `{add,sub,mul,div}_mixed_f64_f32`) |

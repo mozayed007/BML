@@ -1042,6 +1042,7 @@ pub fn case_ids() -> Vec<str> {
     ids.push("array/ndarray_nonfinite_masks")
     ids.push("array/ndarray_views_slice_permute_transpose")
     ids.push("array/nonfinite_div_exp_masks_f32_f64")
+    ids.push("array/stable_sum")
     ids.push("array/sub_f32_bcast_col")
     ids.push("array/sub_f32_bcast_row")
     ids.push("array/sub_f32_same")
@@ -2364,6 +2365,16 @@ priv fn case_262166e1_array_nonfinite_div_exp_masks_f32_f64() -> str fails { bml
 }
 priv fn safe_case_262166e1_array_nonfinite_div_exp_masks_f32_f64() -> str {
     try { case_262166e1_array_nonfinite_div_exp_masks_f32_f64()? } catch { e => case_error("array/nonfinite_div_exp_masks_f32_f64", error_variant(e)) }
+}
+
+priv fn case_53ad8884_array_stable_sum() -> str {
+    let in_0_a = bml.array.Vector.from_f64([1e+16f64, 1.0f64, -1e+16f64, 1.0f64])
+    let out = in_0_a.stable_sum()
+    let out_json = "{"
+    out_json.push("\"out\":")
+    out_json.push(jf64(out))
+    out_json.push("}")
+    case_ok("array/stable_sum", out_json)
 }
 
 priv fn case_eedf6bb1_array_sub_f32_bcast_col() -> str fails { bml.core.Error } {
@@ -13150,6 +13161,7 @@ pub fn all_cases_json() -> str {
     cases.push(safe_case_42e1c037_array_ndarray_nonfinite_masks())
     cases.push(safe_case_be5486f2_array_ndarray_views_slice_permute_transpose())
     cases.push(safe_case_262166e1_array_nonfinite_div_exp_masks_f32_f64())
+    cases.push(case_53ad8884_array_stable_sum())
     cases.push(safe_case_eedf6bb1_array_sub_f32_bcast_col())
     cases.push(safe_case_de2c754d_array_sub_f32_bcast_row())
     cases.push(safe_case_00511a10_array_sub_f32_same())
