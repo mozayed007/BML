@@ -2,16 +2,16 @@
 
 - Upstream reference: SciPy (`scipy.special`, `scipy.stats`, `scipy.integrate`, `scipy.optimize`, `scipy.interpolate`, `scipy.fft`, `scipy.signal`, `scipy.spatial`, `scipy.sparse`, `scipy.ndimage`).
 - Pinned oracle versions: SciPy `1.18.1` and NumPy `2.5.5` (`reference/.venv`).
-- Blood package state: built with **68 passing unit tests** (`0` lint findings, `caps: []`, `test_caps: []`, zero FFI) and **51 SciPy/NumPy cassettes** (`sci/*`: 48 existing conformance cassettes plus 3 extension cassettes `ndimage_gaussian_uniform_2d`, `linprog_ub_eq_bounds`, `solve_ivp_bdf_stiff`).
+- Blood package state: built on Blood `0.0.28` with **71 passing unit tests** (`0` lint findings, `caps: []`, `test_caps: []`, zero FFI) and **69 SciPy/NumPy cassettes** (`sci/*`).
 - Comparator and cassettes: [parity README](README.md).
 
 ## Comparator notes
 
-Because Blood 0.0.26 closures are call-site literals that cannot be stored inside structs, `bml.sci` exposes both higher-order call-site functions (`brentq`, `minimize_scalar_golden`, `nelder_mead`, `minimize_lbfgsb`, `minimize_lbfgsb_with`, `minimize_lbfgsb_fd`, `quad`, `solve_ivp_rk4`, `solve_ivp_rk45_rhs`, `solve_ivp_rk45_try_rhs`, `solve_ivp_rk45_eval`, `solve_ivp_rk45_try_eval`, `solve_ivp_bdf_rhs`, `solve_ivp_bdf_try_rhs`) and storable closed specification enums (`ScalarFn`, `OdeSystem`) where needed. FFT supports exact radix-2 Cooley-Tukey and general non-power-of-two lengths via Bluestein's chirp-z algorithm.
+Because Blood 0.0.28 closures are call-site literals that cannot be stored inside structs, `bml.sci` exposes both higher-order call-site functions (`brentq`, `minimize_scalar_golden`, `nelder_mead`, `minimize_lbfgsb`, `minimize_lbfgsb_with`, `minimize_lbfgsb_fd`, `quad`, `solve_ivp_rk4`, `solve_ivp_rk45_rhs`, `solve_ivp_rk45_try_rhs`, `solve_ivp_rk45_eval`, `solve_ivp_rk45_try_eval`, `solve_ivp_bdf_rhs`, `solve_ivp_bdf_try_rhs`) and storable closed specification enums (`ScalarFn`, `OdeSystem`) where needed. FFT supports exact radix-2 Cooley-Tukey and general non-power-of-two lengths via Bluestein's chirp-z algorithm.
 
 ## API families
 
-| API family | Status | Implementation | Oracle evidence (51 cassettes + SciPy 1.18.1 cross-checks) |
+| API family | Status | Implementation | Oracle evidence (69 cassettes + SciPy 1.18.1 cross-checks) |
 | --- | --- | --- | --- |
 | Special and incomplete functions (`sigmoid`, `softplus`, `log_sigmoid`, `lgamma`, `lbeta`, `logsumexp`, `softmax`, `log_softmax`, `normal_{pdf,cdf,ppf,logcdf}`, regularized incomplete beta/gamma, Student-t/chi2/F CDF and PPF) | adapted | built | 12 cassettes pass (`expit_basic`, `softplus_basic`, `logsumexp_basic`, `softmax_basic`, `log_softmax_basic`, `gammaln_basic`, `normal_{pdf,cdf,ppf,logcdf}_basic`, `incomplete_beta_gamma`, `student_t_chi2_f_dists`) |
 | Probability distributions (`Normal`, `StudentT`, `ChiSquare`, `Exponential`, `GammaDist`, `BetaDist`, `PoissonDist`, `BinomialDist`) and descriptive stats (`describe`, `quantile`, `covariance`, `correlation`, `zscore`) | adapted | built (`pdf`/`pmf`, `logpdf`/`logpmf`, `cdf`, `ppf`, `mean`, `var`, `SplitMix64` `sample`) | 6 cassettes pass (`dist_student_t_and_chisquare`, `dist_expon_gamma_beta`, `dist_poisson_and_binomial`, `describe_basic`, `quantile_linear`, `covariance_correlation`) |

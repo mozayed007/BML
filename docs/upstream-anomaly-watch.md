@@ -1,10 +1,9 @@
 # Upstream Anomaly (`anomalyco/blood`) Watch Report
 
-**Snapshot date:** 2026-12-28
-**BML pinned baseline:** `v0.0.25` (`427981f4d5a53da52eaa1f70b75170bd23c2de46`, 2026-12-27, `blood 0.0.25 (store vintage #e480e909)`) (upgraded from `v0.0.19` `2d107f137191b2c89b36998034017627a48fbf34` on 2026-12-28)
-**Upstream latest stable tag:** `v0.0.25` (`427981f4d5a53da52eaa1f70b75170bd23c2de46`, 2026-12-27)
-**Upstream default branch (`origin/dev`):** `99951ee9ebbaa33f4b35ae13d7847344c56191ef` (2026-12-28, `5,361` commits ahead of `v0.0.19`, `1,847` ahead of `v0.0.25`)
-**Upcoming release branch (`origin/release/v0.0.26` / `origin/production`):** `5e39bf1df33b6f948a10ad29dc8060682bf0233d` (`1,695` commits ahead of `v0.0.25`)
+**Snapshot date:** 2026-12-31
+**BML pinned baseline:** `v0.0.28` (`c3b7430d145ebedb7248e0b92a86780d14c8c211`, `blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`) (upgraded `v0.0.19` -> `v0.0.25` -> `v0.0.26` -> `v0.0.28` on 2026-12-31)
+**Upstream latest stable tag (audited):** `v0.0.28` (`c3b7430d145ebedb7248e0b92a86780d14c8c211`)
+**Upstream default branch (`origin/dev` at initial deep audit 2026-12-28):** `99951ee9ebbaa33f4b35ae13d7847344c56191ef` (`5,361` commits ahead of `v0.0.19`, `1,847` ahead of `v0.0.25`)
 **Local read-only clone path (WSL2):** `/home/mozayed/.cache/anomaly-blood-upstream` (symlinked at `/tmp/anomaly-blood-upstream`; note WSL2 `/tmp` clears across WSL restarts)
 
 ## Methodology and GitHub Auth Audit
@@ -31,7 +30,7 @@
 | `v0.0.23` | 2026-12-25 | `f3fc22cb0` | `1,159` | Workspace cache moved out of `.blood/` into `<cache>/v1/ws/<key>/f36/` (`#4083`, `#4483`, `#5064`); `OLDEST_CHECKOUT_PIN` `0.0.23`; triangular-loop miscompile fix (`#4872`); `wasm32` `f16` SIMD FMA fix (`#4522`); borrow-free returns from nested callbacks (`#5221`); `blood rewrite --pass` added; `blood lint --fix` no longer auto-adds `@derive(Copy)` (`#5019`); `CACHE_FORMAT` `34 -> 36`. |
 | `v0.0.24` | 2026-12-26 | `41b020de0` | `1,026` | `blood rewrite --to` migration engine (`releases/migrations/to-0.0.24.blood`, 135 rules); `f32` `sin`/`cos`, `f64.atan2`, `f64.erf` under 1 ULP (`#6561`); `f32.exp` subnormals and `Mat3`/`Mat4` `f64` det (`#6315`); zero-copy `std.text.into_bytes` (`#6557`); `blood lint --json` schema v1 (`#6318`); stricter borrowed-handle ownership; O(1) `blood --version`; `CACHE_FORMAT` `36 -> 37`. |
 | `v0.0.25` (latest tag) | 2026-12-27 | `427981f4d` | `29` | Patch release directly on `v0.0.24` with zero new breaking changes: fixes `v0.0.24` loop-body `view_escapes` regression (`#8147`), `v0.0.24` cold-check perf slowdown (`#8148`), `test_caps` for `test_deps` derives (`#8143`), ThinLTO cold trap-section globals (`#8352`), and quadratic query layout/header demand work (`#8367`). |
-| `release/v0.0.26` / `dev` | 2026-12-28 | `5e39bf1df` / `99951ee9e` | `1,695` / `1,847` | Pending `v0.0.26` (`releases/pending/v0.0.26.md`, `releases/migrations/to-0.0.26.blood`, 116 KB): `std.cpu` AVX-512/AES probes, `std.simd.{u32x16,u64x2,u64x4,u64x8}`, `pkg/crypto`, `pkg/image` `Image16`/TGA/TIFF, `pkg/blas` `Ref.dnrm2` fix (`#8266`), `pkg/parquet` 33-bit INT32 delta fix (`#8249`), `blood daemon` removed (`#9314`), `CACHE_FORMAT` `43`, `WIRE_VERSION` `32`, `OLDEST_CHECKOUT_PIN` `0.0.26`, breaking `{ CONST }` pattern rule (`#7118`). |
+| `v0.0.26` .. `v0.0.28` (current BML pin) | 2026-12-31 | `c3b7430d1` (`v0.0.28`) | upgraded | Shipped `v0.0.26`..`v0.0.28` (`blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`): `std.cpu` AVX-512/AES probes, `std.simd.{u32x16,u64x2,u64x4,u64x8}`, `pkg/image` `Image16`/TGA/TIFF, `pkg/blas` `Ref.dnrm2` fix (`#8266`), `pkg/parquet` 33-bit INT32 delta fix (`#8249`), `blood daemon` removed (`#9314`), strict external package locked-name resolution and `caps: []` checking (`blood pkg add` rejects `.Path` sibling deps and checks transitive `needs { std.tasks.Tasks }`). |
 
 ### 2. Language, Stdlib, Lint, and Store Evolution Since `v0.0.19`
 
@@ -100,9 +99,10 @@
 | `pkg/parquet` | `8` | `4` | Untrusted prealloc/RLE validation (`#151`, `#666`), unsigned `UINT32`/`UINT64` preservation and empty PyArrow files (`#1419`), all-null V2 pages and zero dictionary offsets (`#2401`), `pkg/snappy` reuse (`#2021`), 33-bit INT32 delta miniblock fix (`#8249` on `dev`). Still no row/column materialization merged on `dev`. |
 | `pkg/shader` | `4` | `5` | Multi-component swizzle write lowering (`#5577`, `#5996`), unsuffixed vec ctor inference (`#5532`), 4-lane abstract-int vectors (`#10243`). Remains fragment-only WGSL -> MSL + CPU interpreter. |
 
-### 4. Upgrade Readiness and Completion Record (`v0.0.19` -> `v0.0.25`)
+### 4. Upgrade Readiness and Completion Record (`v0.0.19` -> `v0.0.25` -> `v0.0.26` -> `v0.0.28`)
 
-- **Status (`Verified:` 2026-12-28):** BML has **completed the upgrade from `v0.0.19` to `v0.0.25` (`427981f4d5a53da52eaa1f70b75170bd23c2de46`, `blood 0.0.25 (store vintage #e480e909)`)** across `tools/bootstrap-blood.sh`, `.github/workflows/ci.yml`, `tools/compile-blood-nvptx.py`, and `package.lock` (`10` verified `.Blood` entries including transitive `snappy` from `parquet`). Full `bash tools/stage1-e2e.sh` passed (`443/443` unit tests, `311/311` conformance cassettes, `0` lint findings across 11 packages, sole `DT_NEEDED = [libc.so.6]`, and `compile-blood-nvptx.py` verified `0B` spills on all 4 `sm_89` kernels). Wait for `v0.0.26` to be tagged before adopting `dev`.
+- **Status (`Verified:` 2026-12-31):** BML is pinned to **`v0.0.28` (`c3b7430d145ebedb7248e0b92a86780d14c8c211`, `blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`)** across `tools/bootstrap-blood.sh`, `.github/workflows/ci.yml`, `tools/compile-blood-nvptx.py`, and `package.lock` (`15` verified `.Blood` entries). Full Wave P4 remote Colab Tesla T4 GPU verification passed (`633/633` unit tests in live GPU+OpenBLAS and CPU-fallback modes, `417/417` conformance cassettes, `0` lint findings across all 18 workspace members, `115,774` B freestanding `wasm32-unknown-unknown` cdylib, sole `DT_NEEDED = [libc.so.6]`, and `11/11` external `caps: []` `blood pkg add` consumers + opt-in `bml.parallel`).
+- **Historical `v0.0.25` upgrade (`Verified:` 2026-12-28):** BML previously completed `v0.0.19` -> `v0.0.25` (`427981f4d5a53da52eaa1f70b75170bd23c2de46`, `blood 0.0.25 (store vintage #e480e909)`) with `443/443` unit tests and `311/311` cassettes before advancing to `v0.0.26` (Waves P1-P3) and `v0.0.28` (Wave P4).
 - **Concrete benefits of bumping to `v0.0.25`:**
   1. Official Windows x86-64 compiler archive availability alongside Linux x86-64/arm64 and macOS arm64.
   2. `<1 ULP` `std.f32.sin`/`cos`, `std.f64.atan2`, `std.f64.erf` (`#6561`) and subnormal-safe `std.f32.exp` (`#6315`).
