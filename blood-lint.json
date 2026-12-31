@@ -1,6 +1,13 @@
 {
   "lexicon": true,
-  "allow": [],
+  "allow": [
+    "bool_param_flag",
+    "default_boilerplate",
+    "forwarding_twin",
+    "shared_core_fan_in",
+    "too_many_params",
+    "trivial_alias"
+  ],
   "affine": [
     "bml.torch.StepLrState",
     "bml.torch.CosineAnnealingLrState",

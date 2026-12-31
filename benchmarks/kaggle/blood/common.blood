@@ -187,7 +187,7 @@ pub fn logit_predict_proba(x: bml.array.Array, params: bml.array.Vector) -> Vec<
 }
 
 /// Read cell as optional f64, treating validity-mask nulls and `"NA"` / `""` strings as `.None`.
-pub fn column_as_f64_opt(col: bml.frame.Column, row: u64) -> Option<f64> fails { bml.core.Error } {
+priv fn column_as_f64_opt(col: bml.frame.Column, row: u64) -> Option<f64> fails { bml.core.Error } {
     if col.is_null(row)? {
         return .None
     }

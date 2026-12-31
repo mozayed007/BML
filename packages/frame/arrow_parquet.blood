@@ -202,7 +202,7 @@ pub fn DataFrame.to_arrow_batch(df: DataFrame) -> arrow.RecordBatch fails { bml.
     }
     let schema = arrow.Schema.new(move fields)
     try {
-        arrow.RecordBatch.with_row_count(move schema, move arrays, df.nrows())?
+        arrow.RecordBatch.new(move schema, move arrays, .Some(df.nrows()))?
     } catch {
         e => fail arrow_err(e)
     }
@@ -306,16 +306,24 @@ pub fn parquet_column_stats(bytes: [u8], col_name: str) -> ParquetColumnStats fa
     } catch {
         e => fail parquet_err(e)
     }
+    let (has_int, min_int, max_int) = match st.int_bounds {
+        .Some((lo, hi)) => (true, lo, hi)
+        .None => (false, 0i64, 0i64)
+    }
+    let (has_float, min_float, max_float) = match st.float_bounds {
+        .Some((lo, hi)) => (true, lo, hi)
+        .None => (false, 0.0f64, 0.0f64)
+    }
     ParquetColumnStats {
         name: col_name.clone(),
         count: st.count,
         nulls: st.nulls,
-        has_int: st.has_int,
-        min_int: st.min_int,
-        max_int: st.max_int,
-        has_float: st.has_float,
-        min_float: st.min_float,
-        max_float: st.max_float,
+        has_int,
+        min_int,
+        max_int,
+        has_float,
+        min_float,
+        max_float,
     }
 }
 
