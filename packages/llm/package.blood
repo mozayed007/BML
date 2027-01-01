@@ -8,6 +8,7 @@ Package {
         Dep { name: "bml.array" }
         Dep { name: "bml.linalg" }
         Dep { name: "bml.torch" }
+        Dep { name: "bml.tokenizer" }
         Dep { name: "gguf", source: .Blood }
     ]
 }

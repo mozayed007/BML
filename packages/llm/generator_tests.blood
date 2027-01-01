@@ -1,0 +1,513 @@
+namespace bml.llm
+
+// End-to-end tests for `TextGenerator` (`bml.tokenizer` + `LlamaModel`) covering
+// GGUF v3 files with Byte-Level BPE, SentencePiece Unigram, and all supported
+// quantization formats: F32, F16, Q4_0, Q4_1, Q8_0, Q4_K, Q5_K, Q6_K, Q8_K.
+
+priv struct RawGgufTensor {
+    name: str
+    dims_inner_first: Vec<u64>
+    elem_type: u32
+    data: Vec<u8>
+}
+
+priv fn push_gguf_str_array_kv(mut out: Vec<u8>, key: str, items: [str]) {
+    push_gguf_str(mut out, key)
+    bml.core.push_u32_le(mut out, 9u32) // GGUF_TYPE_ARRAY
+    bml.core.push_u32_le(mut out, 8u32) // elem_type = STRING
+    bml.core.push_u64_le(mut out, items.len())
+    for s in items {
+        push_gguf_str(mut out, s)
+    }
+}
+
+priv fn push_gguf_f32_array_kv(mut out: Vec<u8>, key: str, vals: [f32]) {
+    push_gguf_str(mut out, key)
+    bml.core.push_u32_le(mut out, 9u32)
+    bml.core.push_u32_le(mut out, 6u32) // elem_type = FLOAT32
+    bml.core.push_u64_le(mut out, vals.len())
+    for v in vals {
+        bml.core.push_u32_le(mut out, std.f32.to_bits(v))
+    }
+}
+
+priv fn push_gguf_u32_array_kv(mut out: Vec<u8>, key: str, vals: [u32]) {
+    push_gguf_str(mut out, key)
+    bml.core.push_u32_le(mut out, 9u32)
+    bml.core.push_u32_le(mut out, 4u32) // elem_type = UINT32
+    bml.core.push_u64_le(mut out, vals.len())
+    for v in vals {
+        bml.core.push_u32_le(mut out, v)
+    }
+}
+
+priv fn make_f32_bytes(n: u64, val: f32) -> Vec<u8> {
+    let out = std.Vec.with_capacity<u8>(n * 4u64)
+    let bits = std.f32.to_bits(val)
+    for _ in 0..n {
+        bml.core.push_u32_le(mut out, bits)
+    }
+    out
+}
+
+priv fn make_f16_bytes(n: u64, seed: u64) -> Vec<u8> {
+    // Valid small f16 bit patterns in [-0.25, +0.25] (e.g. 0x3000=0.125, 0xb000=-0.125, 0x3400=0.25, 0x2c00=0.0625)
+    let table: [u16; 4] = [0x3000u16, 0xb000u16, 0x2c00u16, 0xac00u16]
+    let out = std.Vec.with_capacity<u8>(n * 2u64)
+    for i in 0..n {
+        let bits = table[(i + seed) % 4u64]
+        out.push((bits & 0xffu16).to_u8())
+        out.push((bits >> 8).to_u8())
+    }
+    out
+}
+
+priv fn make_q4_0_bytes(numel: u64, seed: u64) -> Vec<u8> {
+    let nblk = numel / 32u64
+    let out = std.Vec.with_capacity<u8>(nblk * 18u64)
+    for b in 0..nblk {
+        // f16 d = 0.03125 (0x2800)
+        out.push(0x00u8)
+        out.push(0x28u8)
+        for j in 0..16u64 {
+            let lo = ((b * 3u64 + j + seed) % 16u64).to_u8()
+            let hi = ((b * 5u64 + j * 3u64 + seed + 1u64) % 16u64).to_u8()
+            out.push(lo | (hi << 4))
+        }
+    }
+    out
+}
+
+priv fn make_q4_1_bytes(numel: u64, seed: u64) -> Vec<u8> {
+    let nblk = numel / 32u64
+    let out = std.Vec.with_capacity<u8>(nblk * 20u64)
+    for b in 0..nblk {
+        // f16 d = 0.03125 (0x2800), m = -0.125 (0xb000)
+        out.push(0x00u8)
+        out.push(0x28u8)
+        out.push(0x00u8)
+        out.push(0xb0u8)
+        for j in 0..16u64 {
+            let lo = ((b * 7u64 + j + seed) % 16u64).to_u8()
+            let hi = ((b * 2u64 + j * 5u64 + seed) % 16u64).to_u8()
+            out.push(lo | (hi << 4))
+        }
+    }
+    out
+}
+
+priv fn make_q8_0_bytes(numel: u64, seed: u64) -> Vec<u8> {
+    let nblk = numel / 32u64
+    let out = std.Vec.with_capacity<u8>(nblk * 34u64)
+    for b in 0..nblk {
+        // f16 d = 0.015625 (0x2400)
+        out.push(0x00u8)
+        out.push(0x24u8)
+        for j in 0..32u64 {
+            let q = (((b * 11u64 + j * 3u64 + seed) % 15u64).to_i32() - 7i32)
+            let raw: u8 = if q < 0i32 { (q + 256i32).to_u8() } else { q.to_u8() }
+            out.push(raw)
+        }
+    }
+    out
+}
+
+priv fn make_q4_k_bytes(numel: u64, seed: u64) -> Vec<u8> {
+    let nblk = numel / 256u64
+    let out = std.Vec.with_capacity<u8>(nblk * 144u64)
+    for b in 0..nblk {
+        // d = 0.015625 (0x2400), dmin = 0.0078125 (0x2000)
+        out.push(0x00u8)
+        out.push(0x24u8)
+        out.push(0x00u8)
+        out.push(0x20u8)
+        for s in 0..12u64 {
+            out.push((((b + s + seed) % 7u64) + 1u64).to_u8())
+        }
+        for q in 0..128u64 {
+            let lo = ((b * 5u64 + q + seed) % 16u64).to_u8()
+            let hi = ((b * 3u64 + q * 7u64 + seed) % 16u64).to_u8()
+            out.push(lo | (hi << 4))
+        }
+    }
+    out
+}
+
+priv fn make_q5_k_bytes(numel: u64, seed: u64) -> Vec<u8> {
+    let nblk = numel / 256u64
+    let out = std.Vec.with_capacity<u8>(nblk * 176u64)
+    for b in 0..nblk {
+        out.push(0x00u8)
+        out.push(0x24u8)
+        out.push(0x00u8)
+        out.push(0x20u8)
+        for s in 0..12u64 {
+            out.push((((b + s * 3u64 + seed) % 5u64) + 1u64).to_u8())
+        }
+        for h in 0..32u64 {
+            out.push(((b + h * 13u64 + seed) & 0xffu64).to_u8())
+        }
+        for q in 0..128u64 {
+            let lo = ((b + q * 3u64 + seed) % 16u64).to_u8()
+            let hi = ((b * 7u64 + q + seed) % 16u64).to_u8()
+            out.push(lo | (hi << 4))
+        }
+    }
+    out
+}
+
+priv fn make_q6_k_bytes(numel: u64, seed: u64) -> Vec<u8> {
+    let nblk = numel / 256u64
+    let out = std.Vec.with_capacity<u8>(nblk * 210u64)
+    for b in 0..nblk {
+        for i in 0..128u64 {
+            out.push(((b * 7u64 + i * 5u64 + seed) & 0xffu64).to_u8())
+        }
+        for i in 0..64u64 {
+            out.push(((b * 11u64 + i * 3u64 + seed) & 0xffu64).to_u8())
+        }
+        for s in 0..16u64 {
+            let sc = (((b + s + seed) % 5u64).to_i32() - 2i32)
+            let raw: u8 = if sc < 0i32 { (sc + 256i32).to_u8() } else { sc.to_u8() }
+            out.push(raw)
+        }
+        // d = 0.0078125 (0x2000)
+        out.push(0x00u8)
+        out.push(0x20u8)
+    }
+    out
+}
+
+priv fn make_q8_k_bytes(numel: u64, seed: u64) -> Vec<u8> {
+    let nblk = numel / 256u64
+    let out = std.Vec.with_capacity<u8>(nblk * 292u64)
+    for b in 0..nblk {
+        // f32 d = 0.005f32
+        bml.core.push_u32_le(mut out, std.f32.to_bits(0.005f32))
+        for j in 0..256u64 {
+            let q = (((b * 13u64 + j * 5u64 + seed) % 15u64).to_i32() - 7i32)
+            let raw: u8 = if q < 0i32 { (q + 256i32).to_u8() } else { q.to_u8() }
+            out.push(raw)
+        }
+        // 16 x i16 bsums (unused by dequant, zero-filled)
+        for _ in 0..32u64 {
+            out.push(0u8)
+        }
+    }
+    out
+}
+
+priv fn build_mixed_quant_gguf(
+    arch: str,
+    tok_model: str,
+    vocab: [str],
+    merges: Option<Vec<str>>,
+    scores: Option<Vec<f32>>,
+    token_types: [u32],
+    bos_id: u32,
+    eos_id: u32,
+    hidden: u64,
+    inter: u64,
+    n_heads: u64,
+    n_kv_heads: u64,
+    tensors: Vec<RawGgufTensor>,
+) -> Vec<u8> {
+    let kv_count: u64 = 14u64 + (if merges.is_some() { 1u64 } else { 0u64 }) + (if scores.is_some() { 1u64 } else { 0u64 })
+    let buf: Vec<u8> = []
+    buf.push('G')
+    buf.push('G')
+    buf.push('U')
+    buf.push('F')
+    bml.core.push_u32_le(mut buf, 3u32)
+    bml.core.push_u64_le(mut buf, tensors.len())
+    bml.core.push_u64_le(mut buf, kv_count)
+
+    push_gguf_kv_str(mut buf, "general.architecture", arch)
+    push_gguf_kv_u32(mut buf, make_arch_key(arch, "block_count"), 1u32)
+    push_gguf_kv_u32(mut buf, make_arch_key(arch, "embedding_length"), hidden.to_u32())
+    push_gguf_kv_u32(mut buf, make_arch_key(arch, "feed_forward_length"), inter.to_u32())
+    push_gguf_kv_u32(mut buf, make_arch_key(arch, "attention.head_count"), n_heads.to_u32())
+    push_gguf_kv_u32(mut buf, make_arch_key(arch, "attention.head_count_kv"), n_kv_heads.to_u32())
+    push_gguf_kv_u32(mut buf, make_arch_key(arch, "context_length"), 64u32)
+    push_gguf_kv_f32(mut buf, make_arch_key(arch, "attention.layer_norm_rms_epsilon"), 1.0e-5f32)
+    push_gguf_kv_f32(mut buf, make_arch_key(arch, "rope.freq_base"), 10000.0f32)
+
+    push_gguf_kv_str(mut buf, "tokenizer.ggml.model", tok_model)
+    push_gguf_str_array_kv(mut buf, "tokenizer.ggml.tokens", vocab)
+    if merges is .Some(ms) {
+        push_gguf_str_array_kv(mut buf, "tokenizer.ggml.merges", ms.view_of())
+    }
+    if scores is .Some(sc) {
+        push_gguf_f32_array_kv(mut buf, "tokenizer.ggml.scores", sc.view_of())
+    }
+    push_gguf_u32_array_kv(mut buf, "tokenizer.ggml.token_type", token_types)
+    push_gguf_kv_u32(mut buf, "tokenizer.ggml.bos_token_id", bos_id)
+    push_gguf_kv_u32(mut buf, "tokenizer.ggml.eos_token_id", eos_id)
+
+    let offset: u64 = 0u64
+    for t in tensors {
+        push_gguf_str(mut buf, t.name)
+        bml.core.push_u32_le(mut buf, t.dims_inner_first.len().to_u32())
+        for d in t.dims_inner_first {
+            bml.core.push_u64_le(mut buf, d)
+        }
+        bml.core.push_u32_le(mut buf, t.elem_type)
+        bml.core.push_u64_le(mut buf, offset)
+        let aligned = ((t.data.len() + 31u64) / 32u64) * 32u64
+        offset += aligned
+    }
+    gguf_align_up(mut buf, 32u64)
+    for t in tensors {
+        buf.push_bytes(t.data.view_of())
+        gguf_align_up(mut buf, 32u64)
+    }
+    buf
+}
+
+test "TextGenerator end-to-end BPE + K-quants (F32/F16/Q4_0/Q4_1/Q8_0/Q4_K/Q5_K/Q6_K/Q8_K) GGUF generation" {
+    // Tiny 1-layer Llama model with hidden=256, inter=256, n_heads=4, n_kv_heads=2, head_dim=64,
+    // using EVERY supported quant format across its weight matrices in one GGUF v3 file!
+    let vocab: Vec<str> = [
+        "<bos>", "<eos>", "h", "i", "hi", "!", "a", "b",
+        "c", "d", "e", "o", "Ġ", "Ġa", "Ġhi", "?",
+    ]
+    let merges: Vec<str> = ["h i", "Ġ a", "Ġ hi"]
+    let ttypes: Vec<u32> = [
+        3u32, 3u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32,
+        1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32,
+    ]
+
+    let hidden: u64 = 256u64
+    let inter: u64 = 256u64
+    let kv_dim: u64 = 128u64
+    let vlen: u64 = vocab.len()
+
+    let tensors: Vec<RawGgufTensor> = [
+        // F16 embeddings [256, 16]
+        RawGgufTensor {
+            name: "token_embd.weight",
+            dims_inner_first: [hidden, vlen],
+            elem_type: bml.torch.GGUF_TYPE_F16,
+            data: make_f16_bytes(hidden * vlen, 1u64),
+        },
+        // F32 norms
+        RawGgufTensor {
+            name: "output_norm.weight",
+            dims_inner_first: [hidden],
+            elem_type: bml.torch.GGUF_TYPE_F32,
+            data: make_f32_bytes(hidden, 1.0f32),
+        },
+        // Q8_0 untied lm_head [256, 16]
+        RawGgufTensor {
+            name: "output.weight",
+            dims_inner_first: [hidden, vlen],
+            elem_type: bml.torch.GGUF_TYPE_Q8_0,
+            data: make_q8_0_bytes(hidden * vlen, 2u64),
+        },
+        RawGgufTensor {
+            name: "blk.0.attn_norm.weight",
+            dims_inner_first: [hidden],
+            elem_type: bml.torch.GGUF_TYPE_F32,
+            data: make_f32_bytes(hidden, 1.0f32),
+        },
+        // Q4_K attn_q [256, 256]
+        RawGgufTensor {
+            name: "blk.0.attn_q.weight",
+            dims_inner_first: [hidden, hidden],
+            elem_type: bml.torch.GGUF_TYPE_Q4_K,
+            data: make_q4_k_bytes(hidden * hidden, 3u64),
+        },
+        // Q4_0 attn_k [256, 128]
+        RawGgufTensor {
+            name: "blk.0.attn_k.weight",
+            dims_inner_first: [hidden, kv_dim],
+            elem_type: bml.torch.GGUF_TYPE_Q4_0,
+            data: make_q4_0_bytes(hidden * kv_dim, 4u64),
+        },
+        // Q4_1 attn_v [256, 128]
+        RawGgufTensor {
+            name: "blk.0.attn_v.weight",
+            dims_inner_first: [hidden, kv_dim],
+            elem_type: bml.torch.GGUF_TYPE_Q4_1,
+            data: make_q4_1_bytes(hidden * kv_dim, 5u64),
+        },
+        // Q5_K attn_output [256, 256]
+        RawGgufTensor {
+            name: "blk.0.attn_output.weight",
+            dims_inner_first: [hidden, hidden],
+            elem_type: bml.torch.GGUF_TYPE_Q5_K,
+            data: make_q5_k_bytes(hidden * hidden, 6u64),
+        },
+        RawGgufTensor {
+            name: "blk.0.ffn_norm.weight",
+            dims_inner_first: [hidden],
+            elem_type: bml.torch.GGUF_TYPE_F32,
+            data: make_f32_bytes(hidden, 1.0f32),
+        },
+        // Q6_K ffn_gate [256, 256]
+        RawGgufTensor {
+            name: "blk.0.ffn_gate.weight",
+            dims_inner_first: [hidden, inter],
+            elem_type: bml.torch.GGUF_TYPE_Q6_K,
+            data: make_q6_k_bytes(hidden * inter, 7u64),
+        },
+        // Q8_K ffn_up [256, 256]
+        RawGgufTensor {
+            name: "blk.0.ffn_up.weight",
+            dims_inner_first: [hidden, inter],
+            elem_type: bml.torch.GGUF_TYPE_Q8_K,
+            data: make_q8_k_bytes(hidden * inter, 8u64),
+        },
+        // Q4_K ffn_down [256, 256]
+        RawGgufTensor {
+            name: "blk.0.ffn_down.weight",
+            dims_inner_first: [inter, hidden],
+            elem_type: bml.torch.GGUF_TYPE_Q4_K,
+            data: make_q4_k_bytes(inter * hidden, 9u64),
+        },
+    ]
+
+    let gguf_bytes = build_mixed_quant_gguf(
+        "llama",
+        "gpt2",
+        vocab.view_of(),
+        .Some(merges),
+        .None,
+        ttypes.view_of(),
+        0u32,
+        1u32,
+        hidden,
+        inter,
+        4u64,
+        2u64,
+        tensors,
+    )
+
+    let gen = TextGenerator.from_gguf(gguf_bytes.view_of())?
+    assert gen.model.config.rope_mode == .Interleaved
+    assert gen.tokenizer.vocab_size() == 16u64
+
+    let prompt_ids = gen.encode("hi hi!", false)?
+    assert prompt_ids == [4u32, 14u32, 5u32]
+    assert gen.decode(prompt_ids.view_of(), true)? == "hi hi!"
+
+    let (prefill_ids, last_logits) = gen.prefill_last_logits("hi hi!", false)?
+    assert prefill_ids == prompt_ids
+    assert last_logits.len() == 16u64
+    let first_expected = greedy(last_logits.view_of())?.to_u32()
+
+    let out1 = gen.generate_detailed("hi hi!", 4u64, SamplingConfig.greedy(), 0u64, false, true)?
+    let out2 = gen.generate_detailed("hi hi!", 4u64, SamplingConfig.greedy(), 0u64, false, true)?
+    assert out1.prompt_tokens == prompt_ids
+    assert out1.generated_tokens.len() >= 1u64 && out1.generated_tokens.len() <= 4u64
+    assert out1.generated_tokens[0] == first_expected
+    assert out1.generated_tokens == out2.generated_tokens
+    assert out1.text == out2.text
+    assert gen.generate("hi hi!", 4u64, SamplingConfig.greedy(), 0u64)? == out1.text
+}
+
+test "TextGenerator Unigram GGUF tokenizer + Qwen2 NeoX generation" {
+    let vocab: Vec<str> = [
+        "<bos>", "<eos>", "▁hi", "▁a", "▁", "h", "i", "a",
+    ]
+    let scores: Vec<f32> = [0.0f32, 0.0f32, -0.5f32, -0.8f32, -2.0f32, -3.0f32, -3.0f32, -3.0f32]
+    let ttypes: Vec<u32> = [3u32, 3u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32]
+
+    let hidden: u64 = 32u64
+    let inter: u64 = 32u64
+    let kv_dim: u64 = 16u64
+    let vlen: u64 = vocab.len()
+
+    let tensors: Vec<RawGgufTensor> = [
+        RawGgufTensor {
+            name: "token_embd.weight",
+            dims_inner_first: [hidden, vlen],
+            elem_type: bml.torch.GGUF_TYPE_Q8_0,
+            data: make_q8_0_bytes(hidden * vlen, 11u64),
+        },
+        RawGgufTensor {
+            name: "output_norm.weight",
+            dims_inner_first: [hidden],
+            elem_type: bml.torch.GGUF_TYPE_F32,
+            data: make_f32_bytes(hidden, 1.0f32),
+        },
+        RawGgufTensor {
+            name: "blk.0.attn_norm.weight",
+            dims_inner_first: [hidden],
+            elem_type: bml.torch.GGUF_TYPE_F32,
+            data: make_f32_bytes(hidden, 1.0f32),
+        },
+        RawGgufTensor {
+            name: "blk.0.attn_q.weight",
+            dims_inner_first: [hidden, hidden],
+            elem_type: bml.torch.GGUF_TYPE_Q4_0,
+            data: make_q4_0_bytes(hidden * hidden, 12u64),
+        },
+        RawGgufTensor {
+            name: "blk.0.attn_k.weight",
+            dims_inner_first: [hidden, kv_dim],
+            elem_type: bml.torch.GGUF_TYPE_Q4_0,
+            data: make_q4_0_bytes(hidden * kv_dim, 13u64),
+        },
+        RawGgufTensor {
+            name: "blk.0.attn_v.weight",
+            dims_inner_first: [hidden, kv_dim],
+            elem_type: bml.torch.GGUF_TYPE_Q4_1,
+            data: make_q4_1_bytes(hidden * kv_dim, 14u64),
+        },
+        RawGgufTensor {
+            name: "blk.0.attn_output.weight",
+            dims_inner_first: [hidden, hidden],
+            elem_type: bml.torch.GGUF_TYPE_Q8_0,
+            data: make_q8_0_bytes(hidden * hidden, 15u64),
+        },
+        RawGgufTensor {
+            name: "blk.0.ffn_norm.weight",
+            dims_inner_first: [hidden],
+            elem_type: bml.torch.GGUF_TYPE_F32,
+            data: make_f32_bytes(hidden, 1.0f32),
+        },
+        RawGgufTensor {
+            name: "blk.0.ffn_gate.weight",
+            dims_inner_first: [hidden, inter],
+            elem_type: bml.torch.GGUF_TYPE_Q4_0,
+            data: make_q4_0_bytes(hidden * inter, 16u64),
+        },
+        RawGgufTensor {
+            name: "blk.0.ffn_up.weight",
+            dims_inner_first: [hidden, inter],
+            elem_type: bml.torch.GGUF_TYPE_Q4_1,
+            data: make_q4_1_bytes(hidden * inter, 17u64),
+        },
+        RawGgufTensor {
+            name: "blk.0.ffn_down.weight",
+            dims_inner_first: [inter, hidden],
+            elem_type: bml.torch.GGUF_TYPE_Q8_0,
+            data: make_q8_0_bytes(inter * hidden, 18u64),
+        },
+    ]
+
+    let gguf_bytes = build_mixed_quant_gguf(
+        "qwen2",
+        "llama",
+        vocab.view_of(),
+        .None,
+        .Some(scores),
+        ttypes.view_of(),
+        0u32,
+        1u32,
+        hidden,
+        inter,
+        4u64,
+        2u64,
+        tensors,
+    )
+
+    let gen = TextGenerator.from_gguf(gguf_bytes.view_of())?
+    assert gen.model.config.rope_mode == .NeoX
+    assert gen.model.config.tie_word_embeddings
+    let ids = gen.encode("hi a", false)?
+    assert ids == [2u32, 3u32]
+    let out = gen.generate_detailed("hi a", 3u64, SamplingConfig.stochastic(1.0)?, 42u64, false, true)?
+    assert out.generated_tokens.len() >= 1u64
+}

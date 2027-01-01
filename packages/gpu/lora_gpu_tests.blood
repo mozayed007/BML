@@ -1,0 +1,152 @@
+namespace bml.gpu
+
+// Permanent GPU + CPU-fallback verification that `bml.llm.LoraAdapter` and
+// `bml.llm.BackendRmsNorm` train end-to-end on `GpuTensorBackend` (live CUDA /
+// Tesla T4 when available, and deterministic CPU fallback under `BML_CUDA_DISABLE=1`)
+// with monotonic CE loss reduction, bit-identical frozen base weights,
+// `pci_step_transfers() == 0`, merge_into_base parity, and BMLR CRC-32 round-trip.
+
+priv fn max_abs_diff_f64(a: [f64], b: [f64]) -> f64 {
+    assert a.len() == b.len()
+    let mx: f64 = 0.0
+    for i in 0..a.len() {
+        let d = (a[i] - b[i]).abs()
+        if d > mx {
+            mx = d
+        }
+    }
+    mx
+}
+
+priv fn verify_lora_and_rmsnorm_on_active_backend() -> (f64, f64) needs { bml.torch.TensorBackend } fails { bml.core.Error } {
+    let n_samples: u64 = 8
+    let d_in: u64 = 8
+    let d_hid: u64 = 8
+    let n_cls: u64 = 4
+
+    let xs = std.Vec.filled<f64>(n_samples * d_in, 0.0)
+    let ys = std.Vec.filled<f64>(n_samples * n_cls, 0.0)
+    for s in 0..n_samples {
+        let cls = s % n_cls
+        ys[s * n_cls + cls] = 1.0
+        for f in 0..d_in {
+            let active = (f / 2) == cls
+            xs[s * d_in + f] = if active { 1.1 } else { -0.25 }
+        }
+    }
+    let x_id = bml.torch.TensorBackend.input_nd(bml.torch.TensorShape.d2(n_samples, d_in)?, xs.view_of())?
+    let y_id = bml.torch.TensorBackend.input_nd(bml.torch.TensorShape.d2(n_samples, n_cls)?, ys.view_of())?
+
+    let rms = bml.llm.BackendRmsNorm.new(d_in, 1.0e-5)?
+    let base1 = bml.torch.BackendLinear.new(31, d_in, d_hid)?
+    let base2 = bml.torch.BackendLinear.new(47, d_hid, n_cls)?
+    let base1_before = bml.torch.TensorBackend.read_f64_vec(base1.weight)?
+    let base2_before = bml.torch.TensorBackend.read_f64_vec(base2.weight)?
+
+    let cfg = bml.llm.LoraConfig.new(2, 4.0)?
+    let adapter = bml.llm.LoraAdapter.new(cfg)?
+    let l0 = bml.llm.LoraAdapter.add_wrapped_linear(mut adapter, "blk.0.attn_q", base1, 101)?
+    let l1 = bml.llm.LoraAdapter.add_wrapped_linear(mut adapter, "blk.0.attn_o", base2, 202)?
+
+    let params = bml.llm.LoraAdapter.parameters(adapter)
+    params.push(rms.weight)
+
+    let mark = bml.torch.TensorBackend.mark_tape()
+
+    // Measure initial CE loss before training
+    let n0 = bml.llm.BackendRmsNorm.forward(rms, x_id)?
+    let h0 = bml.torch.TensorBackend.silu(bml.llm.LoraAdapter.forward_layer(adapter, l0, n0, .Eval, 0)?)?
+    let logits0 = bml.llm.LoraAdapter.forward_layer(adapter, l1, h0, .Eval, 0)?
+    let first_loss = eval_ce_loss_backend(logits0, y_id, mark)?
+
+    // Run 15 zero-PCIe training steps updating ONLY LoRA + RmsNorm weights
+    let prev_loss = first_loss
+    let last_loss = first_loss
+    bml.torch.TensorBackend.reset_pci_counters()
+
+    for step in 0..15u64 {
+        let xn = bml.llm.BackendRmsNorm.forward(rms, x_id)?
+        let h = bml.torch.TensorBackend.silu(bml.llm.LoraAdapter.forward_layer(adapter, l0, xn, .Train, step)?)?
+        let logits = bml.llm.LoraAdapter.forward_layer(adapter, l1, h, .Train, step)?
+        let loss_id = bml.torch.TensorBackend.cross_entropy_logits(logits, y_id, 0.0)?
+        bml.torch.TensorBackend.backward(loss_id)?
+        let _ = bml.torch.TensorBackend.clip_grad_norm(params.view_of(), 5.0)?
+        bml.torch.TensorBackend.adamw_step_group(params.view_of(), 0.05, 0.9, 0.999, 1.0e-8, 0.0)?
+        bml.torch.TensorBackend.truncate_tape(mark)
+    }
+
+    // Strict zero host<->device transfers across the entire training loop
+    assert bml.torch.TensorBackend.h2d_transfers() == 0u64
+    assert bml.torch.TensorBackend.d2h_transfers() == 0u64
+    assert bml.torch.TensorBackend.pci_step_transfers() == 0u64
+    assert bml.torch.TensorBackend.node_count() == mark
+
+    // Also verify monotonic step-by-step CE loss decrease over 5 observed eval checkpoints
+    for ckpt in 0..5u64 {
+        let xn = bml.llm.BackendRmsNorm.forward(rms, x_id)?
+        let h = bml.torch.TensorBackend.silu(bml.llm.LoraAdapter.forward_layer(adapter, l0, xn, .Train, 100u64 + ckpt)?)?
+        let logits = bml.llm.LoraAdapter.forward_layer(adapter, l1, h, .Train, 100u64 + ckpt)?
+        let loss_id = bml.torch.TensorBackend.cross_entropy_logits(logits, y_id, 0.0)?
+        bml.torch.TensorBackend.backward(loss_id)?
+        let _ = bml.torch.TensorBackend.clip_grad_norm(params.view_of(), 5.0)?
+        bml.torch.TensorBackend.adamw_step_group(params.view_of(), 0.05, 0.9, 0.999, 1.0e-8, 0.0)?
+        bml.torch.TensorBackend.truncate_tape(mark)
+
+        let en = bml.llm.BackendRmsNorm.forward(rms, x_id)?
+        let eh = bml.torch.TensorBackend.silu(bml.llm.LoraAdapter.forward_layer(adapter, l0, en, .Eval, 0)?)?
+        let el = bml.llm.LoraAdapter.forward_layer(adapter, l1, eh, .Eval, 0)?
+        let cur_loss = eval_ce_loss_backend(el, y_id, mark)?
+        assert cur_loss < prev_loss
+        prev_loss = cur_loss
+        last_loss = cur_loss
+    }
+    assert last_loss < first_loss * 0.35
+
+    // Base weights remained strictly frozen
+    let base1_after = bml.torch.TensorBackend.read_f64_vec(base1.weight)?
+    let base2_after = bml.torch.TensorBackend.read_f64_vec(base2.weight)?
+    assert max_abs_diff_f64(base1_before.view_of(), base1_after.view_of()) == 0.0
+    assert max_abs_diff_f64(base2_before.view_of(), base2_after.view_of()) == 0.0
+
+    // Merge into base matches unmerged forward tightly (f32 GPU / f64 CPU)
+    let u_n = bml.llm.BackendRmsNorm.forward(rms, x_id)?
+    let u_h = bml.torch.TensorBackend.silu(bml.llm.LoraAdapter.forward_layer(adapter, l0, u_n, .Eval, 0)?)?
+    let u_l = bml.llm.LoraAdapter.forward_layer(adapter, l1, u_h, .Eval, 0)?
+    let unmerged_logits = bml.torch.TensorBackend.read_f64_vec(u_l)?
+    bml.torch.TensorBackend.truncate_tape(mark)
+
+    let saved = bml.llm.LoraAdapter.save_bytes(adapter)?
+    let snap = bml.llm.decode_lora_bytes(saved.view_of())?
+    assert snap.layers.len() == 2u64
+
+    bml.llm.LoraAdapter.merge_into_base(mut adapter)?
+    let m_n = bml.llm.BackendRmsNorm.forward(rms, x_id)?
+    let m_h = bml.torch.TensorBackend.silu(bml.llm.LoraAdapter.forward_layer(adapter, l0, m_n, .Eval, 0)?)?
+    let m_l = bml.llm.LoraAdapter.forward_layer(adapter, l1, m_h, .Eval, 0)?
+    let merged_logits = bml.torch.TensorBackend.read_f64_vec(m_l)?
+    bml.torch.TensorBackend.truncate_tape(mark)
+    assert max_abs_diff_f64(unmerged_logits.view_of(), merged_logits.view_of()) < 1.0e-4
+
+    (first_loss, last_loss)
+}
+
+test "LoraAdapter + BackendRmsNorm train on GpuTensorBackend (live CUDA T4 and CPU fallback) with zero PCIe transfers" {
+    let mp = bml.torch.MixedPrecisionConfig.fp32()
+
+    provide { LiveCuda } {
+        let info = probe_cuda()
+        provide { GpuTensorBackend(mp) } {
+            assert bml.torch.TensorBackend.is_gpu() == info.available
+            let (l0, l1) = verify_lora_and_rmsnorm_on_active_backend()?
+            assert l1 < l0 * 0.35
+        }
+    }
+
+    provide { CudaDriver.Disabled } {
+        provide { GpuTensorBackend(mp) } {
+            assert !bml.torch.TensorBackend.is_gpu()
+            let (l0, l1) = verify_lora_and_rmsnorm_on_active_backend()?
+            assert l1 < l0 * 0.35
+        }
+    }
+}

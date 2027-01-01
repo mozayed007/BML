@@ -1,0 +1,156 @@
+namespace bml.llm
+
+// End-to-end pure-Blood text generation (`caps: []`) combining `LlamaModel`
+// (F32, F16, Q4_0, Q4_1, Q8_0, Q4_K, Q5_K, Q6_K, Q8_K, F64 GGUF tensors) with
+// `bml.tokenizer.Tokenizer` (Byte-Level BPE or SentencePiece Unigram).
+
+priv const ERR_TEXT_GEN_VOCAB: u64 = 7501
+
+/// Output produced by `TextGenerator.generate_detailed`.
+pub struct GenerationOutput {
+    pub prompt_tokens: Vec<u32>
+    pub generated_tokens: Vec<u32>
+    pub text: str
+}
+
+/// Pure-Blood end-to-end causal text generator (`encode -> prefill -> KV-cached decode -> decode`).
+pub struct TextGenerator {
+    pub model: LlamaModel
+    pub tokenizer: bml.tokenizer.Tokenizer
+}
+
+/// Construct a `TextGenerator` from a loaded `LlamaModel` and `bml.tokenizer.Tokenizer`.
+pub fn TextGenerator.new(
+    move model: LlamaModel,
+    move tokenizer: bml.tokenizer.Tokenizer,
+) -> TextGenerator fails { bml.core.Error } {
+    let tok_vocab = tokenizer.vocab_size()
+    if tok_vocab == 0u64 || tok_vocab > model.config.vocab_size {
+        fail bml.core.Error.InvalidConfig { code: ERR_TEXT_GEN_VOCAB }
+    }
+    TextGenerator {
+        model: move model,
+        tokenizer: move tokenizer,
+    }
+}
+
+/// Load both `LlamaModel` weights (`F32`, `F16`, `Q4_0`, `Q4_1`, `Q8_0`, `Q4_K`,
+/// `Q5_K`, `Q6_K`, `Q8_K`, `F64`) and the embedded GGUF tokenizer in one call,
+/// using `default_gguf_rope_mode(architecture)`.
+pub fn TextGenerator.from_gguf(bytes: [u8]) -> TextGenerator fails { bml.core.Error } {
+    let model = LlamaModel.from_gguf(bytes)?
+    let tokenizer = bml.tokenizer.load_gguf_tokenizer(bytes)?
+    TextGenerator.new(move model, move tokenizer)?
+}
+
+/// Load both `LlamaModel` weights and embedded GGUF tokenizer with an explicit `RopeMode`.
+pub fn TextGenerator.from_gguf_with_rope(
+    bytes: [u8],
+    rope_mode: RopeMode,
+) -> TextGenerator fails { bml.core.Error } {
+    let model = LlamaModel.from_gguf_with_rope(bytes, rope_mode)?
+    let tokenizer = bml.tokenizer.load_gguf_tokenizer(bytes)?
+    TextGenerator.new(move model, move tokenizer)?
+}
+
+/// Encode `text` into token IDs using the generator's tokenizer.
+pub fn TextGenerator.encode(
+    gen: TextGenerator,
+    text: str,
+    add_special_tokens: bool,
+) -> Vec<u32> fails { bml.core.Error } {
+    gen.tokenizer.encode(text, add_special_tokens)?
+}
+
+/// Decode token IDs into UTF-8 text using the generator's tokenizer.
+pub fn TextGenerator.decode(
+    gen: TextGenerator,
+    ids: [u32],
+    skip_special_tokens: bool,
+) -> str fails { bml.core.Error } {
+    gen.tokenizer.decode(ids, skip_special_tokens)?
+}
+
+/// Encode `prompt`, run causal prefill, and return `(prompt_tokens, last_position_logits)`.
+pub fn TextGenerator.prefill_last_logits(
+    gen: TextGenerator,
+    prompt: str,
+    add_special_tokens: bool,
+) -> (Vec<u32>, Vec<f64>) fails { bml.core.Error } {
+    let prompt_u32 = gen.tokenizer.encode(prompt, add_special_tokens)?
+    if prompt_u32.is_empty() {
+        fail bml.core.Error.EmptyInput
+    }
+    let prompt_u64 = std.Vec.with_capacity<u64>(prompt_u32.len())
+    for id in prompt_u32 {
+        prompt_u64.push(id.to_u64())
+    }
+    let logits = LlamaModel.forward_prefill(gen.model, prompt_u64.view_of())?
+    let vocab = gen.model.config.vocab_size
+    let last_off = (prompt_u64.len() - 1u64) * vocab
+    let last = logits[last_off..(last_off + vocab)].to_vec()
+    (prompt_u32, last)
+}
+
+/// Full `encode -> prefill -> KV-cached decode -> decode` text generation returning
+/// prompt tokens, generated tokens, and decoded continuation text.
+pub fn TextGenerator.generate_detailed(
+    gen: TextGenerator,
+    prompt: str,
+    max_new_tokens: u64,
+    sampling: SamplingConfig,
+    seed: u64,
+    add_special_tokens: bool,
+    skip_special_tokens: bool,
+) -> GenerationOutput fails { bml.core.Error } {
+    let prompt_u32 = gen.tokenizer.encode(prompt, add_special_tokens)?
+    if prompt_u32.is_empty() {
+        fail bml.core.Error.EmptyInput
+    }
+    let prompt_u64 = std.Vec.with_capacity<u64>(prompt_u32.len())
+    for id in prompt_u32 {
+        prompt_u64.push(id.to_u64())
+    }
+    let eos_u64: Option<u64> = match gen.tokenizer.eos_id() {
+        .Some(eid) => .Some(eid.to_u64())
+        .None => .None
+    }
+    let gen_u64 = LlamaModel.generate_tokens(
+        gen.model,
+        prompt_u64.view_of(),
+        max_new_tokens,
+        sampling,
+        seed,
+        eos_u64,
+    )?
+    let gen_u32 = std.Vec.with_capacity<u32>(gen_u64.len())
+    for tok in gen_u64 {
+        gen_u32.push(tok.to_u32())
+    }
+    let text = gen.tokenizer.decode(gen_u32.view_of(), skip_special_tokens)?
+    GenerationOutput {
+        prompt_tokens: move prompt_u32,
+        generated_tokens: move gen_u32,
+        text,
+    }
+}
+
+/// Generate up to `max_new_tokens` continuation text from `prompt`.
+pub fn TextGenerator.generate(
+    gen: TextGenerator,
+    prompt: str,
+    max_new_tokens: u64,
+    sampling: SamplingConfig,
+    seed: u64,
+) -> str fails { bml.core.Error } {
+    let out = TextGenerator.generate_detailed(
+        gen,
+        prompt,
+        max_new_tokens,
+        sampling,
+        seed,
+        false,
+        true,
+    )?
+    out.text
+}

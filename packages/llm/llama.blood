@@ -327,9 +327,24 @@ pub fn LlamaModel.new(config: LlamaConfig, seed: u64) -> LlamaModel fails { bml.
     }
 }
 
-/// Load a complete `LlamaModel` directly from GGUF v2/v3 bytes using `RopeMode.NeoX`.
+/// Default GGML RoPE layout for a GGUF `general.architecture` string.
+/// `llama.cpp` permutes `llama` Q/K projection weights into GGML interleaved pairs
+/// (`RopeMode.Interleaved`), while `qwen2` and most newer architectures keep
+/// half-split (`RopeMode.NeoX`) layout.
+pub fn default_gguf_rope_mode(architecture: str) -> RopeMode {
+    if architecture == "llama" {
+        .Interleaved
+    } else {
+        .NeoX
+    }
+}
+
+/// Load a complete `LlamaModel` directly from GGUF v2/v3 bytes, choosing
+/// `default_gguf_rope_mode(architecture)` (`Interleaved` for `llama`, `NeoX` otherwise).
 pub fn LlamaModel.from_gguf(bytes: [u8]) -> LlamaModel fails { bml.core.Error } {
-    LlamaModel.from_gguf_with_rope(bytes, .NeoX)?
+    let summary = bml.torch.inspect_gguf(bytes)?
+    let arch = if summary.architecture.is_empty() { "llama" } else { summary.architecture }
+    LlamaModel.from_gguf_with_rope(bytes, default_gguf_rope_mode(arch))?
 }
 
 /// Load a complete `LlamaModel` directly from GGUF v2/v3 bytes with an explicit `RopeMode`.

@@ -28,5 +28,6 @@ Package {
         Dep { name: "verify", source: .Blood }
         Dep { name: "bml.vision" }
         Dep { name: "bml.audio" }
+        Dep { name: "bml.llm" }
     ]
 }
