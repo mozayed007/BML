@@ -1,8 +1,8 @@
 # GPU architecture: Anomaly `pkg/gpu`, pure-Blood `bml.ptx`, and zero-fork NVPTX64
 
-This document records what Anomaly (`anomalyco/blood`, upgraded to `v0.0.25` commit `427981f4d5a53da52eaa1f70b75170bd23c2de46` and inspected through `dev`) provides for GPU compute, how standalone pure-Blood `packages/ptx` (`bml.ptx`) compiles typed IR into verified PTX ISA 7.0 and 8.7 modules with zero FFI and zero dependencies, how stock unforked `blood 0.0.25 --emit ir` compiles freestanding Blood functions to `sm_89` NVPTX64 PTX, how optional `packages/gpu` (`bml.gpu`) executes those kernels on CUDA hardware, and the exact upstream gap spec for `anomalyco/blood`.
+This document records what Anomaly (`anomalyco/blood`, upgraded to `v0.0.29` commit `e81cbcb1b714fe58b5f7105029795fb684385674` and inspected through `dev`) provides for GPU compute, how standalone pure-Blood `packages/ptx` (`bml.ptx`) compiles typed IR into verified PTX ISA 7.0 (including `sm_70` LLM kernels) and 8.7 modules with zero FFI and zero dependencies, how stock unforked `blood 0.0.29 --emit ir` compiles freestanding Blood functions to `sm_89` NVPTX64 PTX, how optional `packages/gpu` (`bml.gpu`) executes those kernels on CUDA hardware via `GpuComputeDriver` and zero-PCIe `GpuTensorBackend`, and the exact upstream gap spec for `anomalyco/blood`.
 
-## 1. Status of GPU support in Blood (`v0.0.25` / `dev`)
+## 1. Status of GPU support in Blood (`v0.0.29` / `dev`)
 
 | Component | Status (Verified) | Compute support | External backend extensibility |
 | --- | --- | --- | --- |
@@ -18,7 +18,7 @@ Observed WSL2 host hardware and driver environment (`NVIDIA GeForce RTX 4070 Ti 
 
 ## 2. Pure-Blood PTX compiler package (`packages/ptx`, `bml.ptx`)
 
-Modeled after Anomaly's pure-Blood `pkg/shader`, `packages/ptx` is a 100% standalone package with **`caps: []`**, **`deps: []`**, and zero FFI (`4/4` unit tests passing, `0` `blood lint` findings). Default `bml.*` packages stay 100% pure Blood with `DT_NEEDED = [libc.so.6]`, and `bml.array.DType` remains `{ F32, F64 }`.
+Modeled after Anomaly's pure-Blood `pkg/shader`, `packages/ptx` is a 100% standalone package with **`caps: []`**, **`deps: []`**, and zero FFI (`7/7` unit tests passing, `0` `blood lint` findings). Default `bml.*` packages stay 100% pure Blood with `DT_NEEDED = [libc.so.6]`, and `bml.array.DType` remains `{ F32, F64 }`.
 
 | File | Responsibility |
 | --- | --- |
@@ -27,6 +27,7 @@ Modeled after Anomaly's pure-Blood `pkg/shader`, `packages/ptx` is a 100% standa
 | `packages/ptx/verify.blood` | `verify_module`: enforces `MAX_STATIC_SHARED_BYTES = 49,152`, power-of-two alignments, version/arch gates (incl. `PTX_V8_7` for FP8 `m16n8k32` with `f16` accumulation and `PTX_V8_4` for `f32` accumulation), label/param/shared resolution, and `LdMatrix`/`MmaSync` arity and register classes |
 | `packages/ptx/emit.blood` | Deterministic `compile_module` text emitter (always runs `verify_module` first, guards `push_byte` with `< 128u8` proof) |
 | `packages/ptx/kernels.blood` | Generates `build_sm70_small_f32_module()` (`19,445 B`, 2 kernels) and `build_sm89_tensor_module()` (`1,554,057 B`, 38 kernels: 10 cast/quantize/dequantize/row-bias utilities + 28 double-buffered `ldmatrix` + `mma.sync` Tensor Core GEMM & fused epilogue kernels) |
+| `packages/ptx/llm_kernels.blood` | Generates `build_sm70_llm_ir` / `build_sm70_llm_module` (`9,211 B` PTX ISA 7.0, `0B` spills on Tesla T4 `sm_75`): `rmsnorm_f32`, `rope_f32` (NeoX half-split forward/inverse), `swiglu_f32`, and `dequant_gemv_q4_0_f32` (fused GGML Q4_0 block dequant + warp dot product) |
 | `packages/ptx/blood_kernels.blood` | Four freestanding `@overflow(wrap)` safe-slice Blood kernels (`blood_nv_saxpy_f32`, `blood_nv_gelu_f32`, warp-cooperative `blood_nv_row_softmax_f32`, warp-cooperative `blood_nv_row_layernorm_f32`) with CPU-runnable intrinsic stubs (`nv_tid_x`, `nv_ctaid_x`, `nv_ntid_x`, `nv_nctaid_x`, `nv_warp_size`, `nv_shfl_down_f32`, `nv_shfl_idx_f32`, `nv_exp_f32`, `nv_rsqrt_f32`) |
 
 Verified via `cuFuncGetAttribute` on RTX 4070 Ti SUPER: all 15 inspected `sm_70` / `sm_89` kernels have **`local = 0B`** (zero register spills), `48` to `128` registers, and `8,704 B` to `40,960 B` static shared memory.
@@ -53,6 +54,12 @@ Verified via `cuFuncGetAttribute` on RTX 4070 Ti SUPER: all 15 inspected `sm_70`
 Optional `packages/gpu` combines Anomaly's official `pkg/gpu` primitives (`LeaseTracker`, `FrameRing`, `next_cap_pow2`, `CacheKey`, `LruIndex`, `Gpu.Sim`, `SimGpuTape`) with static PTX ISA 7.0 kernels (`packages/gpu/ptx.blood`, 20 kernels: `128x128x8` double-buffered `f32`, `32x32x16` `f64`, hoisted `.shared .f64` `f32_exact`, 2D-grid row-bias, vectorized elementwise, and `vec_relu_bwd_f32`) and on-demand modules compiled by `bml.ptx`.
 
 - **Opt-in GPU autograd tape executor (`packages/gpu/autograd.blood`).** `bml.gpu.Autograd` records reverse-mode autograd tapes backed by resident `F32` `DeviceArray` buffers inside `bml.gpu.Session` (keeping `packages/torch` strictly pure Blood with `caps: []` and zero FFI). Supported ops: `param`, `input`, `add` (same-shape and `(1, cols)` row bias), `mul`, `matmul`, `linear` (`x @ W + b`), `relu`, `gelu`, `layer_norm`, `softmax_rows`, `mse`, `cross_entropy_logits`, `backward`, `sgd_step`, `adamw_step`, `zero_grad`, `clear_tape`, and `to_param_map` / `load_param_map` (`BMT2` CRC-32 sealed byte interop with `bml.torch.ParamMap`). When `libcuda.so.1` is absent (or via `bml.gpu.Autograd.new_cpu()`), `bml.gpu.Autograd.new()` falls back automatically to pure-Blood CPU execution so CPU-only CI passes every test. Every `DeviceArray` is released via `bml.gpu.Session.destroy` on `clear_tape` and `close` (`live_buffer_count() == 0` verified).
+
+- **Wave P5 additions (`GpuComputeDriver`, `pkg/verify` aliasing proofs, and zero-PCIe GPU LoRA):**
+  - `packages/gpu/device_driver.blood` introduces the internal `GpuComputeDriver` service (`CudaDriverAdapter` wrapping `CudaDriver`/`cuda_shim.c` and `SimDriverAdapter`) and verifies all 4 `bml.ptx` `sm_70` LLM kernels (`rmsnorm_f32`, `rope_f32`, `swiglu_f32`, `dequant_gemv_q4_0_f32`, `9,211` B PTX, `0B` spills on Tesla T4 `sm_75`) to `< 1e-5` parity vs exact CPU `f64`.
+  - `packages/gpu/aliasing_verify_tests.blood` uses official `pkg/verify` (`Model<S, A>` + `Sut<S, A>`) to prove 3-slot `gpu.FrameRing` + `gpu.LeaseTracker` out-of-order fence completion and VRAM scratch-aliasing pool conformance (zero overlap, zero UAF, zero leaks) plus a negative planted premature-release overlap test with a shrunk replayable `bt1_` token.
+  - `packages/gpu/lora_gpu_tests.blood` verifies `bml.llm.LoraAdapter` + `bml.llm.BackendRmsNorm` on both live Tesla T4 `GpuTensorBackend` and `BML_CUDA_DISABLE=1` CPU fallback (`pci_step_transfers() == 0`, monotonic CE loss drop `< 0.35 * first_loss`, bit-identical frozen base weights, `merge_into_base` parity, and `BMLR` CRC-32 round-trip).
+  - Under `blood 0.0.29`, `packages/gpu` passes `42/42` unit tests and `packages/ptx` passes `7/7` unit tests in both live Tesla T4 GPU Run A and `BML_CUDA_DISABLE=1` CPU-fallback Run B.
 
 - **16-byte `mod_key` kernel cache lookup.** `ensure_kernel_from_module` hashes the precomputed 16-byte BLAKE3 module digest (`mod_key.lo`, `mod_key.hi`) paired with `kernel_name` instead of re-hashing the `1.55 MB` `sm89_ptx` string on each launch, and materializes `ptx_bytes` only on LRU cache misses. This eliminated `~0.55 ms` of per-launch CPU hashing overhead.
 - **Multi-precision `DeviceArray` and `bml.gpu.Session` API.** Adds `DeviceDType { F64, F32, F16, Bf16, Fp8E4m3, Fp8E5m2 }`, `AccumMode { F32, F16 }`, `alloc_device_zeros`, `upload_{f16,bf16,fp8_e4m3,fp8_e4m3_with_scale,fp8_e5m2,fp8_e5m2_with_scale}`, `download_{u16,u8,to_f32}`, `cast_into`, `matmul_tc_into`, `matmul_nt_tc_into`, `matmul_bias_relu_tc_into`, `matmul_nt_bias_relu_fp8_into`, and `matmul_nt_bias_fp8_into`.
@@ -111,8 +118,8 @@ Live Colab GPU verification ran on `2026-12-29` on an `Ubuntu 24.04.5 LTS` Colab
 
 ## 4. Upstream Anomaly gap spec (no fork required today)
 
-Forking `anomalyco/blood` is not required for `nvptx64` kernel compilation because `tools/compile-blood-nvptx.py` compiles safe Blood source via stock `blood 0.0.25 --emit ir` + LLVM 18. Only the following narrow upstream additions remain missing in `anomalyco/blood`:
+Forking `anomalyco/blood` is not required for `nvptx64` kernel compilation because `tools/compile-blood-nvptx.py` compiles safe Blood source via stock `blood 0.0.29 --emit ir` + LLVM 18. Only the following narrow upstream additions remain tracked in `anomalyco/blood` (see also [upstream-anomaly-watch.md](upstream-anomaly-watch.md)):
 
-1. **`pkg/gpu` raw-handle bridge.** Expose a capability-gated adapter inside `pkg/gpu` so external native backends like `bml.gpu` can construct and inspect linear GPU handles while keeping payload fields private to ordinary callers.
+1. **`pkg/gpu` raw-handle bridge and shimless native runtime (`#11931`).** Expose a capability-gated adapter inside `pkg/gpu` / shimless Metal/Vulkan `pkg/gpu_runtime` so external native backends like `bml.gpu`'s `GpuComputeDriver` can plug in cleanly while keeping linear handle payload fields private to ordinary callers.
 2. **`ShaderFormat.Ptx` variant.** Extend `pub enum ShaderFormat` in `pkg/gpu/handles.blood` with `Ptx` (and optionally `Cubin` / `Fatbin`) so CUDA Driver API backends can implement `service Gpu` directly via `Gpu.compile_shader(.Ptx, ptx_bytes)`.
-3. **Native compiler (`compiler/`) `--target nvptx64` backend and sub-32-bit float types.** Adding first-class `nvptx64-nvidia-cuda` target lowering plus built-in `f16` / `bf16` / `fp8` scalar types and NVVM intrinsic declarations would eliminate the external `opt-18` / `llc-18` IR rewrite script.
+3. **Native compiler (`compiler/`) `--target nvptx64` backend (`#267`, `#11844`) and sub-32-bit float types.** Adding first-class `nvptx64-nvidia-cuda` kernel lowering plus built-in `f16` / `bf16` / `fp8` scalar types and NVVM intrinsic declarations would eliminate the external `opt-18` / `llc-18` IR rewrite script.
