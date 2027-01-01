@@ -2,7 +2,7 @@
 
 - Upstream reference: pandas (`3.1.2`).
 - Pinned oracle version: pandas `3.1.2` (`reference/.venv-frame`).
-- Blood package state: built on Blood `0.0.28` (`caps: []`, `test_caps: []`, zero FFI) with **41 passing unit tests** (`0` lint findings) and **21 passing pandas 3.1.2 cassettes** (`frame/*`).
+- Blood package state: built on Blood `0.0.30` (`caps: []`, `test_caps: []`, zero FFI) with **46 passing unit tests** (`0` lint findings; plus 6 unit tests in opt-in `bml.sql`) and **22 passing pandas 3.1.2 (+ sqlite3) cassettes** (`frame/*`).
 - Comparator and cassettes: [parity README](README.md).
 
 ## Comparator notes
@@ -11,11 +11,11 @@ Column names, column order, dtypes (`F64`, `F32`, `I64`, `Bool`, `Str`), and per
 
 ## API families
 
-| API family | Status | Implementation | Oracle evidence (21 cassettes) |
+| API family | Status | Implementation | Oracle evidence (22 cassettes) |
 | --- | --- | --- | --- |
 | `Series` and `Index` / `MultiIndex` | excluded | replaced by typed masked `Column` and 0-based row indices | intentional Blood-native tabular design |
 | `DataFrame` construction, typed columns, validity masks, and `NaN`-tolerant ML export (`to_array`, `to_array_allow_missing`, `to_vector`) | adapted | built (`F64`, `F32`, `I64`, `Bool`, `Str`; `to_array_allow_missing` emits `NaN` for missing cells) | `csv_infer`, `select_drop`, `slice_take_filter` pass + `parquet_io_tests.blood` |
-| Named indexing, selection, filtering, Roaring64 sparse bitmaps, sorting (`select`, `drop`, `slice`, `head`, `tail`, `take`, `filter`, `filter_column`, `filter_bitmap`, `Column.{null_bitmap,valid_bitmap,true_bitmap}`, `DataFrame.{any_null_bitmap,complete_rows_bitmap}`, null-last sort) | adapted | built (`source: .Blood` official `bitmap@v0.0.28` `Roaring64` sparse validity/filter masks) | `select_drop`, `slice_take_filter`, `sort_null_last` pass + `parquet_io_tests.blood` |
+| Named indexing, selection, filtering, Roaring64 sparse bitmaps, sorting (`select`, `drop`, `slice`, `head`, `tail`, `take`, `filter`, `filter_column`, `filter_bitmap`, `Column.{null_bitmap,valid_bitmap,true_bitmap}`, `DataFrame.{any_null_bitmap,complete_rows_bitmap}`, null-last sort) | adapted | built (`source: .Blood` official `bitmap@v0.0.30` `Roaring64` sparse validity/filter masks) | `select_drop`, `slice_take_filter`, `sort_null_last` pass + `parquet_io_tests.blood` |
 | Missing data handling (`fill_null` constant/mean, `drop_nulls` via `Roaring64` union mask) | adapted | built | `fill_drop_nulls` passes |
 | Column & DataFrame arithmetic with null propagation (`add`/`sub`/`mul`/`div` scalar & column-wise) | adapted | built | `column_arithmetic_nulls` passes |
 | GroupBy and aggregation (`groupby_agg` `Sum`/`Mean`/`Count`) | adapted | built (sorted non-null `I64`/`Str` group keys) | `groupby_agg` passes |
@@ -26,9 +26,10 @@ Column names, column order, dtypes (`F64`, `F32`, `I64`, `Bool`, `Str`), and per
 | Numeric summary and pairwise correlation (`describe`, `corr`) | adapted | built | `describe_corr` passes |
 | CSV/TSV parser & exporter (`DataFrame.from_csv`, `to_csv` with custom ASCII delimiter, quoting, BOM handling) | adapted | built | `csv_infer`, `csv_roundtrip`, `tsv_and_sealed_codec` pass |
 | Sealed binary persistence (`DataFrame.to_bytes`/`from_bytes`, `BMDF` v1 inside `BML1` CRC-32 envelope) | adapted | built (pickle-free exact schema + mask + IEEE-754 bit preservation) | `tsv_and_sealed_codec` passes + corruption unit tests |
-| Official `csv` adapter (`from_csv_official`, `to_csv_official`) | adapted | built (`source: .Blood` official `csv@v0.0.28` tokenizer/writer + `bml.frame` inference) | `arrow_parquet_tests.blood` round-trip/quoted/TSV/null/error tests pass |
-| Apache Arrow `RecordBatch` & IPC stream (`to_arrow_batch`, `from_arrow_batch`, `to_arrow_ipc`, `from_arrow_ipc`) | adapted | built (`source: .Blood` official `arrow@v0.0.28`, all 5 dtypes + validity masks) | `arrow_parquet_tests.blood` round-trip/empty/corruption tests pass |
-| Apache Parquet row-level I/O & metadata (`DataFrame.from_parquet`, `DataFrame.from_parquet_columns`, `DataFrame.to_parquet`, `DataFrame.to_parquet_row_groups`, `parquet_inspect`, `parquet_column_stats`, `parquet_sum_i64`) | adapted | built (`source: .Blood` official `parquet@v0.0.28` + `snappy@v0.0.28`; multi-row-group, `DATA_PAGE` v1/v2, `DICTIONARY_PAGE`, `UNCOMPRESSED` + `SNAPPY`, `PLAIN` + `PLAIN_DICTIONARY`/`RLE_DICTIONARY` + hybrid `RLE`/bit-packed nulls across all 5 dtypes `F64`, `F32`, `I64`, `Bool`, `Str`) | `parquet_io_tests.blood` + bidirectional PyArrow `27.0.0` / `pandas 3.1.2` E2E cross-language test pass |
+| Official `csv` adapter (`from_csv_official`, `to_csv_official`) | adapted | built (`source: .Blood` official `csv@v0.0.30` tokenizer/writer + `bml.frame` inference) | `arrow_parquet_tests.blood` round-trip/quoted/TSV/null/error tests pass |
+| Apache Arrow `RecordBatch` and IPC stream (`to_arrow_batch`, `from_arrow_batch`, `to_arrow_ipc`, `from_arrow_ipc`) | adapted | built (`source: .Blood` official `arrow@v0.0.30`, all 5 dtypes + validity masks) | `arrow_parquet_tests.blood` round-trip/empty/corruption tests pass |
+| Apache Parquet row-level I/O and metadata (`DataFrame.from_parquet`, `DataFrame.from_parquet_columns`, `DataFrame.to_parquet`, `DataFrame.to_parquet_row_groups`, `parquet_inspect`, `parquet_column_stats`, `parquet_sum_i64`) | adapted | built (`source: .Blood` official `parquet@v0.0.30` + `snappy@v0.0.30`; multi-row-group, `DATA_PAGE` v1/v2, `DICTIONARY_PAGE`, `UNCOMPRESSED` + `SNAPPY`, `PLAIN` + `PLAIN_DICTIONARY`/`RLE_DICTIONARY` + hybrid `RLE`/bit-packed nulls across all 5 dtypes `F64`, `F32`, `I64`, `Bool`, `Str`) | `parquet_roundtrip_and_nulls`, `parquet_to_array_allow_missing_nan`, `error_parquet_corrupt_bytes` cassettes + `parquet_io_tests.blood` + bidirectional PyArrow `27.0.0` / `pandas 3.1.2` E2E cross-language test pass |
+| Opt-in `:memory:` SQL bridge (`bml.sql` over `pkg/bsqlite`) | adapted | built in opt-in `packages/sql` (`source: .Blood` official `bsqlite@v0.0.30`, `caps: [.Clock, .Fs, .Random, .Stdio]`) | `bsqlite_sql_queries` cassette + 6 `bml.sql` unit tests |
 
 ## Explicit exclusions
 

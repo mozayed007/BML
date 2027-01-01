@@ -1,6 +1,6 @@
 # Blood AI reference oracle harness (dev-only)
 
-This directory is the development-only Python oracle for parity testing of Blood ML across all 15 conformance modules (**299 fixtures**). **Blood runtime never calls Python and never reads these files at runtime.** Pinned Python virtual environments generate deterministic expected outputs (`reference/fixtures/`) and judge JSON emitted by the pure-Blood `bml.conformance` binary (`reference/judge.py`). No model weights and no pickle files are produced or stored.
+This directory is the development-only Python oracle for parity testing of Blood ML across all 15 conformance modules (**434 fixtures**, `bml.conformance.v1` / `bml.conformance.v2`). **Blood runtime never calls Python and never reads these files at runtime.** Pinned Python virtual environments generate deterministic expected outputs (`reference/fixtures/`) and judge JSON emitted by the pure-Blood `bml.conformance` binary (`reference/judge.py`). No model weights and no pickle files are produced or stored.
 
 ## Layout
 
@@ -11,30 +11,37 @@ reference/
   requirements-full.lock          earlier Stage 1 planning lock (superseded by isolated per-oracle venvs)
   versions-stage1.json            recorded Python/package versions installed in .venv
   versions-external.json          recorded pins for .venv-frame, .venv-statsmodels, .venv-torch, .venv-vision-audio
-  judge.py                        compares an actual bml.conformance.v1 output file to fixtures
-  check_fixtures.py               validates all 299 fixtures + self-tests judge.py
-  fixtures/<module>/<case>.json   one bml.conformance.v1 fixture per case (299 fixtures across 15 modules)
+  judge.py                        compares an actual bml.conformance.v1/v2 output file to fixtures
+  check_fixtures.py               validates all 434 fixtures + self-tests judge.py
+  fixtures/<module>/<case>.json   one bml.conformance.v1/v2 fixture per case (434 fixtures across 15 modules)
   oracles/
     common.py                     fixture builders, array descriptors, tolerances, JSON writer
     datasets.py                   fixed datasets (hard-coded or explicit numpy RandomState seeds)
     record_versions.py            writes requirements-stage1.lock + versions-stage1.json
-    emit_blood_conformance.py     emits packages/conformance/generated_cases.blood (299 cases)
+    emit_blood_conformance.py     emits packages/conformance/generated_cases.blood (434 cases)
     gen_all.py                    runs Stage 1 + gen_numeric_core.py generators
     gen_array.py                  array: elementwise, mixed dtype, matmul, matvec, transpose, reductions
     gen_numeric_core.py           extended array (NdArray), linalg, and sci generators
+    gen_linalg_array_ext.py       additional linalg and array fixtures
+    gen_sci_ext.py                additional sci fixtures
     gen_preprocessing.py          preprocessing: StandardScaler
     gen_linear.py                 linear: LinearRegression, Ridge
     gen_logistic.py               logistic: binary LogisticRegression + objective verification
     gen_metrics.py                metrics: accuracy_score, mean_squared_error, r2_score
     gen_selection.py              selection: train_test_split(shuffle=False)
     gen_pipeline.py               pipeline: StandardScaler -> LogisticRegression / Ridge
-    gen_ml_wave2.py               ml wave 2 (9 fixtures)
-    gen_ml_wave3.py               ml wave 3 (28 fixtures: incl. DBSCAN, OvR, Count/Tfidf vectorizers)
-    gen_frame.py                  frame (18 fixtures, .venv-frame)
-    gen_statsmodels.py            statsmodels (25 fixtures, .venv-statsmodels)
-    gen_torch.py                  torch (61 fixtures, .venv-torch)
-    gen_vision.py                 vision (8 fixtures, .venv-vision-audio)
-    gen_audio.py                  audio (7 fixtures, .venv-vision-audio)
+    gen_ml_wave2.py               ml wave 2 fixtures
+    gen_ml_wave3.py               ml wave 3 fixtures (incl. DBSCAN, OvR, Count/Tfidf vectorizers)
+    gen_frame.py                  frame fixtures (.venv-frame)
+    gen_statsmodels.py            statsmodels fixtures (.venv-statsmodels)
+    gen_torch.py                  torch fixtures (.venv-torch)
+    gen_vision.py                 vision fixtures (.venv-vision-audio)
+    gen_audio.py                  audio fixtures (.venv-vision-audio)
+    gen_p0_v2.py                  Wave P0 bml.conformance.v2 fixtures (error cases, non-finite sentinels, Parquet, GGUF)
+    gen_p1_v2.py                  Wave P1 bml.conformance.v2 fixtures
+    gen_p2_v2.py                  Wave P2 bml.conformance.v2 fixtures
+    gen_p5_v2.py                  Wave P5 bml.conformance.v2 fixtures (bml.sql, K-quants, safetensors, LLM core, .npy, IPM)
+    gen_p6_llm_tok.py             Wave P6 tokenizer and LLM fixtures (10 cases in torch/, .venv-torch)
   .venv/                          Stage 1 virtual environment (git-ignored)
   .venv-frame/                    pandas 3.1.2 venv (git-ignored)
   .venv-statsmodels/              statsmodels 0.15.0 venv (git-ignored)
@@ -80,7 +87,7 @@ reference/.venv/bin/python reference/oracles/record_versions.py
 # Regenerate Stage 1 fixtures under reference/fixtures/ (deterministic; byte-identical reruns)
 reference/.venv/bin/python reference/oracles/gen_all.py
 
-# Validate all 299 fixtures, manifest coverage, finiteness, versions, and self-test judge.py
+# Validate all 434 fixtures, manifest coverage, finiteness, versions, and self-test judge.py
 reference/.venv/bin/python reference/check_fixtures.py
 
 # Judge an actual output file produced by the Blood bml.conformance binary
@@ -99,7 +106,7 @@ reference/.venv/bin/python reference/judge.py \
 
 A generator can also be run alone, e.g. `reference/.venv/bin/python reference/oracles/gen_array.py` (module generators prepend their own directory to `sys.path`, so they work from any cwd).
 
-## Fixture format: `bml.conformance.v1`
+## Fixture format: `bml.conformance.v1` / `bml.conformance.v2`
 
 One JSON file per case at `reference/fixtures/<module>/<case>.json`. The fixture `id` is `<module>/<case>` and must equal the file path relative to `reference/fixtures/` without `.json`.
 
@@ -143,7 +150,7 @@ One JSON file per case at `reference/fixtures/<module>/<case>.json`. The fixture
 
 | Field | Meaning |
 | --- | --- |
-| `schema` | Always `bml.conformance.v1`. |
+| `schema` | `bml.conformance.v1` or `bml.conformance.v2` (`v2` adds non-finite sentinel tokens `NaN`, `+Inf`, `-Inf` and error-category cassettes). |
 | `id` | `<module>/<case>`, unique across the fixture tree, equals relative file path without `.json`. |
 | `module` | One of the 15 conformance modules: `array`, `linalg`, `sci`, `frame`, `statsmodels`, `preprocessing`, `linear`, `logistic`, `metrics`, `selection`, `pipeline`, `ml`, `torch`, `vision`, or `audio`. |
 | `upstream` | `{package, version, function}` of the pinned oracle that produced the expected values. `version` must equal `versions-stage1.json` and the installed venv. |
@@ -199,11 +206,11 @@ The pure-Blood `bml.conformance` binary writes one JSON file (numeric values bel
 }
 ```
 
-- `schema` must be `bml.conformance.v1`; `cases` is a list with unique `id`s; `status` is `"ok"` (requires `outputs` object) or `"error"` (requires string `error` naming the Blood variant).
+- `schema` must be `bml.conformance.v1` or `bml.conformance.v2`; `cases` is a list with unique `id`s; `status` is `"ok"` (requires `outputs` object) or `"error"` (requires string `error` naming the Blood variant).
 - Case ids in the actual file may be in any order. Cases in the actual file that do not match any fixture are warned and ignored; fixtures absent from the actual file fail as missing.
 - For a fixture with `expected.status == "error"`, the actual case must have `status == "error"` with the matching variant name (`"*"` in a fixture accepts any non-empty name). All Stage 1 fixtures currently expect `status == "ok"`.
 
-## Stage 1 coverage (77 fixtures)
+## Historical Stage 1 coverage (77 fixtures)
 
 | Module | Count | Cases and expected output keys |
 | --- | --- | --- |
@@ -296,7 +303,7 @@ Other logistic details:
 
 `check_fixtures.py` verifies:
 
-1. Every `*.json` under `reference/fixtures/` parses, has schema `bml.conformance.v1`, unique ids, id == `<module>/<file stem>`, and matches the exact **299-case manifest** (`77` base Stage 1 + `222` extended; missing or extra ids fail).
+1. Every `*.json` under `reference/fixtures/` parses, has schema `bml.conformance.v1` or `bml.conformance.v2`, unique ids, id == `<module>/<file stem>`, and matches the exact **434-case manifest** (`77` base Stage 1 + `357` extended; missing or extra ids fail).
 2. Required fields, upstream versions vs `versions-stage1.json` and installed venv, valid descriptors (shape/data consistency, dtype-appropriate values), finite numeric inputs/outputs/options/metadata, legal comparators per output type, `f64`/`f32` only for `close`, `i64` only for `int_exact`, output-key contracts per module, provenance generator paths exist, logistic `objective_check` passes and is `< 1e-5`, pipeline save/reload metadata present, scaler zero-variance column recorded.
 3. In-process judge self-tests on a synthetic actual file built from the fixtures: clean pass; `close` tolerance accept/reject at f64 and f32 tolerances; `int_exact` label mismatch rejects, integral floats accepted, fractional rejected; missing case counted; wrong status rejects; wrong shape rejects; flat-list leniency with warning; descriptor dtype mismatch rejects; extra actual case/output tolerated with warnings; error-status fixtures; `exact` comparator type strictness.
 4. Judge CLI self-test via subprocess: clean synthetic actual exits `0` with `failed=0 missing=0`; tampered actual (value drift + dropped case) exits `1` with the two expected `FAIL` lines and `failed=2 missing=1`; wrong-schema actual exits `2`.
@@ -325,20 +332,28 @@ Active oracle environments now isolate these packages across `reference/.venv`, 
 3. Run `gen_all.py`, then `check_fixtures.py`. Both must pass before committing fixtures.
 4. Keep array data as nested lists in descriptors and keep float data finite; let `arr()` widen `f32` values exactly.
 
-## Extended oracle fixtures (299 total)
+## Extended oracle fixtures (434 total)
 
-The base 77 Stage 1 fixtures were expanded across 15 conformance modules covering every `bml.*` library package. `reference/check_fixtures.py`, `reference/judge.py`, and `reference/versions-external.json` validate all 299 fixtures.
+The base 77 Stage 1 fixtures were expanded across 15 conformance modules covering every `bml.*` library package using `bml.conformance.v1` and `bml.conformance.v2`. `reference/check_fixtures.py`, `reference/judge.py`, and `reference/versions-external.json` validate all 434 fixtures.
 
-| Module | Count | Generator | Dev environment | Upstream |
-| --- | --- | --- | --- | --- |
-| Stage 1 modules (`array` 54 + 4 `NdArray`, `preprocessing` 6, `linear` 6, `logistic` 2, `metrics` 5, `selection` 2, `pipeline` 2) | 81 | `gen_array.py`, `gen_preprocessing.py`, `gen_linear.py`, `gen_logistic.py`, `gen_metrics.py`, `gen_selection.py`, `gen_pipeline.py` | `reference/.venv` | NumPy 2.5.5, SciPy 1.18.1, scikit-learn 1.10.0 |
-| `linalg`, `sci` | 14 + 48 | `gen_numeric_core.py` (run by `gen_all.py`) | `reference/.venv` | NumPy 2.5.5, SciPy 1.18.1 |
-| `ml` (wave 2 + wave 3) | 9 + 28 | `gen_ml_wave2.py`, `gen_ml_wave3.py` | `reference/.venv` | scikit-learn 1.10.0 |
-| `frame` | 18 | `gen_frame.py` | `reference/.venv-frame` | pandas 3.1.2, NumPy 2.5.5 |
-| `statsmodels` | 25 | `gen_statsmodels.py` | `reference/.venv-statsmodels` | statsmodels 0.15.0, SciPy 1.18.1, NumPy 2.5.5 |
-| `torch` | 61 | `gen_torch.py` | `reference/.venv-torch` | torch 2.16.0+cpu, NumPy 2.5.5 |
-| `vision` | 8 | `gen_vision.py` | `reference/.venv-vision-audio` | torchvision 0.29.2+cpu, torch 2.16.0+cpu |
-| `audio` | 7 | `gen_audio.py` | `reference/.venv-vision-audio` | torchaudio 2.11.1+cpu, torch 2.16.0+cpu |
+| Module | Count | Generators | Dev environment | Upstream |
+| --- | ---: | --- | --- | --- |
+| `array` | 70 | `gen_array.py`, `gen_numeric_core.py`, `gen_linalg_array_ext.py`, `gen_p0_v2.py`, `gen_p1_v2.py`, `gen_p5_v2.py` | `reference/.venv` | NumPy 2.5.5 |
+| `linalg` | 32 | `gen_numeric_core.py`, `gen_linalg_array_ext.py`, `gen_p0_v2.py`, `gen_p1_v2.py`, `gen_p2_v2.py` | `reference/.venv` | NumPy 2.5.5, SciPy 1.18.1 |
+| `sci` | 71 | `gen_numeric_core.py`, `gen_sci_ext.py`, `gen_p0_v2.py`, `gen_p1_v2.py`, `gen_p2_v2.py`, `gen_p5_v2.py` | `reference/.venv` | SciPy 1.18.1, NumPy 2.5.5 |
+| `frame` (+ `bml.sql`) | 22 | `gen_frame.py`, `gen_p0_v2.py`, `gen_p5_v2.py` | `reference/.venv-frame` | pandas 3.1.2 (+ sqlite3), NumPy 2.5.5 |
+| `statsmodels` | 38 | `gen_statsmodels.py`, `gen_p0_v2.py`, `gen_p1_v2.py` | `reference/.venv-statsmodels` | statsmodels 0.15.0, SciPy 1.18.1, NumPy 2.5.5 |
+| `preprocessing` | 6 | `gen_preprocessing.py` | `reference/.venv` | scikit-learn 1.10.0 |
+| `linear` | 6 | `gen_linear.py` | `reference/.venv` | scikit-learn 1.10.0 |
+| `logistic` | 2 | `gen_logistic.py` | `reference/.venv` | scikit-learn 1.10.0, SciPy 1.18.1 |
+| `metrics` | 5 | `gen_metrics.py` | `reference/.venv` | scikit-learn 1.10.0 |
+| `selection` | 2 | `gen_selection.py` | `reference/.venv` | scikit-learn 1.10.0 |
+| `pipeline` | 3 | `gen_pipeline.py`, `gen_p0_v2.py` | `reference/.venv` | scikit-learn 1.10.0 |
+| `ml` | 68 | `gen_ml_wave2.py`, `gen_ml_wave3.py`, `gen_p0_v2.py`, `gen_p1_v2.py`, `gen_p2_v2.py` | `reference/.venv` | scikit-learn 1.10.0 |
+| `torch` (+ `bml.tokenizer` + `bml.llm`) | 83 | `gen_torch.py`, `gen_p0_v2.py`, `gen_p1_v2.py`, `gen_p5_v2.py`, `gen_p6_llm_tok.py` (10 Wave P6 cases) | `reference/.venv-torch` | torch 2.16.0+cpu, NumPy 2.5.5 |
+| `vision` | 12 | `gen_vision.py`, `gen_p1_v2.py` | `reference/.venv-vision-audio` | torchvision 0.29.2+cpu, torch 2.16.0+cpu |
+| `audio` | 14 | `gen_audio.py`, `gen_p1_v2.py` | `reference/.venv-vision-audio` | torchaudio 2.11.1+cpu, torch 2.16.0+cpu |
+| **Total (15 modules)** | **434** | **All generators above** | **Pinned isolated venvs** | **Pinned oracle versions** |
 
 Commands:
 
@@ -351,8 +366,11 @@ reference/.venv-frame/bin/python reference/oracles/gen_frame.py
 reference/.venv-statsmodels/bin/python reference/oracles/gen_statsmodels.py
 reference/.venv-vision-audio/bin/python reference/oracles/gen_vision.py
 reference/.venv-vision-audio/bin/python reference/oracles/gen_audio.py
+reference/.venv/bin/python reference/oracles/gen_p1_v2.py --stage1-only
+reference/.venv/bin/python reference/oracles/gen_p2_v2.py --stage1-only
+reference/.venv-torch/bin/python reference/oracles/gen_p6_llm_tok.py
 reference/.venv/bin/python reference/check_fixtures.py
 reference/.venv/bin/python reference/oracles/emit_blood_conformance.py
 ```
 
-`emit_blood_conformance.py` generates `packages/conformance/generated_cases.blood` (299 embedded-input Blood cases); the compiled pure-Blood binary writes `stage1-actual.json`, and `judge.py` compares all 299 cases. `tools/stage1-e2e.sh` runs the complete flow, including tests and the standalone example. Frame inputs encode DataFrames as JSON strings in `inputs`; `Statsmodels/GLM` predicted means use `results.predict()` (not discrete `fittedvalues`, which is the linear predictor). PCA components are sign-canonicalized on both sides so each largest-absolute loading is positive. PyTorch SGD/Adam fixtures use fixed starting parameters and two optimizer steps, not RNG initialization.
+`emit_blood_conformance.py` generates `packages/conformance/generated_cases.blood` (434 embedded-input Blood cases); the compiled pure-Blood binary writes `stage1-actual.json`, and `judge.py` compares all 434 cases. `tools/stage1-e2e.sh` runs the complete flow, including tests and the standalone example. Frame inputs encode DataFrames as JSON strings in `inputs`; `Statsmodels/GLM` predicted means use `results.predict()` (not discrete `fittedvalues`, which is the linear predictor). PCA components are sign-canonicalized on both sides so each largest-absolute loading is positive. PyTorch SGD/Adam fixtures use fixed starting parameters and two optimizer steps, not RNG initialization.

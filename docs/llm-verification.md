@@ -105,3 +105,96 @@ readelf -d artifacts/bml-serve | grep NEEDED
   - `TensorBackend.pci_step_transfers() == 0` (`h2d_transfers() == 0`, `d2h_transfers() == 0`)
   - Base linear weights remain bit-identical (`max_abs_diff == 0.0`)
   - `merge_into_base` matches unmerged forward (`< 1e-4` in `f32` GPU mode) and CRC-32 sealed `BMLR` save/load round-trips cleanly.
+
+## Wave P6 three-way engine benchmark and VRAM-resident CUDA parity
+
+Verified on Google Colab (`Tesla T4`, NVIDIA driver `580.82.07`, `15360 MiB` VRAM, CUDA `13.0`, `blood 0.0.30 (#b47e811c, store vintage #0a10e4f8)`) via `COLAB_GPU=1 bash tools/run-llm-gpu-verify.sh` against the identical `SmolLM2-135M-Instruct-Q8_0.gguf` checkpoint (`SHA-256: 5a1395716f7913741cc51d98581b9b1228d80987a9f7d3664106742eb06bba83`). All three engines ran in one compiled binary (`--release --opt 3 --lto thin`) with Prompt 1 (`"The capital of France is"`, 5 tokens) and Prompt 2 (`"def fibonacci(n):"`, 6 tokens). Prompt 1 last-position dense `f64` logits (`49,152` values) were saved to `/tmp/gguf-e2e/dense-p1.bin`.
+
+| Metric | `bml.llm.LlamaModel` (dense `f64` CPU) | `bml.llm.QuantLlamaModel` (`Q8_0` CPU) | `bml.gpu.LlamaModel` (CUDA `Q8_0`, Tesla T4) |
+| --- | ---: | ---: | ---: |
+| Weight memory | `1,026.27 MiB` (`1,076,120,064` B) | `136.40 MiB` (`143,025,408` B) | `136.40 MiB` (`143,025,408` B) |
+| Compression vs dense `f64` | `1.00x` | `7.52x` (`7.523978x`) | `7.52x` (`7.523978x`) |
+| Prompt 1 prefill latency | `382.47 ms` | `1,068.78 ms` | `20.46 ms` (warm) |
+| Prompt 1 prefill + 8-token greedy | `1,073.98 ms` | `3,222.43 ms` | `54.76 ms` |
+| Autoregressive decode throughput | `10.12 tok/s` (`98.79 ms/tok`, 7 steps) | `3.25 tok/s` (`307.66 ms/tok`, 7 steps) | `251.03 tok/s` (`3.98 ms/tok`, 32 steps) |
+| Decode speedup vs CPU | `1.00x` (baseline) | `0.32x` vs dense CPU | `24.80x` vs dense CPU (`77.23x` vs `Q8_0` CPU) |
+| `weight_h2d_transfers_during_gen` | n/a | n/a | `0` (`cuda_allocs_during_gen = 0`) |
+| Prompt 1 greedy match (8 tokens) | `8/8` (`[7042, 30, 7042, 314, 260, 3995, 2240, 281]`) | `8/8` exact match | `8/8` exact match (vs dense CPU and HF FP32) |
+| Prompt 2 greedy match (8 tokens) | `8/8` (`[472, 585, 304, 1758, 216, 32, 42, 448]`) | `8/8` exact match | `8/8` exact match (vs dense CPU and HF FP32) |
+| Prompt 1 prefill logit cosine vs dense `f64` | `1.000000000000` (reference) | `0.9999999999999613` | `0.9999999999998304` |
+| Prompt 1 prefill logit `max_abs_err` | `0.0` (reference) | `6.473e-6` | `1.349e-5` |
+
+Key runtime checks verified during the CUDA run:
+
+- `bml.gpu.TextGenerator.is_cuda()` returned `true` on `Tesla T4` with `vram_weight_bytes = 143,025,408` bytes (`136.40 MiB`).
+- `weight_h2d_transfers_during_gen` stayed `0` and `cuda_allocs_during_gen` stayed `0` across warmup, prefill, 8-token parity generation on both prompts, and the 32-token decode loop (`127.47 ms` total for 32 steps).
+- All `346` managed VRAM buffers were released when `bml.gpu.TextGenerator.close(move gen)` ran (`live_buffer_count() == 0`).
+
+## Real ChatML CLI verification (`bml-serve --eval-gguf --quant --chat`)
+
+The release `artifacts/bml-serve` binary (`blood build --release bml.serve.main -o artifacts/bml-serve`) was verified via `readelf -d` to keep sole `DT_NEEDED = [libc.so.6]` with zero C/C++/Python runtime dependencies.
+
+### Raw completion parity (`--quant`)
+
+Command:
+
+```bash
+./artifacts/bml-serve \
+  --eval-gguf /tmp/gguf-e2e/SmolLM2-135M-Instruct-Q8_0.gguf \
+  --quant \
+  --prompt "The capital of France is" \
+  --max-tokens 8
+```
+
+Verified output:
+
+- `prompt_tokens`: `[504, 3575, 282, 4649, 314]`
+- `generated_tokens`: `[7042, 30, 7042, 314, 260, 3995, 2240, 281]` (`8/8` exact match vs dense CPU, CUDA GPU, and HF FP32)
+- `generated_text`: `" Paris. Paris is the largest city in"`
+- Top prefill logit: `token_id = 7042` (`16.107921600341797`)
+
+### ChatML formatting and answer (`--quant --chat`)
+
+Command:
+
+```bash
+./artifacts/bml-serve \
+  --eval-gguf /tmp/gguf-e2e/SmolLM2-135M-Instruct-Q8_0.gguf \
+  --quant \
+  --chat \
+  --prompt "What is the capital of France?" \
+  --max-tokens 24
+```
+
+Verified output:
+
+- Auto-detected GGUF chat template formatted `prompt` as:
+  `"<|im_start|>user\nWhat is the capital of France?<|im_end|>\n<|im_start|>assistant\n"`
+- `prompt_tokens` (`16` tokens): `[1, 4093, 198, 1780, 314, 260, 3575, 282, 4649, 47, 2, 198, 1, 520, 9531, 198]` (special control tokens `<|im_start|>` encoded to `1` and `<|im_end|>` encoded to `2`)
+- `generated_tokens` (`24` tokens): `[504, 3575, 282, 4649, 314, 7042, 30, 7042, 314, 253, 2240, 3807, 281, 260, 5761, 599, 282, 260, 1798, 28, 284, 357, 314, 1343]`
+- `generated_text`: `"The capital of France is Paris. Paris is a city located in the northern part of the country, and it is known"`
+
+### ChatML `<|im_end|>` stop-token verification
+
+Command:
+
+```bash
+./artifacts/bml-serve \
+  --eval-gguf /tmp/gguf-e2e/SmolLM2-135M-Instruct-Q8_0.gguf \
+  --quant \
+  --chat \
+  --prompt "What is the capital of France? Answer in one word." \
+  --max-tokens 32
+```
+
+Verified output:
+
+- `prompt`: `"<|im_start|>user\nWhat is the capital of France? Answer in one word.<|im_end|>\n<|im_start|>assistant\n"` (`21` tokens)
+- `generated_tokens` (`7` tokens, stopped cleanly on `<|im_end|>` token ID `2` before `--max-tokens 32`): `[504, 3575, 282, 4649, 314, 7042, 30]`
+- `generated_text`: `"The capital of France is Paris."` (no trailing `<|im_end|>` marker in decoded text)
+
+### One-command Wave P6 reproduction
+
+```bash
+COLAB_GPU=1 bash tools/run-llm-gpu-verify.sh
+```
