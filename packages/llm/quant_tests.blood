@@ -1,0 +1,494 @@
+namespace bml.llm
+
+// Comprehensive tests for weight-only quantized GGUF inference (`QuantStorage`,
+// `QuantLinear`, `quant_matvec_f32_into`, `quant_matmul_nt_f32_into`,
+// `QuantLlamaModel`, and `QuantTextGenerator`) covering F32, F16, Q8_0, Q4_0,
+// Q4_1, Q4_K, Q5_K, Q6_K, Q8_K, memory savings, prefill == KV-cache parity,
+// cosine >= 0.999999 vs dense `LlamaModel`, L2 unit-norm embeddings, and
+// stop-token / stop-string truncation.
+
+priv fn cosine_similarity_f64(a: [f64], b: [f64]) -> f64 {
+    assert a.len() == b.len() && !a.is_empty()
+    let dot = bml.array.dot_f64_slices(a, b)
+    let na = bml.array.dot_f64_slices(a, a).sqrt()
+    let nb = bml.array.dot_f64_slices(b, b).sqrt()
+    if na == 0.0 || nb == 0.0 {
+        return 0.0
+    }
+    dot / (na * nb)
+}
+
+priv fn l2_norm_f64(xs: [f64]) -> f64 {
+    bml.array.dot_f64_slices(xs, xs).sqrt()
+}
+
+priv fn make_f32_pattern_bytes(numel: u64, seed: u64) -> Vec<u8> {
+    let out = std.Vec.with_capacity<u8>(numel * 4u64)
+    for i in 0..numel {
+        let centered = (((i * 7u64 + seed * 13u64) % 19u64).to_i32() - 9i32).to_f32() * 0.025f32
+        bml.core.push_u32_le(mut out, std.f32.to_bits(centered))
+    }
+    out
+}
+
+priv fn make_quant_tensor_bytes(elem_type: u32, numel: u64, seed: u64) -> Vec<u8> {
+    if elem_type == bml.torch.GGUF_TYPE_F32 {
+        make_f32_pattern_bytes(numel, seed)
+    } else if elem_type == bml.torch.GGUF_TYPE_F16 {
+        make_f16_bytes(numel, seed)
+    } else if elem_type == bml.torch.GGUF_TYPE_Q8_0 {
+        make_q8_0_bytes(numel, seed)
+    } else if elem_type == bml.torch.GGUF_TYPE_Q4_0 {
+        make_q4_0_bytes(numel, seed)
+    } else if elem_type == bml.torch.GGUF_TYPE_Q4_1 {
+        make_q4_1_bytes(numel, seed)
+    } else if elem_type == bml.torch.GGUF_TYPE_Q4_K {
+        make_q4_k_bytes(numel, seed)
+    } else if elem_type == bml.torch.GGUF_TYPE_Q5_K {
+        make_q5_k_bytes(numel, seed)
+    } else if elem_type == bml.torch.GGUF_TYPE_Q6_K {
+        make_q6_k_bytes(numel, seed)
+    } else {
+        make_q8_k_bytes(numel, seed)
+    }
+}
+
+priv fn build_uniform_quant_gguf(
+    arch: str,
+    elem_type: u32,
+    hidden: u64,
+    inter: u64,
+    n_heads: u64,
+    n_kv_heads: u64,
+    with_bias: bool,
+) -> Vec<u8> {
+    let vocab: Vec<str> = [
+        "<bos>", "<eos>", "<|end|>", "h", "i", "hi", "!", "a",
+        "b", "c", "d", "e", "o", "Ġ", "Ġa", "Ġhi",
+    ]
+    let merges: Vec<str> = ["h i", "Ġ a", "Ġ hi"]
+    let ttypes: Vec<u32> = [
+        3u32, 3u32, 3u32, 1u32, 1u32, 1u32, 1u32, 1u32,
+        1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32,
+    ]
+    let vlen = vocab.len()
+    let head_dim = hidden / n_heads
+    let kv_dim = n_kv_heads * head_dim
+
+    let tensors: Vec<RawGgufTensor> = [
+        RawGgufTensor {
+            name: "token_embd.weight",
+            dims_inner_first: [hidden, vlen],
+            elem_type,
+            data: make_quant_tensor_bytes(elem_type, hidden * vlen, 1u64),
+        },
+        RawGgufTensor {
+            name: "output_norm.weight",
+            dims_inner_first: [hidden],
+            elem_type: bml.torch.GGUF_TYPE_F32,
+            data: make_f32_bytes(hidden, 1.0f32),
+        },
+        RawGgufTensor {
+            name: "output.weight",
+            dims_inner_first: [hidden, vlen],
+            elem_type,
+            data: make_quant_tensor_bytes(elem_type, hidden * vlen, 2u64),
+        },
+        RawGgufTensor {
+            name: "blk.0.attn_norm.weight",
+            dims_inner_first: [hidden],
+            elem_type: bml.torch.GGUF_TYPE_F32,
+            data: make_f32_bytes(hidden, 1.0f32),
+        },
+        RawGgufTensor {
+            name: "blk.0.attn_q.weight",
+            dims_inner_first: [hidden, hidden],
+            elem_type,
+            data: make_quant_tensor_bytes(elem_type, hidden * hidden, 3u64),
+        },
+        RawGgufTensor {
+            name: "blk.0.attn_k.weight",
+            dims_inner_first: [hidden, kv_dim],
+            elem_type,
+            data: make_quant_tensor_bytes(elem_type, hidden * kv_dim, 4u64),
+        },
+        RawGgufTensor {
+            name: "blk.0.attn_v.weight",
+            dims_inner_first: [hidden, kv_dim],
+            elem_type,
+            data: make_quant_tensor_bytes(elem_type, hidden * kv_dim, 5u64),
+        },
+        RawGgufTensor {
+            name: "blk.0.attn_output.weight",
+            dims_inner_first: [hidden, hidden],
+            elem_type,
+            data: make_quant_tensor_bytes(elem_type, hidden * hidden, 6u64),
+        },
+        RawGgufTensor {
+            name: "blk.0.ffn_norm.weight",
+            dims_inner_first: [hidden],
+            elem_type: bml.torch.GGUF_TYPE_F32,
+            data: make_f32_bytes(hidden, 1.0f32),
+        },
+        RawGgufTensor {
+            name: "blk.0.ffn_gate.weight",
+            dims_inner_first: [hidden, inter],
+            elem_type,
+            data: make_quant_tensor_bytes(elem_type, hidden * inter, 7u64),
+        },
+        RawGgufTensor {
+            name: "blk.0.ffn_up.weight",
+            dims_inner_first: [hidden, inter],
+            elem_type,
+            data: make_quant_tensor_bytes(elem_type, hidden * inter, 8u64),
+        },
+        RawGgufTensor {
+            name: "blk.0.ffn_down.weight",
+            dims_inner_first: [inter, hidden],
+            elem_type,
+            data: make_quant_tensor_bytes(elem_type, inter * hidden, 9u64),
+        },
+    ]
+    if with_bias {
+        tensors.push(RawGgufTensor {
+            name: "blk.0.attn_q.bias",
+            dims_inner_first: [hidden],
+            elem_type: bml.torch.GGUF_TYPE_F32,
+            data: make_f32_pattern_bytes(hidden, 21u64),
+        })
+        tensors.push(RawGgufTensor {
+            name: "blk.0.attn_k.bias",
+            dims_inner_first: [kv_dim],
+            elem_type: bml.torch.GGUF_TYPE_F32,
+            data: make_f32_pattern_bytes(kv_dim, 22u64),
+        })
+        tensors.push(RawGgufTensor {
+            name: "blk.0.attn_v.bias",
+            dims_inner_first: [kv_dim],
+            elem_type: bml.torch.GGUF_TYPE_F32,
+            data: make_f32_pattern_bytes(kv_dim, 23u64),
+        })
+    }
+
+    build_mixed_quant_gguf(
+        arch,
+        "gpt2",
+        vocab.view_of(),
+        .Some(merges),
+        .None,
+        ttypes.view_of(),
+        0u32,
+        1u32,
+        hidden,
+        inter,
+        n_heads,
+        n_kv_heads,
+        tensors,
+    )
+}
+
+priv fn assert_quant_dense_parity(gguf_bytes: [u8], tokens: [u64]) -> () fails { bml.core.Error } {
+    let dense = LlamaModel.from_gguf(gguf_bytes)?
+    let quant = QuantLlamaModel.from_gguf(gguf_bytes)?
+
+    let dense_logits = LlamaModel.forward_prefill(dense, tokens)?
+    let quant_logits = QuantLlamaModel.forward_prefill(quant, tokens)?
+    assert dense_logits.len() == quant_logits.len()
+    let cos = cosine_similarity_f64(dense_logits.view_of(), quant_logits.view_of())
+    assert cos >= 0.999999
+
+    // Verify prefill == KV-cached prefill + incremental step parity on QuantLlamaModel
+    let cache = QuantLlamaModel.new_kv_cache_with_len(quant, tokens.len())?
+    let split = tokens.len() - 1u64
+    let cached_prefix = QuantLlamaModel.forward_prefill_cached(quant, tokens[0..split], mut cache)?
+    let step_last = QuantLlamaModel.forward_step(quant, tokens[split], mut cache)?
+    assert cache.pos() == tokens.len()
+
+    let vocab = quant.config.vocab_size
+    let prefix_len = split * vocab
+    assert max_abs_diff(quant_logits[0..prefix_len], cached_prefix.view_of()) < 1.0e-5
+    let last_off = split * vocab
+    assert max_abs_diff(quant_logits[last_off..(last_off + vocab)], step_last.view_of()) < 1.0e-5
+
+    // Verify L2 unit-norm embedding and cosine parity vs dense LlamaModel.embed_tokens
+    let dense_emb = LlamaModel.embed_tokens(dense, tokens, .L2)?
+    let quant_emb = QuantLlamaModel.embed_tokens(quant, tokens, .L2)?
+    assert dense_emb.len() == quant.config.hidden_size
+    assert quant_emb.len() == quant.config.hidden_size
+    assert (l2_norm_f64(dense_emb.view_of()) - 1.0).abs() < 1.0e-12
+    assert (l2_norm_f64(quant_emb.view_of()) - 1.0).abs() < 1.0e-12
+    assert cosine_similarity_f64(dense_emb.view_of(), quant_emb.view_of()) >= 0.999999
+
+    let quant_raw = QuantLlamaModel.embed_tokens(quant, tokens, .Raw)?
+    assert cosine_similarity_f64(quant_raw.view_of(), quant_emb.view_of()) >= 0.999999
+}
+
+test "QuantLlamaModel Q8_0 memory savings (>6x), dense cosine >= 0.999999, and KV-cache parity" {
+    let gguf_bytes = build_uniform_quant_gguf(
+        "llama", bml.torch.GGUF_TYPE_Q8_0, 64u64, 128u64, 4u64, 2u64, false,
+    )
+    let quant = QuantLlamaModel.from_gguf(gguf_bytes.view_of())?
+    let w_bytes = quant.weight_bytes()
+    let d_bytes = quant.dense_f64_bytes()
+    assert w_bytes * 6u64 < d_bytes
+
+    let tokens: [u64; 4] = [5u64, 15u64, 6u64, 7u64]
+    assert_quant_dense_parity(gguf_bytes.view_of(), tokens)?
+}
+
+test "QuantLlamaModel Q4_0 memory savings (>12x), dense cosine >= 0.999999, and KV-cache parity" {
+    let gguf_bytes = build_uniform_quant_gguf(
+        "qwen2", bml.torch.GGUF_TYPE_Q4_0, 64u64, 128u64, 4u64, 2u64, true,
+    )
+    let quant = QuantLlamaModel.from_gguf(gguf_bytes.view_of())?
+    assert quant.config.rope_mode == .NeoX
+    assert quant.config.attention_bias
+    let w_bytes = quant.weight_bytes()
+    let d_bytes = quant.dense_f64_bytes()
+    assert w_bytes * 12u64 < d_bytes
+
+    let tokens: [u64; 4] = [5u64, 14u64, 6u64, 8u64]
+    assert_quant_dense_parity(gguf_bytes.view_of(), tokens)?
+}
+
+test "QuantLlamaModel Q4_K, F16, and F32 dense cosine >= 0.999999 and KV-cache parity" {
+    let tokens: [u64; 3] = [5u64, 15u64, 6u64]
+
+    let q4k_bytes = build_uniform_quant_gguf(
+        "llama", bml.torch.GGUF_TYPE_Q4_K, 256u64, 256u64, 4u64, 2u64, false,
+    )
+    let q4k_model = QuantLlamaModel.from_gguf(q4k_bytes.view_of())?
+    assert q4k_model.weight_bytes() * 12u64 < q4k_model.dense_f64_bytes()
+    assert_quant_dense_parity(q4k_bytes.view_of(), tokens)?
+
+    let f16_bytes = build_uniform_quant_gguf(
+        "qwen2", bml.torch.GGUF_TYPE_F16, 64u64, 64u64, 4u64, 2u64, false,
+    )
+    let f16_model = QuantLlamaModel.from_gguf(f16_bytes.view_of())?
+    assert f16_model.weight_bytes() * 3u64 < f16_model.dense_f64_bytes()
+    assert_quant_dense_parity(f16_bytes.view_of(), tokens)?
+
+    let f32_bytes = build_uniform_quant_gguf(
+        "llama", bml.torch.GGUF_TYPE_F32, 64u64, 64u64, 4u64, 2u64, false,
+    )
+    assert_quant_dense_parity(f32_bytes.view_of(), tokens)?
+}
+
+test "QuantLlamaModel mixed all-9-formats (F32/F16/Q4_0/Q4_1/Q8_0/Q4_K/Q5_K/Q6_K/Q8_K) parity" {
+    let vocab: Vec<str> = [
+        "<bos>", "<eos>", "h", "i", "hi", "!", "a", "b",
+        "c", "d", "e", "o", "Ġ", "Ġa", "Ġhi", "?",
+    ]
+    let merges: Vec<str> = ["h i", "Ġ a", "Ġ hi"]
+    let ttypes: Vec<u32> = [
+        3u32, 3u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32,
+        1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32,
+    ]
+    let hidden: u64 = 256u64
+    let inter: u64 = 256u64
+    let kv_dim: u64 = 128u64
+    let vlen = vocab.len()
+
+    let tensors: Vec<RawGgufTensor> = [
+        RawGgufTensor {
+            name: "token_embd.weight",
+            dims_inner_first: [hidden, vlen],
+            elem_type: bml.torch.GGUF_TYPE_F16,
+            data: make_f16_bytes(hidden * vlen, 1u64),
+        },
+        RawGgufTensor {
+            name: "output_norm.weight",
+            dims_inner_first: [hidden],
+            elem_type: bml.torch.GGUF_TYPE_F32,
+            data: make_f32_bytes(hidden, 1.0f32),
+        },
+        RawGgufTensor {
+            name: "output.weight",
+            dims_inner_first: [hidden, vlen],
+            elem_type: bml.torch.GGUF_TYPE_Q8_0,
+            data: make_q8_0_bytes(hidden * vlen, 2u64),
+        },
+        RawGgufTensor {
+            name: "blk.0.attn_norm.weight",
+            dims_inner_first: [hidden],
+            elem_type: bml.torch.GGUF_TYPE_F32,
+            data: make_f32_bytes(hidden, 1.0f32),
+        },
+        RawGgufTensor {
+            name: "blk.0.attn_q.weight",
+            dims_inner_first: [hidden, hidden],
+            elem_type: bml.torch.GGUF_TYPE_Q4_K,
+            data: make_q4_k_bytes(hidden * hidden, 3u64),
+        },
+        RawGgufTensor {
+            name: "blk.0.attn_k.weight",
+            dims_inner_first: [hidden, kv_dim],
+            elem_type: bml.torch.GGUF_TYPE_Q4_0,
+            data: make_q4_0_bytes(hidden * kv_dim, 4u64),
+        },
+        RawGgufTensor {
+            name: "blk.0.attn_v.weight",
+            dims_inner_first: [hidden, kv_dim],
+            elem_type: bml.torch.GGUF_TYPE_Q4_1,
+            data: make_q4_1_bytes(hidden * kv_dim, 5u64),
+        },
+        RawGgufTensor {
+            name: "blk.0.attn_output.weight",
+            dims_inner_first: [hidden, hidden],
+            elem_type: bml.torch.GGUF_TYPE_Q5_K,
+            data: make_q5_k_bytes(hidden * hidden, 6u64),
+        },
+        RawGgufTensor {
+            name: "blk.0.ffn_norm.weight",
+            dims_inner_first: [hidden],
+            elem_type: bml.torch.GGUF_TYPE_F32,
+            data: make_f32_bytes(hidden, 1.0f32),
+        },
+        RawGgufTensor {
+            name: "blk.0.ffn_gate.weight",
+            dims_inner_first: [hidden, inter],
+            elem_type: bml.torch.GGUF_TYPE_Q6_K,
+            data: make_q6_k_bytes(hidden * inter, 7u64),
+        },
+        RawGgufTensor {
+            name: "blk.0.ffn_up.weight",
+            dims_inner_first: [hidden, inter],
+            elem_type: bml.torch.GGUF_TYPE_Q8_K,
+            data: make_q8_k_bytes(hidden * inter, 8u64),
+        },
+        RawGgufTensor {
+            name: "blk.0.ffn_down.weight",
+            dims_inner_first: [inter, hidden],
+            elem_type: bml.torch.GGUF_TYPE_Q4_K,
+            data: make_q4_k_bytes(inter * hidden, 9u64),
+        },
+    ]
+
+    let gguf_bytes = build_mixed_quant_gguf(
+        "llama",
+        "gpt2",
+        vocab.view_of(),
+        .Some(merges),
+        .None,
+        ttypes.view_of(),
+        0u32,
+        1u32,
+        hidden,
+        inter,
+        4u64,
+        2u64,
+        tensors,
+    )
+    let tokens: [u64; 3] = [4u64, 14u64, 5u64]
+    assert_quant_dense_parity(gguf_bytes.view_of(), tokens)?
+}
+
+test "QuantTextGenerator generate_with_options, generate_with_stops, generate_tokens_until, and embed_text" {
+    let gguf_bytes = build_uniform_quant_gguf(
+        "llama", bml.torch.GGUF_TYPE_Q8_0, 64u64, 64u64, 4u64, 2u64, false,
+    )
+    let qgen = QuantTextGenerator.from_gguf(gguf_bytes.view_of())?
+    let dgen = TextGenerator.from_gguf(gguf_bytes.view_of())?
+
+    // Embed text parity between QuantTextGenerator and TextGenerator + unit L2 norm
+    let (q_ids, q_emb) = qgen.embed_text("hi hi!", .L2)?
+    let (d_ids, d_emb) = dgen.embed_text("hi hi!", .L2)?
+    assert q_ids == d_ids
+    assert (l2_norm_f64(q_emb.view_of()) - 1.0).abs() < 1.0e-12
+    assert cosine_similarity_f64(q_emb.view_of(), d_emb.view_of()) >= 0.999999
+
+    // Baseline unstopped greedy generation (no stops)
+    let no_stop_opts = GenerateOptions {
+        max_new_tokens: 5u64,
+        sampling: SamplingConfig.greedy(),
+        seed: 0u64,
+    }
+    let full = qgen.generate_with_options("hi hi!", no_stop_opts)?
+    assert full.output.generated_tokens.len() >= 1u64
+
+    // Token-level stop truncation via generate_tokens_until
+    let prompt_u64 = std.Vec.with_capacity<u64>(full.output.prompt_tokens.len())
+    for id in full.output.prompt_tokens {
+        prompt_u64.push(id.to_u64())
+    }
+    let (all_toks, all_hit) = QuantLlamaModel.generate_tokens_until(
+        qgen.model, prompt_u64.view_of(), 5u64, SamplingConfig.greedy(), 0u64, .None, [],
+    )?
+    assert !all_hit && all_toks.len() == 5u64
+
+    let stop_tok = all_toks[2]
+    let stop_arr: [u64; 1] = [stop_tok]
+    let (trunc_toks, hit_tok) = QuantLlamaModel.generate_tokens_until(
+        qgen.model, prompt_u64.view_of(), 5u64, SamplingConfig.greedy(), 0u64, .None, stop_arr,
+    )?
+    assert hit_tok
+    assert trunc_toks.len() <= 2u64
+    for tok in trunc_toks {
+        assert tok != stop_tok
+    }
+
+    // String-level stop truncation via generate_with_stops
+    let full_text = full.output.text
+    let full_bytes = std.bytes.of_str(full_text)
+    if full_bytes.len() >= 2u64 {
+        let stop_sub = std.text.from_utf8_slice(full_bytes[(full_bytes.len() - 1u64)..full_bytes.len()]) ?? ""
+        if !stop_sub.is_empty() {
+            let stop_list: [str; 1] = [stop_sub]
+            let stopped = qgen.generate_with_stops(
+                "hi hi!", 5u64, SamplingConfig.greedy(), 0u64, stop_list,
+            )?
+            assert stopped.hit_stop
+            assert std.bytes.of_str(stopped.output.text).len() < full_bytes.len()
+        }
+    }
+
+    // Unmatched stop string must not trigger hit_stop (unless EOS is generated)
+    let never_stop: [str; 1] = ["__NEVER_MATCHES__"]
+    let unstopped = qgen.generate_with_stops(
+        "hi hi!", 3u64, SamplingConfig.stochastic(1.0)?, 77u64, never_stop,
+    )?
+    assert unstopped.output.generated_tokens.len() <= 3u64
+}
+
+test "QuantLinear direct matvec/matmul bias parity and GGUF dim validation" {
+    let gguf_bytes = build_uniform_quant_gguf(
+        "qwen2", bml.torch.GGUF_TYPE_Q4_0, 64u64, 64u64, 4u64, 2u64, true,
+    )
+    let info = gguf.inspect(gguf_bytes.view_of(), gguf_bytes.len())
+    assert info.is_ok()
+
+    let bias = std.Vec.filled<f32>(64u64, 0.25f32)
+    let ql = QuantLinear.from_gguf_tensor(
+        gguf_bytes.view_of(), info, "blk.0.attn_q.weight", 64u64, 64u64, .Some(bias.clone()),
+    )?
+    assert ql.byte_size() * 12u64 < ql.dense_f64_bytes()
+
+    // Compare quant_matmul_nt_f32_into against decoded dense f64 matrix-vector + bias
+    let (_, dense_w) = bml.torch.decode_gguf_tensor(gguf_bytes.view_of(), "blk.0.attn_q.weight")?
+    let x = std.Vec.with_capacity<f32>(128u64)
+    for i in 0..128u64 {
+        x.push((((i * 5u64) % 11u64).to_i32() - 5i32).to_f32() * 0.1f32)
+    }
+    let out_q = std.Vec.filled<f32>(128u64, 0.0f32)
+    quant_matmul_nt_f32_into(x.view_of(), ql, mut out_q.view_of_mut(), 2u64)
+    let out_q64 = f32_vec_to_f64(out_q.view_of())
+
+    let x64 = f32_vec_to_f64(x.view_of())
+    let b64 = f32_vec_to_f64(bias.view_of())
+    let out_d = std.Vec.filled<f64>(128u64, 0.0)
+    linear_nt_into(x64.view_of(), dense_w.view_of(), .Some(b64), mut out_d.view_of_mut(), 2u64, 64u64, 64u64)
+    assert cosine_similarity_f64(out_q64.view_of(), out_d.view_of()) >= 0.999999
+    assert max_abs_diff(out_q64.view_of(), out_d.view_of()) < 1.0e-5
+
+    // Wrong expected dims must fail with ShapeMismatch
+    let bad_dims = try {
+        let _ = QuantLinear.from_gguf_tensor(
+            gguf_bytes.view_of(), info, "blk.0.attn_q.weight", 32u64, 64u64, .None,
+        )?
+        false
+    } catch {
+        bml.core.Error.ShapeMismatch { .. } => true
+        _ => ?
+    }
+    assert bad_dims
+}

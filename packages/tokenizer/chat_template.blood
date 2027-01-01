@@ -1,0 +1,262 @@
+namespace bml.tokenizer
+
+// Pure-Blood chat prompt templating, GGUF template auto-detection, and
+// stop-token resolution for ChatML (Qwen2), Llama-3, Llama-2, Gemma, and raw role prompts.
+
+/// Single conversational message with a role (e.g. `"system"`, `"user"`, `"assistant"`) and content.
+@derive(Eq, Show)
+pub struct ChatTurn {
+    pub role: str
+    pub content: str
+}
+
+/// Supported chat prompt template formats.
+@derive(Copy, Eq, Show)
+pub enum ChatTemplateKind {
+    ChatMl
+    Llama3
+    Llama2
+    Gemma
+    RawRole
+}
+
+/// Controls whether `apply_chat_template` appends an open assistant generation prefix.
+@derive(Copy, Eq, Show)
+pub enum PromptSuffix {
+    WithAssistantPrefix
+    CompleteTurnsOnly
+}
+
+priv fn str_contains(hay: str, needle: str) -> bool {
+    let hb = std.bytes.of_str(hay)
+    let nb = std.bytes.of_str(needle)
+    if nb.len() == 0u64 {
+        return true
+    }
+    if nb.len() > hb.len() {
+        return false
+    }
+    let limit = hb.len() - nb.len() + 1u64
+    for i in 0..limit {
+        if bytes_match_at(hb, i, nb) {
+            return true
+        }
+    }
+    false
+}
+
+/// Detect the chat template family from raw template metadata, model architecture, and tokenizer vocabulary.
+pub fn detect_chat_template(raw_template: str, arch: str, tok: Tokenizer) -> ChatTemplateKind {
+    if str_contains(raw_template, "<|im_start|>")
+        || tok.token_id("<|im_start|>").is_some()
+        || arch == "qwen2"
+    {
+        return .ChatMl
+    }
+    if str_contains(raw_template, "<|start_header_id|>")
+        || tok.token_id("<|start_header_id|>").is_some()
+    {
+        return .Llama3
+    }
+    if str_contains(raw_template, "<end_of_turn>")
+        || arch == "gemma"
+        || arch == "gemma2"
+    {
+        return .Gemma
+    }
+    if str_contains(raw_template, "[INST]") {
+        return .Llama2
+    }
+    .RawRole
+}
+
+/// Validate a GGUF v2/v3 buffer and detect its chat template from `tokenizer.chat_template` and `general.architecture`.
+pub fn load_gguf_chat_template(bytes: [u8], tok: Tokenizer) -> ChatTemplateKind fails { bml.core.Error } {
+    let info = gguf.inspect(bytes, bytes.len())
+    if !info.is_ok() {
+        fail bml.core.Error.InvalidFormat
+    }
+    let raw_template = gguf.get_str(bytes, "tokenizer.chat_template") ?? ""
+    let arch = gguf.get_str(bytes, "general.architecture") ?? ""
+    detect_chat_template(raw_template, arch, tok)
+}
+
+priv fn apply_chatml(turns: [ChatTurn], suffix: PromptSuffix) -> str {
+    let out = ""
+    for t in turns {
+        out.push("<|im_start|>")
+        out.push(t.role)
+        out.push("\n")
+        out.push(t.content)
+        out.push("<|im_end|>\n")
+    }
+    if suffix == .WithAssistantPrefix {
+        out.push("<|im_start|>assistant\n")
+    }
+    out
+}
+
+priv fn apply_llama3(turns: [ChatTurn], suffix: PromptSuffix) -> str {
+    let out = "<|begin_of_text|>"
+    for t in turns {
+        out.push("<|start_header_id|>")
+        out.push(t.role)
+        out.push("<|end_header_id|>\n\n")
+        out.push(t.content)
+        out.push("<|eot_id|>")
+    }
+    if suffix == .WithAssistantPrefix {
+        out.push("<|start_header_id|>assistant<|end_header_id|>\n\n")
+    }
+    out
+}
+
+priv fn apply_gemma(turns: [ChatTurn], suffix: PromptSuffix) -> str {
+    let out = ""
+    let pending_sys = ""
+    let idx: u64 = 0u64
+    while idx < turns.len() && turns[idx].role == "system" {
+        if !turns[idx].content.is_empty() {
+            if !pending_sys.is_empty() {
+                pending_sys.push("\n\n")
+            }
+            pending_sys.push(turns[idx].content)
+        }
+        idx += 1u64
+    }
+    while idx < turns.len() {
+        let t = turns[idx]
+        let role = if t.role == "assistant" { "model" } else { t.role }
+        out.push("<start_of_turn>")
+        out.push(role)
+        out.push("\n")
+        if !pending_sys.is_empty() && role == "user" {
+            out.push(pending_sys)
+            if !t.content.is_empty() {
+                out.push("\n\n")
+                out.push(t.content)
+            }
+            pending_sys = ""
+        } else {
+            out.push(t.content)
+        }
+        out.push("<end_of_turn>\n")
+        idx += 1u64
+    }
+    if !pending_sys.is_empty() {
+        out.push("<start_of_turn>user\n")
+        out.push(pending_sys)
+        out.push("<end_of_turn>\n")
+    }
+    if suffix == .WithAssistantPrefix {
+        out.push("<start_of_turn>model\n")
+    }
+    out
+}
+
+priv fn apply_llama2(turns: [ChatTurn]) -> str {
+    let out = ""
+    let pending_sys = ""
+    let idx: u64 = 0u64
+    while idx < turns.len() && turns[idx].role == "system" {
+        if !turns[idx].content.is_empty() {
+            if !pending_sys.is_empty() {
+                pending_sys.push("\n\n")
+            }
+            pending_sys.push(turns[idx].content)
+        }
+        idx += 1u64
+    }
+    while idx < turns.len() {
+        let t = turns[idx]
+        if t.role == "assistant" {
+            out.push(" ")
+            out.push(t.content)
+            out.push(" </s>")
+        } else {
+            out.push("<s>[INST] ")
+            if !pending_sys.is_empty() {
+                out.push("<<SYS>>\n")
+                out.push(pending_sys)
+                out.push("\n<</SYS>>\n\n")
+                pending_sys = ""
+            }
+            out.push(t.content)
+            out.push(" [/INST]")
+        }
+        idx += 1u64
+    }
+    if !pending_sys.is_empty() {
+        out.push("<s>[INST] <<SYS>>\n")
+        out.push(pending_sys)
+        out.push("\n<</SYS>>\n\n [/INST]")
+    }
+    out
+}
+
+priv fn apply_raw_role(turns: [ChatTurn], suffix: PromptSuffix) -> str {
+    let out = ""
+    for t in turns {
+        out.push(t.role)
+        out.push(": ")
+        out.push(t.content)
+        out.push("\n")
+    }
+    if suffix == .WithAssistantPrefix {
+        out.push("assistant: ")
+    }
+    out
+}
+
+/// Format a non-empty sequence of `ChatTurn`s into a model prompt string.
+pub fn apply_chat_template(
+    kind: ChatTemplateKind,
+    turns: [ChatTurn],
+    suffix: PromptSuffix,
+) -> str fails { bml.core.Error } {
+    if turns.len() == 0u64 {
+        fail bml.core.Error.EmptyInput
+    }
+    match kind {
+        .ChatMl => apply_chatml(turns, suffix),
+        .Llama3 => apply_llama3(turns, suffix),
+        .Gemma => apply_gemma(turns, suffix),
+        .Llama2 => apply_llama2(turns),
+        .RawRole => apply_raw_role(turns, suffix),
+    }
+}
+
+/// Return the canonical stop strings for a chat template kind.
+pub fn default_chat_stop_strings(kind: ChatTemplateKind) -> Vec<str> {
+    match kind {
+        .ChatMl => ["<|im_end|>", "<|endoftext|>"],
+        .Llama3 => ["<|eot_id|>", "<|end_of_text|>"],
+        .Gemma => ["<end_of_turn>"],
+        .Llama2 => ["</s>"],
+        .RawRole => [],
+    }
+}
+
+priv fn push_unique_u32(mut out: Vec<u32>, id: u32) {
+    for existing in out {
+        if existing == id {
+            return
+        }
+    }
+    out.push(id)
+}
+
+/// Resolve all matching stop strings for `kind` in `tok` plus `tok.eos_id()`, deduplicated.
+pub fn default_chat_stop_token_ids(kind: ChatTemplateKind, tok: Tokenizer) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let stops = default_chat_stop_strings(kind)
+    for s in stops {
+        if tok.token_id(s) is .Some(id) {
+            push_unique_u32(mut out, id)
+        }
+    }
+    if tok.eos_id() is .Some(eid) {
+        push_unique_u32(mut out, eid)
+    }
+    out
+}

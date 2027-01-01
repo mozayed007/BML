@@ -13,6 +13,111 @@ pub struct GenerationOutput {
     pub text: str
 }
 
+/// Configuration for controlled generation with optional stop strings.
+pub struct GenerateOptions {
+    pub max_new_tokens: u64
+    pub sampling: SamplingConfig
+    pub seed: u64
+    pub add_special_tokens: bool = false
+    pub skip_special_tokens: bool = true
+    pub stop_strings: Vec<str> = []
+}
+
+/// Result returned by `generate_with_options` and `generate_with_stops`.
+pub struct StoppedGeneration {
+    pub output: GenerationOutput
+    pub hit_stop: bool
+}
+
+priv fn is_special_token_id(tok: bml.tokenizer.Tokenizer, id: u32) -> bool {
+    match tok {
+        .Bpe(t) => {
+            for sp in t.special_tokens {
+                if sp.id == id {
+                    return true
+                }
+            }
+            false
+        }
+        .Unigram(t) => {
+            for sp in t.special_tokens {
+                if sp.id == id {
+                    return true
+                }
+            }
+            false
+        }
+    }
+}
+
+priv fn collect_special_stop_ids(tok: bml.tokenizer.Tokenizer, stop_strings: [str]) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for s in stop_strings {
+        if !s.is_empty() {
+            if tok.token_id(s) is .Some(tid) {
+                if is_special_token_id(tok, tid) {
+                    ids.push(tid.to_u64())
+                }
+            }
+        }
+    }
+    ids
+}
+
+priv fn collect_non_empty_stops(stop_strings: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in stop_strings {
+        if !s.is_empty() {
+            out.push(s.clone())
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn find_earliest_stop_byte(text: str, stop_strings: [str]) -> Option<u64> {
+    let tb = std.bytes.of_str(text)
+    let n = tb.len()
+    let best: Option<u64> = .None
+    for s in stop_strings {
+        let sb = std.bytes.of_str(s)
+        let m = sb.len()
+        if m == 0u64 || m > n {
+            continue
+        }
+        let limit = n - m
+        let pos: u64 = 0u64
+        while pos <= limit {
+            let matched = true
+            let k: u64 = 0u64
+            while k < m {
+                if tb[pos + k] != sb[k] {
+                    matched = false
+                    break
+                }
+                k += 1u64
+            }
+            if matched {
+                best = match best {
+                    .Some(prev) => if pos < prev { .Some(pos) } else { .Some(prev) },
+                    .None => .Some(pos),
+                }
+                break
+            }
+            pos += 1u64
+        }
+    }
+    best
+}
+
+priv fn utf8_prefix_bytes(text: str, byte_end: u64) -> str {
+    let tb = std.bytes.of_str(text)
+    if byte_end >= tb.len() {
+        return text.clone()
+    }
+    std.text.from_utf8_slice(tb[0..byte_end]) ?? ""
+}
+
 /// Pure-Blood end-to-end causal text generator (`encode -> prefill -> KV-cached decode -> decode`).
 pub struct TextGenerator {
     pub model: LlamaModel
@@ -153,4 +258,120 @@ pub fn TextGenerator.generate(
         true,
     )?
     out.text
+}
+
+/// Generate continuation text under `options`, stopping early on EOS, any special
+/// token matching `options.stop_strings`, or decoded output containing any string
+/// in `options.stop_strings` (trimming the matched stop string cleanly).
+pub fn TextGenerator.generate_with_options(
+    gen: TextGenerator,
+    prompt: str,
+    options: GenerateOptions,
+) -> StoppedGeneration fails { bml.core.Error } {
+    let prompt_u32 = gen.tokenizer.encode(prompt, options.add_special_tokens)?
+    if prompt_u32.is_empty() {
+        fail bml.core.Error.EmptyInput
+    }
+    if options.max_new_tokens == 0u64 {
+        return StoppedGeneration {
+            output: GenerationOutput {
+                prompt_tokens: move prompt_u32,
+                generated_tokens: [],
+                text: "",
+            },
+            hit_stop: false,
+        }
+    }
+    let prompt_u64 = std.Vec.with_capacity<u64>(prompt_u32.len())
+    for id in prompt_u32 {
+        prompt_u64.push(id.to_u64())
+    }
+    let total_needed = prompt_u64.len() + options.max_new_tokens
+    if total_needed > gen.model.config.max_seq_len {
+        fail bml.core.Error.InvalidConfig { code: ERR_LLAMA_TOKEN }
+    }
+    let eos_u64: Option<u64> = match gen.tokenizer.eos_id() {
+        .Some(eid) => .Some(eid.to_u64())
+        .None => .None
+    }
+    let special_stops = collect_special_stop_ids(gen.tokenizer, options.stop_strings.view_of())
+    let text_stops = collect_non_empty_stops(options.stop_strings.view_of())
+
+    let cache = LlamaModel.new_kv_cache_with_len(gen.model, total_needed)?
+    let rng = bml.core.SplitMix64.new(options.seed)
+    let gen_u32 = std.Vec.with_capacity<u32>(options.max_new_tokens)
+    let vocab = gen.model.config.vocab_size
+
+    let hit_stop = false
+    let trimmed_text: Option<str> = .None
+    let prev_tok: u64 = 0u64
+
+    let step: u64 = 0u64
+    while step < options.max_new_tokens {
+        let next_tok: u64 = if step == 0u64 {
+            let prefill_logits = LlamaModel.forward_prefill_cached(
+                gen.model,
+                prompt_u64.view_of(),
+                mut cache,
+            )?
+            let last_off = (prompt_u64.len() - 1u64) * vocab
+            sample_token(prefill_logits[last_off..(last_off + vocab)], options.sampling, mut rng)?
+        } else {
+            let step_logits = LlamaModel.forward_step(gen.model, prev_tok, mut cache)?
+            sample_token(step_logits.view_of(), options.sampling, mut rng)?
+        }
+
+        let is_eos = match eos_u64 {
+            .Some(eos) => next_tok == eos,
+            .None => false,
+        }
+        if is_eos || token_in_slice(next_tok, special_stops.view_of()) {
+            hit_stop = true
+            break
+        }
+
+        gen_u32.push(next_tok.to_u32())
+        prev_tok = next_tok
+
+        if !text_stops.is_empty() {
+            let cur_text = gen.tokenizer.decode(gen_u32.view_of(), options.skip_special_tokens)?
+            if find_earliest_stop_byte(cur_text, text_stops.view_of()) is .Some(cut) {
+                trimmed_text = .Some(utf8_prefix_bytes(cur_text, cut))
+                hit_stop = true
+                break
+            }
+        }
+        step += 1u64
+    }
+
+    let final_text = match trimmed_text {
+        .Some(t) => t,
+        .None => gen.tokenizer.decode(gen_u32.view_of(), options.skip_special_tokens)?,
+    }
+    StoppedGeneration {
+        output: GenerationOutput {
+            prompt_tokens: move prompt_u32,
+            generated_tokens: move gen_u32,
+            text: final_text,
+        },
+        hit_stop,
+    }
+}
+
+/// Encode `text` and compute its mean-pooled post-`output_norm` embedding.
+pub fn TextGenerator.embed_text(
+    gen: TextGenerator,
+    text: str,
+    norm: EmbedNorm,
+) -> (Vec<u32>, Vec<f64>) fails { bml.core.Error } {
+    let ids_u32 = gen.tokenizer.encode(text, false)?
+    if ids_u32.is_empty() {
+        fail bml.core.Error.EmptyInput
+    }
+    let ids_u64 = std.Vec.with_capacity<u64>(ids_u32.len())
+    for id in ids_u32 {
+        ids_u64.push(id.to_u64())
+    }
+    let emb = LlamaModel.embed_tokens(gen.model, ids_u64.view_of(), norm)?
+    (ids_u32, emb)
 }

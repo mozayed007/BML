@@ -511,3 +511,368 @@ test "TextGenerator Unigram GGUF tokenizer + Qwen2 NeoX generation" {
     let out = gen.generate_detailed("hi a", 3u64, SamplingConfig.stochastic(1.0)?, 42u64, false, true)?
     assert out.generated_tokens.len() >= 1u64
 }
+
+test "TextGenerator embed_text L2 unit norm and generate_with_options stop-string/stop-token truncation" {
+    let vocab: Vec<str> = [
+        "<bos>", "<eos>", "<|stop|>", "h", "i", "hi", "!", "a",
+        "b", "c", "d", "e", "o", "Ġ", "Ġa", "Ġhi",
+    ]
+    let merges: Vec<str> = ["h i", "Ġ a", "Ġ hi"]
+    let ttypes: Vec<u32> = [
+        3u32, 3u32, 3u32, 1u32, 1u32, 1u32, 1u32, 1u32,
+        1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32,
+    ]
+    let hidden: u64 = 32u64
+    let inter: u64 = 32u64
+    let kv_dim: u64 = 16u64
+    let vlen = vocab.len()
+
+    let tensors: Vec<RawGgufTensor> = [
+        RawGgufTensor {
+            name: "token_embd.weight",
+            dims_inner_first: [hidden, vlen],
+            elem_type: bml.torch.GGUF_TYPE_Q8_0,
+            data: make_q8_0_bytes(hidden * vlen, 31u64),
+        },
+        RawGgufTensor {
+            name: "output_norm.weight",
+            dims_inner_first: [hidden],
+            elem_type: bml.torch.GGUF_TYPE_F32,
+            data: make_f32_bytes(hidden, 1.0f32),
+        },
+        RawGgufTensor {
+            name: "output.weight",
+            dims_inner_first: [hidden, vlen],
+            elem_type: bml.torch.GGUF_TYPE_Q8_0,
+            data: make_q8_0_bytes(hidden * vlen, 32u64),
+        },
+        RawGgufTensor {
+            name: "blk.0.attn_norm.weight",
+            dims_inner_first: [hidden],
+            elem_type: bml.torch.GGUF_TYPE_F32,
+            data: make_f32_bytes(hidden, 1.0f32),
+        },
+        RawGgufTensor {
+            name: "blk.0.attn_q.weight",
+            dims_inner_first: [hidden, hidden],
+            elem_type: bml.torch.GGUF_TYPE_Q8_0,
+            data: make_q8_0_bytes(hidden * hidden, 33u64),
+        },
+        RawGgufTensor {
+            name: "blk.0.attn_k.weight",
+            dims_inner_first: [hidden, kv_dim],
+            elem_type: bml.torch.GGUF_TYPE_Q8_0,
+            data: make_q8_0_bytes(hidden * kv_dim, 34u64),
+        },
+        RawGgufTensor {
+            name: "blk.0.attn_v.weight",
+            dims_inner_first: [hidden, kv_dim],
+            elem_type: bml.torch.GGUF_TYPE_Q8_0,
+            data: make_q8_0_bytes(hidden * kv_dim, 35u64),
+        },
+        RawGgufTensor {
+            name: "blk.0.attn_output.weight",
+            dims_inner_first: [hidden, hidden],
+            elem_type: bml.torch.GGUF_TYPE_Q8_0,
+            data: make_q8_0_bytes(hidden * hidden, 36u64),
+        },
+        RawGgufTensor {
+            name: "blk.0.ffn_norm.weight",
+            dims_inner_first: [hidden],
+            elem_type: bml.torch.GGUF_TYPE_F32,
+            data: make_f32_bytes(hidden, 1.0f32),
+        },
+        RawGgufTensor {
+            name: "blk.0.ffn_gate.weight",
+            dims_inner_first: [hidden, inter],
+            elem_type: bml.torch.GGUF_TYPE_Q8_0,
+            data: make_q8_0_bytes(hidden * inter, 37u64),
+        },
+        RawGgufTensor {
+            name: "blk.0.ffn_up.weight",
+            dims_inner_first: [hidden, inter],
+            elem_type: bml.torch.GGUF_TYPE_Q8_0,
+            data: make_q8_0_bytes(hidden * inter, 38u64),
+        },
+        RawGgufTensor {
+            name: "blk.0.ffn_down.weight",
+            dims_inner_first: [inter, hidden],
+            elem_type: bml.torch.GGUF_TYPE_Q8_0,
+            data: make_q8_0_bytes(inter * hidden, 39u64),
+        },
+    ]
+
+    let gguf_bytes = build_mixed_quant_gguf(
+        "llama",
+        "gpt2",
+        vocab.view_of(),
+        .Some(merges),
+        .None,
+        ttypes.view_of(),
+        0u32,
+        1u32,
+        hidden,
+        inter,
+        4u64,
+        2u64,
+        tensors,
+    )
+
+    let gen = TextGenerator.from_gguf(gguf_bytes.view_of())?
+
+    // Embed text: both Unnormalized and L2 unit-norm
+    let (ids_u, emb_u) = gen.embed_text("hi hi!", .Unnormalized)?
+    let (ids_n, emb_n) = gen.embed_text("hi hi!", .L2)?
+    assert ids_u == ids_n
+    assert emb_u.len() == hidden && emb_n.len() == hidden
+    let norm_l2 = bml.array.dot_f64_slices(emb_n.view_of(), emb_n.view_of()).sqrt()
+    assert (norm_l2 - 1.0).abs() < 1.0e-12
+
+    // Token-level stop truncation via LlamaModel.generate_tokens_until
+    let p_u64 = std.Vec.with_capacity<u64>(ids_u.len())
+    for id in ids_u {
+        p_u64.push(id.to_u64())
+    }
+    let (full_ids, full_hit) = LlamaModel.generate_tokens_until(
+        gen.model, p_u64.view_of(), 5u64, SamplingConfig.greedy(), 0u64, .None, [],
+    )?
+    assert !full_hit && full_ids.len() == 5u64
+
+    let stop_id = full_ids[1]
+    let stop_id_arr: [u64; 1] = [stop_id]
+    let (cut_ids, cut_hit) = LlamaModel.generate_tokens_until(
+        gen.model, p_u64.view_of(), 5u64, SamplingConfig.greedy(), 0u64, .None, stop_id_arr,
+    )?
+    assert cut_hit
+    assert cut_ids.len() <= 1u64
+    for tok in cut_ids {
+        assert tok != stop_id
+    }
+
+    // String-level stop truncation via TextGenerator.generate_with_options
+    let base_opts = GenerateOptions {
+        max_new_tokens: 5u64,
+        sampling: SamplingConfig.greedy(),
+        seed: 0u64,
+    }
+    let base_res = gen.generate_with_options("hi hi!", base_opts)?
+    let base_bytes = std.bytes.of_str(base_res.output.text)
+    if base_bytes.len() >= 1u64 {
+        let stop_ch = std.text.from_utf8_slice(base_bytes[(base_bytes.len() - 1u64)..base_bytes.len()]) ?? ""
+        if !stop_ch.is_empty() {
+            let stop_opts = GenerateOptions {
+                max_new_tokens: 5u64,
+                sampling: SamplingConfig.greedy(),
+                seed: 0u64,
+                stop_strings: [stop_ch.clone()],
+            }
+            let stop_res = gen.generate_with_options("hi hi!", stop_opts)?
+            assert stop_res.hit_stop
+            assert std.bytes.of_str(stop_res.output.text).len() < base_bytes.len()
+        }
+    }
+
+    // Special stop token matching via stop_strings even when skip_special_tokens = true
+    let special_ids = collect_special_stop_ids(gen.tokenizer, ["<|stop|>", "hi"])
+    assert special_ids == [2u64]
+}
+
+priv fn make_onehot_f32_matrix(rows: u64, cols: u64, pairs: [(u64, u64, f32)]) -> Vec<u8> {
+    let vals = std.Vec.filled<f32>(rows * cols, 0.0f32)
+    for pair in pairs {
+        let (r, c, v) = pair
+        vals[r * cols + c] = v
+    }
+    let out = std.Vec.with_capacity<u8>(rows * cols * 4u64)
+    for v in vals {
+        bml.core.push_u32_le(mut out, std.f32.to_bits(v))
+    }
+    out
+}
+
+test "Deterministic EOS, special stop token, single-token stop string, and cross-token stop string truncation" {
+    // Residual-passthrough F32 model with orthogonal embeddings and lm_head that
+    // deterministically emits: prompt "a"(7) -> "hi"(5) -> "!"(6) -> "<|stop|>"(2) -> "<eos>"(1).
+    let vocab: Vec<str> = [
+        "<bos>", "<eos>", "<|stop|>", "h", "i", "hi", "!", "a",
+    ]
+    let merges: Vec<str> = ["h i"]
+    let ttypes: Vec<u32> = [3u32, 3u32, 3u32, 1u32, 1u32, 1u32, 1u32, 1u32]
+    let hidden: u64 = 8u64
+    let inter: u64 = 8u64
+    let kv_dim: u64 = 4u64
+    let vlen = vocab.len()
+
+    let emb_pairs: Vec<(u64, u64, f32)> = [
+        (7u64, 0u64, 1.0f32),
+        (5u64, 1u64, 1.0f32),
+        (6u64, 2u64, 1.0f32),
+        (2u64, 3u64, 1.0f32),
+        (1u64, 4u64, 1.0f32),
+    ]
+    let head_pairs: Vec<(u64, u64, f32)> = [
+        (5u64, 0u64, 10.0f32),
+        (6u64, 1u64, 10.0f32),
+        (2u64, 2u64, 10.0f32),
+        (1u64, 3u64, 10.0f32),
+    ]
+
+    let tensors: Vec<RawGgufTensor> = [
+        RawGgufTensor {
+            name: "token_embd.weight",
+            dims_inner_first: [hidden, vlen],
+            elem_type: bml.torch.GGUF_TYPE_F32,
+            data: make_onehot_f32_matrix(vlen, hidden, emb_pairs.view_of()),
+        },
+        RawGgufTensor {
+            name: "output_norm.weight",
+            dims_inner_first: [hidden],
+            elem_type: bml.torch.GGUF_TYPE_F32,
+            data: make_f32_bytes(hidden, 1.0f32),
+        },
+        RawGgufTensor {
+            name: "output.weight",
+            dims_inner_first: [hidden, vlen],
+            elem_type: bml.torch.GGUF_TYPE_F32,
+            data: make_onehot_f32_matrix(vlen, hidden, head_pairs.view_of()),
+        },
+        RawGgufTensor {
+            name: "blk.0.attn_norm.weight",
+            dims_inner_first: [hidden],
+            elem_type: bml.torch.GGUF_TYPE_F32,
+            data: make_f32_bytes(hidden, 1.0f32),
+        },
+        RawGgufTensor {
+            name: "blk.0.attn_q.weight",
+            dims_inner_first: [hidden, hidden],
+            elem_type: bml.torch.GGUF_TYPE_F32,
+            data: make_f32_bytes(hidden * hidden, 0.0f32),
+        },
+        RawGgufTensor {
+            name: "blk.0.attn_k.weight",
+            dims_inner_first: [hidden, kv_dim],
+            elem_type: bml.torch.GGUF_TYPE_F32,
+            data: make_f32_bytes(hidden * kv_dim, 0.0f32),
+        },
+        RawGgufTensor {
+            name: "blk.0.attn_v.weight",
+            dims_inner_first: [hidden, kv_dim],
+            elem_type: bml.torch.GGUF_TYPE_F32,
+            data: make_f32_bytes(hidden * kv_dim, 0.0f32),
+        },
+        RawGgufTensor {
+            name: "blk.0.attn_output.weight",
+            dims_inner_first: [hidden, hidden],
+            elem_type: bml.torch.GGUF_TYPE_F32,
+            data: make_f32_bytes(hidden * hidden, 0.0f32),
+        },
+        RawGgufTensor {
+            name: "blk.0.ffn_norm.weight",
+            dims_inner_first: [hidden],
+            elem_type: bml.torch.GGUF_TYPE_F32,
+            data: make_f32_bytes(hidden, 1.0f32),
+        },
+        RawGgufTensor {
+            name: "blk.0.ffn_gate.weight",
+            dims_inner_first: [hidden, inter],
+            elem_type: bml.torch.GGUF_TYPE_F32,
+            data: make_f32_bytes(hidden * inter, 0.0f32),
+        },
+        RawGgufTensor {
+            name: "blk.0.ffn_up.weight",
+            dims_inner_first: [hidden, inter],
+            elem_type: bml.torch.GGUF_TYPE_F32,
+            data: make_f32_bytes(hidden * inter, 0.0f32),
+        },
+        RawGgufTensor {
+            name: "blk.0.ffn_down.weight",
+            dims_inner_first: [inter, hidden],
+            elem_type: bml.torch.GGUF_TYPE_F32,
+            data: make_f32_bytes(inter * hidden, 0.0f32),
+        },
+    ]
+
+    let gguf_bytes = build_mixed_quant_gguf(
+        "qwen2",
+        "gpt2",
+        vocab.view_of(),
+        .Some(merges),
+        .None,
+        ttypes.view_of(),
+        0u32,
+        1u32,
+        hidden,
+        inter,
+        2u64,
+        1u64,
+        tensors,
+    )
+
+    let dgen = TextGenerator.from_gguf(gguf_bytes.view_of())?
+    let qgen = QuantTextGenerator.from_gguf(gguf_bytes.view_of())?
+
+    // 1. Stop on EOS (token 1) with no stop_strings
+    let eos_opts = GenerateOptions {
+        max_new_tokens: 6u64,
+        sampling: SamplingConfig.greedy(),
+        seed: 0u64,
+    }
+    let d_eos = dgen.generate_with_options("a", eos_opts)?
+    let q_eos = qgen.generate_with_options("a", eos_opts)?
+    assert d_eos.hit_stop && q_eos.hit_stop
+    assert d_eos.output.generated_tokens == [5u32, 6u32, 2u32]
+    assert q_eos.output.generated_tokens == [5u32, 6u32, 2u32]
+    assert d_eos.output.text == "hi!" && q_eos.output.text == "hi!"
+
+    // 2. Stop on special token string "<|stop|>" even with skip_special_tokens = false
+    let sp_opts = GenerateOptions {
+        max_new_tokens: 6u64,
+        sampling: SamplingConfig.greedy(),
+        seed: 0u64,
+        skip_special_tokens: false,
+        stop_strings: ["<|stop|>"],
+    }
+    let d_sp = dgen.generate_with_options("a", sp_opts)?
+    let q_sp = qgen.generate_with_options("a", sp_opts)?
+    assert d_sp.hit_stop && q_sp.hit_stop
+    assert d_sp.output.generated_tokens == [5u32, 6u32]
+    assert q_sp.output.generated_tokens == [5u32, 6u32]
+    assert d_sp.output.text == "hi!" && q_sp.output.text == "hi!"
+
+    // 3. Stop on single-token string "!" trims cleanly to "hi"
+    let bang_opts = GenerateOptions {
+        max_new_tokens: 6u64,
+        sampling: SamplingConfig.greedy(),
+        seed: 0u64,
+        stop_strings: ["!"],
+    }
+    let d_bang = dgen.generate_with_options("a", bang_opts)?
+    let q_bang = qgen.generate_with_stops("a", 6u64, SamplingConfig.greedy(), 0u64, ["!"])?
+    assert d_bang.hit_stop && q_bang.hit_stop
+    assert d_bang.output.text == "hi" && q_bang.output.text == "hi"
+
+    // 4. Stop on cross-token string "i!" spanning "hi" + "!" trims cleanly to "h"
+    let cross_opts = GenerateOptions {
+        max_new_tokens: 6u64,
+        sampling: SamplingConfig.greedy(),
+        seed: 0u64,
+        stop_strings: ["i!"],
+    }
+    let d_cross = dgen.generate_with_options("a", cross_opts)?
+    let q_cross = qgen.generate_with_stops("a", 6u64, SamplingConfig.greedy(), 0u64, ["i!"])?
+    assert d_cross.hit_stop && q_cross.hit_stop
+    assert d_cross.output.text == "h" && q_cross.output.text == "h"
+
+    // 5. Reaching max_new_tokens before EOS or stop yields hit_stop == false
+    let cap_opts = GenerateOptions {
+        max_new_tokens: 2u64,
+        sampling: SamplingConfig.greedy(),
+        seed: 0u64,
+    }
+    let d_cap = dgen.generate_with_options("a", cap_opts)?
+    let q_cap = qgen.generate_with_options("a", cap_opts)?
+    assert !d_cap.hit_stop && !q_cap.hit_stop
+    assert d_cap.output.generated_tokens == [5u32, 6u32]
+    assert q_cap.output.generated_tokens == [5u32, 6u32]
+    assert d_cap.output.text == "hi!" && q_cap.output.text == "hi!"
+}

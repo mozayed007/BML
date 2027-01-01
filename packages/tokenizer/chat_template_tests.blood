@@ -1,0 +1,336 @@
+namespace bml.tokenizer
+
+priv fn push_gguf_kv_str(mut out: Vec<u8>, key: str, val: str) {
+    push_gguf_str_tok(mut out, key)
+    bml.core.push_u32_le(mut out, 8u32)
+    push_gguf_str_tok(mut out, val)
+}
+
+priv fn push_gguf_kv_u32(mut out: Vec<u8>, key: str, val: u32) {
+    push_gguf_str_tok(mut out, key)
+    bml.core.push_u32_le(mut out, 4u32)
+    bml.core.push_u32_le(mut out, val)
+}
+
+priv fn push_gguf_kv_str_array(mut out: Vec<u8>, key: str, items: [str]) {
+    push_gguf_str_tok(mut out, key)
+    bml.core.push_u32_le(mut out, 9u32)
+    bml.core.push_u32_le(mut out, 8u32)
+    bml.core.push_u64_le(mut out, items.len())
+    for s in items {
+        push_gguf_str_tok(mut out, s)
+    }
+}
+
+priv fn push_gguf_kv_u32_array(mut out: Vec<u8>, key: str, items: [u32]) {
+    push_gguf_str_tok(mut out, key)
+    bml.core.push_u32_le(mut out, 9u32)
+    bml.core.push_u32_le(mut out, 4u32)
+    bml.core.push_u64_le(mut out, items.len())
+    for v in items {
+        bml.core.push_u32_le(mut out, v)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum TokenTypePresence {
+    IncludeTokenTypes
+    OmitTokenTypes
+}
+
+priv fn build_chat_gguf_fixture(
+    arch: str,
+    raw_template: str,
+    extra_tokens: [str],
+    eos_id: u32,
+    tt_mode: TokenTypePresence,
+) -> Vec<u8> {
+    let vocab = make_full_gpt2_byte_vocab()
+    for t in extra_tokens {
+        vocab.push(t.clone())
+    }
+    let kv_count: u64 = 4u64
+    if !arch.is_empty() {
+        kv_count += 1u64
+    }
+    if !raw_template.is_empty() {
+        kv_count += 1u64
+    }
+    if tt_mode == .IncludeTokenTypes {
+        kv_count += 1u64
+    }
+
+    let buf: Vec<u8> = []
+    buf.push('G')
+    buf.push('G')
+    buf.push('U')
+    buf.push('F')
+    bml.core.push_u32_le(mut buf, 3u32)
+    bml.core.push_u64_le(mut buf, 0u64)
+    bml.core.push_u64_le(mut buf, kv_count)
+
+    push_gguf_kv_str(mut buf, "tokenizer.ggml.model", "gpt2")
+    push_gguf_kv_str_array(mut buf, "tokenizer.ggml.tokens", vocab)
+    push_gguf_kv_str_array(mut buf, "tokenizer.ggml.merges", [])
+    push_gguf_kv_u32(mut buf, "tokenizer.ggml.eos_token_id", eos_id)
+    if !arch.is_empty() {
+        push_gguf_kv_str(mut buf, "general.architecture", arch)
+    }
+    if !raw_template.is_empty() {
+        push_gguf_kv_str(mut buf, "tokenizer.chat_template", raw_template)
+    }
+    if tt_mode == .IncludeTokenTypes {
+        let types = std.Vec.filled<u32>(vocab.len(), 1u32)
+        for i in 256..vocab.len() {
+            types[i] = 3u32
+        }
+        push_gguf_kv_u32_array(mut buf, "tokenizer.ggml.token_type", types)
+    }
+
+    while buf.len() % 32u64 != 0u64 {
+        buf.push(0u8)
+    }
+    buf
+}
+
+test "ChatML template formats single and multi-turn prompts with both suffixes" {
+    let turns: Vec<ChatTurn> = [
+        ChatTurn { role: "system", content: "You are concise." },
+        ChatTurn { role: "user", content: "2 + 2?" },
+        ChatTurn { role: "assistant", content: "4" },
+        ChatTurn { role: "user", content: "And + 1?" },
+    ]
+    let with_prefix = apply_chat_template(.ChatMl, turns, .WithAssistantPrefix)?
+    assert with_prefix == "<|im_start|>system\nYou are concise.<|im_end|>\n<|im_start|>user\n2 + 2?<|im_end|>\n<|im_start|>assistant\n4<|im_end|>\n<|im_start|>user\nAnd + 1?<|im_end|>\n<|im_start|>assistant\n"
+
+    let complete = apply_chat_template(.ChatMl, turns, .CompleteTurnsOnly)?
+    assert complete == "<|im_start|>system\nYou are concise.<|im_end|>\n<|im_start|>user\n2 + 2?<|im_end|>\n<|im_start|>assistant\n4<|im_end|>\n<|im_start|>user\nAnd + 1?<|im_end|>\n"
+}
+
+test "Llama3 template formats begin_of_text, headers, eot_id, and suffix modes" {
+    let turns: Vec<ChatTurn> = [
+        ChatTurn { role: "system", content: "Be direct." },
+        ChatTurn { role: "user", content: "Hello" },
+    ]
+    let with_prefix = apply_chat_template(.Llama3, turns, .WithAssistantPrefix)?
+    assert with_prefix == "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nBe direct.<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nHello<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+
+    let complete = apply_chat_template(.Llama3, turns, .CompleteTurnsOnly)?
+    assert complete == "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nBe direct.<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nHello<|eot_id|>"
+}
+
+test "Gemma template folds leading system turn into first user turn and maps assistant to model" {
+    let turns: Vec<ChatTurn> = [
+        ChatTurn { role: "system", content: "Answer in one word." },
+        ChatTurn { role: "user", content: "Sky color?" },
+        ChatTurn { role: "assistant", content: "Blue" },
+        ChatTurn { role: "user", content: "Grass color?" },
+    ]
+    let with_prefix = apply_chat_template(.Gemma, turns, .WithAssistantPrefix)?
+    assert with_prefix == "<start_of_turn>user\nAnswer in one word.\n\nSky color?<end_of_turn>\n<start_of_turn>model\nBlue<end_of_turn>\n<start_of_turn>user\nGrass color?<end_of_turn>\n<start_of_turn>model\n"
+
+    let complete = apply_chat_template(.Gemma, turns, .CompleteTurnsOnly)?
+    assert complete == "<start_of_turn>user\nAnswer in one word.\n\nSky color?<end_of_turn>\n<start_of_turn>model\nBlue<end_of_turn>\n<start_of_turn>user\nGrass color?<end_of_turn>\n"
+
+    let no_sys: Vec<ChatTurn> = [ChatTurn { role: "user", content: "Hi" }]
+    assert apply_chat_template(.Gemma, no_sys, .WithAssistantPrefix)? == "<start_of_turn>user\nHi<end_of_turn>\n<start_of_turn>model\n"
+
+    let sys_only: Vec<ChatTurn> = [ChatTurn { role: "system", content: "System note" }]
+    assert apply_chat_template(.Gemma, sys_only, .CompleteTurnsOnly)? == "<start_of_turn>user\nSystem note<end_of_turn>\n"
+}
+
+test "Llama2 template formats SYS block, INST wrappers, and assistant closures" {
+    let single: Vec<ChatTurn> = [
+        ChatTurn { role: "system", content: "Stay brief." },
+        ChatTurn { role: "user", content: "Hello" },
+    ]
+    let p1 = apply_chat_template(.Llama2, single, .WithAssistantPrefix)?
+    assert p1 == "<s>[INST] <<SYS>>\nStay brief.\n<</SYS>>\n\nHello [/INST]"
+
+    let multi: Vec<ChatTurn> = [
+        ChatTurn { role: "system", content: "Stay brief." },
+        ChatTurn { role: "user", content: "Hi" },
+        ChatTurn { role: "assistant", content: "Hello!" },
+        ChatTurn { role: "user", content: "How are you?" },
+    ]
+    let p2 = apply_chat_template(.Llama2, multi, .WithAssistantPrefix)?
+    assert p2 == "<s>[INST] <<SYS>>\nStay brief.\n<</SYS>>\n\nHi [/INST] Hello! </s><s>[INST] How are you? [/INST]"
+
+    let no_sys: Vec<ChatTurn> = [ChatTurn { role: "user", content: "Ping" }]
+    assert apply_chat_template(.Llama2, no_sys, .CompleteTurnsOnly)? == "<s>[INST] Ping [/INST]"
+}
+
+test "RawRole template formats role-prefixed lines and optional assistant prefix" {
+    let turns: Vec<ChatTurn> = [
+        ChatTurn { role: "system", content: "Rule." },
+        ChatTurn { role: "user", content: "Hi" },
+    ]
+    assert apply_chat_template(.RawRole, turns, .WithAssistantPrefix)? == "system: Rule.\nuser: Hi\nassistant: "
+    assert apply_chat_template(.RawRole, turns, .CompleteTurnsOnly)? == "system: Rule.\nuser: Hi\n"
+}
+
+test "apply_chat_template rejects empty turn slices for every template kind" {
+    let empty: Vec<ChatTurn> = []
+    let kinds: [ChatTemplateKind; 5] = [.ChatMl, .Llama3, .Llama2, .Gemma, .RawRole]
+    for k in kinds {
+        let rejected = try {
+            let _ = apply_chat_template(k, empty, .WithAssistantPrefix)?
+            false
+        } catch {
+            bml.core.Error.EmptyInput => true
+            _ => ?
+        }
+        assert rejected
+    }
+}
+
+test "detect_chat_template and load_gguf_chat_template detect all 5 template families" {
+    let plain_gguf = build_chat_gguf_fixture("llama", "", ["<|eos|>"], 256u32, .OmitTokenTypes)
+    let plain_tok = load_gguf_tokenizer(plain_gguf)?
+
+    // Direct detection via raw_template
+    assert detect_chat_template("{% for m in messages %}<|im_start|>{{ m.role }}", "", plain_tok) == .ChatMl
+    assert detect_chat_template("<|begin_of_text|><|start_header_id|>user<|end_header_id|>", "", plain_tok) == .Llama3
+    assert detect_chat_template("<start_of_turn>user\n{{ msg }}<end_of_turn>", "", plain_tok) == .Gemma
+    assert detect_chat_template("<s>[INST] {{ msg }} [/INST]", "", plain_tok) == .Llama2
+    assert detect_chat_template("plain template", "custom_arch", plain_tok) == .RawRole
+
+    // Architecture fallback detection
+    assert detect_chat_template("", "qwen2", plain_tok) == .ChatMl
+    assert detect_chat_template("", "gemma", plain_tok) == .Gemma
+    assert detect_chat_template("", "gemma2", plain_tok) == .Gemma
+
+    // GGUF metadata detection via tokenizer.chat_template (including realistic long Jinja template)
+    let qwen_jinja = "{%- if tools %}{{- '<|im_start|>system\\n' }}{%- endif %}{%- for message in messages %}{{- '<|im_start|>' + message.role + '\\n' + message.content + '<|im_end|>\\n' }}{%- endfor %}{%- if add_generation_prompt %}{{- '<|im_start|>assistant\\n' }}{%- endif %}"
+    let g_chatml = build_chat_gguf_fixture("qwen2", qwen_jinja, ["<|endoftext|>", "<|im_start|>", "<|im_end|>"], 258u32, .IncludeTokenTypes)
+    let tok_chatml = load_gguf_tokenizer(g_chatml)?
+    assert load_gguf_chat_template(g_chatml, tok_chatml)? == .ChatMl
+
+    let g_llama3 = build_chat_gguf_fixture(
+        "llama",
+        "{% for m in messages %}<|start_header_id|>{{ m['role'] }}<|end_header_id|>\n\n{{ m['content'] }}<|eot_id|>{% endfor %}",
+        ["<|begin_of_text|>", "<|end_of_text|>", "<|start_header_id|>", "<|end_header_id|>", "<|eot_id|>"],
+        257u32,
+        .IncludeTokenTypes,
+    )
+    let tok_llama3 = load_gguf_tokenizer(g_llama3)?
+    assert load_gguf_chat_template(g_llama3, tok_llama3)? == .Llama3
+
+    let g_gemma = build_chat_gguf_fixture("gemma2", "", ["<start_of_turn>", "<end_of_turn>", "<eos>"], 258u32, .IncludeTokenTypes)
+    let tok_gemma = load_gguf_tokenizer(g_gemma)?
+    assert load_gguf_chat_template(g_gemma, tok_gemma)? == .Gemma
+
+    let g_llama2 = build_chat_gguf_fixture("llama", "{% for m in messages %}[INST] {{ m.content }} [/INST]{% endfor %}", ["<s>", "</s>"], 257u32, .IncludeTokenTypes)
+    let tok_llama2 = load_gguf_tokenizer(g_llama2)?
+    assert load_gguf_chat_template(g_llama2, tok_llama2)? == .Llama2
+
+    // Vocab token fallback (no template, no arch)
+    let g_vocab_chatml = build_chat_gguf_fixture("", "", ["<|im_start|>", "<|im_end|>"], 257u32, .OmitTokenTypes)
+    let tok_vocab_chatml = load_gguf_tokenizer(g_vocab_chatml)?
+    assert load_gguf_chat_template(g_vocab_chatml, tok_vocab_chatml)? == .ChatMl
+
+    let g_vocab_llama3 = build_chat_gguf_fixture("", "", ["<|start_header_id|>", "<|eot_id|>"], 257u32, .OmitTokenTypes)
+    let tok_vocab_llama3 = load_gguf_tokenizer(g_vocab_llama3)?
+    assert load_gguf_chat_template(g_vocab_llama3, tok_vocab_llama3)? == .Llama3
+
+    // Plain GGUF without chat template, arch, or chat tokens falls back to RawRole
+    assert load_gguf_chat_template(plain_gguf, plain_tok)? == .RawRole
+
+    // Malformed GGUF rejected with InvalidFormat
+    let bad_gguf = try {
+        let _ = load_gguf_chat_template(std.bytes.of_str("BADGGUF"), plain_tok)?
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true
+        _ => ?
+    }
+    assert bad_gguf
+}
+
+test "special chat tokens encode as single IDs and stop token lookup deduplicates eos_id" {
+    // ChatML fixture WITHOUT tokenizer.ggml.token_type verifies known chat specials still encode atomically
+    let g_chatml = build_chat_gguf_fixture(
+        "qwen2",
+        "",
+        ["<|endoftext|>", "<|im_start|>", "<|im_end|>"],
+        258u32, // eos_id == <|im_end|>
+        .OmitTokenTypes,
+    )
+    let tok_chatml = load_gguf_tokenizer(g_chatml)?
+    let im_start = tok_chatml.token_id("<|im_start|>") ?? 0u32
+    let im_end = tok_chatml.token_id("<|im_end|>") ?? 0u32
+    let endoftext = tok_chatml.token_id("<|endoftext|>") ?? 0u32
+    assert im_start == 257u32
+    assert im_end == 258u32
+    assert endoftext == 256u32
+
+    let chatml_prompt = apply_chat_template(
+        .ChatMl,
+        [ChatTurn { role: "user", content: "hi" }],
+        .WithAssistantPrefix,
+    )?
+    let chatml_ids = tok_chatml.encode(chatml_prompt, false)?
+    assert chatml_ids[0] == im_start
+    let found_im_end = for id in chatml_ids {
+        if id == im_end {
+            break true
+        }
+    } else {
+        false
+    }
+    assert found_im_end
+    assert tok_chatml.decode(chatml_ids, false)? == chatml_prompt
+
+    assert default_chat_stop_strings(.ChatMl) == ["<|im_end|>", "<|endoftext|>"]
+    // eos_id (258) duplicates <|im_end|> (258), so result must contain exactly [258, 256]
+    assert default_chat_stop_token_ids(.ChatMl, tok_chatml) == [258u32, 256u32]
+
+    // Llama3 fixture WITH token types verifies <|begin_of_text|>, headers, and <|eot_id|> encode atomically
+    let g_llama3 = build_chat_gguf_fixture(
+        "llama",
+        "",
+        ["<|begin_of_text|>", "<|end_of_text|>", "<|start_header_id|>", "<|end_header_id|>", "<|eot_id|>"],
+        257u32, // eos_id == <|end_of_text|>
+        .IncludeTokenTypes,
+    )
+    let tok_llama3 = load_gguf_tokenizer(g_llama3)?
+    let bot_id = tok_llama3.token_id("<|begin_of_text|>") ?? 0u32
+    let sh_id = tok_llama3.token_id("<|start_header_id|>") ?? 0u32
+    let eh_id = tok_llama3.token_id("<|end_header_id|>") ?? 0u32
+    let eot_id = tok_llama3.token_id("<|eot_id|>") ?? 0u32
+    assert bot_id == 256u32
+    assert sh_id == 258u32
+    assert eh_id == 259u32
+    assert eot_id == 260u32
+
+    let l3_prompt = apply_chat_template(
+        .Llama3,
+        [ChatTurn { role: "user", content: "ok" }],
+        .WithAssistantPrefix,
+    )?
+    let l3_ids = tok_llama3.encode(l3_prompt, false)?
+    assert l3_ids[0] == bot_id
+    assert l3_ids[1] == sh_id
+    let has_eh = for id in l3_ids { if id == eh_id { break true } } else { false }
+    let has_eot = for id in l3_ids { if id == eot_id { break true } } else { false }
+    assert has_eh
+    assert has_eot
+    assert tok_llama3.decode(l3_ids, false)? == l3_prompt
+
+    assert default_chat_stop_strings(.Llama3) == ["<|eot_id|>", "<|end_of_text|>"]
+    assert default_chat_stop_token_ids(.Llama3, tok_llama3) == [260u32, 257u32]
+
+    // Gemma, Llama2, and RawRole stop strings and stop IDs (including distinct eos_id)
+    let g_gemma = build_chat_gguf_fixture("gemma2", "", ["<start_of_turn>", "<end_of_turn>", "<eos>"], 258u32, .IncludeTokenTypes)
+    let tok_gemma = load_gguf_tokenizer(g_gemma)?
+    assert default_chat_stop_strings(.Gemma) == ["<end_of_turn>"]
+    assert default_chat_stop_token_ids(.Gemma, tok_gemma) == [257u32, 258u32]
+
+    let g_llama2 = build_chat_gguf_fixture("llama", "", ["<s>", "</s>"], 257u32, .IncludeTokenTypes)
+    let tok_llama2 = load_gguf_tokenizer(g_llama2)?
+    assert default_chat_stop_strings(.Llama2) == ["</s>"]
+    assert default_chat_stop_token_ids(.Llama2, tok_llama2) == [257u32]
+
+    assert default_chat_stop_strings(.RawRole).len() == 0u64
+    assert default_chat_stop_token_ids(.RawRole, tok_llama2) == [257u32]
+}

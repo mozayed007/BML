@@ -186,16 +186,40 @@ pub fn split_merge_rule(rule: str) -> (str, str) fails { bml.core.Error } {
     (lhs, rhs)
 }
 
+priv fn is_known_chat_special(tok: str) -> bool {
+    tok == "<|im_start|>"
+        || tok == "<|im_end|>"
+        || tok == "<|endoftext|>"
+        || tok == "<|begin_of_text|>"
+        || tok == "<|end_of_text|>"
+        || tok == "<|start_header_id|>"
+        || tok == "<|end_header_id|>"
+        || tok == "<|eot_id|>"
+        || tok == "<start_of_turn>"
+        || tok == "<end_of_turn>"
+        || tok == "<s>"
+        || tok == "</s>"
+}
+
 priv fn gguf_collect_specials(vocab: [str], token_types: Option<Vec<u32>>) -> Vec<SpecialToken> fails { bml.core.Error } {
     let out: Vec<SpecialToken> = []
-    if token_types is .Some(tt) {
-        if tt.len() != vocab.len() {
-            fail bml.core.Error.InvalidFormat
+    match token_types {
+        .Some(tt) => {
+            if tt.len() != vocab.len() {
+                fail bml.core.Error.InvalidFormat
+            }
+            // GGML token types: 3 = CONTROL (special), 4 = USER_DEFINED (added special)
+            for i in 0..tt.len() {
+                if tt[i] == 3u32 || tt[i] == 4u32 || is_known_chat_special(vocab[i]) {
+                    out.push(SpecialToken { id: i.to_u32(), content: vocab[i].clone() })
+                }
+            }
         }
-        // GGML token types: 3 = CONTROL (special), 4 = USER_DEFINED (added special)
-        for i in 0..tt.len() {
-            if tt[i] == 3u32 || tt[i] == 4u32 {
-                out.push(SpecialToken { id: i.to_u32(), content: vocab[i].clone() })
+        .None => {
+            for i in 0..vocab.len() {
+                if is_known_chat_special(vocab[i]) {
+                    out.push(SpecialToken { id: i.to_u32(), content: vocab[i].clone() })
+                }
             }
         }
     }
