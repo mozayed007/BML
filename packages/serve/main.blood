@@ -1,0 +1,249 @@
+namespace bml.serve
+
+// Runnable pure-Blood CLI entrypoint (`bml.serve.main`) supporting:
+// - HTTP + MCP server (`--host 127.0.0.1 --port 8080 [--gguf model.gguf] [--model-id name]`)
+// - MCP JSON-RPC over stdio (`--stdio [--gguf model.gguf]`)
+// - Direct GGUF end-to-end evaluation (`--eval-gguf model.gguf --prompt "..." [--max-tokens N] [--dump-logits path]`)
+
+@derive(Copy, std.Json)
+priv struct TopLogit {
+    token_id: u32
+    logit: f64
+}
+
+@derive(std.Json)
+priv struct EvalGgufReport {
+    architecture: str
+    vocab_size: u64
+    hidden_size: u64
+    n_layers: u64
+    n_heads: u64
+    n_kv_heads: u64
+    rope_theta: f64
+    prompt: str
+    prompt_tokens: Vec<u32>
+    generated_tokens: Vec<u32>
+    generated_text: str
+    top5_prefill: Vec<TopLogit>
+}
+
+priv fn parse_u64_arg(s: str) -> Option<u64> {
+    let b = std.bytes.of_str(s)
+    if b.is_empty() {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for ch in b {
+        if ch < '0' || ch > '9' {
+            return .None
+        }
+        acc = acc * 10u64 + (ch - '0').to_u64()
+    }
+    .Some(acc)
+}
+
+priv fn top_k_logits(logits: [f64], k: u64) -> Vec<TopLogit> {
+    let out: Vec<TopLogit> = []
+    let chosen: Vec<u64> = []
+    let limit = if k < logits.len() { k } else { logits.len() }
+    for _ in 0..limit {
+        let best_idx: u64 = 0u64
+        let best_val: f64 = -1.0e300
+        let found = false
+        for i in 0..logits.len() {
+            let skip = for c in chosen {
+                if c == i {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !skip && (!found || logits[i] > best_val) {
+                best_val = logits[i]
+                best_idx = i
+                found = true
+            }
+        }
+        if found {
+            chosen.push(best_idx)
+            out.push(TopLogit { token_id: best_idx.to_u32(), logit: best_val })
+        }
+    }
+    out
+}
+
+priv fn run_eval_gguf(
+    gguf_path: str,
+    prompt: str,
+    max_tokens: u64,
+    dump_logits_path: Option<str>,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let raw = match try std.sys.Fs.read(gguf_path) {
+        .Ok(b) => b
+        .Err(_) => {
+            std.sys.Stdio.eprintln("bml-serve: failed to read GGUF file: $gguf_path")
+            return 2u8
+        }
+    }
+    let gen = match try bml.llm.TextGenerator.from_gguf(raw.view_of()) {
+        .Ok(g) => g
+        .Err(_) => {
+            std.sys.Stdio.eprintln("bml-serve: failed to load GGUF model: $gguf_path")
+            return 2u8
+        }
+    }
+    let (prompt_tokens, last_logits) = match try gen.prefill_last_logits(prompt, false) {
+        .Ok(r) => r
+        .Err(_) => {
+            std.sys.Stdio.eprintln("bml-serve: prefill failed")
+            return 2u8
+        }
+    }
+    if dump_logits_path is .Some(out_path) {
+        let bin = std.Vec.with_capacity<u8>(last_logits.len() * 8u64)
+        for v in last_logits {
+            bml.core.push_u64_le(mut bin, std.f64.to_bits(v))
+        }
+        let _ = std.sys.Fs.write(out_path, bin) ?? ()
+    }
+    let detailed = match try gen.generate_detailed(prompt, max_tokens, bml.llm.SamplingConfig.greedy(), 0u64, false, true) {
+        .Ok(d) => d
+        .Err(_) => {
+            std.sys.Stdio.eprintln("bml-serve: generation failed")
+            return 2u8
+        }
+    }
+    let cfg = gen.model.config
+    let report = EvalGgufReport {
+        architecture: cfg.architecture.clone(),
+        vocab_size: cfg.vocab_size,
+        hidden_size: cfg.hidden_size,
+        n_layers: cfg.n_layers,
+        n_heads: cfg.n_heads,
+        n_kv_heads: cfg.n_kv_heads,
+        rope_theta: cfg.rope_theta,
+        prompt: prompt.clone(),
+        prompt_tokens,
+        generated_tokens: detailed.generated_tokens,
+        generated_text: detailed.text,
+        top5_prefill: top_k_logits(last_logits.view_of(), 5u64),
+    }
+    let json = std.json.encode<EvalGgufReport>(report)
+    json.push("\n")
+    let _ = std.sys.Stdio.write_out(std.bytes.of_str(json)) ?? ()
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let port: u16 = 8080u16
+        let gguf_path: Option<str> = .None
+        let model_id: Option<str> = .None
+        let stdio_mode = false
+        let eval_gguf_path: Option<str> = .None
+        let eval_prompt = "The capital of France is"
+        let eval_max_tokens: u64 = 8u64
+        let dump_logits_path: Option<str> = .None
+
+        let i: u64 = 0u64
+        while i < args.len() {
+            let arg = args[i]
+            if arg == "--port" && i + 1u64 < args.len() {
+                if parse_u64_arg(args[i + 1u64]) is .Some(p) {
+                    if p <= 65535u64 {
+                        port = p.to_u16()
+                    }
+                }
+                i += 2u64
+            } else if arg == "--gguf" && i + 1u64 < args.len() {
+                gguf_path = .Some(args[i + 1u64].clone())
+                i += 2u64
+            } else if arg == "--model-id" && i + 1u64 < args.len() {
+                model_id = .Some(args[i + 1u64].clone())
+                i += 2u64
+            } else if arg == "--stdio" {
+                stdio_mode = true
+                i += 1u64
+            } else if arg == "--eval-gguf" && i + 1u64 < args.len() {
+                eval_gguf_path = .Some(args[i + 1u64].clone())
+                i += 2u64
+            } else if arg == "--prompt" && i + 1u64 < args.len() {
+                eval_prompt = args[i + 1u64].clone()
+                i += 2u64
+            } else if arg == "--max-tokens" && i + 1u64 < args.len() {
+                if parse_u64_arg(args[i + 1u64]) is .Some(n) {
+                    eval_max_tokens = n
+                }
+                i += 2u64
+            } else if arg == "--dump-logits" && i + 1u64 < args.len() {
+                dump_logits_path = .Some(args[i + 1u64].clone())
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        }
+
+        if eval_gguf_path is .Some(path) {
+            return run_eval_gguf(path, eval_prompt, eval_max_tokens, dump_logits_path)
+        }
+
+        let st = match gguf_path {
+            .Some(path) => {
+                let raw = match try std.sys.Fs.read(path) {
+                    .Ok(b) => b
+                    .Err(_) => {
+                        std.sys.Stdio.eprintln("bml-serve: failed to read GGUF file: $path")
+                        return 2u8
+                    }
+                }
+                let mid = model_id ?? path.clone()
+                match try State.from_gguf(mid, raw.view_of()) {
+                    .Ok(s) => s
+                    .Err(_) => {
+                        std.sys.Stdio.eprintln("bml-serve: failed to load GGUF model: $path")
+                        return 2u8
+                    }
+                }
+            }
+            .None => {
+                match try State.demo() {
+                    .Ok(s) => s
+                    .Err(_) => {
+                        std.sys.Stdio.eprintln("bml-serve: failed to initialize demo model")
+                        return 2u8
+                    }
+                }
+            }
+        }
+
+        if stdio_mode {
+            let rc = try {
+                run_stdio_mcp(st)?
+                0u8
+            } catch {
+                _ => {
+                    std.sys.Stdio.eprintln("bml-serve: stdio MCP error")
+                    2u8
+                }
+            }
+            return rc
+        }
+
+        let shared = std.sync.Shared.new_mutex<State>(move st)
+        defer std.sync.Shared.release_mutex(move shared)
+        provide { BmlServeApp(shared) } {
+            let rc = try {
+                std.sys.Stdio.eprintln("bml-serve listening on http://127.0.0.1:$port")
+                http.serve(port)?
+                0u8
+            } catch {
+                _ => {
+                    std.sys.Stdio.eprintln("bml-serve: HTTP server error")
+                    2u8
+                }
+            }
+            rc
+        }
+    }
+}

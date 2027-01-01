@@ -1,0 +1,20 @@
+Package {
+    name: "bml.serve"
+    version: "0.1.0"
+    entry: "bml.serve.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "bml.core" }
+        Dep { name: "bml.array" }
+        Dep { name: "bml.torch" }
+        Dep { name: "bml.tokenizer" }
+        Dep { name: "bml.llm" }
+        Dep { name: "gguf", source: .Blood }
+        Dep { name: "jsonrpc", source: .Blood }
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "mcp.http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

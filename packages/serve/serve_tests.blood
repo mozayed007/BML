@@ -1,0 +1,143 @@
+namespace bml.serve
+
+// Deterministic in-process verification of `bml.serve`:
+// 1. Direct sans-I/O `mcp.Session` handshake + `tools/list` + `tools/call` for all 3 tools
+//    (`bml_tokenize`, `bml_inspect_gguf`, `bml_llm_generate`).
+// 2. Full `http.App` + `http.Call.Loopback` routing for `/health`, `/v1/models`,
+//    `/v1/completions`, `/v1/chat/completions`, `/mcp`, and error status codes.
+
+priv fn resp_body_str(r: http.Response) -> str {
+    std.text.from_utf8_slice(r.body.as_bytes()) ?? ""
+}
+
+test "in-process mcp.Session lists and executes bml_tokenize, bml_inspect_gguf, and bml_llm_generate" {
+    provide { std.sys.MemFs } {
+        let st = State.demo()?
+        let catalog = build_mcp_catalog()?
+        let session = mcp.Session.new(mcp.Session.Config.new("bml.serve", "0.1.0"), move catalog)?
+
+        // Legacy MCP handshake initialize + initialized notification
+        let init_req = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}"#
+        let _ = session.feed(std.bytes.of_str(init_req))
+        let out_init = session.take_outbound()
+        assert out_init.len() == 1u64
+        let init_reply = std.text.from_utf8_slice(out_init[0].bytes) ?? ""
+        assert init_reply.contains("bml.serve")
+
+        let init_notif = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+        let _ = session.feed(std.bytes.of_str(init_notif))
+
+        // tools/list returns all 3 tools
+        let list_req = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#
+        let _ = session.feed(std.bytes.of_str(list_req))
+        let out_list = session.take_outbound()
+        assert out_list.len() == 1u64
+        let list_reply = std.text.from_utf8_slice(out_list[0].bytes) ?? ""
+        assert list_reply.contains("bml_tokenize")
+        assert list_reply.contains("bml_inspect_gguf")
+        assert list_reply.contains("bml_llm_generate")
+
+        // Call bml_tokenize
+        let tok_req = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"bml_tokenize","arguments":{"text":"hello world"}}}"#
+        let ev_tok = session.feed(std.bytes.of_str(tok_req))
+        assert ev_tok is .Some(.CallTool { .. })
+        if ev_tok is .Some(e) {
+            handle_mcp_session_event(mut session, st, e)
+        }
+        let out_tok = session.take_outbound()
+        assert out_tok.len() == 1u64
+        let tok_reply = std.text.from_utf8_slice(out_tok[0].bytes) ?? ""
+        assert tok_reply.contains("token_ids")
+        assert tok_reply.contains("hello world")
+
+        // Call bml_inspect_gguf
+        let insp_req = r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"bml_inspect_gguf","arguments":{}}}"#
+        let ev_insp = session.feed(std.bytes.of_str(insp_req))
+        assert ev_insp is .Some(.CallTool { .. })
+        if ev_insp is .Some(e) {
+            handle_mcp_session_event(mut session, st, e)
+        }
+        let out_insp = session.take_outbound()
+        assert out_insp.len() == 1u64
+        let insp_reply = std.text.from_utf8_slice(out_insp[0].bytes) ?? ""
+        assert insp_reply.contains("llama")
+        assert insp_reply.contains("tensor_count")
+
+        // Call bml_llm_generate
+        let gen_req = r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"bml_llm_generate","arguments":{"prompt":"hello","max_new_tokens":4,"greedy":true}}}"#
+        let ev_gen = session.feed(std.bytes.of_str(gen_req))
+        assert ev_gen is .Some(.CallTool { .. })
+        if ev_gen is .Some(e) {
+            handle_mcp_session_event(mut session, st, e)
+        }
+        let out_gen = session.take_outbound()
+        assert out_gen.len() == 1u64
+        let gen_reply = std.text.from_utf8_slice(out_gen[0].bytes) ?? ""
+        assert gen_reply.contains("bml-demo-llama")
+        assert gen_reply.contains("generated_tokens")
+    }
+}
+
+test "in-process HTTP router serves /health, /v1/models, /v1/completions, /v1/chat/completions, and /mcp" {
+    provide { std.sys.Host } {
+        let st = State.demo()?
+        let shared = std.sync.Shared.new_mutex<State>(move st)
+        defer std.sync.Shared.release_mutex(move shared)
+        provide { BmlServeApp(shared), http.Call.Loopback } {
+            // GET /health
+            let r_health = http.call(.Get, "/health")
+            assert r_health.status == 200u16
+            let h = std.json.decode<HealthResponse>(resp_body_str(r_health))?
+            assert h.status == "ok"
+            assert h.service == "bml.serve"
+            assert h.model_loaded
+            assert h.architecture == "llama"
+
+            // GET /v1/models
+            let r_models = http.call(.Get, "/v1/models")
+            assert r_models.status == 200u16
+            let ml = std.json.decode<ModelListResponse>(resp_body_str(r_models))?
+            assert ml.object == "list"
+            assert ml.data.len() == 1u64
+            assert ml.data[0].id == "bml-demo-llama"
+
+            // POST /v1/completions (greedy deterministic)
+            let comp_body = r#"{"prompt":"hello world","max_tokens":4,"temperature":0.0}"#
+            let r_comp = http.call(.Post, "/v1/completions", "Content-Type: application/json\r\n", comp_body)
+            assert r_comp.status == 200u16
+            let cr = std.json.decode<CompletionResponse>(resp_body_str(r_comp))?
+            assert cr.object == "text_completion"
+            assert cr.choices.len() == 1u64
+            assert cr.usage.prompt_tokens > 0u64
+            assert cr.usage.completion_tokens >= 1u64
+
+            // POST /v1/completions with temperature < 1.0 (non-zero) returns 400
+            let bad_temp = r#"{"prompt":"hello","max_tokens":2,"temperature":0.5}"#
+            let r_bad = http.call(.Post, "/v1/completions", "Content-Type: application/json\r\n", bad_temp)
+            assert r_bad.status == 400u16
+
+            // POST /v1/chat/completions (stochastic temperature = 1.0)
+            let chat_body = r#"{"messages":[{"role":"user","content":"hello"}],"max_tokens":4,"temperature":1.0,"seed":7}"#
+            let r_chat = http.call(.Post, "/v1/chat/completions", "Content-Type: application/json\r\n", chat_body)
+            assert r_chat.status == 200u16
+            let ch = std.json.decode<ChatCompletionResponse>(resp_body_str(r_chat))?
+            assert ch.object == "chat.completion"
+            assert ch.choices.len() == 1u64
+            assert ch.choices[0].message.role == "assistant"
+            assert ch.usage.total_tokens == ch.usage.prompt_tokens + ch.usage.completion_tokens
+
+            // POST /mcp modern 2026-07-28 stateless tools/call
+            let mcp_hdrs = "Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\nHost: 127.0.0.1:8080\r\nMCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/call\r\nMcp-Name: bml_tokenize\r\n"
+            let mcp_call_body = r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"bml_tokenize","arguments":{"text":"hello"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#
+            let r_mcp = http.call(.Post, "/mcp", mcp_hdrs, mcp_call_body)
+            assert r_mcp.status == 200u16
+            let mcp_txt = resp_body_str(r_mcp)
+            assert mcp_txt.contains("token_ids")
+            assert mcp_txt.contains("hello")
+
+            // Unknown route returns 404
+            let r_404 = http.call(.Get, "/v1/does-not-exist")
+            assert r_404.status == 404u16
+        }
+    }
+}

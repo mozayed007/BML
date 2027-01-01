@@ -1,0 +1,765 @@
+namespace bml.serve
+
+// Pure-Blood HTTP + MCP serving engine (`bml.serve`) layered on official v0.0.29
+// `pkg/http`, `pkg/mcp`, `pkg/mcp/http`, `pkg/mcp/stdio`, and `pkg/jsonrpc`,
+// plus `bml.tokenizer` and `bml.llm`. Zero C FFI (sole DT_NEEDED = libc.so.6).
+
+priv const DEFAULT_MAX_TOKENS: u64 = 16u64
+priv const MAX_ALLOWED_TOKENS: u64 = 512u64
+
+// ============================================================================
+// OpenAI-compatible HTTP JSON schemas
+// ============================================================================
+
+@derive(std.Json, Eq, Show)
+pub struct HealthResponse {
+    pub status: str
+    pub service: str
+    pub model_loaded: bool
+    pub model_id: str
+    pub architecture: str
+    pub vocab_size: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ModelCard {
+    pub id: str
+    pub object: str
+    pub owned_by: str
+    pub architecture: str
+    pub vocab_size: u64
+    pub n_layers: u64
+    pub hidden_size: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ModelListResponse {
+    pub object: str
+    pub data: Vec<ModelCard>
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct UsageInfo {
+    pub prompt_tokens: u64
+    pub completion_tokens: u64
+    pub total_tokens: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CompletionRequest {
+    pub model: Option<str> = .None
+    pub prompt: str
+    pub max_tokens: Option<u64> = .None
+    pub temperature: Option<f64> = .None
+    pub seed: Option<u64> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CompletionChoice {
+    pub index: u64
+    pub text: str
+    pub finish_reason: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CompletionResponse {
+    pub id: str
+    pub object: str
+    pub model: str
+    pub choices: Vec<CompletionChoice>
+    pub usage: UsageInfo
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ChatMessage {
+    pub role: str
+    pub content: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ChatCompletionRequest {
+    pub model: Option<str> = .None
+    pub messages: Vec<ChatMessage>
+    pub max_tokens: Option<u64> = .None
+    pub temperature: Option<f64> = .None
+    pub seed: Option<u64> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ChatChoice {
+    pub index: u64
+    pub message: ChatMessage
+    pub finish_reason: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ChatCompletionResponse {
+    pub id: str
+    pub object: str
+    pub model: str
+    pub choices: Vec<ChatChoice>
+    pub usage: UsageInfo
+}
+
+// ============================================================================
+// MCP tool argument & result schemas
+// ============================================================================
+
+@derive(std.Json, Eq, Show)
+pub struct TokenizeArgs {
+    pub text: str
+    pub add_special_tokens: Option<bool> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TokenizeResult {
+    pub token_ids: Vec<u32>
+    pub token_count: u64
+    pub decoded: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct InspectGgufArgs {
+    pub path: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct InspectGgufResult {
+    pub version: u32
+    pub architecture: str
+    pub tensor_count: u64
+    pub kv_count: u64
+    pub alignment: u64
+    pub vocab_size: u64
+    pub hidden_size: u64
+    pub intermediate_size: u64
+    pub n_layers: u64
+    pub n_heads: u64
+    pub n_kv_heads: u64
+    pub head_dim: u64
+    pub tie_word_embeddings: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GenerateArgs {
+    pub prompt: str
+    pub max_new_tokens: Option<u64> = .None
+    pub temperature: Option<f64> = .None
+    pub seed: Option<u64> = .None
+    pub greedy: Option<bool> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct GenerateResult {
+    pub model_id: str
+    pub prompt_tokens: Vec<u32>
+    pub generated_tokens: Vec<u32>
+    pub text: str
+}
+
+// ============================================================================
+// Built-in deterministic demo GGUF v3 generator (for zero-weight boot/tests)
+// ============================================================================
+
+priv fn push_gguf_str(mut out: Vec<u8>, s: str) {
+    let b = std.bytes.of_str(s)
+    bml.core.push_u64_le(mut out, b.len())
+    out.push_bytes(b)
+}
+
+priv fn push_gguf_kv_str(mut out: Vec<u8>, k: str, v: str) {
+    push_gguf_str(mut out, k)
+    bml.core.push_u32_le(mut out, 8u32)
+    push_gguf_str(mut out, v)
+}
+
+priv fn push_gguf_kv_u32(mut out: Vec<u8>, k: str, v: u32) {
+    push_gguf_str(mut out, k)
+    bml.core.push_u32_le(mut out, 4u32)
+    bml.core.push_u32_le(mut out, v)
+}
+
+priv fn push_gguf_kv_f32(mut out: Vec<u8>, k: str, v: f32) {
+    push_gguf_str(mut out, k)
+    bml.core.push_u32_le(mut out, 6u32)
+    bml.core.push_u32_le(mut out, std.f32.to_bits(v))
+}
+
+priv fn push_gguf_str_array(mut out: Vec<u8>, k: str, items: [str]) {
+    push_gguf_str(mut out, k)
+    bml.core.push_u32_le(mut out, 9u32)
+    bml.core.push_u32_le(mut out, 8u32)
+    bml.core.push_u64_le(mut out, items.len())
+    for s in items {
+        push_gguf_str(mut out, s)
+    }
+}
+
+priv fn push_gguf_u32_array(mut out: Vec<u8>, k: str, vals: [u32]) {
+    push_gguf_str(mut out, k)
+    bml.core.push_u32_le(mut out, 9u32)
+    bml.core.push_u32_le(mut out, 4u32)
+    bml.core.push_u64_le(mut out, vals.len())
+    for v in vals {
+        bml.core.push_u32_le(mut out, v)
+    }
+}
+
+priv fn gguf_align_up(mut out: Vec<u8>, align: u64) {
+    let rem = out.len() % align
+    if rem != 0u64 {
+        for _ in 0..(align - rem) {
+            out.push(0u8)
+        }
+    }
+}
+
+priv struct DemoTensor {
+    name: str
+    dims: Vec<u64>
+    vals: Vec<f32>
+}
+
+priv fn demo_rand_mat(mut rng: bml.core.SplitMix64, count: u64, scale: f64) -> Vec<f32> {
+    let out = std.Vec.with_capacity<f32>(count)
+    for _ in 0..count {
+        let v = (2.0 * rng.next_f64() - 1.0) * scale
+        out.push(v.to_f32())
+    }
+    out
+}
+
+/// Build a tiny self-contained deterministic GGUF v3 model (2-layer Llama with
+/// 256-byte complete Byte-Level BPE vocab + common English word merges) so
+/// `bml.serve` can boot, tokenize arbitrary UTF-8 text, inspect GGUF metadata,
+/// and generate tokens with zero external weight files.
+pub fn build_demo_gguf_bytes() -> Vec<u8> {
+    let vocab: Vec<str> = []
+    let ttypes: Vec<u32> = []
+    // 0: <bos>, 1: <eos>
+    vocab.push("<bos>")
+    ttypes.push(3u32)
+    vocab.push("<eos>")
+    ttypes.push(3u32)
+    // 2..258: all 256 single-byte GPT-2 unicode tokens so ANY UTF-8 text encodes cleanly
+    for b in 0..256u64 {
+        let cp = bml.tokenizer.gpt2_byte_to_unicode(b.to_u8())
+        let tmp: Vec<u8> = []
+        bml.tokenizer.push_utf8_cp(mut tmp, cp)
+        let s = std.text.from_utf8_slice(tmp.view_of()) ?? ""
+        vocab.push(move s)
+        ttypes.push(1u32)
+    }
+    // 258..264: a few merged pieces
+    let extras: [str; 6] = ["he", "ll", "lo", "hello", "Ġw", "Ġworld"]
+    for ex in extras {
+        vocab.push(ex.clone())
+        ttypes.push(1u32)
+    }
+    let valid_merges: Vec<str> = ["h e", "l l", "l o", "Ġ w"]
+
+    let hidden: u64 = 16u64
+    let inter: u64 = 32u64
+    let n_heads: u64 = 4u64
+    let n_kv: u64 = 2u64
+    let head_dim: u64 = 4u64
+    let kv_dim: u64 = n_kv * head_dim
+    let vlen: u64 = vocab.len()
+
+    let rng = bml.core.SplitMix64.new(202605u64)
+
+    let tensors: Vec<DemoTensor> = [
+        DemoTensor { name: "token_embd.weight", dims: [hidden, vlen], vals: demo_rand_mat(mut rng, hidden * vlen, 0.25) },
+        DemoTensor { name: "output_norm.weight", dims: [hidden], vals: std.Vec.filled<f32>(hidden, 1.0f32) },
+        DemoTensor { name: "blk.0.attn_norm.weight", dims: [hidden], vals: std.Vec.filled<f32>(hidden, 1.0f32) },
+        DemoTensor { name: "blk.0.attn_q.weight", dims: [hidden, hidden], vals: demo_rand_mat(mut rng, hidden * hidden, 0.2) },
+        DemoTensor { name: "blk.0.attn_k.weight", dims: [hidden, kv_dim], vals: demo_rand_mat(mut rng, hidden * kv_dim, 0.2) },
+        DemoTensor { name: "blk.0.attn_v.weight", dims: [hidden, kv_dim], vals: demo_rand_mat(mut rng, hidden * kv_dim, 0.2) },
+        DemoTensor { name: "blk.0.attn_output.weight", dims: [hidden, hidden], vals: demo_rand_mat(mut rng, hidden * hidden, 0.2) },
+        DemoTensor { name: "blk.0.ffn_norm.weight", dims: [hidden], vals: std.Vec.filled<f32>(hidden, 1.0f32) },
+        DemoTensor { name: "blk.0.ffn_gate.weight", dims: [hidden, inter], vals: demo_rand_mat(mut rng, hidden * inter, 0.2) },
+        DemoTensor { name: "blk.0.ffn_up.weight", dims: [hidden, inter], vals: demo_rand_mat(mut rng, hidden * inter, 0.2) },
+        DemoTensor { name: "blk.0.ffn_down.weight", dims: [inter, hidden], vals: demo_rand_mat(mut rng, inter * hidden, 0.2) },
+    ]
+
+    let buf: Vec<u8> = []
+    buf.push('G')
+    buf.push('G')
+    buf.push('U')
+    buf.push('F')
+    bml.core.push_u32_le(mut buf, 3u32)
+    bml.core.push_u64_le(mut buf, tensors.len())
+    bml.core.push_u64_le(mut buf, 15u64)
+
+    push_gguf_kv_str(mut buf, "general.architecture", "llama")
+    push_gguf_kv_u32(mut buf, "llama.block_count", 1u32)
+    push_gguf_kv_u32(mut buf, "llama.embedding_length", hidden.to_u32())
+    push_gguf_kv_u32(mut buf, "llama.feed_forward_length", inter.to_u32())
+    push_gguf_kv_u32(mut buf, "llama.attention.head_count", n_heads.to_u32())
+    push_gguf_kv_u32(mut buf, "llama.attention.head_count_kv", n_kv.to_u32())
+    push_gguf_kv_u32(mut buf, "llama.context_length", 256u32)
+    push_gguf_kv_f32(mut buf, "llama.attention.layer_norm_rms_epsilon", 1.0e-5f32)
+    push_gguf_kv_f32(mut buf, "llama.rope.freq_base", 10000.0f32)
+
+    push_gguf_kv_str(mut buf, "tokenizer.ggml.model", "gpt2")
+    push_gguf_str_array(mut buf, "tokenizer.ggml.tokens", vocab.view_of())
+    push_gguf_str_array(mut buf, "tokenizer.ggml.merges", valid_merges.view_of())
+    push_gguf_u32_array(mut buf, "tokenizer.ggml.token_type", ttypes.view_of())
+    push_gguf_kv_u32(mut buf, "tokenizer.ggml.bos_token_id", 0u32)
+    push_gguf_kv_u32(mut buf, "tokenizer.ggml.eos_token_id", 1u32)
+
+    let offset: u64 = 0u64
+    for t in tensors {
+        push_gguf_str(mut buf, t.name)
+        bml.core.push_u32_le(mut buf, t.dims.len().to_u32())
+        for d in t.dims {
+            bml.core.push_u64_le(mut buf, d)
+        }
+        bml.core.push_u32_le(mut buf, bml.torch.GGUF_TYPE_F32)
+        bml.core.push_u64_le(mut buf, offset)
+        let nbytes = t.vals.len() * 4u64
+        offset += ((nbytes + 31u64) / 32u64) * 32u64
+    }
+    gguf_align_up(mut buf, 32u64)
+    for t in tensors {
+        for v in t.vals {
+            bml.core.push_u32_le(mut buf, std.f32.to_bits(v))
+        }
+        gguf_align_up(mut buf, 32u64)
+    }
+    buf
+}
+
+// ============================================================================
+// MCP catalog & tool execution
+// ============================================================================
+
+/// Build the `bml.serve` MCP `Catalog` advertising `bml_tokenize`,
+/// `bml_inspect_gguf`, and `bml_llm_generate`.
+pub fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
+    let tok_schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"text":{"type":"string"},"add_special_tokens":{"type":"boolean"}},"required":["text"]}"#,
+    )?
+    let gguf_schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"path":{"type":"string"}}}"#,
+    )?
+    let gen_schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"prompt":{"type":"string"},"max_new_tokens":{"type":"integer"},"temperature":{"type":"number"},"seed":{"type":"integer"},"greedy":{"type":"boolean"}},"required":["prompt"]}"#,
+    )?
+
+    let tools: Vec<mcp.Tool> = [
+        mcp.Tool.new("bml_tokenize", "Tokenize text with the loaded BML GGUF tokenizer", move tok_schema),
+        mcp.Tool.new("bml_inspect_gguf", "Inspect GGUF v2/v3 header metadata and Llama/Qwen2 architecture config", move gguf_schema),
+        mcp.Tool.new("bml_llm_generate", "Generate text with the loaded pure-Blood BML LLM and KV-cache", move gen_schema),
+    ]
+    mcp.Catalog.new(mcp.Catalog.Spec { tools: move tools })?
+}
+
+/// Shared runtime state backing both HTTP OpenAI routes and MCP tools.
+pub struct State {
+    pub model_id: str
+    pub generator: bml.llm.TextGenerator
+    pub gguf_summary: bml.torch.GgufSummary
+    pub mcp_server: mcp.http.Server
+    pub request_seq: u64
+}
+
+/// Construct `State` from validated GGUF v2/v3 bytes.
+pub fn State.from_gguf(model_id: str, bytes: [u8]) -> State fails { bml.core.Error } {
+    let summary = bml.torch.inspect_gguf(bytes)?
+    let gen = bml.llm.TextGenerator.from_gguf(bytes)?
+    let catalog = try {
+        build_mcp_catalog()?
+    } catch {
+        mcp.Error { .. } => fail bml.core.Error.InvalidConfig { code: 7601 }
+    }
+    let mcp_cfg = mcp.http.Server.Config {
+        session: mcp.Session.Config.new("bml.serve", "0.1.0"),
+        origin: .AllowAny,
+        require_standard_headers: .IfPresent,
+    }
+    let mcp_server = try {
+        mcp.http.Server.new(move mcp_cfg, move catalog)?
+    } catch {
+        mcp.http.Error { .. } => fail bml.core.Error.InvalidConfig { code: 7602 }
+    }
+    State {
+        model_id: model_id.clone(),
+        generator: move gen,
+        gguf_summary: move summary,
+        mcp_server: move mcp_server,
+        request_seq: 0u64,
+    }
+}
+
+/// Construct `State` backed by the built-in deterministic demo GGUF model.
+pub fn State.demo() -> State fails { bml.core.Error } {
+    let demo_bytes = build_demo_gguf_bytes()
+    State.from_gguf("bml-demo-llama", demo_bytes.view_of())?
+}
+
+priv fn make_sampling(temperature: Option<f64>, greedy_flag: Option<bool>) -> bml.llm.SamplingConfig fails { bml.core.Error } {
+    if greedy_flag ?? false {
+        return bml.llm.SamplingConfig.greedy()
+    }
+    match temperature {
+        .None => bml.llm.SamplingConfig.greedy()
+        .Some(t) => {
+            if t == 0.0 {
+                bml.llm.SamplingConfig.greedy()
+            } else {
+                bml.llm.SamplingConfig.stochastic(t)?
+            }
+        }
+    }
+}
+
+priv fn clamp_max_tokens(req_max: Option<u64>) -> u64 {
+    let n = req_max ?? DEFAULT_MAX_TOKENS
+    if n > MAX_ALLOWED_TOKENS { MAX_ALLOWED_TOKENS } else { n }
+}
+
+priv fn inspect_gguf_result_from_parts(
+    summary: bml.torch.GgufSummary,
+    cfg: bml.llm.LlamaConfig,
+) -> InspectGgufResult {
+    InspectGgufResult {
+        version: summary.version,
+        architecture: cfg.architecture.clone(),
+        tensor_count: summary.tensor_count,
+        kv_count: summary.kv_count,
+        alignment: summary.alignment,
+        vocab_size: cfg.vocab_size,
+        hidden_size: cfg.hidden_size,
+        intermediate_size: cfg.intermediate_size,
+        n_layers: cfg.n_layers,
+        n_heads: cfg.n_heads,
+        n_kv_heads: cfg.n_kv_heads,
+        head_dim: cfg.head_dim,
+        tie_word_embeddings: cfg.tie_word_embeddings,
+    }
+}
+
+/// Execute a registered `bml.serve` MCP tool call against `state`.
+pub fn dispatch_mcp_tool(
+    state: State,
+    name: str,
+    arguments_raw: str,
+) -> mcp.Tool.Result needs { std.sys.Fs } {
+    if name == "bml_tokenize" {
+        let args = try {
+            std.json.decode<TokenizeArgs>(arguments_raw)?
+        } catch {
+            std.json.Bad { .. } => return mcp.Tool.Result.error("invalid arguments for bml_tokenize")
+        }
+        let add_sp = args.add_special_tokens ?? false
+        let ids = try {
+            state.generator.encode(args.text, add_sp)?
+        } catch {
+            e => return mcp.Tool.Result.error("tokenization failed: ${std.text.show(e)}")
+        }
+        let decoded = try {
+            state.generator.decode(ids.view_of(), !add_sp)?
+        } catch {
+            e => return mcp.Tool.Result.error("token decode failed: ${std.text.show(e)}")
+        }
+        let res = TokenizeResult {
+            token_count: ids.len(),
+            token_ids: move ids,
+            decoded,
+        }
+        let encoded = std.json.encode<TokenizeResult>(res)
+        return mcp.Tool.Result.text(move encoded)
+    }
+
+    if name == "bml_inspect_gguf" {
+        let args = if arguments_raw.is_empty() || arguments_raw == "{}" {
+            InspectGgufArgs {}
+        } else {
+            try {
+                std.json.decode<InspectGgufArgs>(arguments_raw)?
+            } catch {
+                std.json.Bad { .. } => return mcp.Tool.Result.error("invalid arguments for bml_inspect_gguf")
+            }
+        }
+        let info = match args.path {
+            .None => inspect_gguf_result_from_parts(state.gguf_summary, state.generator.model.config)
+            .Some(path) => {
+                let raw = try {
+                    std.sys.Fs.read(path)?
+                } catch {
+                    std.sys.IoError { .. } => return mcp.Tool.Result.error("failed to read GGUF file")
+                }
+                let s = try {
+                    bml.torch.inspect_gguf(raw.view_of())?
+                } catch {
+                    e => return mcp.Tool.Result.error("invalid GGUF file: ${std.text.show(e)}")
+                }
+                let c = try {
+                    bml.llm.LlamaConfig.from_gguf(raw.view_of())?
+                } catch {
+                    e => return mcp.Tool.Result.error("invalid GGUF model config: ${std.text.show(e)}")
+                }
+                inspect_gguf_result_from_parts(s, c)
+            }
+        }
+        let encoded = std.json.encode<InspectGgufResult>(info)
+        return mcp.Tool.Result.text(move encoded)
+    }
+
+    if name == "bml_llm_generate" {
+        let args = try {
+            std.json.decode<GenerateArgs>(arguments_raw)?
+        } catch {
+            std.json.Bad { .. } => return mcp.Tool.Result.error("invalid arguments for bml_llm_generate")
+        }
+        let max_new = clamp_max_tokens(args.max_new_tokens)
+        let sampling = try {
+            make_sampling(args.temperature, args.greedy)?
+        } catch {
+            e => return mcp.Tool.Result.error("invalid sampling temperature: ${std.text.show(e)}")
+        }
+        let seed = args.seed ?? 0u64
+        let out = try {
+            state.generator.generate_detailed(args.prompt, max_new, sampling, seed, false, true)?
+        } catch {
+            e => return mcp.Tool.Result.error("generation failed: ${std.text.show(e)}")
+        }
+        let res = GenerateResult {
+            model_id: state.model_id.clone(),
+            prompt_tokens: out.prompt_tokens,
+            generated_tokens: out.generated_tokens,
+            text: out.text,
+        }
+        let encoded = std.json.encode<GenerateResult>(res)
+        return mcp.Tool.Result.text(move encoded)
+    }
+
+    mcp.Tool.Result.error("unknown tool")
+}
+
+/// Drive a single `mcp.Event` on an in-process or stdio `mcp.Session`.
+pub fn handle_mcp_session_event(
+    mut session: mcp.Session,
+    state: State,
+    ev: mcp.Event,
+) needs { std.sys.Fs } {
+    match ev {
+        .CallTool { call } => {
+            let result = dispatch_mcp_tool(state, call.name, call.arguments_raw)
+            let _ = session.reply_tool(call.id, move result)
+        }
+        _ => {}
+    }
+}
+
+/// Run an MCP JSON-RPC server over stdin/stdout using `mcp.stdio.Runner`.
+pub fn run_stdio_mcp(state: State) -> () needs { std.sys.Stdio, std.sys.Fs } fails { mcp.Error, mcp.stdio.Error } {
+    let catalog = build_mcp_catalog()?
+    let sess_cfg = mcp.Session.Config.new("bml.serve", "0.1.0")
+    let session = mcp.Session.new(move sess_cfg, move catalog)?
+    let runner = mcp.stdio.Runner.new()
+    loop {
+        let .Some(ev) = runner.next(mut session)? else { break }
+        handle_mcp_session_event(mut session, state, ev)
+        if !runner.flush(mut session)? {
+            break
+        }
+    }
+    let _ = runner.flush(mut session)?
+}
+
+// ============================================================================
+// HTTP App layer (OpenAI endpoints + Streamable HTTP MCP endpoint)
+// ============================================================================
+
+priv fn format_chat_prompt(messages: [ChatMessage]) -> str {
+    let out = ""
+    for i in 0..messages.len() {
+        let m = messages[i]
+        if i > 0u64 {
+            out.push("\n")
+        }
+        out.push(m.role)
+        out.push(": ")
+        out.push(m.content)
+    }
+    out.push("\nassistant:")
+    out
+}
+
+priv fn next_completion_id(prefix: str, seq: u64) -> str {
+    let out = prefix.clone()
+    std.text.push_u64(mut out, seq)
+    out
+}
+
+priv fn handle_health(st: State) -> http.Response {
+    let resp = HealthResponse {
+        status: "ok",
+        service: "bml.serve",
+        model_loaded: true,
+        model_id: st.model_id.clone(),
+        architecture: st.generator.model.config.architecture.clone(),
+        vocab_size: st.generator.model.config.vocab_size,
+    }
+    http.Response.json<HealthResponse>(200u16, resp)
+}
+
+priv fn handle_models(st: State) -> http.Response {
+    let cfg = st.generator.model.config
+    let card = ModelCard {
+        id: st.model_id.clone(),
+        object: "model",
+        owned_by: "bml",
+        architecture: cfg.architecture.clone(),
+        vocab_size: cfg.vocab_size,
+        n_layers: cfg.n_layers,
+        hidden_size: cfg.hidden_size,
+    }
+    http.Response.json<ModelListResponse>(200u16, ModelListResponse { object: "list", data: [card] })
+}
+
+priv fn handle_completions(mut st: State, body: [u8]) -> http.Response {
+    let body_str = match try std.text.from_utf8_slice(body) {
+        .Ok(s) => s
+        .Err(_) => return http.Response.error_json(400u16, "invalid_utf8", "request body must be valid UTF-8")
+    }
+    let req = try {
+        std.json.decode<CompletionRequest>(body_str)?
+    } catch {
+        std.json.Bad { .. } => return http.Response.error_json(400u16, "invalid_json", "invalid completions JSON payload")
+    }
+    if req.prompt.is_empty() {
+        return http.Response.error_json(400u16, "empty_prompt", "prompt must be non-empty")
+    }
+    let sampling = try {
+        make_sampling(req.temperature, .None)?
+    } catch {
+        e => return http.Response.error_json(400u16, "invalid_temperature", std.text.show(e))
+    }
+    let max_new = clamp_max_tokens(req.max_tokens)
+    let seed = req.seed ?? 0u64
+    let gen = try {
+        st.generator.generate_detailed(req.prompt, max_new, sampling, seed, false, true)?
+    } catch {
+        e => return http.Response.error_json(500u16, "generation_error", std.text.show(e))
+    }
+    st.request_seq += 1u64
+    let cid = next_completion_id("cmpl-bml-", st.request_seq)
+    let p_cnt = gen.prompt_tokens.len()
+    let c_cnt = gen.generated_tokens.len()
+    let finish = if c_cnt >= max_new { "length" } else { "stop" }
+    let model_name = req.model ?? st.model_id.clone()
+    let resp = CompletionResponse {
+        id: cid,
+        object: "text_completion",
+        model: model_name,
+        choices: [CompletionChoice { index: 0u64, text: gen.text, finish_reason: finish }],
+        usage: UsageInfo { prompt_tokens: p_cnt, completion_tokens: c_cnt, total_tokens: p_cnt + c_cnt },
+    }
+    http.Response.json<CompletionResponse>(200u16, resp)
+}
+
+priv fn handle_chat_completions(mut st: State, body: [u8]) -> http.Response {
+    let body_str = match try std.text.from_utf8_slice(body) {
+        .Ok(s) => s
+        .Err(_) => return http.Response.error_json(400u16, "invalid_utf8", "request body must be valid UTF-8")
+    }
+    let req = try {
+        std.json.decode<ChatCompletionRequest>(body_str)?
+    } catch {
+        std.json.Bad { .. } => return http.Response.error_json(400u16, "invalid_json", "invalid chat completions JSON payload")
+    }
+    if req.messages.is_empty() {
+        return http.Response.error_json(400u16, "empty_messages", "messages must be non-empty")
+    }
+    let sampling = try {
+        make_sampling(req.temperature, .None)?
+    } catch {
+        e => return http.Response.error_json(400u16, "invalid_temperature", std.text.show(e))
+    }
+    let max_new = clamp_max_tokens(req.max_tokens)
+    let seed = req.seed ?? 0u64
+    let prompt = format_chat_prompt(req.messages.view_of())
+    let gen = try {
+        st.generator.generate_detailed(prompt, max_new, sampling, seed, false, true)?
+    } catch {
+        e => return http.Response.error_json(500u16, "generation_error", std.text.show(e))
+    }
+    st.request_seq += 1u64
+    let cid = next_completion_id("chatcmpl-bml-", st.request_seq)
+    let p_cnt = gen.prompt_tokens.len()
+    let c_cnt = gen.generated_tokens.len()
+    let finish = if c_cnt >= max_new { "length" } else { "stop" }
+    let model_name = req.model ?? st.model_id.clone()
+    let resp = ChatCompletionResponse {
+        id: cid,
+        object: "chat.completion",
+        model: model_name,
+        choices: [ChatChoice {
+            index: 0u64,
+            message: ChatMessage { role: "assistant", content: gen.text },
+            finish_reason: finish,
+        }],
+        usage: UsageInfo { prompt_tokens: p_cnt, completion_tokens: c_cnt, total_tokens: p_cnt + c_cnt },
+    }
+    http.Response.json<ChatCompletionResponse>(200u16, resp)
+}
+
+priv fn handle_mcp_http(
+    mut st: State,
+    req: http.Request,
+) -> http.Response needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    try {
+        let outcome = st.mcp_server.handle_http(req)?
+        let mcp.http.Outcome { response, event, stream_id, .. } = move outcome
+        if event is .Some(.CallTool { call }) {
+            if stream_id is .Some(sid) {
+                let res = dispatch_mcp_tool(st, call.name, call.arguments_raw)
+                let _ = st.mcp_server.reply_tool(sid, move res)
+            }
+        }
+        st.mcp_server.finish_http_response(move response)
+    } catch {
+        mcp.http.Error { .. } => http.Response.error_json(500u16, "mcp_error", "MCP protocol error"),
+        std.os.Errno { .. } => http.Response.error_json(500u16, "os_error", "OS error"),
+    }
+}
+
+/// Official `pkg/http` `http.App` layer exposing OpenAI-compatible JSON endpoints
+/// (`/health`, `/v1/models`, `/v1/completions`, `/v1/chat/completions`) and
+/// Streamable HTTP MCP (`/mcp`).
+pub layer BmlServeApp(
+    state: std.sync.Shared<std.sync.Mutex<State>>,
+): http.App needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", 1)?
+        b.add(.Get, "/v1/models", 2)?
+        b.add(.Post, "/v1/completions", 3)?
+        b.add(.Post, "/v1/chat/completions", 4)?
+        mcp.http.register_routes(mut b, "/mcp", 10, 11, 12)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(ans) {
+            return ans
+        }
+        let route = req.route_id
+        if route == 10 || route == 11 || route == 12 {
+            return std.sync.Shared.with_mutex<State, http.Response>(state) { mut st =>
+                handle_mcp_http(mut st, req)
+            }
+        }
+        let body = req.body_bytes().to_vec()
+        std.sync.Shared.with_mutex<State, http.Response>(state) { mut st =>
+            match route {
+                1 => handle_health(st)
+                2 => handle_models(st)
+                3 => handle_completions(mut st, body.view_of())
+                4 => handle_chat_completions(mut st, body.view_of())
+                _ => http.Response.error_json(404u16, "not_found", "unknown route")
+            }
+        }
+    }
+}
