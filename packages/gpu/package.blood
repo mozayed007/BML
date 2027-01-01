@@ -7,6 +7,8 @@ Package {
         Dep { name: "bml.array" }
         Dep { name: "bml.ptx" }
         Dep { name: "bml.torch" }
+        Dep { name: "bml.llm" }
+        Dep { name: "bml.tokenizer" }
         Dep { name: "gpu", source: .Blood }
     ]
     ffi: Ffi {
@@ -28,6 +30,5 @@ Package {
         Dep { name: "verify", source: .Blood }
         Dep { name: "bml.vision" }
         Dep { name: "bml.audio" }
-        Dep { name: "bml.llm" }
     ]
 }

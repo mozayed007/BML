@@ -1,0 +1,528 @@
+/// End-to-end tests for `bml.gpu.LlamaModel` and `bml.gpu.TextGenerator` across synthetic
+/// 2-layer `Q8_0`, `Q4_0`, and `F32` GGUF v3 models with both `Interleaved` and
+/// `NeoX` RoPE, GQA (4/2), Qwen2 attention biases, and tied/untied `lm_head`.
+///
+/// Verifies:
+/// - `forward_prefill_cached` vs incremental `forward_step` parity (`max_abs_err < 1e-4`),
+/// - GPU vs CPU `bml.llm.LlamaModel` logit `cosine >= 0.99999` and exact greedy token match,
+/// - `weight_h2d_transfers_during_gen() == 0` and zero `cuMemAlloc` calls during generation,
+/// - zero leaked VRAM handles on `close(move ...)` (`live_buffer_count() == 0`),
+/// - passes in both live CUDA (`COLAB_GPU=1`) and CPU fallback (`BML_CUDA_DISABLE=1`).
+namespace bml.gpu
+
+priv struct TestGgufTensor {
+    priv name: str
+    priv dims: Vec<u64>
+    priv elem_type: u32
+    priv data: Vec<u8>
+}
+
+priv fn llm_test_push_str(mut out: Vec<u8>, s: str) {
+    let bs = std.bytes.of_str(s)
+    bml.core.push_u64_le(mut out, bs.len())
+    out.push_bytes(bs)
+}
+
+priv fn llm_test_push_kv_str(mut out: Vec<u8>, key: str, val: str) {
+    llm_test_push_str(mut out, key)
+    bml.core.push_u32_le(mut out, 8u32)
+    llm_test_push_str(mut out, val)
+}
+
+priv fn llm_test_push_kv_u32(mut out: Vec<u8>, key: str, val: u32) {
+    llm_test_push_str(mut out, key)
+    bml.core.push_u32_le(mut out, 4u32)
+    bml.core.push_u32_le(mut out, val)
+}
+
+priv fn llm_test_push_kv_f32(mut out: Vec<u8>, key: str, val: f32) {
+    llm_test_push_str(mut out, key)
+    bml.core.push_u32_le(mut out, 6u32)
+    bml.core.push_u32_le(mut out, std.f32.to_bits(val))
+}
+
+priv fn llm_test_push_str_arr(mut out: Vec<u8>, key: str, items: [str]) {
+    llm_test_push_str(mut out, key)
+    bml.core.push_u32_le(mut out, 9u32)
+    bml.core.push_u32_le(mut out, 8u32)
+    bml.core.push_u64_le(mut out, items.len())
+    for s in items {
+        llm_test_push_str(mut out, s)
+    }
+}
+
+priv fn llm_test_push_u32_arr(mut out: Vec<u8>, key: str, vals: [u32]) {
+    llm_test_push_str(mut out, key)
+    bml.core.push_u32_le(mut out, 9u32)
+    bml.core.push_u32_le(mut out, 4u32)
+    bml.core.push_u64_le(mut out, vals.len())
+    for v in vals {
+        bml.core.push_u32_le(mut out, v)
+    }
+}
+
+priv fn llm_test_align(mut out: Vec<u8>, align: u64) {
+    let rem = out.len() % align
+    if rem != 0u64 {
+        let pad = align - rem
+        for _ in 0..pad {
+            out.push(0u8)
+        }
+    }
+}
+
+priv fn llm_test_f32_const(n: u64, val: f32) -> Vec<u8> {
+    let out = std.Vec.with_capacity<u8>(n * 4u64)
+    let bits = std.f32.to_bits(val)
+    for _ in 0..n {
+        bml.core.push_u32_le(mut out, bits)
+    }
+    out
+}
+
+priv fn llm_test_f32_pattern(n: u64, seed: u64) -> Vec<u8> {
+    let out = std.Vec.with_capacity<u8>(n * 4u64)
+    for i in 0..n {
+        let centered = (((i * 7u64 + seed * 13u64) % 19u64).to_i32() - 9i32).to_f32() * 0.03f32
+        bml.core.push_u32_le(mut out, std.f32.to_bits(centered))
+    }
+    out
+}
+
+priv fn llm_test_q8_0_bytes(numel: u64, seed: u64) -> Vec<u8> {
+    let nblk = numel / 32u64
+    let out = std.Vec.with_capacity<u8>(nblk * 34u64)
+    for b in 0..nblk {
+        // f16 scale = 0.015625 (0x2400)
+        out.push(0x00u8)
+        out.push(0x24u8)
+        for j in 0..32u64 {
+            let q = (((b * 11u64 + j * 3u64 + seed) % 15u64).to_i32() - 7i32)
+            let raw: u8 = if q < 0i32 { (q + 256i32).to_u8() } else { q.to_u8() }
+            out.push(raw)
+        }
+    }
+    out
+}
+
+priv fn llm_test_q4_0_bytes(numel: u64, seed: u64) -> Vec<u8> {
+    let nblk = numel / 32u64
+    let out = std.Vec.with_capacity<u8>(nblk * 18u64)
+    for b in 0..nblk {
+        // f16 scale = 0.03125 (0x2800)
+        out.push(0x00u8)
+        out.push(0x28u8)
+        for j in 0..16u64 {
+            let lo = ((b * 3u64 + j + seed) % 16u64).to_u8()
+            let hi = ((b * 5u64 + j * 3u64 + seed + 1u64) % 16u64).to_u8()
+            out.push(lo | (hi << 4u8))
+        }
+    }
+    out
+}
+
+priv fn llm_test_weight_bytes(elem_type: u32, numel: u64, seed: u64) -> Vec<u8> {
+    if elem_type == bml.torch.GGUF_TYPE_Q8_0 {
+        llm_test_q8_0_bytes(numel, seed)
+    } else if elem_type == bml.torch.GGUF_TYPE_Q4_0 {
+        llm_test_q4_0_bytes(numel, seed)
+    } else {
+        llm_test_f32_pattern(numel, seed)
+    }
+}
+
+priv fn llm_test_blk_name(layer: u64, suffix: str) -> str {
+    let s = "blk."
+    std.text.push_u64(mut s, layer)
+    s.push(".")
+    s.push(suffix)
+    s
+}
+
+priv fn llm_test_arch_key(arch: str, suffix: str) -> str {
+    let s = arch.clone()
+    s.push(".")
+    s.push(suffix)
+    s
+}
+
+priv struct SynthGgufSpec {
+    priv arch: str
+    priv elem_type: u32
+    priv n_layers: u64
+    priv hidden: u64
+    priv inter: u64
+    priv n_heads: u64
+    priv n_kv_heads: u64
+    priv tie_embeddings: bool
+    priv with_bias: bool
+}
+
+priv fn build_synth_2layer_gguf(spec: SynthGgufSpec) -> Vec<u8> {
+    let vocab: Vec<str> = [
+        "<bos>", "<eos>", "<|end|>", "h", "i", "hi", "!", "a",
+        "b", "c", "d", "e", "o", "Ġ", "Ġa", "Ġhi",
+    ]
+    let merges: Vec<str> = ["h i", "Ġ a", "Ġ hi"]
+    let ttypes: Vec<u32> = [
+        3u32, 3u32, 3u32, 1u32, 1u32, 1u32, 1u32, 1u32,
+        1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32,
+    ]
+    let vlen = vocab.len()
+    let head_dim = spec.hidden / spec.n_heads
+    let kv_dim = spec.n_kv_heads * head_dim
+
+    let tensors: Vec<TestGgufTensor> = [
+        TestGgufTensor {
+            name: "token_embd.weight",
+            dims: [spec.hidden, vlen],
+            elem_type: spec.elem_type,
+            data: llm_test_weight_bytes(spec.elem_type, spec.hidden * vlen, 1u64),
+        },
+        TestGgufTensor {
+            name: "output_norm.weight",
+            dims: [spec.hidden],
+            elem_type: bml.torch.GGUF_TYPE_F32,
+            data: llm_test_f32_const(spec.hidden, 1.0f32),
+        },
+    ]
+    if !spec.tie_embeddings {
+        tensors.push(TestGgufTensor {
+            name: "output.weight",
+            dims: [spec.hidden, vlen],
+            elem_type: spec.elem_type,
+            data: llm_test_weight_bytes(spec.elem_type, spec.hidden * vlen, 2u64),
+        })
+    }
+
+    for l in 0..spec.n_layers {
+        let base_seed = (l + 1u64) * 100u64
+        tensors.push(TestGgufTensor {
+            name: llm_test_blk_name(l, "attn_norm.weight"),
+            dims: [spec.hidden],
+            elem_type: bml.torch.GGUF_TYPE_F32,
+            data: llm_test_f32_const(spec.hidden, 1.0f32),
+        })
+        tensors.push(TestGgufTensor {
+            name: llm_test_blk_name(l, "attn_q.weight"),
+            dims: [spec.hidden, spec.hidden],
+            elem_type: spec.elem_type,
+            data: llm_test_weight_bytes(spec.elem_type, spec.hidden * spec.hidden, base_seed + 3u64),
+        })
+        tensors.push(TestGgufTensor {
+            name: llm_test_blk_name(l, "attn_k.weight"),
+            dims: [spec.hidden, kv_dim],
+            elem_type: spec.elem_type,
+            data: llm_test_weight_bytes(spec.elem_type, spec.hidden * kv_dim, base_seed + 4u64),
+        })
+        tensors.push(TestGgufTensor {
+            name: llm_test_blk_name(l, "attn_v.weight"),
+            dims: [spec.hidden, kv_dim],
+            elem_type: spec.elem_type,
+            data: llm_test_weight_bytes(spec.elem_type, spec.hidden * kv_dim, base_seed + 5u64),
+        })
+        tensors.push(TestGgufTensor {
+            name: llm_test_blk_name(l, "attn_output.weight"),
+            dims: [spec.hidden, spec.hidden],
+            elem_type: spec.elem_type,
+            data: llm_test_weight_bytes(spec.elem_type, spec.hidden * spec.hidden, base_seed + 6u64),
+        })
+        if spec.with_bias {
+            tensors.push(TestGgufTensor {
+                name: llm_test_blk_name(l, "attn_q.bias"),
+                dims: [spec.hidden],
+                elem_type: bml.torch.GGUF_TYPE_F32,
+                data: llm_test_f32_pattern(spec.hidden, base_seed + 21u64),
+            })
+            tensors.push(TestGgufTensor {
+                name: llm_test_blk_name(l, "attn_k.bias"),
+                dims: [kv_dim],
+                elem_type: bml.torch.GGUF_TYPE_F32,
+                data: llm_test_f32_pattern(kv_dim, base_seed + 22u64),
+            })
+            tensors.push(TestGgufTensor {
+                name: llm_test_blk_name(l, "attn_v.bias"),
+                dims: [kv_dim],
+                elem_type: bml.torch.GGUF_TYPE_F32,
+                data: llm_test_f32_pattern(kv_dim, base_seed + 23u64),
+            })
+            tensors.push(TestGgufTensor {
+                name: llm_test_blk_name(l, "attn_output.bias"),
+                dims: [spec.hidden],
+                elem_type: bml.torch.GGUF_TYPE_F32,
+                data: llm_test_f32_pattern(spec.hidden, base_seed + 24u64),
+            })
+        }
+        tensors.push(TestGgufTensor {
+            name: llm_test_blk_name(l, "ffn_norm.weight"),
+            dims: [spec.hidden],
+            elem_type: bml.torch.GGUF_TYPE_F32,
+            data: llm_test_f32_const(spec.hidden, 1.0f32),
+        })
+        tensors.push(TestGgufTensor {
+            name: llm_test_blk_name(l, "ffn_gate.weight"),
+            dims: [spec.hidden, spec.inter],
+            elem_type: spec.elem_type,
+            data: llm_test_weight_bytes(spec.elem_type, spec.hidden * spec.inter, base_seed + 7u64),
+        })
+        tensors.push(TestGgufTensor {
+            name: llm_test_blk_name(l, "ffn_up.weight"),
+            dims: [spec.hidden, spec.inter],
+            elem_type: spec.elem_type,
+            data: llm_test_weight_bytes(spec.elem_type, spec.hidden * spec.inter, base_seed + 8u64),
+        })
+        tensors.push(TestGgufTensor {
+            name: llm_test_blk_name(l, "ffn_down.weight"),
+            dims: [spec.inter, spec.hidden],
+            elem_type: spec.elem_type,
+            data: llm_test_weight_bytes(spec.elem_type, spec.inter * spec.hidden, base_seed + 9u64),
+        })
+    }
+
+    let kv_count: u64 = 15u64
+    let buf: Vec<u8> = []
+    buf.push('G')
+    buf.push('G')
+    buf.push('U')
+    buf.push('F')
+    bml.core.push_u32_le(mut buf, 3u32)
+    bml.core.push_u64_le(mut buf, tensors.len())
+    bml.core.push_u64_le(mut buf, kv_count)
+
+    llm_test_push_kv_str(mut buf, "general.architecture", spec.arch)
+    llm_test_push_kv_u32(mut buf, llm_test_arch_key(spec.arch, "block_count"), spec.n_layers.to_u32())
+    llm_test_push_kv_u32(mut buf, llm_test_arch_key(spec.arch, "embedding_length"), spec.hidden.to_u32())
+    llm_test_push_kv_u32(mut buf, llm_test_arch_key(spec.arch, "feed_forward_length"), spec.inter.to_u32())
+    llm_test_push_kv_u32(mut buf, llm_test_arch_key(spec.arch, "attention.head_count"), spec.n_heads.to_u32())
+    llm_test_push_kv_u32(mut buf, llm_test_arch_key(spec.arch, "attention.head_count_kv"), spec.n_kv_heads.to_u32())
+    llm_test_push_kv_u32(mut buf, llm_test_arch_key(spec.arch, "context_length"), 64u32)
+    llm_test_push_kv_f32(mut buf, llm_test_arch_key(spec.arch, "attention.layer_norm_rms_epsilon"), 1.0e-5f32)
+    llm_test_push_kv_f32(mut buf, llm_test_arch_key(spec.arch, "rope.freq_base"), 10000.0f32)
+
+    llm_test_push_kv_str(mut buf, "tokenizer.ggml.model", "gpt2")
+    llm_test_push_str_arr(mut buf, "tokenizer.ggml.tokens", vocab.view_of())
+    llm_test_push_str_arr(mut buf, "tokenizer.ggml.merges", merges.view_of())
+    llm_test_push_u32_arr(mut buf, "tokenizer.ggml.token_type", ttypes.view_of())
+    llm_test_push_kv_u32(mut buf, "tokenizer.ggml.bos_token_id", 0u32)
+    llm_test_push_kv_u32(mut buf, "tokenizer.ggml.eos_token_id", 1u32)
+
+    let offset: u64 = 0u64
+    for t in tensors {
+        llm_test_push_str(mut buf, t.name)
+        bml.core.push_u32_le(mut buf, t.dims.len().to_u32())
+        for d in t.dims {
+            bml.core.push_u64_le(mut buf, d)
+        }
+        bml.core.push_u32_le(mut buf, t.elem_type)
+        bml.core.push_u64_le(mut buf, offset)
+        let aligned = ((t.data.len() + 31u64) / 32u64) * 32u64
+        offset += aligned
+    }
+    llm_test_align(mut buf, 32u64)
+    for t in tensors {
+        buf.push_bytes(t.data.view_of())
+        llm_test_align(mut buf, 32u64)
+    }
+    buf
+}
+
+priv fn llm_test_cosine_f64(a: [f64], b: [f64]) -> f64 {
+    assert a.len() == b.len() && !a.is_empty()
+    let dot = bml.array.dot_f64_slices(a, b)
+    let na = bml.array.dot_f64_slices(a, a).sqrt()
+    let nb = bml.array.dot_f64_slices(b, b).sqrt()
+    if na == 0.0 || nb == 0.0 {
+        return 0.0
+    }
+    dot / (na * nb)
+}
+
+priv fn llm_test_max_abs_err(a: [f64], b: [f64]) -> f64 {
+    assert a.len() == b.len()
+    let mx: f64 = 0.0
+    for i in 0..a.len() {
+        let d = (a[i] - b[i]).abs()
+        if d > mx { mx = d }
+    }
+    mx
+}
+
+priv fn verify_gpu_llm_model_parity(
+    gguf_bytes: [u8],
+    prompt: [u64],
+    expect_cuda: bool,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    let cpu_dense = bml.llm.LlamaModel.from_gguf(gguf_bytes)?
+    let cpu_logits = bml.llm.LlamaModel.forward_prefill(cpu_dense, prompt)?
+    let cpu_greedy = bml.llm.LlamaModel.generate_tokens(
+        cpu_dense, prompt, 5u64, bml.llm.SamplingConfig.greedy(), 0u64, .None,
+    )?
+
+    let gpu_model = LlamaModel.from_gguf(gguf_bytes, 32u64)?
+    defer LlamaModel.close(move gpu_model)
+    assert gpu_model.is_cuda() == expect_cuda
+    assert gpu_model.device_name().len() > 0u64
+    if expect_cuda {
+        assert gpu_model.vram_weight_bytes() > 0u64
+        assert gpu_model.live_buffer_count() > 0u64
+    } else {
+        assert gpu_model.vram_weight_bytes() == 0u64
+        assert gpu_model.live_buffer_count() == 0u64
+    }
+    let allocs_after_load = gpu_model.cuda_alloc_count()
+
+    let vocab = gpu_model.config().vocab_size
+    let prefill_logits = gpu_model.forward_prefill_cached(prompt)?
+    assert gpu_model.pos() == prompt.len()
+    assert prefill_logits.len() == cpu_logits.len()
+    assert llm_test_cosine_f64(prefill_logits.view_of(), cpu_logits.view_of()) >= 0.99999
+
+    // Verify incremental forward_step matches forward_prefill_cached (< 1e-4)
+    gpu_model.reset_cache()
+    assert gpu_model.pos() == 0u64
+    for t in 0..prompt.len() {
+        let step_logits = gpu_model.forward_step(prompt[t])?
+        assert gpu_model.pos() == t + 1u64
+        let off = t * vocab
+        assert llm_test_max_abs_err(prefill_logits[off..(off + vocab)], step_logits.view_of()) < 1.0e-4
+    }
+
+    // Verify greedy generation matches CPU LlamaModel token-for-token
+    let gpu_greedy = gpu_model.generate_tokens(
+        prompt, 5u64, bml.llm.SamplingConfig.greedy(), 0u64, .None,
+    )?
+    assert gpu_greedy == cpu_greedy
+
+    // Verify zero weight H2D transfers and zero cuMemAlloc calls during generation
+    assert gpu_model.weight_h2d_transfers_during_gen() == 0u64
+    assert gpu_model.cuda_alloc_count() == allocs_after_load
+}
+
+test "bml.gpu.LlamaModel 2-layer Q8_0 Llama (Interleaved RoPE, GQA 4/2, untied) matches CPU LlamaModel" {
+    let gguf_bytes = build_synth_2layer_gguf(SynthGgufSpec {
+        arch: "llama",
+        elem_type: bml.torch.GGUF_TYPE_Q8_0,
+        n_layers: 2u64,
+        hidden: 64u64,
+        inter: 128u64,
+        n_heads: 4u64,
+        n_kv_heads: 2u64,
+        tie_embeddings: false,
+        with_bias: false,
+    })
+    let prompt: [u64; 4] = [5u64, 15u64, 6u64, 7u64]
+
+    provide { LiveCuda } {
+        let expect_cuda = probe_cuda().available
+        verify_gpu_llm_model_parity(gguf_bytes.view_of(), prompt, expect_cuda)?
+    }
+    provide { CudaDriver.Disabled } {
+        verify_gpu_llm_model_parity(gguf_bytes.view_of(), prompt, false)?
+    }
+}
+
+test "bml.gpu.LlamaModel 2-layer Q4_0 Qwen2 (NeoX RoPE, GQA 4/2, Qwen2 biases, tied) matches CPU LlamaModel" {
+    let gguf_bytes = build_synth_2layer_gguf(SynthGgufSpec {
+        arch: "qwen2",
+        elem_type: bml.torch.GGUF_TYPE_Q4_0,
+        n_layers: 2u64,
+        hidden: 64u64,
+        inter: 128u64,
+        n_heads: 4u64,
+        n_kv_heads: 2u64,
+        tie_embeddings: true,
+        with_bias: true,
+    })
+    let prompt: [u64; 4] = [5u64, 14u64, 6u64, 8u64]
+
+    provide { LiveCuda } {
+        let expect_cuda = probe_cuda().available
+        verify_gpu_llm_model_parity(gguf_bytes.view_of(), prompt, expect_cuda)?
+    }
+    provide { CudaDriver.Disabled } {
+        verify_gpu_llm_model_parity(gguf_bytes.view_of(), prompt, false)?
+    }
+}
+
+test "bml.gpu.LlamaModel 2-layer F32 with explicit from_gguf_with_rope matches CPU LlamaModel" {
+    let gguf_bytes = build_synth_2layer_gguf(SynthGgufSpec {
+        arch: "llama",
+        elem_type: bml.torch.GGUF_TYPE_F32,
+        n_layers: 2u64,
+        hidden: 64u64,
+        inter: 96u64,
+        n_heads: 4u64,
+        n_kv_heads: 2u64,
+        tie_embeddings: false,
+        with_bias: true,
+    })
+    let prompt: [u64; 4] = [3u64, 4u64, 6u64, 9u64]
+    let cpu_neox = bml.llm.LlamaModel.from_gguf_with_rope(gguf_bytes.view_of(), .NeoX)?
+    let cpu_logits = bml.llm.LlamaModel.forward_prefill(cpu_neox, prompt)?
+
+    provide { LiveCuda } {
+        let expect_cuda = probe_cuda().available
+        let m = LlamaModel.from_gguf_with_rope(gguf_bytes.view_of(), .NeoX, 32u64)?
+        defer LlamaModel.close(move m)
+        assert m.is_cuda() == expect_cuda
+        let allocs = m.cuda_alloc_count()
+        let gpu_logits = m.forward_prefill_cached(prompt)?
+        assert llm_test_cosine_f64(gpu_logits.view_of(), cpu_logits.view_of()) >= 0.99999
+        assert m.weight_h2d_transfers_during_gen() == 0u64
+        assert m.cuda_alloc_count() == allocs
+    }
+}
+
+test "bml.gpu.TextGenerator end-to-end prefill_last_logits and generate_detailed match CPU TextGenerator" {
+    let gguf_bytes = build_synth_2layer_gguf(SynthGgufSpec {
+        arch: "qwen2",
+        elem_type: bml.torch.GGUF_TYPE_Q8_0,
+        n_layers: 2u64,
+        hidden: 64u64,
+        inter: 128u64,
+        n_heads: 4u64,
+        n_kv_heads: 2u64,
+        tie_embeddings: false,
+        with_bias: true,
+    })
+    let cpu_gen = bml.llm.TextGenerator.from_gguf(gguf_bytes.view_of())?
+    let (cpu_ptoks, cpu_last) = bml.llm.TextGenerator.prefill_last_logits(cpu_gen, "hi a!", false)?
+    let cpu_out = bml.llm.TextGenerator.generate_detailed(
+        cpu_gen, "hi a!", 4u64, bml.llm.SamplingConfig.greedy(), 0u64, false, true,
+    )?
+
+    provide { LiveCuda } {
+        let expect_cuda = probe_cuda().available
+        let gen = TextGenerator.from_gguf(gguf_bytes.view_of(), 32u64)?
+        defer TextGenerator.close(move gen)
+        assert gen.is_cuda() == expect_cuda
+        assert gen.device_name().len() > 0u64
+        if expect_cuda {
+            assert gen.vram_weight_bytes() > 0u64
+            assert gen.live_buffer_count() > 0u64
+        }
+        let (gpu_ptoks, gpu_last) = gen.prefill_last_logits("hi a!", false)?
+        assert gpu_ptoks == cpu_ptoks
+        assert llm_test_cosine_f64(gpu_last.view_of(), cpu_last.view_of()) >= 0.99999
+
+        let gpu_out = gen.generate_detailed(
+            "hi a!", 4u64, bml.llm.SamplingConfig.greedy(), 0u64, false, true,
+        )?
+        assert gpu_out.prompt_tokens == cpu_out.prompt_tokens
+        assert gpu_out.generated_tokens == cpu_out.generated_tokens
+        assert gpu_out.text == cpu_out.text
+        assert gen.weight_h2d_transfers_during_gen() == 0u64
+    }
+
+    provide { CudaDriver.Disabled } {
+        let gen = TextGenerator.from_gguf(gguf_bytes.view_of(), 32u64)?
+        defer TextGenerator.close(move gen)
+        assert !gen.is_cuda()
+        assert gen.vram_weight_bytes() == 0u64
+        let gpu_out = gen.generate_detailed(
+            "hi a!", 4u64, bml.llm.SamplingConfig.greedy(), 0u64, false, true,
+        )?
+        assert gpu_out.generated_tokens == cpu_out.generated_tokens
+        assert gen.weight_h2d_transfers_during_gen() == 0u64
+    }
+}

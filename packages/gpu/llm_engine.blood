@@ -1,0 +1,1193 @@
+/// Resident GPU LLM inference engine (`bml.gpu.LlamaModel`, `bml.gpu.TextGenerator`).
+///
+/// Keeps quantized (`Q8_0`, `Q4_0`) and dense (`F32`) transformer weights, per-layer
+/// KV caches, RoPE cos/sin tables, and fixed workspace scratch buffers resident in VRAM
+/// inside a linear `Session` so prefill and decode execute with ZERO `cuMemAlloc` calls
+/// and ZERO weight H2D transfers during generation.
+///
+/// Automatically falls back to pure-Blood `bml.llm.QuantLlamaModel` on CPU when
+/// `BML_CUDA_DISABLE=1` or CUDA is unavailable.
+namespace bml.gpu
+
+/// `InvalidConfig` error codes for `bml.gpu.LlamaModel` and `bml.gpu.TextGenerator`.
+pub const ERR_GPU_LLM_CONFIG: u64 = 6201
+pub const ERR_GPU_LLM_TOKEN: u64 = 6202
+pub const ERR_GPU_LLM_VOCAB: u64 = 6203
+
+@derive(Copy, Eq, Show)
+priv enum GpuWeightKind {
+    F32
+    Q8_0
+    Q4_0
+}
+
+@derive(Copy, Eq, Show)
+priv enum StepOutput {
+    HiddenOnly
+    Logits
+}
+
+@derive(Copy)
+priv struct GpuLinearWeight {
+    priv id: ManagedId
+    priv rows: u64
+    priv cols: u64
+    priv kind: GpuWeightKind
+    priv bias: Option<ManagedId>
+    priv byte_size: u64
+}
+
+priv struct GpuDecoderLayer {
+    priv attn_norm: ManagedId
+    priv w_q: GpuLinearWeight
+    priv w_k: GpuLinearWeight
+    priv w_v: GpuLinearWeight
+    priv w_o: GpuLinearWeight
+    priv ffn_norm: ManagedId
+    priv w_gate: GpuLinearWeight
+    priv w_up: GpuLinearWeight
+    priv w_down: GpuLinearWeight
+    priv k_cache: ManagedId
+    priv v_cache: ManagedId
+}
+
+priv struct GpuLlmWorkspace {
+    priv d_hidden: ManagedId
+    priv d_norm: ManagedId
+    priv d_q: ManagedId
+    priv d_k: ManagedId
+    priv d_v: ManagedId
+    priv d_attn_out: ManagedId
+    priv d_proj: ManagedId
+    priv d_gate: ManagedId
+    priv d_up: ManagedId
+    priv d_swiglu: ManagedId
+    priv d_logits: ManagedId
+    priv d_dequant_scratch: ManagedId
+    priv d_cos: ManagedId
+    priv d_sin: ManagedId
+}
+
+@derive(Copy)
+priv struct GpuLlmKernels {
+    priv rmsnorm: KernelSlot
+    priv rope_neox: KernelSlot
+    priv rope_interleaved: KernelSlot
+    priv swiglu: KernelSlot
+    priv gemv_q8_0: KernelSlot
+    priv gemv_q4_0: KernelSlot
+    priv dequant_q8_0: KernelSlot
+    priv dequant_q4_0: KernelSlot
+    priv gqa_decode: KernelSlot
+    priv vec_add: KernelSlot
+    priv matmul_nt: KernelSlot
+}
+
+priv struct GpuEngineState {
+    priv token_embeddings: GpuLinearWeight
+    priv layers: Vec<GpuDecoderLayer>
+    priv output_norm: ManagedId
+    priv lm_head: Option<GpuLinearWeight>
+    priv ws: GpuLlmWorkspace
+    priv kernels: GpuLlmKernels
+    priv vram_weight_bytes: u64
+    priv load_h2d_count: u64
+}
+
+/// Compile-time linear resident GPU Llama/SmolLM2/Qwen2 causal inference model.
+/// Must be consumed via `LlamaModel.close(move model)` to release 100% of VRAM.
+pub linear struct LlamaModel {
+    priv session: Option<Session>
+    priv gpu: Option<GpuEngineState>
+    priv cpu_model: Option<bml.llm.QuantLlamaModel>
+    priv cpu_cache: Option<bml.llm.ModelKvCache>
+    priv config: bml.llm.LlamaConfig
+    priv max_seq: u64
+    priv cache_pos: u64
+    priv use_cuda: bool
+    priv dev_name: str
+}
+
+/// Compile-time linear resident GPU end-to-end text generator (`Tokenizer` + `bml.gpu.LlamaModel`).
+/// Must be consumed via `TextGenerator.close(move gen)` to release 100% of VRAM.
+pub linear struct TextGenerator {
+    pub model: LlamaModel
+    pub tokenizer: bml.tokenizer.Tokenizer
+}
+
+// ---------------------------------------------------------------------------
+// Internal VRAM upload, slicing, and cleanup helpers
+// ---------------------------------------------------------------------------
+
+priv fn llm_slice_dev_buf(base: DeviceBuffer, byte_off: u64, nbytes: u64) -> DeviceBuffer fails { bml.core.Error } {
+    if byte_off > base.cap || nbytes > base.cap - byte_off {
+        fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER }
+    }
+    DeviceBuffer { raw: base.raw + byte_off, cap: nbytes }
+}
+
+priv fn llm_upload_u8_managed(mut s: Session, src: [u8]) -> ManagedId needs { CudaDriver } fails { bml.core.Error } {
+    let da = make_device_array_dev(mut s, .Fp8E4m3, 1u64, src.len(), 1.0f32, false)?
+    if da.nbytes > 0u64 {
+        let _ = try {
+            let stage = alloc_staging_slice(mut s, da.nbytes)?
+            let (pinned_buf, pinned_off) = match stage {
+                .Some(pair) => pair,
+                .None => (PinnedBuffer.null(), 0u64),
+            }
+            CudaDriver.upload_u8_async(da.dev_buf, src, s.stream, pinned_buf, pinned_off)?
+            if !pinned_buf.is_null() {
+                record_pending_use(mut s, da.resource)?
+            } else {
+                drain_synced_stream(mut s)
+            }
+            s.h2d_count += 1u64
+            ()
+        } catch {
+            e => {
+                s.destroy(move da)
+                fail e
+            }
+        }
+    }
+    store_managed(mut s, move da)
+}
+
+priv fn llm_upload_f32_managed(
+    mut s: Session,
+    rows: u64,
+    cols: u64,
+    vals: [f32],
+) -> ManagedId needs { CudaDriver } fails { bml.core.Error } {
+    let expected = checked_shape_len(rows, cols)?
+    if vals.len() != expected {
+        fail bml.core.Error.DimensionMismatch { lhs: vals.len(), rhs: expected }
+    }
+    let da = make_device_array(mut s, .F32, rows, cols, false)?
+    if da.nbytes > 0u64 {
+        let _ = try {
+            let stage = alloc_staging_slice(mut s, da.nbytes)?
+            let (pinned_buf, pinned_off) = match stage {
+                .Some(pair) => pair,
+                .None => (PinnedBuffer.null(), 0u64),
+            }
+            CudaDriver.upload_f32_async(da.dev_buf, vals, s.stream, pinned_buf, pinned_off)?
+            if !pinned_buf.is_null() {
+                record_pending_use(mut s, da.resource)?
+            } else {
+                drain_synced_stream(mut s)
+            }
+            s.h2d_count += 1u64
+            ()
+        } catch {
+            e => {
+                s.destroy(move da)
+                fail e
+            }
+        }
+    }
+    store_managed(mut s, move da)
+}
+
+priv fn decode_f16_bytes_to_f32(data: [u8], numel: u64) -> Vec<f32> fails { bml.core.Error } {
+    if data.len() != numel * 2u64 {
+        fail bml.core.Error.InvalidFormat
+    }
+    let out = std.Vec.with_capacity<f32>(numel)
+    for i in 0..numel {
+        let v = bml.torch.f16_bits_to_f32(std.bytes.load_u16_le(data, i * 2u64))
+        if !v.is_finite() {
+            fail bml.core.Error.NonFinite { index: i }
+        }
+        out.push(v)
+    }
+    out
+}
+
+priv fn upload_quant_linear(
+    mut s: Session,
+    ql: bml.llm.QuantLinear,
+) -> GpuLinearWeight needs { CudaDriver } fails { bml.core.Error } {
+    let rows = ql.rows
+    let cols = ql.cols
+    let numel = checked_shape_len(rows, cols)?
+    let (id, kind, w_bytes) = match ql.storage {
+        .Q8_0(bs) => (llm_upload_u8_managed(mut s, bs.view_of())?, GpuWeightKind.Q8_0, bs.len()),
+        .Q4_0(bs) => (llm_upload_u8_managed(mut s, bs.view_of())?, GpuWeightKind.Q4_0, bs.len()),
+        .F32(vs) => (llm_upload_f32_managed(mut s, rows, cols, vs.view_of())?, GpuWeightKind.F32, numel * 4u64),
+        .F16(bs) => {
+            let f32s = decode_f16_bytes_to_f32(bs.view_of(), numel)?
+            (llm_upload_f32_managed(mut s, rows, cols, f32s.view_of())?, GpuWeightKind.F32, numel * 4u64)
+        }
+        .Q4_1(bs) => {
+            let f32s = bml.torch.dequantize_q4_1(bs.view_of(), numel)?
+            (llm_upload_f32_managed(mut s, rows, cols, f32s.view_of())?, GpuWeightKind.F32, numel * 4u64)
+        }
+        .Q4_K(bs) => {
+            let f32s = bml.torch.dequantize_q4_k(bs.view_of(), numel)?
+            (llm_upload_f32_managed(mut s, rows, cols, f32s.view_of())?, GpuWeightKind.F32, numel * 4u64)
+        }
+        .Q5_K(bs) => {
+            let f32s = bml.torch.dequantize_q5_k(bs.view_of(), numel)?
+            (llm_upload_f32_managed(mut s, rows, cols, f32s.view_of())?, GpuWeightKind.F32, numel * 4u64)
+        }
+        .Q6_K(bs) => {
+            let f32s = bml.torch.dequantize_q6_k(bs.view_of(), numel)?
+            (llm_upload_f32_managed(mut s, rows, cols, f32s.view_of())?, GpuWeightKind.F32, numel * 4u64)
+        }
+        .Q8_K(bs) => {
+            let f32s = bml.torch.dequantize_q8_k(bs.view_of(), numel)?
+            (llm_upload_f32_managed(mut s, rows, cols, f32s.view_of())?, GpuWeightKind.F32, numel * 4u64)
+        }
+    }
+    let (bias_opt, b_bytes): (Option<ManagedId>, u64) = match ql.bias {
+        .Some(bv) => {
+            let bid = llm_upload_f32_managed(mut s, 1u64, bv.len(), bv.view_of())?
+            (Option.Some(bid), bv.len() * 4u64)
+        }
+        .None => (Option.None, 0u64),
+    }
+    GpuLinearWeight {
+        id,
+        rows,
+        cols,
+        kind,
+        bias: bias_opt,
+        byte_size: w_bytes + b_bytes,
+    }
+}
+
+priv fn free_gpu_linear(mut s: Session, w: GpuLinearWeight) needs { CudaDriver } {
+    free_managed(mut s, w.id)
+    if w.bias is .Some(bid) {
+        free_managed(mut s, bid)
+    }
+}
+
+priv fn compile_llm_kernels(mut s: Session) -> GpuLlmKernels needs { CudaDriver } fails { bml.core.Error } {
+    let llm_ptx = try {
+        bml.ptx.build_sm70_llm_module()?
+    } catch {
+        _ => fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER },
+    }
+    let llm_key = gpu.CacheKey.hash_bytes(std.bytes.of_str(llm_ptx))
+    let rmsnorm = ensure_kernel_from_module(mut s, llm_ptx, llm_key, bml.ptx.KERNEL_RMSNORM_F32, c"rmsnorm_f32")?
+    let rope_neox = ensure_kernel_from_module(mut s, llm_ptx, llm_key, bml.ptx.KERNEL_ROPE_F32, c"rope_f32")?
+    let rope_interleaved = ensure_kernel_from_module(
+        mut s, llm_ptx, llm_key, bml.ptx.KERNEL_ROPE_INTERLEAVED_F32, c"rope_interleaved_f32",
+    )?
+    let swiglu = ensure_kernel_from_module(mut s, llm_ptx, llm_key, bml.ptx.KERNEL_SWIGLU_F32, c"swiglu_f32")?
+    let gemv_q8_0 = ensure_kernel_from_module(
+        mut s, llm_ptx, llm_key, bml.ptx.KERNEL_DEQUANT_GEMV_Q8_0_F32, c"dequant_gemv_q8_0_f32",
+    )?
+    let gemv_q4_0 = ensure_kernel_from_module(
+        mut s, llm_ptx, llm_key, bml.ptx.KERNEL_DEQUANT_GEMV_Q4_0_F32, c"dequant_gemv_q4_0_f32",
+    )?
+    let dequant_q8_0 = ensure_kernel_from_module(
+        mut s, llm_ptx, llm_key, bml.ptx.KERNEL_DEQUANT_Q8_0_TO_F32, c"dequant_q8_0_to_f32",
+    )?
+    let dequant_q4_0 = ensure_kernel_from_module(
+        mut s, llm_ptx, llm_key, bml.ptx.KERNEL_DEQUANT_Q4_0_TO_F32, c"dequant_q4_0_to_f32",
+    )?
+    let gqa_decode = ensure_kernel_from_module(
+        mut s, llm_ptx, llm_key, bml.ptx.KERNEL_GQA_DECODE_ATTN_F32, c"gqa_decode_attn_f32",
+    )?
+    let vec_add = ensure_kernel(mut s, KERNEL_VEC_ADD_F32, c"vec_add_f32")?
+    let matmul_nt = ensure_kernel(mut s, KERNEL_MATMUL_NT_F32, c"matmul_nt_f32")?
+    GpuLlmKernels {
+        rmsnorm,
+        rope_neox,
+        rope_interleaved,
+        swiglu,
+        gemv_q8_0,
+        gemv_q4_0,
+        dequant_q8_0,
+        dequant_q4_0,
+        gqa_decode,
+        vec_add,
+        matmul_nt,
+    }
+}
+
+priv fn build_rope_tables_f32(
+    head_dim: u64,
+    n_heads: u64,
+    max_seq: u64,
+    rope_theta: f64,
+) -> (Vec<f32>, Vec<f32>) {
+    let half = head_dim / 2u64
+    let inv_freq = std.Vec.with_capacity<f64>(half)
+    let hd_f = head_dim.to_f64()
+    for i in 0..half {
+        let exponent = (2u64 * i).to_f64() / hd_f
+        inv_freq.push(1.0 / rope_theta.pow(exponent))
+    }
+    let total = max_seq * n_heads * half
+    let cos_tbl = std.Vec.with_capacity<f32>(total)
+    let sin_tbl = std.Vec.with_capacity<f32>(total)
+    let pos_cos = std.Vec.filled<f32>(half, 0.0f32)
+    let pos_sin = std.Vec.filled<f32>(half, 0.0f32)
+    for pos in 0..max_seq {
+        let pf = pos.to_f64()
+        for j in 0..half {
+            let angle = pf * inv_freq[j]
+            pos_cos[j] = angle.cos().to_f32()
+            pos_sin[j] = angle.sin().to_f32()
+        }
+        for _ in 0..n_heads {
+            for j in 0..half {
+                cos_tbl.push(pos_cos[j])
+                sin_tbl.push(pos_sin[j])
+            }
+        }
+    }
+    (cos_tbl, sin_tbl)
+}
+
+priv fn build_gpu_engine_state(
+    mut s: Session,
+    qmodel: bml.llm.QuantLlamaModel,
+    eff_max_seq: u64,
+) -> GpuEngineState needs { CudaDriver } fails { bml.core.Error } {
+    let cfg = qmodel.config
+    if cfg.head_dim > 65535u64 || cfg.n_kv_heads > 65535u64 {
+        fail bml.core.Error.InvalidConfig { code: ERR_GPU_LLM_CONFIG }
+    }
+    let kernels = compile_llm_kernels(mut s)?
+
+    let token_embeddings = upload_quant_linear(mut s, qmodel.token_embeddings)?
+    let output_norm = llm_upload_f32_managed(mut s, 1u64, cfg.hidden_size, qmodel.output_norm.view_of())?
+    let vram_bytes = token_embeddings.byte_size + cfg.hidden_size * 4u64
+
+    let lm_head: Option<GpuLinearWeight> = match qmodel.lm_head {
+        .Some(head) => {
+            let gw = upload_quant_linear(mut s, head)?
+            vram_bytes += gw.byte_size
+            .Some(gw)
+        }
+        .None => .None,
+    }
+
+    let q_dim = cfg.n_heads * cfg.head_dim
+    let kv_dim = cfg.n_kv_heads * cfg.head_dim
+    let layers = std.Vec.with_capacity<GpuDecoderLayer>(cfg.n_layers)
+
+    for layer in qmodel.layers {
+        let attn_norm = llm_upload_f32_managed(mut s, 1u64, cfg.hidden_size, layer.attn_norm.view_of())?
+        let w_q = upload_quant_linear(mut s, layer.w_q)?
+        let w_k = upload_quant_linear(mut s, layer.w_k)?
+        let w_v = upload_quant_linear(mut s, layer.w_v)?
+        let w_o = upload_quant_linear(mut s, layer.w_o)?
+        let ffn_norm = llm_upload_f32_managed(mut s, 1u64, cfg.hidden_size, layer.ffn_norm.view_of())?
+        let w_gate = upload_quant_linear(mut s, layer.w_gate)?
+        let w_up = upload_quant_linear(mut s, layer.w_up)?
+        let w_down = upload_quant_linear(mut s, layer.w_down)?
+
+        let k_cache = managed_alloc_zeros_f32(mut s, eff_max_seq, kv_dim)?
+        let v_cache = managed_alloc_zeros_f32(mut s, eff_max_seq, kv_dim)?
+
+        vram_bytes += cfg.hidden_size * 4u64 * 2u64
+        vram_bytes += w_q.byte_size + w_k.byte_size + w_v.byte_size + w_o.byte_size
+        vram_bytes += w_gate.byte_size + w_up.byte_size + w_down.byte_size
+
+        layers.push(GpuDecoderLayer {
+            attn_norm,
+            w_q,
+            w_k,
+            w_v,
+            w_o,
+            ffn_norm,
+            w_gate,
+            w_up,
+            w_down,
+            k_cache,
+            v_cache,
+        })
+    }
+
+    // Pre-allocate reusable workspace scratch buffers ONCE at load time.
+    let d_hidden = managed_alloc_zeros_f32(mut s, 1u64, cfg.hidden_size)?
+    let d_norm = managed_alloc_zeros_f32(mut s, 1u64, cfg.hidden_size)?
+    let d_q = managed_alloc_zeros_f32(mut s, 1u64, q_dim)?
+    let d_k = managed_alloc_zeros_f32(mut s, 1u64, kv_dim)?
+    let d_v = managed_alloc_zeros_f32(mut s, 1u64, kv_dim)?
+    let d_attn_out = managed_alloc_zeros_f32(mut s, 1u64, q_dim)?
+    let d_proj = managed_alloc_zeros_f32(mut s, 1u64, cfg.hidden_size)?
+    let d_gate = managed_alloc_zeros_f32(mut s, 1u64, cfg.intermediate_size)?
+    let d_up = managed_alloc_zeros_f32(mut s, 1u64, cfg.intermediate_size)?
+    let d_swiglu = managed_alloc_zeros_f32(mut s, 1u64, cfg.intermediate_size)?
+    let d_logits = managed_alloc_zeros_f32(mut s, 1u64, cfg.vocab_size)?
+    let deq_cols = if cfg.intermediate_size > cfg.hidden_size { cfg.intermediate_size } else { cfg.hidden_size }
+    let d_dequant_scratch = managed_alloc_zeros_f32(mut s, 1u64, deq_cols)?
+
+    let half = cfg.head_dim / 2u64
+    let (cos_tbl, sin_tbl) = build_rope_tables_f32(cfg.head_dim, cfg.n_heads, eff_max_seq, cfg.rope_theta)
+    let d_cos = llm_upload_f32_managed(mut s, eff_max_seq * cfg.n_heads, half, cos_tbl.view_of())?
+    let d_sin = llm_upload_f32_managed(mut s, eff_max_seq * cfg.n_heads, half, sin_tbl.view_of())?
+
+    s.sync()?
+    let load_h2d_count = s.h2d_count()
+
+    GpuEngineState {
+        token_embeddings,
+        layers: move layers,
+        output_norm,
+        lm_head,
+        ws: GpuLlmWorkspace {
+            d_hidden,
+            d_norm,
+            d_q,
+            d_k,
+            d_v,
+            d_attn_out,
+            d_proj,
+            d_gate,
+            d_up,
+            d_swiglu,
+            d_logits,
+            d_dequant_scratch,
+            d_cos,
+            d_sin,
+        },
+        kernels,
+        vram_weight_bytes: vram_bytes,
+        load_h2d_count,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// On-device kernel dispatch (0 allocations, 0 H2D transfers)
+// ---------------------------------------------------------------------------
+
+priv fn gpu_linear_vec(
+    s: Session,
+    k: GpuLlmKernels,
+    x_buf: DeviceBuffer,
+    w: GpuLinearWeight,
+    out_buf: DeviceBuffer,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    let wm = managed_meta(s, w.id)?
+    match w.kind {
+        .Q8_0 => {
+            let n_blocks = w.cols / 32u64
+            CudaDriver.launch_row_binary(k.gemv_q8_0, s.stream, wm.dev_buf, x_buf, out_buf, w.rows, n_blocks)?
+        }
+        .Q4_0 => {
+            let n_blocks = w.cols / 32u64
+            CudaDriver.launch_row_binary(k.gemv_q4_0, s.stream, wm.dev_buf, x_buf, out_buf, w.rows, n_blocks)?
+        }
+        .F32 => {
+            CudaDriver.launch_matmul(k.matmul_nt, s.stream, x_buf, wm.dev_buf, out_buf, 1u64, w.cols, w.rows, 128u32, 128u32)?
+        }
+    }
+    if w.bias is .Some(bid) {
+        let bm = managed_meta(s, bid)?
+        CudaDriver.launch_binary(k.vec_add, s.stream, out_buf, bm.dev_buf, out_buf, w.rows)?
+    }
+}
+
+priv fn gpu_gather_embedding_row(
+    s: Session,
+    k: GpuLlmKernels,
+    emb: GpuLinearWeight,
+    tok_id: u64,
+    out_hidden: DeviceBuffer,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    let em = managed_meta(s, emb.id)?
+    let hidden = emb.cols
+    match emb.kind {
+        .F32 => {
+            let row_bytes = hidden * 4u64
+            let row_buf = llm_slice_dev_buf(em.dev_buf, tok_id * row_bytes, row_bytes)?
+            CudaDriver.copy_dtod_async(out_hidden, row_buf, row_bytes, s.stream)?
+        }
+        .Q8_0 => {
+            let row_bytes = (hidden / 32u64) * 34u64
+            let row_buf = llm_slice_dev_buf(em.dev_buf, tok_id * row_bytes, row_bytes)?
+            CudaDriver.launch_unary(k.dequant_q8_0, s.stream, row_buf, out_hidden, hidden)?
+        }
+        .Q4_0 => {
+            let row_bytes = (hidden / 32u64) * 18u64
+            let row_buf = llm_slice_dev_buf(em.dev_buf, tok_id * row_bytes, row_bytes)?
+            CudaDriver.launch_unary(k.dequant_q4_0, s.stream, row_buf, out_hidden, hidden)?
+        }
+    }
+}
+
+priv fn gpu_forward_one_token(
+    mut s: Session,
+    gst: GpuEngineState,
+    cfg: bml.llm.LlamaConfig,
+    token_id: u64,
+    pos: u64,
+    output: StepOutput,
+) -> Vec<f64> needs { CudaDriver } fails { bml.core.Error } {
+    let ws = gst.ws
+    let k = gst.kernels
+    let hidden = cfg.hidden_size
+    let inter = cfg.intermediate_size
+    let n_heads = cfg.n_heads
+    let n_kv_heads = cfg.n_kv_heads
+    let head_dim = cfg.head_dim
+    let kv_dim = n_kv_heads * head_dim
+    let half = head_dim / 2u64
+    let eps_f32 = cfg.rms_norm_eps.to_f32()
+    let attn_scale = (1.0 / head_dim.to_f64().sqrt()).to_f32()
+
+    let d_hidden = managed_meta(s, ws.d_hidden)?.dev_buf
+    let d_norm = managed_meta(s, ws.d_norm)?.dev_buf
+    let d_q = managed_meta(s, ws.d_q)?.dev_buf
+    let d_k = managed_meta(s, ws.d_k)?.dev_buf
+    let d_v = managed_meta(s, ws.d_v)?.dev_buf
+    let d_attn_out = managed_meta(s, ws.d_attn_out)?.dev_buf
+    let d_proj = managed_meta(s, ws.d_proj)?.dev_buf
+    let d_gate = managed_meta(s, ws.d_gate)?.dev_buf
+    let d_up = managed_meta(s, ws.d_up)?.dev_buf
+    let d_swiglu = managed_meta(s, ws.d_swiglu)?.dev_buf
+    let d_cos_base = managed_meta(s, ws.d_cos)?.dev_buf
+    let d_sin_base = managed_meta(s, ws.d_sin)?.dev_buf
+
+    // 1. On-device embedding lookup (zero H2D transfers)
+    gpu_gather_embedding_row(s, k, gst.token_embeddings, token_id, d_hidden)?
+
+    // 2. Slice precomputed RoPE cos/sin for absolute position `pos`
+    let rope_byte_off = pos * n_heads * half * 4u64
+    let q_cs_bytes = n_heads * half * 4u64
+    let kv_cs_bytes = n_kv_heads * half * 4u64
+    let cos_q = llm_slice_dev_buf(d_cos_base, rope_byte_off, q_cs_bytes)?
+    let sin_q = llm_slice_dev_buf(d_sin_base, rope_byte_off, q_cs_bytes)?
+    let cos_k = llm_slice_dev_buf(d_cos_base, rope_byte_off, kv_cs_bytes)?
+    let sin_k = llm_slice_dev_buf(d_sin_base, rope_byte_off, kv_cs_bytes)?
+    let rope_slot = match cfg.rope_mode {
+        .NeoX => k.rope_neox,
+        .Interleaved => k.rope_interleaved,
+    }
+
+    let cache_len = pos + 1u64
+    let packed_cfg = (head_dim & 0xFFFFu64) | ((n_kv_heads & 0xFFFFu64) << 16u64) | (cache_len << 32u64)
+    let kv_row_bytes = kv_dim * 4u64
+    let kv_cache_off = pos * kv_row_bytes
+
+    // 3. Transformer decoder stack
+    for layer in gst.layers {
+        let d_attn_norm = managed_meta(s, layer.attn_norm)?.dev_buf
+        let d_ffn_norm = managed_meta(s, layer.ffn_norm)?.dev_buf
+        let d_k_cache = managed_meta(s, layer.k_cache)?.dev_buf
+        let d_v_cache = managed_meta(s, layer.v_cache)?.dev_buf
+
+        // Attention pre-norm + QKV projections
+        CudaDriver.launch_row_binary_f32_param(
+            k.rmsnorm, s.stream, d_hidden, d_attn_norm, d_norm, 1u64, hidden, eps_f32,
+        )?
+        gpu_linear_vec(s, k, d_norm, layer.w_q, d_q)?
+        gpu_linear_vec(s, k, d_norm, layer.w_k, d_k)?
+        gpu_linear_vec(s, k, d_norm, layer.w_v, d_v)?
+
+        // RoPE on Q and K (in-place)
+        CudaDriver.launch_layernorm_affine_fwd(
+            rope_slot, s.stream, d_q, cos_q, sin_q, d_q, n_heads, head_dim, 1.0f32,
+        )?
+        CudaDriver.launch_layernorm_affine_fwd(
+            rope_slot, s.stream, d_k, cos_k, sin_k, d_k, n_kv_heads, head_dim, 1.0f32,
+        )?
+
+        // Append K and V into resident VRAM KV cache via DtoD copy
+        let k_dst = llm_slice_dev_buf(d_k_cache, kv_cache_off, kv_row_bytes)?
+        let v_dst = llm_slice_dev_buf(d_v_cache, kv_cache_off, kv_row_bytes)?
+        CudaDriver.copy_dtod_async(k_dst, d_k, kv_row_bytes, s.stream)?
+        CudaDriver.copy_dtod_async(v_dst, d_v, kv_row_bytes, s.stream)?
+
+        // GQA decode attention with online softmax over 0..cache_len
+        CudaDriver.launch_layernorm_affine_fwd(
+            k.gqa_decode, s.stream, d_q, d_k_cache, d_v_cache, d_attn_out, n_heads, packed_cfg, attn_scale,
+        )?
+
+        // Output projection + residual add
+        gpu_linear_vec(s, k, d_attn_out, layer.w_o, d_proj)?
+        CudaDriver.launch_binary(k.vec_add, s.stream, d_hidden, d_proj, d_hidden, hidden)?
+
+        // FFN pre-norm + SwiGLU MLP + residual add
+        CudaDriver.launch_row_binary_f32_param(
+            k.rmsnorm, s.stream, d_hidden, d_ffn_norm, d_norm, 1u64, hidden, eps_f32,
+        )?
+        gpu_linear_vec(s, k, d_norm, layer.w_gate, d_gate)?
+        gpu_linear_vec(s, k, d_norm, layer.w_up, d_up)?
+        CudaDriver.launch_binary(k.swiglu, s.stream, d_gate, d_up, d_swiglu, inter)?
+        gpu_linear_vec(s, k, d_swiglu, layer.w_down, d_proj)?
+        CudaDriver.launch_binary(k.vec_add, s.stream, d_hidden, d_proj, d_hidden, hidden)?
+    }
+
+    if output == .HiddenOnly {
+        return []
+    }
+
+    // 4. Final RMSNorm + LM head + single D2H logits download
+    let d_out_norm = managed_meta(s, gst.output_norm)?.dev_buf
+    let d_logits = managed_meta(s, ws.d_logits)?.dev_buf
+    CudaDriver.launch_row_binary_f32_param(
+        k.rmsnorm, s.stream, d_hidden, d_out_norm, d_norm, 1u64, hidden, eps_f32,
+    )?
+    let head = match gst.lm_head {
+        .Some(h) => h,
+        .None => gst.token_embeddings,
+    }
+    gpu_linear_vec(s, k, d_norm, head, d_logits)?
+
+    let logits_f32 = std.Vec.filled<f32>(cfg.vocab_size, 0.0f32)
+    CudaDriver.download_f32_sync(mut logits_f32, d_logits, s.stream)?
+    s.d2h_count += 1u64
+    drain_synced_stream(mut s)
+
+    let logits_f64 = std.Vec.with_capacity<f64>(cfg.vocab_size)
+    for v in logits_f32 {
+        logits_f64.push(v.to_f64())
+    }
+    logits_f64
+}
+
+// ---------------------------------------------------------------------------
+// Public LlamaModel API (`bml.gpu.LlamaModel`)
+// ---------------------------------------------------------------------------
+
+/// Load a resident GPU causal language model from GGUF v2/v3 bytes using
+/// `bml.llm.default_gguf_rope_mode(architecture)` and pre-allocated KV cache
+/// length `max_seq_len`. Falls back transparently to CPU when CUDA is unavailable.
+pub fn LlamaModel.from_gguf(
+    bytes: [u8],
+    max_seq_len: u64,
+) -> LlamaModel needs { CudaDriver } fails { bml.core.Error } {
+    let summary = bml.torch.inspect_gguf(bytes)?
+    let arch = if summary.architecture.is_empty() { "llama" } else { summary.architecture }
+    LlamaModel.from_gguf_with_rope(bytes, bml.llm.default_gguf_rope_mode(arch), max_seq_len)?
+}
+
+/// Load a resident GPU causal language model from GGUF v2/v3 bytes with an
+/// explicit `RopeMode` and pre-allocated KV cache length `max_seq_len`.
+pub fn LlamaModel.from_gguf_with_rope(
+    bytes: [u8],
+    rope_mode: bml.llm.RopeMode,
+    max_seq_len: u64,
+) -> LlamaModel needs { CudaDriver } fails { bml.core.Error } {
+    if max_seq_len == 0u64 {
+        fail bml.core.Error.InvalidConfig { code: ERR_GPU_LLM_CONFIG }
+    }
+    let qmodel = bml.llm.QuantLlamaModel.from_gguf_with_rope(bytes, rope_mode)?
+    let cfg = qmodel.config.clone()
+    let eff_max_seq = if max_seq_len > cfg.max_seq_len { cfg.max_seq_len } else { max_seq_len }
+
+    let info = probe_cuda()
+    if info.available {
+        let sess_res: Result<Session, bml.core.Error> = try {
+            Result.Ok(Session.new()?)
+        } catch {
+            bml.core.Error.InvalidConfig { code } => {
+                if code == ERR_CUDA_UNAVAILABLE || code == ERR_CUDA_DRIVER {
+                    Result.Err(bml.core.Error.InvalidConfig { code })
+                } else {
+                    fail bml.core.Error.InvalidConfig { code }
+                }
+            }
+            e => fail e,
+        }
+        match move sess_res {
+            .Ok(s) => {
+                let gst_res: Result<GpuEngineState, bml.core.Error> = try {
+                    Result.Ok(build_gpu_engine_state(mut s, qmodel, eff_max_seq)?)
+                } catch {
+                    e => Result.Err(e),
+                }
+                match move gst_res {
+                    .Ok(gst) => return LlamaModel {
+                        session: .Some(move s),
+                        gpu: .Some(move gst),
+                        cpu_model: .None,
+                        cpu_cache: .None,
+                        config: cfg,
+                        max_seq: eff_max_seq,
+                        cache_pos: 0u64,
+                        use_cuda: true,
+                        dev_name: move info.device_name,
+                    },
+                    .Err(e) => {
+                        Session.close(move s)
+                        fail e
+                    }
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+
+    let cpu_cache = bml.llm.QuantLlamaModel.new_kv_cache_with_len(qmodel, eff_max_seq)?
+    LlamaModel {
+        session: .None,
+        gpu: .None,
+        cpu_model: .Some(move qmodel),
+        cpu_cache: .Some(move cpu_cache),
+        config: cfg,
+        max_seq: eff_max_seq,
+        cache_pos: 0u64,
+        use_cuda: false,
+        dev_name: "bml.cpu.QuantLlama",
+    }
+}
+
+pub fn LlamaModel.is_cuda(model: LlamaModel) -> bool { model.use_cuda }
+
+pub fn LlamaModel.device_name(model: LlamaModel) -> str { model.dev_name.clone() }
+
+pub fn LlamaModel.config(model: LlamaModel) -> bml.llm.LlamaConfig { model.config.clone() }
+
+pub fn LlamaModel.pos(model: LlamaModel) -> u64 { model.cache_pos }
+
+pub fn LlamaModel.max_seq_len(model: LlamaModel) -> u64 { model.max_seq }
+
+pub fn LlamaModel.vram_weight_bytes(model: LlamaModel) -> u64 {
+    match model.gpu {
+        .Some(gst) => gst.vram_weight_bytes,
+        .None => 0u64,
+    }
+}
+
+/// Number of host-to-device transfers performed since model load completed.
+pub fn LlamaModel.weight_h2d_transfers_during_gen(model: LlamaModel) -> u64 {
+    if !model.use_cuda {
+        return 0u64
+    }
+    match (model.session, model.gpu) {
+        (.Some(s), .Some(gst)) => {
+            let cur = s.h2d_count()
+            if cur >= gst.load_h2d_count { cur - gst.load_h2d_count } else { 0u64 }
+        }
+        _ => 0u64,
+    }
+}
+
+/// Number of live VRAM buffers currently held in the backing `Session`.
+pub fn LlamaModel.live_buffer_count(model: LlamaModel) -> u64 {
+    match model.session {
+        .Some(s) => s.live_buffer_count(),
+        .None => 0u64,
+    }
+}
+
+/// Total physical `cuMemAlloc` calls made by the backing `Session`.
+pub fn LlamaModel.cuda_alloc_count(model: LlamaModel) -> u64 {
+    match model.session {
+        .Some(s) => s.cuda_alloc_count(),
+        .None => 0u64,
+    }
+}
+
+priv fn put_llm_session(mut model: LlamaModel, move s: Session) needs { CudaDriver } {
+    if std.mem.replace(mut model.session, .Some(move s)) is .Some(old) {
+        Session.close(move old)
+    }
+}
+
+/// Reset the KV cache cursor to position `0` without reallocating any VRAM.
+pub fn LlamaModel.reset_cache(mut model: LlamaModel) {
+    model.cache_pos = 0u64
+    if std.mem.replace(mut model.cpu_cache, .None) is .Some(cc) {
+        bml.llm.ModelKvCache.reset(mut cc)
+        model.cpu_cache = .Some(move cc)
+    }
+}
+
+/// Causal prompt prefill into the resident KV cache, advancing `pos()` by
+/// `token_ids.len()` and returning flattened `[seq_len, vocab_size]` logits.
+pub fn LlamaModel.forward_prefill_cached(
+    mut model: LlamaModel,
+    token_ids: [u64],
+) -> Vec<f64> needs { CudaDriver } fails { bml.core.Error } {
+    let seq_len = token_ids.len()
+    if seq_len == 0u64 {
+        fail bml.core.Error.EmptyInput
+    }
+    if model.cache_pos > model.max_seq || seq_len > model.max_seq - model.cache_pos {
+        fail bml.core.Error.IndexOutOfBounds { index: model.cache_pos + seq_len - 1u64, len: model.max_seq }
+    }
+    for tok in token_ids {
+        if tok >= model.config.vocab_size {
+            fail bml.core.Error.IndexOutOfBounds { index: tok, len: model.config.vocab_size }
+        }
+    }
+
+    if model.use_cuda {
+        let .Some(s) = std.mem.replace(mut model.session, .None) else {
+            fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER }
+        }
+        let .Some(gst) = model.gpu else {
+            put_llm_session(mut model, move s)
+            fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER }
+        }
+        let res: Result<Vec<f64>, bml.core.Error> = try {
+            let out = std.Vec.with_capacity<f64>(seq_len * model.config.vocab_size)
+            for tok in token_ids {
+                let step_logits = gpu_forward_one_token(mut s, gst, model.config, tok, model.cache_pos, .Logits)?
+                model.cache_pos += 1u64
+                for v in step_logits {
+                    out.push(v)
+                }
+            }
+            Result.Ok(move out)
+        } catch {
+            e => Result.Err(e),
+        }
+        put_llm_session(mut model, move s)
+        return match move res {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+
+    let .Some(cm) = model.cpu_model else {
+        fail bml.core.Error.InvalidConfig { code: ERR_GPU_LLM_CONFIG }
+    }
+    let .Some(cc) = std.mem.replace(mut model.cpu_cache, .None) else {
+        fail bml.core.Error.InvalidConfig { code: ERR_GPU_LLM_CONFIG }
+    }
+    let res: Result<Vec<f64>, bml.core.Error> = try {
+        Result.Ok(bml.llm.QuantLlamaModel.forward_prefill_cached(cm, token_ids, mut cc)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    model.cache_pos = cc.pos()
+    model.cpu_cache = .Some(move cc)
+    match move res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+/// Single-token autoregressive decode step using the resident KV cache,
+/// advancing `pos()` by `1` and returning `[vocab_size]` next-token logits.
+pub fn LlamaModel.forward_step(
+    mut model: LlamaModel,
+    token_id: u64,
+) -> Vec<f64> needs { CudaDriver } fails { bml.core.Error } {
+    if token_id >= model.config.vocab_size {
+        fail bml.core.Error.IndexOutOfBounds { index: token_id, len: model.config.vocab_size }
+    }
+    if model.cache_pos >= model.max_seq {
+        fail bml.core.Error.IndexOutOfBounds { index: model.cache_pos, len: model.max_seq }
+    }
+
+    if model.use_cuda {
+        let .Some(s) = std.mem.replace(mut model.session, .None) else {
+            fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER }
+        }
+        let .Some(gst) = model.gpu else {
+            put_llm_session(mut model, move s)
+            fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER }
+        }
+        let res: Result<Vec<f64>, bml.core.Error> = try {
+            let logits = gpu_forward_one_token(mut s, gst, model.config, token_id, model.cache_pos, .Logits)?
+            model.cache_pos += 1u64
+            Result.Ok(move logits)
+        } catch {
+            e => Result.Err(e),
+        }
+        put_llm_session(mut model, move s)
+        return match move res {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+
+    let .Some(cm) = model.cpu_model else {
+        fail bml.core.Error.InvalidConfig { code: ERR_GPU_LLM_CONFIG }
+    }
+    let .Some(cc) = std.mem.replace(mut model.cpu_cache, .None) else {
+        fail bml.core.Error.InvalidConfig { code: ERR_GPU_LLM_CONFIG }
+    }
+    let res: Result<Vec<f64>, bml.core.Error> = try {
+        Result.Ok(bml.llm.QuantLlamaModel.forward_step(cm, token_id, mut cc)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    model.cache_pos = cc.pos()
+    model.cpu_cache = .Some(move cc)
+    match move res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn prefill_last_token_logits(
+    mut model: LlamaModel,
+    prompt: [u64],
+) -> Vec<f64> needs { CudaDriver } fails { bml.core.Error } {
+    let seq_len = prompt.len()
+    if seq_len == 0u64 {
+        fail bml.core.Error.EmptyInput
+    }
+    if seq_len > model.max_seq {
+        fail bml.core.Error.IndexOutOfBounds { index: seq_len - 1u64, len: model.max_seq }
+    }
+    for tok in prompt {
+        if tok >= model.config.vocab_size {
+            fail bml.core.Error.IndexOutOfBounds { index: tok, len: model.config.vocab_size }
+        }
+    }
+    model.reset_cache()
+
+    if model.use_cuda {
+        let .Some(s) = std.mem.replace(mut model.session, .None) else {
+            fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER }
+        }
+        let .Some(gst) = model.gpu else {
+            put_llm_session(mut model, move s)
+            fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER }
+        }
+        let res: Result<Vec<f64>, bml.core.Error> = try {
+            let last_idx = seq_len - 1u64
+            for t in 0..last_idx {
+                let _ = gpu_forward_one_token(mut s, gst, model.config, prompt[t], model.cache_pos, .HiddenOnly)?
+                model.cache_pos += 1u64
+            }
+            let last_logits = gpu_forward_one_token(
+                mut s, gst, model.config, prompt[last_idx], model.cache_pos, .Logits,
+            )?
+            model.cache_pos += 1u64
+            Result.Ok(move last_logits)
+        } catch {
+            e => Result.Err(e),
+        }
+        put_llm_session(mut model, move s)
+        return match move res {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+
+    let all_logits = model.forward_prefill_cached(prompt)?
+    let vocab = model.config.vocab_size
+    let last_off = (seq_len - 1u64) * vocab
+    all_logits[last_off..(last_off + vocab)].to_vec()
+}
+
+/// Autoregressively generate up to `max_new_tokens` continuation token IDs
+/// conditioned on `prompt`, stopping early (after appending `eos`) when
+/// `eos_token_id` is generated. Resets the resident KV cache before prefill.
+pub fn LlamaModel.generate_tokens(
+    mut model: LlamaModel,
+    prompt: [u64],
+    max_new_tokens: u64,
+    sampling: bml.llm.SamplingConfig,
+    seed: u64,
+    eos_token_id: Option<u64>,
+) -> Vec<u64> needs { CudaDriver } fails { bml.core.Error } {
+    if prompt.is_empty() {
+        fail bml.core.Error.EmptyInput
+    }
+    if max_new_tokens == 0u64 {
+        return []
+    }
+    let total_needed = prompt.len() + max_new_tokens
+    if total_needed > model.max_seq {
+        fail bml.core.Error.InvalidConfig { code: ERR_GPU_LLM_TOKEN }
+    }
+
+    let rng = bml.core.SplitMix64.new(seed)
+    let generated = std.Vec.with_capacity<u64>(max_new_tokens)
+
+    let last_logits = prefill_last_token_logits(mut model, prompt)?
+    let next_tok = bml.llm.sample_token(last_logits.view_of(), sampling, mut rng)?
+    generated.push(next_tok)
+    if eos_token_id is .Some(eos) {
+        if next_tok == eos {
+            return generated
+        }
+    }
+
+    let step: u64 = 1u64
+    while step < max_new_tokens {
+        let step_logits = model.forward_step(next_tok)?
+        next_tok = bml.llm.sample_token(step_logits.view_of(), sampling, mut rng)?
+        generated.push(next_tok)
+        if eos_token_id is .Some(eos) {
+            if next_tok == eos {
+                break
+            }
+        }
+        step += 1u64
+    }
+    generated
+}
+
+/// Consume the linear `bml.gpu.LlamaModel`, explicitly freeing every weight, KV cache,
+/// and workspace VRAM buffer (`live_buffer_count() == 0`) and closing the `Session`.
+pub fn LlamaModel.close(move model: LlamaModel) needs { CudaDriver } {
+    let LlamaModel {
+        session,
+        gpu,
+        cpu_model: _,
+        cpu_cache: _,
+        config: _,
+        max_seq: _,
+        cache_pos: _,
+        use_cuda: _,
+        dev_name: _,
+    } = move model
+    match move session {
+        .Some(s) => {
+            let sync_res: Result<(), bml.core.Error> = try {
+                s.sync()?
+                Result.Ok(())
+            } catch {
+                e => Result.Err(e),
+            }
+            let _ = sync_res
+            if gpu is .Some(gst) {
+                free_gpu_linear(mut s, gst.token_embeddings)
+                free_managed(mut s, gst.output_norm)
+                if gst.lm_head is .Some(head) {
+                    free_gpu_linear(mut s, head)
+                }
+                for layer in gst.layers {
+                    free_managed(mut s, layer.attn_norm)
+                    free_gpu_linear(mut s, layer.w_q)
+                    free_gpu_linear(mut s, layer.w_k)
+                    free_gpu_linear(mut s, layer.w_v)
+                    free_gpu_linear(mut s, layer.w_o)
+                    free_managed(mut s, layer.ffn_norm)
+                    free_gpu_linear(mut s, layer.w_gate)
+                    free_gpu_linear(mut s, layer.w_up)
+                    free_gpu_linear(mut s, layer.w_down)
+                    free_managed(mut s, layer.k_cache)
+                    free_managed(mut s, layer.v_cache)
+                }
+                free_managed(mut s, gst.ws.d_hidden)
+                free_managed(mut s, gst.ws.d_norm)
+                free_managed(mut s, gst.ws.d_q)
+                free_managed(mut s, gst.ws.d_k)
+                free_managed(mut s, gst.ws.d_v)
+                free_managed(mut s, gst.ws.d_attn_out)
+                free_managed(mut s, gst.ws.d_proj)
+                free_managed(mut s, gst.ws.d_gate)
+                free_managed(mut s, gst.ws.d_up)
+                free_managed(mut s, gst.ws.d_swiglu)
+                free_managed(mut s, gst.ws.d_logits)
+                free_managed(mut s, gst.ws.d_dequant_scratch)
+                free_managed(mut s, gst.ws.d_cos)
+                free_managed(mut s, gst.ws.d_sin)
+            }
+            assert s.live_buffer_count() == 0u64
+            Session.close(move s)
+        }
+        .None => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public TextGenerator API (`bml.gpu.TextGenerator`)
+// ---------------------------------------------------------------------------
+
+/// Load both a resident `bml.gpu.LlamaModel` and embedded GGUF `Tokenizer` in one call.
+pub fn TextGenerator.from_gguf(
+    bytes: [u8],
+    max_seq_len: u64,
+) -> TextGenerator needs { CudaDriver } fails { bml.core.Error } {
+    let summary = bml.torch.inspect_gguf(bytes)?
+    let arch = if summary.architecture.is_empty() { "llama" } else { summary.architecture }
+    TextGenerator.from_gguf_with_rope(bytes, bml.llm.default_gguf_rope_mode(arch), max_seq_len)?
+}
+
+/// Load both a resident `bml.gpu.LlamaModel` (with explicit `RopeMode`) and embedded GGUF `Tokenizer`.
+pub fn TextGenerator.from_gguf_with_rope(
+    bytes: [u8],
+    rope_mode: bml.llm.RopeMode,
+    max_seq_len: u64,
+) -> TextGenerator needs { CudaDriver } fails { bml.core.Error } {
+    let tokenizer = bml.tokenizer.load_gguf_tokenizer(bytes)?
+    let model = LlamaModel.from_gguf_with_rope(bytes, rope_mode, max_seq_len)?
+    let tok_vocab = tokenizer.vocab_size()
+    if tok_vocab == 0u64 || tok_vocab > model.config.vocab_size {
+        LlamaModel.close(move model)
+        fail bml.core.Error.InvalidConfig { code: ERR_GPU_LLM_VOCAB }
+    }
+    TextGenerator {
+        model: move model,
+        tokenizer: move tokenizer,
+    }
+}
+
+pub fn TextGenerator.is_cuda(gen: TextGenerator) -> bool { gen.model.is_cuda() }
+
+pub fn TextGenerator.device_name(gen: TextGenerator) -> str { gen.model.device_name() }
+
+pub fn TextGenerator.vram_weight_bytes(gen: TextGenerator) -> u64 { gen.model.vram_weight_bytes() }
+
+pub fn TextGenerator.weight_h2d_transfers_during_gen(gen: TextGenerator) -> u64 {
+    gen.model.weight_h2d_transfers_during_gen()
+}
+
+pub fn TextGenerator.live_buffer_count(gen: TextGenerator) -> u64 {
+    gen.model.live_buffer_count()
+}
+
+/// Encode `prompt`, run causal prefill, and return `(prompt_tokens, last_position_logits)`.
+pub fn TextGenerator.prefill_last_logits(
+    mut gen: TextGenerator,
+    prompt: str,
+    add_special_tokens: bool,
+) -> (Vec<u32>, Vec<f64>) needs { CudaDriver } fails { bml.core.Error } {
+    let prompt_u32 = gen.tokenizer.encode(prompt, add_special_tokens)?
+    if prompt_u32.is_empty() {
+        fail bml.core.Error.EmptyInput
+    }
+    let prompt_u64 = std.Vec.with_capacity<u64>(prompt_u32.len())
+    for id in prompt_u32 {
+        prompt_u64.push(id.to_u64())
+    }
+    let last = prefill_last_token_logits(mut gen.model, prompt_u64.view_of())?
+    (prompt_u32, last)
+}
+
+/// Full `encode -> prefill -> resident GPU KV-cached decode -> decode` text generation.
+pub fn TextGenerator.generate_detailed(
+    mut gen: TextGenerator,
+    prompt: str,
+    max_new_tokens: u64,
+    sampling: bml.llm.SamplingConfig,
+    seed: u64,
+    add_special_tokens: bool,
+    skip_special_tokens: bool,
+) -> bml.llm.GenerationOutput needs { CudaDriver } fails { bml.core.Error } {
+    let prompt_u32 = gen.tokenizer.encode(prompt, add_special_tokens)?
+    if prompt_u32.is_empty() {
+        fail bml.core.Error.EmptyInput
+    }
+    let prompt_u64 = std.Vec.with_capacity<u64>(prompt_u32.len())
+    for id in prompt_u32 {
+        prompt_u64.push(id.to_u64())
+    }
+    let eos_u64: Option<u64> = match gen.tokenizer.eos_id() {
+        .Some(eid) => .Some(eid.to_u64()),
+        .None => .None,
+    }
+    let gen_u64 = gen.model.generate_tokens(
+        prompt_u64.view_of(),
+        max_new_tokens,
+        sampling,
+        seed,
+        eos_u64,
+    )?
+    let gen_u32 = std.Vec.with_capacity<u32>(gen_u64.len())
+    for tok in gen_u64 {
+        gen_u32.push(tok.to_u32())
+    }
+    let text = gen.tokenizer.decode(gen_u32.view_of(), skip_special_tokens)?
+    bml.llm.GenerationOutput {
+        prompt_tokens: move prompt_u32,
+        generated_tokens: move gen_u32,
+        text,
+    }
+}
+
+/// Consume the linear `bml.gpu.TextGenerator` and release 100% of VRAM resources.
+pub fn TextGenerator.close(move gen: TextGenerator) needs { CudaDriver } {
+    let TextGenerator { model, tokenizer: _ } = move gen
+    LlamaModel.close(move model)
+}

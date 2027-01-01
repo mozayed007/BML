@@ -1,6 +1,8 @@
 /// End-to-end tests of `GpuComputeDriver` (`CudaDriverAdapter` on live Tesla T4 and
-/// `SimDriverAdapter` in deterministic pure-Blood mode) executing all 4 new `bml.ptx`
-/// LLM hot-op kernels (`rmsnorm_f32`, `rope_f32`, `swiglu_f32`, `dequant_gemv_q4_0_f32`)
+/// `SimDriverAdapter` in deterministic pure-Blood mode) executing all 9 `bml.ptx`
+/// LLM hot-op kernels (`rmsnorm_f32`, `rope_f32`, `rope_interleaved_f32`,
+/// `swiglu_f32`, `dequant_gemv_q4_0_f32`, `dequant_gemv_q8_0_f32`,
+/// `dequant_q8_0_to_f32`, `dequant_q4_0_to_f32`, `gqa_decode_attn_f32`)
 /// and verifying `< 1e-5` numerical parity against exact CPU `f64` references.
 namespace bml.gpu
 
@@ -39,6 +41,8 @@ priv fn run_all_llm_kernels_through_driver() -> () needs { GpuComputeDriver } fa
         _ => fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER },
     }
     let ptx_bytes = std.bytes.of_str(ptx_str)
+    // Verify 0B local memory spills across all 9 kernels in the emitted PTX module.
+    assert !sim_bytes_contains(ptx_bytes, std.bytes.of_str(".local"))
     assert GpuComputeDriver.device_name().len() > 0u64
 
     // -----------------------------------------------------------------------
@@ -271,9 +275,292 @@ priv fn run_all_llm_kernels_through_driver() -> () needs { GpuComputeDriver } fa
     let qo_bytes = std.Vec.filled<u8>(q_rows * 4u64, 0u8)
     GpuComputeDriver.download_bytes(d_qo, mut qo_bytes.view_of_mut())?
     drv_assert_close_f64(drv_bytes_to_f32_vec(qo_bytes.view_of()).view_of(), q_ref.view_of(), 1.0e-5)
+
+    run_extra_five_llm_kernels_through_driver(ptx_bytes, mut rng)?
 }
 
-test "GpuComputeDriver SimDriverAdapter executes all 4 bml.ptx LLM kernels deterministically with < 1e-5 f64 parity" {
+priv fn run_extra_five_llm_kernels_through_driver(
+    ptx_bytes: [u8],
+    mut rng: bml.core.SplitMix64,
+) -> () needs { GpuComputeDriver } fails { bml.core.Error } {
+    // -----------------------------------------------------------------------
+    // 5. rope_interleaved_f32: rows = 11, head_dim = 80 (half = 40 > 32)
+    //    Verify both forward (+1.0) parity and inverse (-1.0) round-trip.
+    // -----------------------------------------------------------------------
+    let k_rope_iv = GpuComputeDriver.load_ptx_kernel(ptx_bytes, bml.ptx.KERNEL_ROPE_INTERLEAVED_F32)?
+    let ri_rows: u64 = 11u64
+    let ri_dim: u64 = 80u64
+    let ri_half: u64 = ri_dim / 2u64
+
+    let ri_x = std.Vec.with_capacity<f32>(ri_rows * ri_dim)
+    let ri_cos = std.Vec.with_capacity<f32>(ri_rows * ri_half)
+    let ri_sin = std.Vec.with_capacity<f32>(ri_rows * ri_half)
+    for _ in 0..(ri_rows * ri_dim) {
+        ri_x.push((rng.next_f64() * 3.0 - 1.5).to_f32())
+    }
+    for r in 0..ri_rows {
+        for j in 0..ri_half {
+            let exponent = (2u64 * j).to_f64() / ri_dim.to_f64()
+            let theta = (r + 1u64).to_f64() * (-exponent * 9.210340371976184).exp()
+            ri_cos.push(theta.cos().to_f32())
+            ri_sin.push(theta.sin().to_f32())
+        }
+    }
+
+    let ri_ref = std.Vec.filled<f64>(ri_rows * ri_dim, 0.0)
+    for r in 0..ri_rows {
+        for j in 0..ri_half {
+            let x0 = ri_x[r * ri_dim + 2u64 * j].to_f64()
+            let x1 = ri_x[r * ri_dim + 2u64 * j + 1u64].to_f64()
+            let cv = ri_cos[r * ri_half + j].to_f64()
+            let sv = ri_sin[r * ri_half + j].to_f64()
+            ri_ref[r * ri_dim + 2u64 * j] = x0 * cv - x1 * sv
+            ri_ref[r * ri_dim + 2u64 * j + 1u64] = x1 * cv + x0 * sv
+        }
+    }
+
+    let d_ix = GpuComputeDriver.alloc_bytes(ri_rows * ri_dim * 4u64)?
+    defer GpuComputeDriver.free_bytes(d_ix)
+    let d_ic = GpuComputeDriver.alloc_bytes(ri_rows * ri_half * 4u64)?
+    defer GpuComputeDriver.free_bytes(d_ic)
+    let d_is = GpuComputeDriver.alloc_bytes(ri_rows * ri_half * 4u64)?
+    defer GpuComputeDriver.free_bytes(d_is)
+    let d_io = GpuComputeDriver.alloc_bytes(ri_rows * ri_dim * 4u64)?
+    defer GpuComputeDriver.free_bytes(d_io)
+    let d_ib = GpuComputeDriver.alloc_bytes(ri_rows * ri_dim * 4u64)?
+    defer GpuComputeDriver.free_bytes(d_ib)
+
+    GpuComputeDriver.upload_bytes(d_ix, drv_f32_slice_to_bytes(ri_x.view_of()).view_of())?
+    GpuComputeDriver.upload_bytes(d_ic, drv_f32_slice_to_bytes(ri_cos.view_of()).view_of())?
+    GpuComputeDriver.upload_bytes(d_is, drv_f32_slice_to_bytes(ri_sin.view_of()).view_of())?
+    GpuComputeDriver.launch_kernel(
+        k_rope_iv,
+        KernelLaunch.RowTernaryF32 { a: d_ix, b: d_ic, c: d_is, out: d_io, rows: ri_rows, cols: ri_dim, param: 1.0f32 },
+    )?
+    GpuComputeDriver.launch_kernel(
+        k_rope_iv,
+        KernelLaunch.RowTernaryF32 { a: d_io, b: d_ic, c: d_is, out: d_ib, rows: ri_rows, cols: ri_dim, param: -1.0f32 },
+    )?
+    GpuComputeDriver.sync()?
+
+    let io_bytes = std.Vec.filled<u8>(ri_rows * ri_dim * 4u64, 0u8)
+    GpuComputeDriver.download_bytes(d_io, mut io_bytes.view_of_mut())?
+    drv_assert_close_f64(drv_bytes_to_f32_vec(io_bytes.view_of()).view_of(), ri_ref.view_of(), 1.0e-5)
+
+    let ib_bytes = std.Vec.filled<u8>(ri_rows * ri_dim * 4u64, 0u8)
+    GpuComputeDriver.download_bytes(d_ib, mut ib_bytes.view_of_mut())?
+    let ri_x_f64 = std.Vec.with_capacity<f64>(ri_x.len())
+    for v in ri_x { ri_x_f64.push(v.to_f64()) }
+    drv_assert_close_f64(drv_bytes_to_f32_vec(ib_bytes.view_of()).view_of(), ri_x_f64.view_of(), 1.0e-5)
+
+    // -----------------------------------------------------------------------
+    // 6 & 7. dequant_gemv_q8_0_f32 + dequant_q8_0_to_f32:
+    //        out_rows = 17, n_blocks = 5 (K = 160), exercising -128..127 and zero/neg scales
+    // -----------------------------------------------------------------------
+    let k_q8_gemv = GpuComputeDriver.load_ptx_kernel(ptx_bytes, bml.ptx.KERNEL_DEQUANT_GEMV_Q8_0_F32)?
+    let k_q8_deq = GpuComputeDriver.load_ptx_kernel(ptx_bytes, bml.ptx.KERNEL_DEQUANT_Q8_0_TO_F32)?
+    let q8_rows: u64 = 17u64
+    let q8_blocks: u64 = 5u64
+    let q8_k: u64 = q8_blocks * 32u64
+    let q8_numel: u64 = q8_rows * q8_k
+    let w_q8 = std.Vec.with_capacity<u8>(q8_rows * q8_blocks * 34u64)
+
+    for r in 0..q8_rows {
+        for blk in 0..q8_blocks {
+            let sc_f32 = if r == 0u64 && blk == 0u64 {
+                0.0f32
+            } else if ((r + blk) & 1u64) == 0u64 {
+                (rng.next_f64() * 0.04 + 0.005).to_f32()
+            } else {
+                -(rng.next_f64() * 0.04 + 0.005).to_f32()
+            }
+            let h_bits = bml.ptx.f32_to_f16_bits(sc_f32)
+            w_q8.push((h_bits & 0xFFu16).to_u8())
+            w_q8.push((h_bits >> 8u16).to_u8())
+            for j in 0..32u64 {
+                let q_byte = if r == 1u64 && blk == 0u64 && j == 0u64 {
+                    128u8
+                } else if r == 1u64 && blk == 0u64 && j == 1u64 {
+                    127u8
+                } else {
+                    (rng.next_u64() & 0xFFu64).to_u8()
+                }
+                w_q8.push(q_byte)
+            }
+        }
+    }
+
+    let q8_x = std.Vec.with_capacity<f32>(q8_k)
+    for _ in 0..q8_k {
+        q8_x.push((rng.next_f64() * 2.0 - 1.0).to_f32())
+    }
+
+    let w8_deq = bml.torch.dequantize_q8_0(w_q8.view_of(), q8_numel)?
+    let w8_deq_f64 = std.Vec.with_capacity<f64>(q8_numel)
+    for v in w8_deq { w8_deq_f64.push(v.to_f64()) }
+    let q8_ref = std.Vec.filled<f64>(q8_rows, 0.0)
+    for r in 0..q8_rows {
+        let acc = 0.0
+        for c in 0..q8_k {
+            acc += w8_deq[r * q8_k + c].to_f64() * q8_x[c].to_f64()
+        }
+        q8_ref[r] = acc
+    }
+
+    let d_q8w = GpuComputeDriver.alloc_bytes(w_q8.len())?
+    defer GpuComputeDriver.free_bytes(d_q8w)
+    let d_q8x = GpuComputeDriver.alloc_bytes(q8_k * 4u64)?
+    defer GpuComputeDriver.free_bytes(d_q8x)
+    let d_q8o = GpuComputeDriver.alloc_bytes(q8_rows * 4u64)?
+    defer GpuComputeDriver.free_bytes(d_q8o)
+    let d_q8f = GpuComputeDriver.alloc_bytes(q8_numel * 4u64)?
+    defer GpuComputeDriver.free_bytes(d_q8f)
+
+    GpuComputeDriver.upload_bytes(d_q8w, w_q8.view_of())?
+    GpuComputeDriver.upload_bytes(d_q8x, drv_f32_slice_to_bytes(q8_x.view_of()).view_of())?
+    GpuComputeDriver.launch_kernel(
+        k_q8_gemv,
+        KernelLaunch.RowBinary { a: d_q8w, b: d_q8x, out: d_q8o, rows: q8_rows, cols: q8_blocks },
+    )?
+    GpuComputeDriver.launch_kernel(
+        k_q8_deq,
+        KernelLaunch.Unary { x: d_q8w, out: d_q8f, count: q8_numel },
+    )?
+    GpuComputeDriver.sync()?
+
+    let q8o_bytes = std.Vec.filled<u8>(q8_rows * 4u64, 0u8)
+    GpuComputeDriver.download_bytes(d_q8o, mut q8o_bytes.view_of_mut())?
+    drv_assert_close_f64(drv_bytes_to_f32_vec(q8o_bytes.view_of()).view_of(), q8_ref.view_of(), 1.0e-5)
+
+    let q8f_bytes = std.Vec.filled<u8>(q8_numel * 4u64, 0u8)
+    GpuComputeDriver.download_bytes(d_q8f, mut q8f_bytes.view_of_mut())?
+    drv_assert_close_f64(drv_bytes_to_f32_vec(q8f_bytes.view_of()).view_of(), w8_deq_f64.view_of(), 1.0e-5)
+
+    // -----------------------------------------------------------------------
+    // 8. dequant_q4_0_to_f32: 11 blocks = 352 elements matching bml.torch.dequantize_q4_0
+    // -----------------------------------------------------------------------
+    let k_q4_deq = GpuComputeDriver.load_ptx_kernel(ptx_bytes, bml.ptx.KERNEL_DEQUANT_Q4_0_TO_F32)?
+    let d4_blocks: u64 = 11u64
+    let d4_numel: u64 = d4_blocks * 32u64
+    let w4_raw = std.Vec.with_capacity<u8>(d4_blocks * 18u64)
+    for blk in 0..d4_blocks {
+        let sc = if blk == 0u64 { 0.0f32 } else { (rng.next_f64() * 0.8 - 0.4).to_f32() }
+        let hb = bml.ptx.f32_to_f16_bits(sc)
+        w4_raw.push((hb & 0xFFu16).to_u8())
+        w4_raw.push((hb >> 8u16).to_u8())
+        for _ in 0..16u64 {
+            w4_raw.push((rng.next_u64() & 0xFFu64).to_u8())
+        }
+    }
+    let w4_ref_f32 = bml.torch.dequantize_q4_0(w4_raw.view_of(), d4_numel)?
+    let w4_ref_f64 = std.Vec.with_capacity<f64>(d4_numel)
+    for v in w4_ref_f32 { w4_ref_f64.push(v.to_f64()) }
+
+    let d_w4r = GpuComputeDriver.alloc_bytes(w4_raw.len())?
+    defer GpuComputeDriver.free_bytes(d_w4r)
+    let d_w4f = GpuComputeDriver.alloc_bytes(d4_numel * 4u64)?
+    defer GpuComputeDriver.free_bytes(d_w4f)
+    GpuComputeDriver.upload_bytes(d_w4r, w4_raw.view_of())?
+    GpuComputeDriver.launch_kernel(
+        k_q4_deq,
+        KernelLaunch.Unary { x: d_w4r, out: d_w4f, count: d4_numel },
+    )?
+    GpuComputeDriver.sync()?
+    let w4f_bytes = std.Vec.filled<u8>(d4_numel * 4u64, 0u8)
+    GpuComputeDriver.download_bytes(d_w4f, mut w4f_bytes.view_of_mut())?
+    drv_assert_close_f64(drv_bytes_to_f32_vec(w4f_bytes.view_of()).view_of(), w4_ref_f64.view_of(), 1.0e-5)
+
+    // -----------------------------------------------------------------------
+    // 9. gqa_decode_attn_f32: n_heads = 6, n_kv_heads = 2, head_dim = 40 (> 32),
+    //    cache_len = 9 (and also verify cache_len = 1 edge case).
+    // -----------------------------------------------------------------------
+    let k_gqa = GpuComputeDriver.load_ptx_kernel(ptx_bytes, bml.ptx.KERNEL_GQA_DECODE_ATTN_F32)?
+    let n_heads: u64 = 6u64
+    let n_kv_heads: u64 = 2u64
+    let head_dim: u64 = 40u64
+    let cache_len: u64 = 9u64
+    let kv_dim: u64 = n_kv_heads * head_dim
+    let scale_f64 = 1.0 / head_dim.to_f64().sqrt()
+    let scale_f32 = scale_f64.to_f32()
+
+    let gqa_q = std.Vec.with_capacity<f32>(n_heads * head_dim)
+    let gqa_k = std.Vec.with_capacity<f32>(cache_len * kv_dim)
+    let gqa_v = std.Vec.with_capacity<f32>(cache_len * kv_dim)
+    for _ in 0..(n_heads * head_dim) { gqa_q.push((rng.next_f64() * 2.0 - 1.0).to_f32()) }
+    for _ in 0..(cache_len * kv_dim) { gqa_k.push((rng.next_f64() * 2.0 - 1.0).to_f32()) }
+    for _ in 0..(cache_len * kv_dim) { gqa_v.push((rng.next_f64() * 2.0 - 1.0).to_f32()) }
+
+    let gqa_ref = std.Vec.filled<f64>(n_heads * head_dim, 0.0)
+    for h in 0..n_heads {
+        let kv_h = (h * n_kv_heads) / n_heads
+        let scs = std.Vec.filled<f64>(cache_len, 0.0)
+        let mx = 0.0
+        for t in 0..cache_len {
+            let dot = 0.0
+            for d in 0..head_dim {
+                dot += gqa_q[h * head_dim + d].to_f64() * gqa_k[t * kv_dim + kv_h * head_dim + d].to_f64()
+            }
+            let sc = dot * scale_f32.to_f64()
+            scs[t] = sc
+            if t == 0u64 || sc > mx { mx = sc }
+        }
+        let s_exp = 0.0
+        for t in 0..cache_len {
+            let e = (scs[t] - mx).exp()
+            scs[t] = e
+            s_exp += e
+        }
+        for d in 0..head_dim {
+            let acc = 0.0
+            for t in 0..cache_len {
+                acc += (scs[t] / s_exp) * gqa_v[t * kv_dim + kv_h * head_dim + d].to_f64()
+            }
+            gqa_ref[h * head_dim + d] = acc
+        }
+    }
+
+    let d_gq = GpuComputeDriver.alloc_bytes(n_heads * head_dim * 4u64)?
+    defer GpuComputeDriver.free_bytes(d_gq)
+    let d_gk = GpuComputeDriver.alloc_bytes(cache_len * kv_dim * 4u64)?
+    defer GpuComputeDriver.free_bytes(d_gk)
+    let d_gv = GpuComputeDriver.alloc_bytes(cache_len * kv_dim * 4u64)?
+    defer GpuComputeDriver.free_bytes(d_gv)
+    let d_go = GpuComputeDriver.alloc_bytes(n_heads * head_dim * 4u64)?
+    defer GpuComputeDriver.free_bytes(d_go)
+
+    GpuComputeDriver.upload_bytes(d_gq, drv_f32_slice_to_bytes(gqa_q.view_of()).view_of())?
+    GpuComputeDriver.upload_bytes(d_gk, drv_f32_slice_to_bytes(gqa_k.view_of()).view_of())?
+    GpuComputeDriver.upload_bytes(d_gv, drv_f32_slice_to_bytes(gqa_v.view_of()).view_of())?
+    let packed_cfg = (head_dim & 0xFFFFu64) | ((n_kv_heads & 0xFFFFu64) << 16u64) | (cache_len << 32u64)
+    GpuComputeDriver.launch_kernel(
+        k_gqa,
+        KernelLaunch.RowTernaryF32 { a: d_gq, b: d_gk, c: d_gv, out: d_go, rows: n_heads, cols: packed_cfg, param: scale_f32 },
+    )?
+    GpuComputeDriver.sync()?
+
+    let go_bytes = std.Vec.filled<u8>(n_heads * head_dim * 4u64, 0u8)
+    GpuComputeDriver.download_bytes(d_go, mut go_bytes.view_of_mut())?
+    drv_assert_close_f64(drv_bytes_to_f32_vec(go_bytes.view_of()).view_of(), gqa_ref.view_of(), 1.0e-5)
+
+    // Verify cache_len = 1 returns exact v[0] for each head's kv_h.
+    let packed_1 = (head_dim & 0xFFFFu64) | ((n_kv_heads & 0xFFFFu64) << 16u64) | (1u64 << 32u64)
+    GpuComputeDriver.launch_kernel(
+        k_gqa,
+        KernelLaunch.RowTernaryF32 { a: d_gq, b: d_gk, c: d_gv, out: d_go, rows: n_heads, cols: packed_1, param: scale_f32 },
+    )?
+    GpuComputeDriver.sync()?
+    GpuComputeDriver.download_bytes(d_go, mut go_bytes.view_of_mut())?
+    let gqa_ref1 = std.Vec.filled<f64>(n_heads * head_dim, 0.0)
+    for h in 0..n_heads {
+        let kv_h = (h * n_kv_heads) / n_heads
+        for d in 0..head_dim {
+            gqa_ref1[h * head_dim + d] = gqa_v[kv_h * head_dim + d].to_f64()
+        }
+    }
+    drv_assert_close_f64(drv_bytes_to_f32_vec(go_bytes.view_of()).view_of(), gqa_ref1.view_of(), 1.0e-5)
+}
+
+test "GpuComputeDriver SimDriverAdapter executes all 9 bml.ptx LLM kernels deterministically with < 1e-5 f64 parity" {
     provide { SimDriverAdapter } {
         assert GpuComputeDriver.device_name() == "bml.gpu.SimDriver"
         run_all_llm_kernels_through_driver()?
@@ -302,7 +589,7 @@ test "GpuComputeDriver SimDriverAdapter executes all 4 bml.ptx LLM kernels deter
     }
 }
 
-test "GpuComputeDriver CudaDriverAdapter executes all 4 bml.ptx LLM kernels on live GPU with < 1e-5 f64 parity" {
+test "GpuComputeDriver CudaDriverAdapter executes all 9 bml.ptx LLM kernels on live GPU with < 1e-5 f64 parity" {
     provide { LiveCuda } {
         if !probe_cuda().available { return }
         provide { CudaDriverAdapter } {

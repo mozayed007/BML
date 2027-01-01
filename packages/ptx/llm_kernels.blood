@@ -3,6 +3,11 @@
 /// - `rope_f32`: NeoX half-split rotary positional embedding (forward & inverse via `sign`)
 /// - `swiglu_f32`: fused `silu(gate) * up` with overflow-safe sigmoid
 /// - `dequant_gemv_q4_0_f32`: fused GGML `Q4_0` block dequantization + warp-parallel dot product
+/// - `rope_interleaved_f32`: interleaved even/odd pair rotary positional embedding
+/// - `dequant_gemv_q8_0_f32`: fused GGML `Q8_0` block dequantization + warp-parallel dot product
+/// - `dequant_q8_0_to_f32`: 1D grid-stride GGML `Q8_0` block dequantization to `f32`
+/// - `dequant_q4_0_to_f32`: 1D grid-stride GGML `Q4_0` block dequantization to `f32`
+/// - `gqa_decode_attn_f32`: warp-per-head grouped-query decode attention with online softmax
 ///
 /// Strictly `caps: []`, `deps: []`, zero FFI. Targets `.version 7.0` / `.target sm_70`
 /// so all kernels JIT-compile and execute identically on Volta (`sm_70`), Turing/Tesla T4
@@ -14,9 +19,17 @@ pub const KERNEL_RMSNORM_F32: str = "rmsnorm_f32"
 pub const KERNEL_ROPE_F32: str = "rope_f32"
 pub const KERNEL_SWIGLU_F32: str = "swiglu_f32"
 pub const KERNEL_DEQUANT_GEMV_Q4_0_F32: str = "dequant_gemv_q4_0_f32"
+pub const KERNEL_ROPE_INTERLEAVED_F32: str = "rope_interleaved_f32"
+pub const KERNEL_DEQUANT_GEMV_Q8_0_F32: str = "dequant_gemv_q8_0_f32"
+pub const KERNEL_DEQUANT_Q8_0_TO_F32: str = "dequant_q8_0_to_f32"
+pub const KERNEL_DEQUANT_Q4_0_TO_F32: str = "dequant_q4_0_to_f32"
+pub const KERNEL_GQA_DECODE_ATTN_F32: str = "gqa_decode_attn_f32"
 
 priv const LLM_LOG2E_F32: f32 = 1.4426950408889634f32
 priv const LLM_Q4_0_BLOCK_BYTES: u64 = 18u64
+priv const LLM_Q8_0_BLOCK_BYTES: u64 = 34u64
+priv const LLM_EXP_MIN_ARG_F32: f32 = -80.0f32
+priv const LLM_NEG_INF_INIT_F32: f32 = -3.4028234e38f32
 
 priv fn llm_addr_f32(mut kb: KernelBuilder, base: VReg, idx_u64: VReg) -> VReg {
     let off = kb.reg(.B64)
@@ -449,18 +462,569 @@ priv fn emit_dequant_gemv_q4_0_f32(mut mb: ModuleBuilder) {
     mb.add_kernel(move kb.finish())
 }
 
-/// Build the typed `bml.ptx` IR module for all 4 `sm_70+` (PTX ISA 7.0) LLM kernels.
+// ---------------------------------------------------------------------------
+// Shared helpers for Q8_0 signed-byte conversion and underflow-safe exp
+// ---------------------------------------------------------------------------
+
+priv fn llm_u8_to_signed_f32(mut kb: KernelBuilder, q_raw: VReg, c128: VReg, c256: VReg) -> VReg {
+    let p_neg = kb.reg(.Pred)
+    kb.setp(.Ge, .U32, p_neg, q_raw, c128)
+    let qf_u = kb.reg(.F32)
+    kb.push(Inst.Cvt { rm: .Rn, satfinite: false, dst_ty: .F32, src_ty: .U32, dst: qf_u, src: q_raw })
+    let qf_neg = kb.reg(.F32)
+    kb.bin(.Sub, .Rn, .F32, qf_neg, qf_u, c256)
+    let qf = kb.reg(.F32)
+    kb.selp(.F32, qf, qf_neg, qf_u, p_neg)
+    qf
+}
+
+priv fn llm_clamped_exp_f32(
+    mut kb: KernelBuilder,
+    diff: VReg,
+    neg80: VReg,
+    zero_f: VReg,
+    log2e: VReg,
+) -> VReg {
+    let p_under = kb.reg(.Pred)
+    kb.setp(.Lt, .F32, p_under, diff, neg80)
+    let scaled = kb.reg(.F32)
+    kb.bin(.Mul, .Rn, .F32, scaled, diff, log2e)
+    let ex = kb.reg(.F32)
+    kb.unary(.Ex2Approx, .F32, ex, scaled)
+    let res = kb.reg(.F32)
+    kb.selp(.F32, res, zero_f, ex, p_under)
+    res
+}
+
+// ---------------------------------------------------------------------------
+// 5. Interleaved RoPE:
+//    out[r, 2*j]     = x[r, 2*j] * cos[r, j] - x[r, 2*j + 1] * (sin[r, j] * sign)
+//    out[r, 2*j + 1] = x[r, 2*j + 1] * cos[r, j] + x[r, 2*j] * (sin[r, j] * sign)
+//    Launch ABI: launch_layernorm_affine_fwd (1 warp per row, 256 threads/block)
+// ---------------------------------------------------------------------------
+
+priv fn emit_rope_interleaved_f32(mut mb: ModuleBuilder) {
+    let kb = KernelBuilder.new(KERNEL_ROPE_INTERLEAVED_F32)
+    kb.add_param("param_x", .U64)
+    kb.add_param("param_cos", .U64)
+    kb.add_param("param_sin", .U64)
+    kb.add_param("param_out", .U64)
+    kb.add_param("param_rows", .U64)
+    kb.add_param("param_cols", .U64)
+    kb.add_param("param_sign", .F32)
+
+    let g_x = kb.cvta_global(kb.ld_param(.U64, "param_x"))
+    let g_cos = kb.cvta_global(kb.ld_param(.U64, "param_cos"))
+    let g_sin = kb.cvta_global(kb.ld_param(.U64, "param_sin"))
+    let g_out = kb.cvta_global(kb.ld_param(.U64, "param_out"))
+    let rows = kb.ld_param(.U64, "param_rows")
+    let cols = kb.ld_param(.U64, "param_cols")
+    let sign = kb.ld_param(.F32, "param_sign")
+
+    let (_, lane, row, num_warps) = llm_warp_row_setup(mut kb)
+    let half = kb.reg(.B64)
+    kb.bin_imm_u64(.Shr, .U64, half, cols, 1u64)
+
+    let l_row = kb.fresh_label("L_rope_iv_row")
+    let l_done = kb.fresh_label("L_rope_iv_done")
+    kb.label(l_row)
+    let p_row = kb.reg(.Pred)
+    kb.setp(.Ge, .U64, p_row, row, rows)
+    kb.bra_if(p_row, l_done)
+
+    let row_off = kb.reg(.B64)
+    let cs_off = kb.reg(.B64)
+    kb.bin(.MulLo, .Implicit, .U64, row_off, row, cols)
+    kb.bin(.MulLo, .Implicit, .U64, cs_off, row, half)
+
+    let j = kb.reg(.B64)
+    kb.push(Inst.MovReg { dst: j, ty: .U64, src: lane })
+    let l_j = kb.fresh_label("L_rope_iv_j")
+    let l_j_end = kb.fresh_label("L_rope_iv_j_end")
+    kb.label(l_j)
+    let p_j = kb.reg(.Pred)
+    kb.setp(.Ge, .U64, p_j, j, half)
+    kb.bra_if(p_j, l_j_end)
+
+    let j2 = kb.reg(.B64)
+    kb.bin_imm_u64(.Shl, .B64, j2, j, 1u64)
+    let idx0 = kb.reg(.B64)
+    let idx1 = kb.reg(.B64)
+    let cs_idx = kb.reg(.B64)
+    kb.bin(.Add, .Implicit, .U64, idx0, row_off, j2)
+    kb.bin_imm_u64(.Add, .U64, idx1, idx0, 1u64)
+    kb.bin(.Add, .Implicit, .U64, cs_idx, cs_off, j)
+
+    let x0 = llm_ld_f32(mut kb, llm_addr_f32(mut kb, g_x, idx0))
+    let x1 = llm_ld_f32(mut kb, llm_addr_f32(mut kb, g_x, idx1))
+    let c_val = llm_ld_f32(mut kb, llm_addr_f32(mut kb, g_cos, cs_idx))
+    let s_raw = llm_ld_f32(mut kb, llm_addr_f32(mut kb, g_sin, cs_idx))
+    let s_val = kb.reg(.F32)
+    kb.bin(.Mul, .Rn, .F32, s_val, s_raw, sign)
+    let neg_s = kb.reg(.F32)
+    kb.unary(.Neg, .F32, neg_s, s_val)
+
+    let x1_ns = kb.reg(.F32)
+    kb.bin(.Mul, .Rn, .F32, x1_ns, x1, neg_s)
+    let y0 = kb.reg(.F32)
+    kb.fma(.F32, y0, x0, c_val, x1_ns)
+
+    let x0_s = kb.reg(.F32)
+    kb.bin(.Mul, .Rn, .F32, x0_s, x0, s_val)
+    let y1 = kb.reg(.F32)
+    kb.fma(.F32, y1, x1, c_val, x0_s)
+
+    llm_st_f32(mut kb, llm_addr_f32(mut kb, g_out, idx0), y0)
+    llm_st_f32(mut kb, llm_addr_f32(mut kb, g_out, idx1), y1)
+
+    kb.bin_imm_u64(.Add, .U64, j, j, 32u64)
+    kb.bra(l_j)
+    kb.label(l_j_end)
+
+    kb.bin(.Add, .Implicit, .U64, row, row, num_warps)
+    kb.bra(l_row)
+    kb.label(l_done)
+    kb.ret()
+    mb.add_kernel(move kb.finish())
+}
+
+// ---------------------------------------------------------------------------
+// 6. Fused Q8_0 Dequant + GEMV:
+//    Each GGML Q8_0 block is 34 bytes for 32 elements:
+//      bytes [0..2):  f16 little-endian scale d
+//      bytes [2..34): 32 signed two's-complement i8 quants qs[0..32]
+//        elem j (0..31) = d * i8(qs[j])
+//    Launch ABI: launch_row_binary (1 warp per output row, 256 threads/block)
+// ---------------------------------------------------------------------------
+
+priv fn emit_dequant_gemv_q8_0_f32(mut mb: ModuleBuilder) {
+    let kb = KernelBuilder.new(KERNEL_DEQUANT_GEMV_Q8_0_F32)
+    kb.add_param("param_w_q8", .U64)
+    kb.add_param("param_x", .U64)
+    kb.add_param("param_out", .U64)
+    kb.add_param("param_rows", .U64)
+    kb.add_param("param_n_blocks", .U64)
+
+    let g_w = kb.cvta_global(kb.ld_param(.U64, "param_w_q8"))
+    let g_x = kb.cvta_global(kb.ld_param(.U64, "param_x"))
+    let g_out = kb.cvta_global(kb.ld_param(.U64, "param_out"))
+    let rows = kb.ld_param(.U64, "param_rows")
+    let n_blocks = kb.ld_param(.U64, "param_n_blocks")
+
+    let (_, lane64, row, num_warps) = llm_warp_row_setup(mut kb)
+    let qs_off = kb.reg(.B64)
+    kb.bin_imm_u64(.Add, .U64, qs_off, lane64, 2u64)
+
+    let blk_bytes = kb.mov_u64(LLM_Q8_0_BLOCK_BYTES)
+    let c128 = kb.mov_u32(128u32)
+    let c256 = kb.mov_f32(256.0f32)
+
+    let l_row = kb.fresh_label("L_q8_row")
+    let l_done = kb.fresh_label("L_q8_done")
+    kb.label(l_row)
+    let p_row = kb.reg(.Pred)
+    kb.setp(.Ge, .U64, p_row, row, rows)
+    kb.bra_if(p_row, l_done)
+
+    let row_blk_base = kb.reg(.B64)
+    kb.bin(.MulLo, .Implicit, .U64, row_blk_base, row, n_blocks)
+
+    let acc = kb.mov_f32(0.0f32)
+    let blk = kb.mov_u64(0u64)
+    let l_blk = kb.fresh_label("L_q8_blk")
+    let l_blk_end = kb.fresh_label("L_q8_blk_end")
+    kb.label(l_blk)
+    let p_blk = kb.reg(.Pred)
+    kb.setp(.Ge, .U64, p_blk, blk, n_blocks)
+    kb.bra_if(p_blk, l_blk_end)
+
+    let blk_idx = kb.reg(.B64)
+    kb.bin(.Add, .Implicit, .U64, blk_idx, row_blk_base, blk)
+    let blk_byte_off = kb.reg(.B64)
+    kb.bin(.MulLo, .Implicit, .U64, blk_byte_off, blk_idx, blk_bytes)
+    let blk_ptr = kb.reg(.B64)
+    kb.bin(.Add, .Implicit, .U64, blk_ptr, g_w, blk_byte_off)
+
+    let h_scale = kb.reg(.B16)
+    kb.push(Inst.Ld { pred: .None, space: .Global, ty: .B16, dst: h_scale, addr: blk_ptr, offset: 0i32 })
+    let f_scale = kb.reg(.F32)
+    kb.push(Inst.Cvt { rm: .Implicit, satfinite: false, dst_ty: .F32, src_ty: .F16, dst: f_scale, src: h_scale })
+
+    let qs_ptr = kb.reg(.B64)
+    kb.bin(.Add, .Implicit, .U64, qs_ptr, blk_ptr, qs_off)
+    let q_raw = kb.reg(.B32)
+    kb.push(Inst.Ld { pred: .None, space: .Global, ty: .U8, dst: q_raw, addr: qs_ptr, offset: 0i32 })
+    let qf = llm_u8_to_signed_f32(mut kb, q_raw, c128, c256)
+    let w_f32 = kb.reg(.F32)
+    kb.bin(.Mul, .Rn, .F32, w_f32, qf, f_scale)
+
+    let x_base = kb.reg(.B64)
+    kb.bin_imm_u64(.Shl, .B64, x_base, blk, 5u64)
+    let x_idx = kb.reg(.B64)
+    kb.bin(.Add, .Implicit, .U64, x_idx, x_base, lane64)
+    let x_val = llm_ld_f32(mut kb, llm_addr_f32(mut kb, g_x, x_idx))
+    kb.fma(.F32, acc, w_f32, x_val, acc)
+
+    kb.bin_imm_u64(.Add, .U64, blk, blk, 1u64)
+    kb.bra(l_blk)
+    kb.label(l_blk_end)
+
+    let dot = llm_warp_reduce_sum_f32(mut kb, acc)
+    let p_l0 = kb.reg(.Pred)
+    kb.setp_imm_u64(.Eq, .U64, p_l0, lane64, 0u64)
+    let out_addr = llm_addr_f32(mut kb, g_out, row)
+    kb.push(Inst.St { pred: .Some(p_l0), space: .Global, ty: .F32, addr: out_addr, offset: 0i32, src: dot })
+
+    kb.bin(.Add, .Implicit, .U64, row, row, num_warps)
+    kb.bra(l_row)
+    kb.label(l_done)
+    kb.ret()
+    mb.add_kernel(move kb.finish())
+}
+
+// ---------------------------------------------------------------------------
+// 7. Standalone Q8_0 Dequant to f32:
+//    Launch ABI: launch_unary (1D grid-stride, 256 threads/block)
+// ---------------------------------------------------------------------------
+
+priv fn emit_dequant_q8_0_to_f32(mut mb: ModuleBuilder) {
+    let kb = KernelBuilder.new(KERNEL_DEQUANT_Q8_0_TO_F32)
+    kb.add_param("param_w_q8", .U64)
+    kb.add_param("param_out", .U64)
+    kb.add_param("param_numel", .U64)
+
+    let g_w = kb.cvta_global(kb.ld_param(.U64, "param_w_q8"))
+    let g_out = kb.cvta_global(kb.ld_param(.U64, "param_out"))
+    let numel = kb.ld_param(.U64, "param_numel")
+
+    let (i, stride) = llm_grid_1d_setup(mut kb)
+    let blk_bytes = kb.mov_u64(LLM_Q8_0_BLOCK_BYTES)
+    let c128 = kb.mov_u32(128u32)
+    let c256 = kb.mov_f32(256.0f32)
+
+    let l_lp = kb.fresh_label("L_dq8_lp")
+    let l_dn = kb.fresh_label("L_dq8_dn")
+    kb.label(l_lp)
+    let p_end = kb.reg(.Pred)
+    kb.setp(.Ge, .U64, p_end, i, numel)
+    kb.bra_if(p_end, l_dn)
+
+    let blk = kb.reg(.B64)
+    let elem = kb.reg(.B64)
+    kb.bin_imm_u64(.Shr, .U64, blk, i, 5u64)
+    kb.bin_imm_u64(.And, .B64, elem, i, 31u64)
+
+    let blk_byte_off = kb.reg(.B64)
+    kb.bin(.MulLo, .Implicit, .U64, blk_byte_off, blk, blk_bytes)
+    let blk_ptr = kb.reg(.B64)
+    kb.bin(.Add, .Implicit, .U64, blk_ptr, g_w, blk_byte_off)
+
+    let h_scale = kb.reg(.B16)
+    kb.push(Inst.Ld { pred: .None, space: .Global, ty: .B16, dst: h_scale, addr: blk_ptr, offset: 0i32 })
+    let f_scale = kb.reg(.F32)
+    kb.push(Inst.Cvt { rm: .Implicit, satfinite: false, dst_ty: .F32, src_ty: .F16, dst: f_scale, src: h_scale })
+
+    let qs_off = kb.reg(.B64)
+    kb.bin_imm_u64(.Add, .U64, qs_off, elem, 2u64)
+    let qs_ptr = kb.reg(.B64)
+    kb.bin(.Add, .Implicit, .U64, qs_ptr, blk_ptr, qs_off)
+    let q_raw = kb.reg(.B32)
+    kb.push(Inst.Ld { pred: .None, space: .Global, ty: .U8, dst: q_raw, addr: qs_ptr, offset: 0i32 })
+    let qf = llm_u8_to_signed_f32(mut kb, q_raw, c128, c256)
+    let w_f32 = kb.reg(.F32)
+    kb.bin(.Mul, .Rn, .F32, w_f32, qf, f_scale)
+    llm_st_f32(mut kb, llm_addr_f32(mut kb, g_out, i), w_f32)
+
+    kb.bin(.Add, .Implicit, .U64, i, i, stride)
+    kb.bra(l_lp)
+    kb.label(l_dn)
+    kb.ret()
+    mb.add_kernel(move kb.finish())
+}
+
+// ---------------------------------------------------------------------------
+// 8. Standalone Q4_0 Dequant to f32:
+//    Launch ABI: launch_unary (1D grid-stride, 256 threads/block)
+// ---------------------------------------------------------------------------
+
+priv fn emit_dequant_q4_0_to_f32(mut mb: ModuleBuilder) {
+    let kb = KernelBuilder.new(KERNEL_DEQUANT_Q4_0_TO_F32)
+    kb.add_param("param_w_q4", .U64)
+    kb.add_param("param_out", .U64)
+    kb.add_param("param_numel", .U64)
+
+    let g_w = kb.cvta_global(kb.ld_param(.U64, "param_w_q4"))
+    let g_out = kb.cvta_global(kb.ld_param(.U64, "param_out"))
+    let numel = kb.ld_param(.U64, "param_numel")
+
+    let (i, stride) = llm_grid_1d_setup(mut kb)
+    let blk_bytes = kb.mov_u64(LLM_Q4_0_BLOCK_BYTES)
+    let c0 = kb.mov_u32(0u32)
+    let c4 = kb.mov_u32(4u32)
+    let c15 = kb.mov_u32(15u32)
+    let neg8 = kb.mov_f32(-8.0f32)
+
+    let l_lp = kb.fresh_label("L_dq4_lp")
+    let l_dn = kb.fresh_label("L_dq4_dn")
+    kb.label(l_lp)
+    let p_end = kb.reg(.Pred)
+    kb.setp(.Ge, .U64, p_end, i, numel)
+    kb.bra_if(p_end, l_dn)
+
+    let blk = kb.reg(.B64)
+    let elem = kb.reg(.B64)
+    kb.bin_imm_u64(.Shr, .U64, blk, i, 5u64)
+    kb.bin_imm_u64(.And, .B64, elem, i, 31u64)
+
+    let blk_byte_off = kb.reg(.B64)
+    kb.bin(.MulLo, .Implicit, .U64, blk_byte_off, blk, blk_bytes)
+    let blk_ptr = kb.reg(.B64)
+    kb.bin(.Add, .Implicit, .U64, blk_ptr, g_w, blk_byte_off)
+
+    let h_scale = kb.reg(.B16)
+    kb.push(Inst.Ld { pred: .None, space: .Global, ty: .B16, dst: h_scale, addr: blk_ptr, offset: 0i32 })
+    let f_scale = kb.reg(.F32)
+    kb.push(Inst.Cvt { rm: .Implicit, satfinite: false, dst_ty: .F32, src_ty: .F16, dst: f_scale, src: h_scale })
+
+    let j_u64 = kb.reg(.B64)
+    kb.bin_imm_u64(.And, .B64, j_u64, elem, 15u64)
+    let qs_off = kb.reg(.B64)
+    kb.bin_imm_u64(.Add, .U64, qs_off, j_u64, 2u64)
+    let qs_ptr = kb.reg(.B64)
+    kb.bin(.Add, .Implicit, .U64, qs_ptr, blk_ptr, qs_off)
+
+    let packed = kb.reg(.B32)
+    kb.push(Inst.Ld { pred: .None, space: .Global, ty: .U8, dst: packed, addr: qs_ptr, offset: 0i32 })
+    let p_hi = kb.reg(.Pred)
+    kb.setp_imm_u64(.Ge, .U64, p_hi, elem, 16u64)
+    let nib_shift = kb.reg(.B32)
+    kb.selp(.U32, nib_shift, c4, c0, p_hi)
+    let shifted = kb.reg(.B32)
+    kb.bin(.Shr, .Implicit, .U32, shifted, packed, nib_shift)
+    let nib_u32 = kb.reg(.B32)
+    kb.bin(.And, .Implicit, .B32, nib_u32, shifted, c15)
+    let nib_f32 = kb.reg(.F32)
+    kb.push(Inst.Cvt { rm: .Rn, satfinite: false, dst_ty: .F32, src_ty: .U32, dst: nib_f32, src: nib_u32 })
+    let q_f32 = kb.reg(.F32)
+    kb.bin(.Add, .Rn, .F32, q_f32, nib_f32, neg8)
+    let w_f32 = kb.reg(.F32)
+    kb.bin(.Mul, .Rn, .F32, w_f32, q_f32, f_scale)
+    llm_st_f32(mut kb, llm_addr_f32(mut kb, g_out, i), w_f32)
+
+    kb.bin(.Add, .Implicit, .U64, i, i, stride)
+    kb.bra(l_lp)
+    kb.label(l_dn)
+    kb.ret()
+    mb.add_kernel(move kb.finish())
+}
+
+// ---------------------------------------------------------------------------
+// 9. Grouped-Query Decode Attention with Online Softmax:
+//    param_packed_cfg: head_dim = bits[0..16), n_kv_heads = bits[16..32),
+//                      cache_len = bits[32..64).
+//    q, out:          [n_heads, head_dim]
+//    k_cache, v_cache: [max_seq_len, n_kv_heads * head_dim]
+//    Launch ABI: launch_layernorm_affine_fwd (1 warp per query head, 256 threads/block)
+// ---------------------------------------------------------------------------
+
+priv fn emit_gqa_decode_attn_f32(mut mb: ModuleBuilder) {
+    let kb = KernelBuilder.new(KERNEL_GQA_DECODE_ATTN_F32)
+    kb.add_param("param_q", .U64)
+    kb.add_param("param_k_cache", .U64)
+    kb.add_param("param_v_cache", .U64)
+    kb.add_param("param_out", .U64)
+    kb.add_param("param_n_heads", .U64)
+    kb.add_param("param_packed_cfg", .U64)
+    kb.add_param("param_scale", .F32)
+
+    let g_q = kb.cvta_global(kb.ld_param(.U64, "param_q"))
+    let g_k = kb.cvta_global(kb.ld_param(.U64, "param_k_cache"))
+    let g_v = kb.cvta_global(kb.ld_param(.U64, "param_v_cache"))
+    let g_out = kb.cvta_global(kb.ld_param(.U64, "param_out"))
+    let n_heads = kb.ld_param(.U64, "param_n_heads")
+    let packed_cfg = kb.ld_param(.U64, "param_packed_cfg")
+    let scale = kb.ld_param(.F32, "param_scale")
+
+    let (_, lane, h, num_warps) = llm_warp_row_setup(mut kb)
+
+    let head_dim = kb.reg(.B64)
+    let tmp_kv = kb.reg(.B64)
+    let n_kv_heads = kb.reg(.B64)
+    let cache_len = kb.reg(.B64)
+    kb.bin_imm_u64(.And, .B64, head_dim, packed_cfg, 0xFFFFu64)
+    kb.bin_imm_u64(.Shr, .U64, tmp_kv, packed_cfg, 16u64)
+    kb.bin_imm_u64(.And, .B64, n_kv_heads, tmp_kv, 0xFFFFu64)
+    kb.bin_imm_u64(.Shr, .U64, cache_len, packed_cfg, 32u64)
+
+    let kv_dim = kb.reg(.B64)
+    kb.bin(.MulLo, .Implicit, .U64, kv_dim, n_kv_heads, head_dim)
+
+    let zero_f = kb.mov_f32(0.0f32)
+    let neg80 = kb.mov_f32(LLM_EXP_MIN_ARG_F32)
+    let log2e = kb.mov_f32(LLM_LOG2E_F32)
+    let neg_init_m = kb.mov_f32(LLM_NEG_INF_INIT_F32)
+
+    let l_h = kb.fresh_label("L_gqa_h")
+    let l_done = kb.fresh_label("L_gqa_done")
+    kb.label(l_h)
+    let p_h = kb.reg(.Pred)
+    kb.setp(.Ge, .U64, p_h, h, n_heads)
+    kb.bra_if(p_h, l_done)
+
+    let h_mul_kv = kb.reg(.B64)
+    kb.bin(.MulLo, .Implicit, .U64, h_mul_kv, h, n_kv_heads)
+    let kv_h = kb.reg(.B64)
+    kb.bin(.Div, .Implicit, .U64, kv_h, h_mul_kv, n_heads)
+
+    let q_base = kb.reg(.B64)
+    kb.bin(.MulLo, .Implicit, .U64, q_base, h, head_dim)
+    let kv_step_off = kb.reg(.B64)
+    kb.bin(.MulLo, .Implicit, .U64, kv_step_off, kv_h, head_dim)
+
+    // Zero-initialize out[h, 0..head_dim] so online softmax accumulates in place.
+    let d0 = kb.reg(.B64)
+    kb.push(Inst.MovReg { dst: d0, ty: .U64, src: lane })
+    let l_z = kb.fresh_label("L_gqa_z")
+    let l_z_end = kb.fresh_label("L_gqa_z_end")
+    kb.label(l_z)
+    let p_z = kb.reg(.Pred)
+    kb.setp(.Ge, .U64, p_z, d0, head_dim)
+    kb.bra_if(p_z, l_z_end)
+    let z_idx = kb.reg(.B64)
+    kb.bin(.Add, .Implicit, .U64, z_idx, q_base, d0)
+    llm_st_f32(mut kb, llm_addr_f32(mut kb, g_out, z_idx), zero_f)
+    kb.bin_imm_u64(.Add, .U64, d0, d0, 32u64)
+    kb.bra(l_z)
+    kb.label(l_z_end)
+
+    let m_i = kb.reg(.F32)
+    let l_i = kb.reg(.F32)
+    kb.push(Inst.MovReg { dst: m_i, ty: .F32, src: neg_init_m })
+    kb.push(Inst.MovReg { dst: l_i, ty: .F32, src: zero_f })
+
+    // Online softmax loop over cached token positions t in 0..cache_len.
+    let t = kb.mov_u64(0u64)
+    let l_t = kb.fresh_label("L_gqa_t")
+    let l_t_end = kb.fresh_label("L_gqa_t_end")
+    kb.label(l_t)
+    let p_t_end = kb.reg(.Pred)
+    kb.setp(.Ge, .U64, p_t_end, t, cache_len)
+    kb.bra_if(p_t_end, l_t_end)
+
+    let dot_acc = kb.mov_f32(0.0f32)
+    let d1 = kb.reg(.B64)
+    kb.push(Inst.MovReg { dst: d1, ty: .U64, src: lane })
+    let l_dot = kb.fresh_label("L_gqa_dot")
+    let l_dot_end = kb.fresh_label("L_gqa_dot_end")
+    kb.label(l_dot)
+    let p_d1 = kb.reg(.Pred)
+    kb.setp(.Ge, .U64, p_d1, d1, head_dim)
+    kb.bra_if(p_d1, l_dot_end)
+    let q_idx = kb.reg(.B64)
+    let k_idx = kb.reg(.B64)
+    kb.bin(.Add, .Implicit, .U64, q_idx, q_base, d1)
+    kb.bin(.Add, .Implicit, .U64, k_idx, kv_step_off, d1)
+    let q_val = llm_ld_f32(mut kb, llm_addr_f32(mut kb, g_q, q_idx))
+    let k_val = llm_ld_f32(mut kb, llm_addr_f32(mut kb, g_k, k_idx))
+    kb.fma(.F32, dot_acc, q_val, k_val, dot_acc)
+    kb.bin_imm_u64(.Add, .U64, d1, d1, 32u64)
+    kb.bra(l_dot)
+    kb.label(l_dot_end)
+
+    let dot_sum = llm_warp_reduce_sum_f32(mut kb, dot_acc)
+    let score = kb.reg(.F32)
+    kb.bin(.Mul, .Rn, .F32, score, dot_sum, scale)
+
+    let m_new = kb.reg(.F32)
+    kb.bin(.Max, .Implicit, .F32, m_new, m_i, score)
+    let diff_old = kb.reg(.F32)
+    kb.bin(.Sub, .Rn, .F32, diff_old, m_i, m_new)
+    let diff_cur = kb.reg(.F32)
+    kb.bin(.Sub, .Rn, .F32, diff_cur, score, m_new)
+    let alpha = llm_clamped_exp_f32(mut kb, diff_old, neg80, zero_f, log2e)
+    let p_weight = llm_clamped_exp_f32(mut kb, diff_cur, neg80, zero_f, log2e)
+    kb.fma(.F32, l_i, l_i, alpha, p_weight)
+    kb.push(Inst.MovReg { dst: m_i, ty: .F32, src: m_new })
+
+    let d2 = kb.reg(.B64)
+    kb.push(Inst.MovReg { dst: d2, ty: .U64, src: lane })
+    let l_acc = kb.fresh_label("L_gqa_acc")
+    let l_acc_end = kb.fresh_label("L_gqa_acc_end")
+    kb.label(l_acc)
+    let p_d2 = kb.reg(.Pred)
+    kb.setp(.Ge, .U64, p_d2, d2, head_dim)
+    kb.bra_if(p_d2, l_acc_end)
+    let o_idx = kb.reg(.B64)
+    let v_idx = kb.reg(.B64)
+    kb.bin(.Add, .Implicit, .U64, o_idx, q_base, d2)
+    kb.bin(.Add, .Implicit, .U64, v_idx, kv_step_off, d2)
+    let o_addr = llm_addr_f32(mut kb, g_out, o_idx)
+    let old_o = llm_ld_f32(mut kb, o_addr)
+    let v_val = llm_ld_f32(mut kb, llm_addr_f32(mut kb, g_v, v_idx))
+    let scaled_o = kb.reg(.F32)
+    kb.bin(.Mul, .Rn, .F32, scaled_o, old_o, alpha)
+    let new_o = kb.reg(.F32)
+    kb.fma(.F32, new_o, p_weight, v_val, scaled_o)
+    llm_st_f32(mut kb, o_addr, new_o)
+    kb.bin_imm_u64(.Add, .U64, d2, d2, 32u64)
+    kb.bra(l_acc)
+    kb.label(l_acc_end)
+
+    kb.bin(.Add, .Implicit, .U64, kv_step_off, kv_step_off, kv_dim)
+    kb.bin_imm_u64(.Add, .U64, t, t, 1u64)
+    kb.bra(l_t)
+    kb.label(l_t_end)
+
+    // Final normalization: out[h, d] /= l_i (skip if l_i <= 0, e.g. cache_len == 0).
+    let l_norm_end = kb.fresh_label("L_gqa_norm_end")
+    let p_skip_norm = kb.reg(.Pred)
+    kb.setp(.Le, .F32, p_skip_norm, l_i, zero_f)
+    kb.bra_if(p_skip_norm, l_norm_end)
+
+    let inv_l = kb.reg(.F32)
+    kb.unary(.Rcp, .F32, inv_l, l_i)
+    let d3 = kb.reg(.B64)
+    kb.push(Inst.MovReg { dst: d3, ty: .U64, src: lane })
+    let l_norm = kb.fresh_label("L_gqa_norm")
+    kb.label(l_norm)
+    let p_d3 = kb.reg(.Pred)
+    kb.setp(.Ge, .U64, p_d3, d3, head_dim)
+    kb.bra_if(p_d3, l_norm_end)
+    let n_idx = kb.reg(.B64)
+    kb.bin(.Add, .Implicit, .U64, n_idx, q_base, d3)
+    let n_addr = llm_addr_f32(mut kb, g_out, n_idx)
+    let o_unnorm = llm_ld_f32(mut kb, n_addr)
+    let o_norm = kb.reg(.F32)
+    kb.bin(.Mul, .Rn, .F32, o_norm, o_unnorm, inv_l)
+    llm_st_f32(mut kb, n_addr, o_norm)
+    kb.bin_imm_u64(.Add, .U64, d3, d3, 32u64)
+    kb.bra(l_norm)
+    kb.label(l_norm_end)
+
+    kb.bin(.Add, .Implicit, .U64, h, h, num_warps)
+    kb.bra(l_h)
+    kb.label(l_done)
+    kb.ret()
+    mb.add_kernel(move kb.finish())
+}
+
+/// Build the typed `bml.ptx` IR module for all 9 `sm_70+` (PTX ISA 7.0) LLM kernels.
 pub fn build_sm70_llm_ir() -> Module {
     let mb = ModuleBuilder.new(PTX_V7_0, .Sm70)
     emit_rmsnorm_f32(mut mb)
     emit_rope_f32(mut mb)
     emit_swiglu_f32(mut mb)
     emit_dequant_gemv_q4_0_f32(mut mb)
+    emit_rope_interleaved_f32(mut mb)
+    emit_dequant_gemv_q8_0_f32(mut mb)
+    emit_dequant_q8_0_to_f32(mut mb)
+    emit_dequant_q4_0_to_f32(mut mb)
+    emit_gqa_decode_attn_f32(mut mb)
     mb.finish()
 }
 
-/// Verify and emit deterministic PTX ISA 7.0 text for `rmsnorm_f32`, `rope_f32`,
-/// `swiglu_f32`, and `dequant_gemv_q4_0_f32` (`sm_70+`, compatible with `sm_75` and `sm_89`).
+/// Verify and emit deterministic PTX ISA 7.0 text for all 9 `sm_70+` LLM kernels
+/// (compatible with `sm_70`, `sm_75`, `sm_80`, `sm_86`, `sm_89`, and `sm_90`).
 pub fn build_sm70_llm_module() -> str fails { Error } {
     compile_module(build_sm70_llm_ir())?
 }

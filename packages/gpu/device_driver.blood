@@ -48,8 +48,13 @@ priv service GpuComputeDriver {
 priv fn resolve_known_kernel_cstr(name: str) -> Option<std.ffi.CStr> {
     if name == bml.ptx.KERNEL_RMSNORM_F32 { return .Some(c"rmsnorm_f32") }
     if name == bml.ptx.KERNEL_ROPE_F32 { return .Some(c"rope_f32") }
+    if name == bml.ptx.KERNEL_ROPE_INTERLEAVED_F32 { return .Some(c"rope_interleaved_f32") }
     if name == bml.ptx.KERNEL_SWIGLU_F32 { return .Some(c"swiglu_f32") }
     if name == bml.ptx.KERNEL_DEQUANT_GEMV_Q4_0_F32 { return .Some(c"dequant_gemv_q4_0_f32") }
+    if name == bml.ptx.KERNEL_DEQUANT_GEMV_Q8_0_F32 { return .Some(c"dequant_gemv_q8_0_f32") }
+    if name == bml.ptx.KERNEL_DEQUANT_Q8_0_TO_F32 { return .Some(c"dequant_q8_0_to_f32") }
+    if name == bml.ptx.KERNEL_DEQUANT_Q4_0_TO_F32 { return .Some(c"dequant_q4_0_to_f32") }
+    if name == bml.ptx.KERNEL_GQA_DECODE_ATTN_F32 { return .Some(c"gqa_decode_attn_f32") }
     if name == "vec_relu_f32" { return .Some(c"vec_relu_f32") }
     if name == "vec_add_f32" { return .Some(c"vec_add_f32") }
     if name == "vec_mul_f32" { return .Some(c"vec_mul_f32") }
@@ -300,6 +305,184 @@ priv fn sim_put_buf(mut st: SimAdapterState, b: DriverBuffer, move data: Vec<u8>
     st.bufs[b.id - 1u64] = .Some(move data)
 }
 
+priv fn sim_u8_to_signed_f64(raw: u8) -> f64 {
+    if raw >= 128u8 {
+        (raw.to_i32() - 256i32).to_f64()
+    } else {
+        raw.to_i32().to_f64()
+    }
+}
+
+priv fn sim_run_rope_interleaved(
+    mut st: SimAdapterState,
+    spec: KernelLaunch,
+) -> () fails { bml.core.Error } {
+    let KernelLaunch.RowTernaryF32 { a, b, c, out, rows, cols, param } = spec else {
+        fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER }
+    }
+    let xb = sim_get_buf_copy(st, a)?
+    let cb = sim_get_buf_copy(st, b)?
+    let sb = sim_get_buf_copy(st, c)?
+    let ob = sim_get_buf_copy(st, out)?
+    let half = cols / 2u64
+    for r in 0..rows {
+        for j in 0..half {
+            let x0 = sim_read_f32_le(xb.view_of(), r * cols + 2u64 * j)?.to_f64()
+            let x1 = sim_read_f32_le(xb.view_of(), r * cols + 2u64 * j + 1u64)?.to_f64()
+            let cv = sim_read_f32_le(cb.view_of(), r * half + j)?.to_f64()
+            let sv = sim_read_f32_le(sb.view_of(), r * half + j)?.to_f64() * param.to_f64()
+            sim_write_f32_le(mut ob.view_of_mut(), r * cols + 2u64 * j, (x0 * cv - x1 * sv).to_f32())?
+            sim_write_f32_le(mut ob.view_of_mut(), r * cols + 2u64 * j + 1u64, (x1 * cv + x0 * sv).to_f32())?
+        }
+    }
+    sim_put_buf(mut st, out, move ob)?
+}
+
+priv fn sim_run_dequant_gemv_q8_0(
+    mut st: SimAdapterState,
+    spec: KernelLaunch,
+) -> () fails { bml.core.Error } {
+    let KernelLaunch.RowBinary { a, b, out, rows, cols } = spec else {
+        fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER }
+    }
+    let wb = sim_get_buf_copy(st, a)?
+    let xb = sim_get_buf_copy(st, b)?
+    let ob = sim_get_buf_copy(st, out)?
+    let n_blocks = cols
+    for r in 0..rows {
+        let acc = 0.0
+        for blk in 0..n_blocks {
+            let base = (r * n_blocks + blk) * 34u64
+            if base + 34u64 > wb.len() {
+                fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER }
+            }
+            let d = bml.ptx.f16_bits_to_f32(std.bytes.load_u16_le(wb.view_of(), base)).to_f64()
+            for j in 0..32u64 {
+                let q = sim_u8_to_signed_f64(wb[base + 2u64 + j])
+                let xv = sim_read_f32_le(xb.view_of(), blk * 32u64 + j)?.to_f64()
+                acc += (d * q) * xv
+            }
+        }
+        sim_write_f32_le(mut ob.view_of_mut(), r, acc.to_f32())?
+    }
+    sim_put_buf(mut st, out, move ob)?
+}
+
+priv fn sim_run_dequant_q8_0_to_f32(
+    mut st: SimAdapterState,
+    spec: KernelLaunch,
+) -> () fails { bml.core.Error } {
+    let KernelLaunch.Unary { x, out, count } = spec else {
+        fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER }
+    }
+    let wb = sim_get_buf_copy(st, x)?
+    let ob = sim_get_buf_copy(st, out)?
+    for i in 0..count {
+        let blk = i / 32u64
+        let elem = i & 31u64
+        let base = blk * 34u64
+        if base + 34u64 > wb.len() {
+            fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER }
+        }
+        let d = bml.ptx.f16_bits_to_f32(std.bytes.load_u16_le(wb.view_of(), base)).to_f64()
+        let q = sim_u8_to_signed_f64(wb[base + 2u64 + elem])
+        sim_write_f32_le(mut ob.view_of_mut(), i, (d * q).to_f32())?
+    }
+    sim_put_buf(mut st, out, move ob)?
+}
+
+priv fn sim_run_dequant_q4_0_to_f32(
+    mut st: SimAdapterState,
+    spec: KernelLaunch,
+) -> () fails { bml.core.Error } {
+    let KernelLaunch.Unary { x, out, count } = spec else {
+        fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER }
+    }
+    let wb = sim_get_buf_copy(st, x)?
+    let ob = sim_get_buf_copy(st, out)?
+    for i in 0..count {
+        let blk = i / 32u64
+        let elem = i & 31u64
+        let base = blk * 18u64
+        if base + 18u64 > wb.len() {
+            fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER }
+        }
+        let d = bml.ptx.f16_bits_to_f32(std.bytes.load_u16_le(wb.view_of(), base)).to_f64()
+        let j = elem & 15u64
+        let packed = wb[base + 2u64 + j]
+        let nib = if elem < 16u64 {
+            (packed & 0x0Fu8).to_i32() - 8i32
+        } else {
+            ((packed >> 4u8) & 0x0Fu8).to_i32() - 8i32
+        }
+        sim_write_f32_le(mut ob.view_of_mut(), i, (d * nib.to_f64()).to_f32())?
+    }
+    sim_put_buf(mut st, out, move ob)?
+}
+
+priv fn sim_run_gqa_decode_attn(
+    mut st: SimAdapterState,
+    spec: KernelLaunch,
+) -> () fails { bml.core.Error } {
+    let KernelLaunch.RowTernaryF32 { a, b, c, out, rows, cols, param } = spec else {
+        fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER }
+    }
+    let qb = sim_get_buf_copy(st, a)?
+    let kb = sim_get_buf_copy(st, b)?
+    let vb = sim_get_buf_copy(st, c)?
+    let ob = sim_get_buf_copy(st, out)?
+
+    let n_heads = rows
+    let head_dim = cols & 0xFFFFu64
+    let n_kv_heads = (cols >> 16u64) & 0xFFFFu64
+    let cache_len = cols >> 32u64
+    let kv_dim = n_kv_heads * head_dim
+    let scale = param.to_f64()
+
+    for h in 0..n_heads {
+        if cache_len == 0u64 {
+            for d in 0..head_dim {
+                sim_write_f32_le(mut ob.view_of_mut(), h * head_dim + d, 0.0f32)?
+            }
+            continue
+        }
+        let kv_h = (h * n_kv_heads) / n_heads
+        let scores = std.Vec.filled<f64>(cache_len, 0.0)
+        let mx = 0.0
+        for t in 0..cache_len {
+            let dot = 0.0
+            let k_base = t * kv_dim + kv_h * head_dim
+            for d in 0..head_dim {
+                let qv = sim_read_f32_le(qb.view_of(), h * head_dim + d)?.to_f64()
+                let kv = sim_read_f32_le(kb.view_of(), k_base + d)?.to_f64()
+                dot += qv * kv
+            }
+            let sc = dot * scale
+            scores[t] = sc
+            if t == 0u64 || sc > mx {
+                mx = sc
+            }
+        }
+        let sum_e = 0.0
+        for t in 0..cache_len {
+            let e = (scores[t] - mx).exp()
+            scores[t] = e
+            sum_e += e
+        }
+        let inv_sum = 1.0 / sum_e
+        for d in 0..head_dim {
+            let acc = 0.0
+            for t in 0..cache_len {
+                let v_base = t * kv_dim + kv_h * head_dim
+                let vv = sim_read_f32_le(vb.view_of(), v_base + d)?.to_f64()
+                acc += (scores[t] * inv_sum) * vv
+            }
+            sim_write_f32_le(mut ob.view_of_mut(), h * head_dim + d, acc.to_f32())?
+        }
+    }
+    sim_put_buf(mut st, out, move ob)?
+}
+
 /// Pure-Blood deterministic `GpuComputeDriver` adapter for CPU-only / `BML_CUDA_DISABLE=1` tests.
 priv layer SimDriverAdapter: GpuComputeDriver {
     let store: std.sync.Shared<std.sync.Mutex<SimAdapterState>> = std.sync.Shared.new_mutex(SimAdapterState {
@@ -458,6 +641,16 @@ priv layer SimDriverAdapter: GpuComputeDriver {
                     sim_write_f32_le(mut ob.view_of_mut(), r, acc.to_f32())?
                 }
                 sim_put_buf(mut st, out, move ob)?
+            } else if kname == bml.ptx.KERNEL_ROPE_INTERLEAVED_F32 {
+                sim_run_rope_interleaved(mut st, spec)?
+            } else if kname == bml.ptx.KERNEL_DEQUANT_GEMV_Q8_0_F32 {
+                sim_run_dequant_gemv_q8_0(mut st, spec)?
+            } else if kname == bml.ptx.KERNEL_DEQUANT_Q8_0_TO_F32 {
+                sim_run_dequant_q8_0_to_f32(mut st, spec)?
+            } else if kname == bml.ptx.KERNEL_DEQUANT_Q4_0_TO_F32 {
+                sim_run_dequant_q4_0_to_f32(mut st, spec)?
+            } else if kname == bml.ptx.KERNEL_GQA_DECODE_ATTN_F32 {
+                sim_run_gqa_decode_attn(mut st, spec)?
             } else {
                 fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER }
             }
