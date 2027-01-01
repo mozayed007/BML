@@ -2,21 +2,23 @@
 """Zero-fork Blood-source to NVPTX64 compiler pipeline.
 
 Uses stock, unforked `blood 0.0.29 --emit ir`, `opt-18`, and `llc-18` (stdlib only):
-  1. Stages `packages/ptx` and a minimal driver calling the four
+  1. Stages `packages/ptx` and a minimal driver calling the six
      freestanding `@overflow(wrap)` kernels in `packages/ptx/blood_kernels.blood`.
   2. Runs `blood build --emit ir` to export LLVM IR shards.
-  3. Extracts the four Blood function definitions, rewrites `nv_*` placeholder calls
+  3. Extracts the six Blood function definitions, rewrites `nv_*` placeholder calls
      to LLVM NVVM intrinsics (`tid.x`, `ctaid.x`, `ntid.x`, `nctaid.x`, `ex2.approx.f`,
      `sqrt.rn.f`), lowers `@__blood_trap*` calls to `@llvm.trap()`, wraps each body in
      a `ptx_kernel` entry point with `!nvvm.annotations`.
-  4. Runs `opt-18 -O3` -> `llc-18 -mtriple=nvptx64-nvidia-cuda -mcpu=sm_89 -O3`.
+  4. Runs `opt-18 -O3` -> `llc-18 -mtriple=nvptx64-nvidia-cuda -mcpu=<arch> -O3`
+     (default `--arch sm_70` so the emitted PTX runs on Volta/Turing/Ampere/Ada/Hopper).
   5. Verifies the generated PTX with `cuModuleLoadDataEx` and `cuFuncGetAttribute`
-     on a live CUDA device when available.
+     on a live CUDA device when available, failing if any kernel spills local memory.
   6. Emits `packages/gpu/blood_nvptx_gen.blood` (`namespace bml.gpu`).
 """
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import os
 import pathlib
@@ -35,8 +37,10 @@ DB = pathlib.Path("/tmp/bml-nvptx-compile-db")
 KERNEL_NAMES = [
     "blood_nv_saxpy_f32",
     "blood_nv_gelu_f32",
+    "blood_nv_silu_f32",
     "blood_nv_row_softmax_f32",
     "blood_nv_row_layernorm_f32",
+    "blood_nv_row_rmsnorm_f32",
 ]
 
 INTRINSIC_MAP = {
@@ -157,8 +161,10 @@ def stage_and_emit_ir(blood: str) -> pathlib.Path:
         "    let out: Vec<f32> = [0.0f32, 0.0f32]\n"
         "    bml.ptx.blood_nv_saxpy_f32(2.0f32, x, y, mut out)\n"
         "    bml.ptx.blood_nv_gelu_f32(x, mut out)\n"
+        "    bml.ptx.blood_nv_silu_f32(x, mut out)\n"
         "    bml.ptx.blood_nv_row_softmax_f32(x, mut out, 1u64, 2u64)\n"
         "    bml.ptx.blood_nv_row_layernorm_f32(x, mut out, 1u64, 2u64, 1.0e-5f32)\n"
+        "    bml.ptx.blood_nv_row_rmsnorm_f32(x, y, mut out, 1u64, 2u64, 1.0e-5f32)\n"
         "    if out[0] > -100.0f32 { 0u8 } else { 1u8 }\n"
         "}\n",
         encoding="utf-8",
@@ -265,8 +271,10 @@ def build_nvptx_module_ir(
     # Emit CUDA-ABI ptx_kernel entry wrappers calling the alwaysinline Blood bodies.
     s_saxpy = found["blood_nv_saxpy_f32"][0]
     s_gelu = found["blood_nv_gelu_f32"][0]
+    s_silu = found["blood_nv_silu_f32"][0]
     s_soft = found["blood_nv_row_softmax_f32"][0]
     s_ln = found["blood_nv_row_layernorm_f32"][0]
+    s_rms = found["blood_nv_row_rmsnorm_f32"][0]
 
     parts.extend([
         "define ptx_kernel void @blood_nv_saxpy_f32(ptr noalias readonly %x, ptr noalias readonly %y, ptr noalias %out, i64 %n, float %a) {",
@@ -286,6 +294,16 @@ def build_nvptx_module_ir(
         "  %o_l = getelementptr inbounds { ptr, i64 }, ptr %o_slot, i64 0, i32 1",
         "  store i64 %n, ptr %o_l, align 8",
         f"  %_r = call i8 @{s_gelu}(ptr %x, i64 %n, ptr %o_slot)",
+        "  ret void",
+        "}",
+        "",
+        "define ptx_kernel void @blood_nv_silu_f32(ptr noalias readonly %x, ptr noalias %out, i64 %n) {",
+        "  %o_slot = alloca { ptr, i64 }, align 8",
+        "  %o_p = getelementptr inbounds { ptr, i64 }, ptr %o_slot, i64 0, i32 0",
+        "  store ptr %out, ptr %o_p, align 8",
+        "  %o_l = getelementptr inbounds { ptr, i64 }, ptr %o_slot, i64 0, i32 1",
+        "  store i64 %n, ptr %o_l, align 8",
+        f"  %_r = call i8 @{s_silu}(ptr %x, i64 %n, ptr %o_slot)",
         "  ret void",
         "}",
         "",
@@ -311,11 +329,24 @@ def build_nvptx_module_ir(
         "  ret void",
         "}",
         "",
-        "!nvvm.annotations = !{!0, !1, !2, !3}",
+        "define ptx_kernel void @blood_nv_row_rmsnorm_f32(ptr noalias readonly %x, ptr noalias readonly %weight, ptr noalias %out, i64 %rows, i64 %cols, float %eps) {",
+        "  %n = mul i64 %rows, %cols",
+        "  %o_slot = alloca { ptr, i64 }, align 8",
+        "  %o_p = getelementptr inbounds { ptr, i64 }, ptr %o_slot, i64 0, i32 0",
+        "  store ptr %out, ptr %o_p, align 8",
+        "  %o_l = getelementptr inbounds { ptr, i64 }, ptr %o_slot, i64 0, i32 1",
+        "  store i64 %n, ptr %o_l, align 8",
+        f"  %_r = call i8 @{s_rms}(ptr %x, i64 %n, ptr %weight, i64 %cols, ptr %o_slot, i64 %rows, i64 %cols, float %eps)",
+        "  ret void",
+        "}",
+        "",
+        "!nvvm.annotations = !{!0, !1, !2, !3, !4, !5}",
         '!0 = !{ptr @blood_nv_saxpy_f32, !"kernel", i32 1}',
         '!1 = !{ptr @blood_nv_gelu_f32, !"kernel", i32 1}',
-        '!2 = !{ptr @blood_nv_row_softmax_f32, !"kernel", i32 1}',
-        '!3 = !{ptr @blood_nv_row_layernorm_f32, !"kernel", i32 1}',
+        '!2 = !{ptr @blood_nv_silu_f32, !"kernel", i32 1}',
+        '!3 = !{ptr @blood_nv_row_softmax_f32, !"kernel", i32 1}',
+        '!4 = !{ptr @blood_nv_row_layernorm_f32, !"kernel", i32 1}',
+        '!5 = !{ptr @blood_nv_row_rmsnorm_f32, !"kernel", i32 1}',
         "",
     ])
     return "\n".join(parts)
@@ -377,10 +408,13 @@ int main(int argc, char **argv) {
     const char *names[] = {
         "blood_nv_saxpy_f32",
         "blood_nv_gelu_f32",
+        "blood_nv_silu_f32",
         "blood_nv_row_softmax_f32",
-        "blood_nv_row_layernorm_f32"
+        "blood_nv_row_layernorm_f32",
+        "blood_nv_row_rmsnorm_f32"
     };
-    for (int i = 0; i < 4; i++) {
+    int spilled = 0;
+    for (int i = 0; i < 6; i++) {
         CUfunction fn = 0;
         CUresult grc = cuModuleGetFunction(&fn, mod, names[i]);
         if (grc != 0) { printf("missing kernel %s (rc=%d)\n", names[i], grc); return 7; }
@@ -390,8 +424,10 @@ int main(int argc, char **argv) {
         cuFuncGetAttribute(&smem, 1, fn);
         cuFuncGetAttribute(&maxt, 0, fn);
         printf("  %-28s regs=%3d local=%4dB smem=%4dB maxT=%d\n", names[i], regs, loc, smem, maxt);
+        if (loc > 0) spilled = 1;
     }
     free(buf);
+    if (spilled) { printf("ERROR: local memory spills detected\n"); return 8; }
     return 0;
 }
 ''',
@@ -409,25 +445,32 @@ def escape_blood_str(s: str) -> str:
     return s.replace("\\", "\\\\").replace('"', '\\"').replace("$", "$$").replace("\n", "\\n")
 
 
-def emit_blood_file(ptx_text: str, src_sha: str) -> None:
+def emit_blood_file(ptx_text: str, src_sha: str, arch: str) -> None:
     esc = escape_blood_str(ptx_text)
     out = (
         "// GENERATED by tools/compile-blood-nvptx.py from packages/ptx/blood_kernels.blood\n"
-        "// via stock unforked `blood 0.0.29 --emit ir` -> `opt-18 -O3` -> `llc-18 -mtriple=nvptx64-nvidia-cuda -mcpu=sm_89 -O3`.\n"
+        f"// via stock unforked `blood 0.0.29 --emit ir` -> `opt-18 -O3` -> `llc-18 -mtriple=nvptx64-nvidia-cuda -mcpu={arch} -O3`.\n"
         "// Do not edit by hand; regenerate via `python3 tools/compile-blood-nvptx.py`.\n"
         "namespace bml.gpu\n\n"
         f'pub const BLOOD_NVPTX_SOURCE_SHA256: str = "{src_sha}"\n\n'
         'pub const KERNEL_BLOOD_NV_SAXPY_F32: str = "blood_nv_saxpy_f32"\n'
         'pub const KERNEL_BLOOD_NV_GELU_F32: str = "blood_nv_gelu_f32"\n'
+        'pub const KERNEL_BLOOD_NV_SILU_F32: str = "blood_nv_silu_f32"\n'
         'pub const KERNEL_BLOOD_NV_ROW_SOFTMAX_F32: str = "blood_nv_row_softmax_f32"\n'
-        'pub const KERNEL_BLOOD_NV_ROW_LAYERNORM_F32: str = "blood_nv_row_layernorm_f32"\n\n'
+        'pub const KERNEL_BLOOD_NV_ROW_LAYERNORM_F32: str = "blood_nv_row_layernorm_f32"\n'
+        'pub const KERNEL_BLOOD_NV_ROW_RMSNORM_F32: str = "blood_nv_row_rmsnorm_f32"\n\n'
         f'pub const BLOOD_NVPTX_PTX: str = "{esc}"\n'
     )
     OUT_BLOOD.write_text(out, encoding="utf-8")
-    print(f"wrote {OUT_BLOOD.relative_to(ROOT)} ({len(out)} B, ptx={len(ptx_text)} B, src_sha={src_sha})")
+    print(f"wrote {OUT_BLOOD.relative_to(ROOT)} ({len(out)} B, ptx={len(ptx_text)} B, arch={arch}, src_sha={src_sha})")
 
 
 def main() -> int:
+    ap = argparse.ArgumentParser(description="Compile freestanding Blood kernels to NVPTX64 PTX")
+    ap.add_argument("--arch", default="sm_70", help="Target NVPTX SM architecture (default: sm_70)")
+    args = ap.parse_args()
+    arch = args.arch
+
     blood_env = os.environ.get("BLOOD_BIN", "")
     if blood_env and pathlib.Path(blood_env).is_file():
         blood = blood_env
@@ -445,15 +488,15 @@ def main() -> int:
 
     raw_ll_path = WS / "blood_kernels_nvptx_raw.ll"
     opt_ll_path = WS / "blood_kernels_nvptx_opt.ll"
-    ptx_path = WS / "blood_kernels_sm89.ptx"
+    ptx_path = WS / f"blood_kernels_{arch}.ptx"
     raw_ll_path.write_text(raw_ll, encoding="utf-8")
 
-    run([opt, "-O3", "-mtriple=nvptx64-nvidia-cuda", "-mcpu=sm_89", "-S", str(raw_ll_path), "-o", str(opt_ll_path)])
-    run([llc, "-mtriple=nvptx64-nvidia-cuda", "-mcpu=sm_89", "-O3", str(opt_ll_path), "-o", str(ptx_path)])
+    run([opt, "-O3", "-mtriple=nvptx64-nvidia-cuda", f"-mcpu={arch}", "-S", str(raw_ll_path), "-o", str(opt_ll_path)])
+    run([llc, "-mtriple=nvptx64-nvidia-cuda", f"-mcpu={arch}", "-O3", str(opt_ll_path), "-o", str(ptx_path)])
 
     ptx_text = ptx_path.read_text(encoding="utf-8")
     verify_ptx_with_cuda(ptx_path)
-    emit_blood_file(ptx_text, src_sha)
+    emit_blood_file(ptx_text, src_sha, arch)
     return 0
 
 

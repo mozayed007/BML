@@ -1152,6 +1152,51 @@ pub fn Session.backward(mut s: Session, loss_id: u64) -> () fails { bml.core.Err
                         accumulate_into(mut s, gam, move dg)?
                         accumulate_into(mut s, bet, move db)?
                     }
+                    .RmsNorm(a, w_id, bits) => {
+                        let eps = std.f64.from_bits(bits)
+                        let ar = s.nodes[a].value.rows()
+                        let ac = s.nodes[a].value.cols()
+                        let wr = s.nodes[w_id].value.rows()
+                        let wc = s.nodes[w_id].value.cols()
+                        let cols = wr * wc
+                        let eff_rows = (ar * ac) / cols
+                        let inv_c = 1.0 / cols.to_f64()
+                        let dx_vec = alloc_f64_vec(mut s, ar * ac, false)
+                        let dw_vec = alloc_f64_vec(mut s, cols, true)
+                        {
+                            let xv = node_f64_slice(s, a)?
+                            let wv = node_f64_slice(s, w_id)?
+                            let gv = g.as_f64_slice() ?? []
+                            let dx_s = dx_vec.view_of_mut()
+                            let dw_s = dw_vec.view_of_mut()
+                            for r in 0..eff_rows {
+                                let base = r * cols
+                                let sq_sum: f64 = 0.0
+                                for j in 0..cols {
+                                    let v = xv[base + j]
+                                    sq_sum += v * v
+                                }
+                                let inv_rms = 1.0 / (sq_sum * inv_c + eps).sqrt()
+                                let dot_dhx: f64 = 0.0
+                                for j in 0..cols {
+                                    let xhat = xv[base + j] * inv_rms
+                                    let dh = gv[base + j] * wv[j]
+                                    dot_dhx += dh * xhat
+                                    dw_s[j] += gv[base + j] * xhat
+                                }
+                                let mean_dhx = dot_dhx * inv_c
+                                for j in 0..cols {
+                                    let xhat = xv[base + j] * inv_rms
+                                    let dh = gv[base + j] * wv[j]
+                                    dx_s[base + j] = inv_rms * (dh - xhat * mean_dhx)
+                                }
+                            }
+                        }
+                        let da = bml.array.Array.from_vec_f64(ar, ac, move dx_vec)?
+                        let dw = bml.array.Array.from_vec_f64(wr, wc, move dw_vec)?
+                        accumulate_into(mut s, a, move da)?
+                        accumulate_into(mut s, w_id, move dw)?
+                    }
                     .BatchNormTrain(a, gam, bet, bits) => {
                         let eps = std.f64.from_bits(bits)
                         let ar = s.nodes[a].value.rows()

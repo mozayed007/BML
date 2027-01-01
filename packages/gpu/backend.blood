@@ -40,6 +40,7 @@ priv fn make_gpu_backend_store(
 ) -> std.sync.Shared<std.sync.Mutex<GpuBackendState>> needs { CudaDriver } fails { bml.core.Error } {
     validate_mp_config(mp)?
     let ag = Autograd.new()?
+    ag.set_precision_mode(mp.mode)
     std.sync.Shared.new_mutex(GpuBackendState {
         ag: move ag,
         mp,
@@ -81,6 +82,7 @@ pub layer GpuTensorBackend(mp: bml.torch.MixedPrecisionConfig): bml.torch.Tensor
         validate_mp_config(config)?
         std.sync.Shared.with_mutex(store) { st =>
             st.mp = config
+            st.ag.set_precision_mode(config.mode)
         }
     }
 
@@ -203,14 +205,22 @@ pub layer GpuTensorBackend(mp: bml.torch.MixedPrecisionConfig): bml.torch.Tensor
     fn matmul(a_id: u64, b_id: u64) -> u64 fails { bml.core.Error } {
         std.sync.Shared.with_mutex(store) { st =>
             let out_id = st.ag.matmul(a_id, b_id)?
-            st.ag.round_precision(out_id, st.mp.mode)?
+            if st.ag.uses_tensor_cores() {
+                out_id
+            } else {
+                st.ag.round_precision(out_id, st.mp.mode)?
+            }
         }
     }
 
     fn linear(x_id: u64, w_id: u64, b_id: u64) -> u64 fails { bml.core.Error } {
         std.sync.Shared.with_mutex(store) { st =>
             let out_id = st.ag.linear(x_id, w_id, b_id)?
-            st.ag.round_precision(out_id, st.mp.mode)?
+            if st.ag.uses_tensor_cores() {
+                out_id
+            } else {
+                st.ag.round_precision(out_id, st.mp.mode)?
+            }
         }
     }
 
@@ -253,6 +263,12 @@ pub layer GpuTensorBackend(mp: bml.torch.MixedPrecisionConfig): bml.torch.Tensor
     fn layer_norm_affine(x_id: u64, gamma_id: u64, beta_id: u64, eps: f64) -> u64 fails { bml.core.Error } {
         std.sync.Shared.with_mutex(store) { st =>
             st.ag.layer_norm_affine(x_id, gamma_id, beta_id, eps.to_f32())?
+        }
+    }
+
+    fn rms_norm(x_id: u64, weight_id: u64, eps: f64) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            st.ag.rms_norm(x_id, weight_id, eps.to_f32())?
         }
     }
 

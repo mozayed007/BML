@@ -260,21 +260,30 @@ def validate_gpu_receipt(gpu: dict) -> list[str]:
     return errors
 
 
-def validate_svgs(plots_dir: Path, kaggle: dict | None, bench: dict | None, gpu: dict | None) -> list[str]:
+def validate_svgs(
+    plots_dir: Path,
+    kaggle: dict | None,
+    bench: dict | None,
+    gpu: dict | None,
+    only_gpu: bool = False,
+) -> list[str]:
     errors: list[str] = []
     if not plots_dir.exists():
         return [f"missing plots directory: {plots_dir}"]
 
-    expected_svgs = [
+    gpu_svgs = [
+        "gpu_ptx_vs_cpu_scaling.svg",
+        "gpu_tensorcore_precisions.svg",
+        "blood_nvptx64_kernels.svg",
+    ]
+    expected_svgs = gpu_svgs if only_gpu else [
         "kaggle_speedup_diverging.svg",
         "kaggle_latency_range.svg",
         "kaggle_score_parity.svg",
         "numerical_parity_precision.svg",
         "microbench_cpu_vs_gpu.svg",
         "conformance_kpi_coverage.svg",
-        "gpu_ptx_vs_cpu_scaling.svg",
-        "gpu_tensorcore_precisions.svg",
-        "blood_nvptx64_kernels.svg",
+        *gpu_svgs,
     ]
     banned_stale = [
         "idle WSL2 host (warmup=1, samples=5; SVM 0/3)",
@@ -299,7 +308,7 @@ def validate_svgs(plots_dir: Path, kaggle: dict | None, bench: dict | None, gpu:
         for stale in banned_stale:
             if stale in txt:
                 errors.append(f"stale hardcoded text {stale!r} found in {p.name}; regenerate with tools/generate-benchmark-plots.py")
-        if active_bv and "0.0.26" in active_bv and "blood 0.0.25" in txt:
+        if active_bv and any(v in active_bv for v in ("0.0.26", "0.0.28", "0.0.29")) and "blood 0.0.25" in txt:
             errors.append(f"stale 'blood 0.0.25' string found in {p.name} while active receipt is {active_bv!r}")
 
     return errors
@@ -507,9 +516,53 @@ def main() -> int:
     ap.add_argument("--receipt-only", action="store_true", help="Verify receipt gates only (skip Markdown & SVG checks)")
     ap.add_argument("--check-micro", action="store_true", help="Require v2 microbench receipt validation")
     ap.add_argument("--check-gpu", action="store_true", help="Require GPU zero-PCIe receipt validation")
+    ap.add_argument("--gpu-only", action="store_true", help="Validate/update only artifacts/gpu-benchmarks-raw.json, docs/gpu-benchmarks.md, and the 3 GPU SVGs")
     ap.add_argument("--check-svgs", action="store_true", help="Verify docs/plots/*.svg freshness against receipts")
     ap.add_argument("--strict-all", action="store_true", help="Enforce Kaggle + microbench + GPU + SVG checks")
     args = ap.parse_args()
+
+    if args.gpu_only:
+        if not args.gpu_receipt.exists():
+            print(f"ERROR: missing GPU receipt {args.gpu_receipt}", file=sys.stderr)
+            return 1
+        g_bytes = args.gpu_receipt.read_bytes()
+        gpu_sha = hashlib.sha256(g_bytes).hexdigest()
+        gpu_doc_json = json.loads(g_bytes.decode("utf-8"))
+        g_errs = validate_gpu_receipt(gpu_doc_json)
+        if g_errs:
+            print(f"FAILED GPU receipt validation ({len(g_errs)} error(s)):", file=sys.stderr)
+            for e in g_errs:
+                print(f"  - {e}", file=sys.stderr)
+            return 1
+        expected_gpu = render_gpu_block(gpu_doc_json, gpu_sha)
+        if args.update:
+            doc_errs = check_or_update_marked_block(
+                args.gpu_doc, BEGIN_GPU_MARKER, END_GPU_MARKER,
+                expected_gpu, "artifacts/gpu-benchmarks-raw.json", gpu_sha,
+                update=True, require_markers=True, default_title="GPU Benchmarks",
+            )
+            if doc_errs:
+                for e in doc_errs:
+                    print(f"  - {e}", file=sys.stderr)
+                return 1
+            print(f"Updated {args.gpu_doc.name} from GPU receipt ({gpu_sha[:16]}...)")
+        if (args.check or not args.update) and not args.receipt_only:
+            doc_errs = check_or_update_marked_block(
+                args.gpu_doc, BEGIN_GPU_MARKER, END_GPU_MARKER,
+                expected_gpu, "artifacts/gpu-benchmarks-raw.json", gpu_sha,
+                update=False, require_markers=True, default_title="GPU Benchmarks",
+            )
+            doc_errs.extend(validate_svgs(args.plots_dir, None, None, gpu_doc_json, only_gpu=True))
+            if doc_errs:
+                print(f"FAILED GPU Markdown/SVG drift check ({len(doc_errs)} error(s)):", file=sys.stderr)
+                for e in doc_errs:
+                    print(f"  - {e}", file=sys.stderr)
+                return 1
+        print(
+            f"OK: GPU receipt {args.gpu_receipt.name} (sha256={gpu_sha[:16]}...) passed all checks"
+            + ("" if args.receipt_only else f" with 0 drift against {args.gpu_doc.name}")
+        )
+        return 0
 
     if not args.receipt.exists():
         print(f"ERROR: missing receipt {args.receipt}", file=sys.stderr)

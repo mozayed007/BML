@@ -3406,27 +3406,40 @@ int32_t bml_cuda_launch_sdpa_fwd(
         return BML_CUDA_ERR_INVALID_ARGS;
     }
     uint64_t gx = 1ULL + (s_q - 1ULL) / 4ULL;
-    if (gx > 2147483647ULL || bh > 65535ULL) return BML_CUDA_ERR_INVALID_ARGS;
+    if (gx > 2147483647ULL) return BML_CUDA_ERR_INVALID_ARGS;
     CUfunction func = NULL;
     fn_cuLaunchKernel_t fn_launch = NULL;
     int32_t frc = get_slot_func_and_launch_fn(slot, &func, &fn_launch);
     if (frc != BML_CUDA_OK) return frc;
-    CUdeviceptr pq = (CUdeviceptr)d_q;
-    CUdeviceptr pk = (CUdeviceptr)d_k;
-    CUdeviceptr pv = (CUdeviceptr)d_v;
-    CUdeviceptr po = (CUdeviceptr)d_o;
-    CUdeviceptr pl = (CUdeviceptr)d_lse;
-    void *params[12] = { &pq, &pk, &pv, &po, &pl, &bh, &s_q, &s_k, &d_k_dim, &d_v_dim, &causal, &scale_f32 };
-    CUresult rc = fn_launch(
-        func,
-        (unsigned int)gx, (unsigned int)bh, 1u,
-        128u, 1u, 1u,
-        0u,
-        (CUstream)(uintptr_t)stream,
-        params,
-        NULL
-    );
-    return driver_err_code(rc);
+    uint64_t q_step_bytes = s_q * d_k_dim * sizeof(float);
+    uint64_t k_step_bytes = s_k * d_k_dim * sizeof(float);
+    uint64_t v_step_bytes = s_k * d_v_dim * sizeof(float);
+    uint64_t o_step_bytes = s_q * d_v_dim * sizeof(float);
+    uint64_t l_step_bytes = s_q * sizeof(float);
+    uint64_t done = 0ULL;
+    while (done < bh) {
+        uint64_t rem = bh - done;
+        uint64_t chunk = rem > 65535ULL ? 65535ULL : rem;
+        CUdeviceptr pq = (CUdeviceptr)(d_q + done * q_step_bytes);
+        CUdeviceptr pk = (CUdeviceptr)(d_k + done * k_step_bytes);
+        CUdeviceptr pv = (CUdeviceptr)(d_v + done * v_step_bytes);
+        CUdeviceptr po = (CUdeviceptr)(d_o + done * o_step_bytes);
+        CUdeviceptr pl = (CUdeviceptr)(d_lse + done * l_step_bytes);
+        uint64_t bh_arg = chunk;
+        void *params[12] = { &pq, &pk, &pv, &po, &pl, &bh_arg, &s_q, &s_k, &d_k_dim, &d_v_dim, &causal, &scale_f32 };
+        CUresult rc = fn_launch(
+            func,
+            (unsigned int)gx, (unsigned int)chunk, 1u,
+            128u, 1u, 1u,
+            0u,
+            (CUstream)(uintptr_t)stream,
+            params,
+            NULL
+        );
+        if (rc != 0) return driver_err_code(rc);
+        done += chunk;
+    }
+    return BML_CUDA_OK;
 #else
     (void)slot; (void)stream; (void)d_q; (void)d_k; (void)d_v; (void)d_o; (void)d_lse;
     (void)bh; (void)s_q; (void)s_k; (void)d_k_dim; (void)d_v_dim; (void)causal; (void)scale_f32;
@@ -3461,34 +3474,47 @@ int32_t bml_cuda_launch_sdpa_bwd(
         return BML_CUDA_ERR_INVALID_ARGS;
     }
     uint64_t gx = 1ULL + (s_q - 1ULL) / 4ULL;
-    if (gx > 2147483647ULL || bh > 65535ULL) return BML_CUDA_ERR_INVALID_ARGS;
+    if (gx > 2147483647ULL) return BML_CUDA_ERR_INVALID_ARGS;
     CUfunction func = NULL;
     fn_cuLaunchKernel_t fn_launch = NULL;
     int32_t frc = get_slot_func_and_launch_fn(slot, &func, &fn_launch);
     if (frc != BML_CUDA_OK) return frc;
-    CUdeviceptr pq = (CUdeviceptr)d_q;
-    CUdeviceptr pk = (CUdeviceptr)d_k;
-    CUdeviceptr pv = (CUdeviceptr)d_v;
-    CUdeviceptr pdo = (CUdeviceptr)d_do;
-    CUdeviceptr pl = (CUdeviceptr)d_lse;
-    CUdeviceptr pdl = (CUdeviceptr)d_delta;
-    CUdeviceptr pdq = (CUdeviceptr)d_dq;
-    CUdeviceptr pdk = (CUdeviceptr)d_dk;
-    CUdeviceptr pdv = (CUdeviceptr)d_dv;
-    void *params[16] = {
-        &pq, &pk, &pv, &pdo, &pl, &pdl, &pdq, &pdk, &pdv,
-        &bh, &s_q, &s_k, &d_k_dim, &d_v_dim, &causal, &scale_f32
-    };
-    CUresult rc = fn_launch(
-        func,
-        (unsigned int)gx, (unsigned int)bh, 1u,
-        128u, 1u, 1u,
-        0u,
-        (CUstream)(uintptr_t)stream,
-        params,
-        NULL
-    );
-    return driver_err_code(rc);
+    uint64_t q_step_bytes = s_q * d_k_dim * sizeof(float);
+    uint64_t k_step_bytes = s_k * d_k_dim * sizeof(float);
+    uint64_t v_step_bytes = s_k * d_v_dim * sizeof(float);
+    uint64_t o_step_bytes = s_q * d_v_dim * sizeof(float);
+    uint64_t l_step_bytes = s_q * sizeof(float);
+    uint64_t done = 0ULL;
+    while (done < bh) {
+        uint64_t rem = bh - done;
+        uint64_t chunk = rem > 65535ULL ? 65535ULL : rem;
+        CUdeviceptr pq = (CUdeviceptr)(d_q + done * q_step_bytes);
+        CUdeviceptr pk = (CUdeviceptr)(d_k + done * k_step_bytes);
+        CUdeviceptr pv = (CUdeviceptr)(d_v + done * v_step_bytes);
+        CUdeviceptr pdo = (CUdeviceptr)(d_do + done * o_step_bytes);
+        CUdeviceptr pl = (CUdeviceptr)(d_lse + done * l_step_bytes);
+        CUdeviceptr pdl = (CUdeviceptr)(d_delta + done * l_step_bytes);
+        CUdeviceptr pdq = (CUdeviceptr)(d_dq + done * q_step_bytes);
+        CUdeviceptr pdk = (CUdeviceptr)(d_dk + done * k_step_bytes);
+        CUdeviceptr pdv = (CUdeviceptr)(d_dv + done * v_step_bytes);
+        uint64_t bh_arg = chunk;
+        void *params[16] = {
+            &pq, &pk, &pv, &pdo, &pl, &pdl, &pdq, &pdk, &pdv,
+            &bh_arg, &s_q, &s_k, &d_k_dim, &d_v_dim, &causal, &scale_f32
+        };
+        CUresult rc = fn_launch(
+            func,
+            (unsigned int)gx, (unsigned int)chunk, 1u,
+            128u, 1u, 1u,
+            0u,
+            (CUstream)(uintptr_t)stream,
+            params,
+            NULL
+        );
+        if (rc != 0) return driver_err_code(rc);
+        done += chunk;
+    }
+    return BML_CUDA_OK;
 #else
     (void)slot; (void)stream; (void)d_q; (void)d_k; (void)d_v; (void)d_do;
     (void)d_lse; (void)d_delta; (void)d_dq; (void)d_dk; (void)d_dv;

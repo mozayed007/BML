@@ -11,6 +11,50 @@ priv fn is_b32_like(c: RegClass) -> bool {
     c == .B32
 }
 
+priv fn reg_limit(k: KernelIr, cls: RegClass) -> u32 {
+    match cls {
+        .Pred => k.n_pred,
+        .B16 => k.n_b16,
+        .B32 => k.n_b32,
+        .B64 => k.n_b64,
+        .F32 => k.n_f32,
+        .F64 => k.n_f64,
+    }
+}
+
+priv fn verify_vreg(k: KernelIr, r: VReg) -> () fails { Error } {
+    if r.id >= reg_limit(k, r.cls) {
+        fail Error.TypeMismatch { detail: "virtual register id out of declared kernel bounds" }
+    }
+}
+
+priv fn type_reg_class(ty: Type) -> Option<RegClass> {
+    match ty {
+        .Pred => .Some(.Pred),
+        .F32 => .Some(.F32),
+        .F64 => .Some(.F64),
+        .B64 | .U64 | .S64 => .Some(.B64),
+        .B32 | .U32 | .S32 | .F16x2 | .Bf16x2 => .Some(.B32),
+        .B16 | .U16 | .F16 | .Bf16 => .Some(.B16),
+        .B8 | .U8 | .E4m3 | .E5m2 => .None,
+    }
+}
+
+priv fn verify_mem_reg(k: KernelIr, ty: Type, r: VReg) -> () fails { Error } {
+    verify_vreg(k, r)?
+    let ok = match ty {
+        .B8 | .U8 | .E4m3 | .E5m2 | .B16 | .U16 | .F16 | .Bf16 => r.cls == .B16 || r.cls == .B32,
+        .B32 | .U32 | .S32 | .F16x2 | .Bf16x2 => r.cls == .B32,
+        .B64 | .U64 | .S64 => r.cls == .B64,
+        .F32 => r.cls == .F32,
+        .F64 => r.cls == .F64,
+        .Pred => false,
+    }
+    if !ok {
+        fail Error.TypeMismatch { detail: "register class incompatible with instruction type" }
+    }
+}
+
 priv fn require_version(m: Module, req: Version) -> () fails { Error } {
     if !m.version.at_least(req) {
         fail Error.VersionTooLow {
@@ -31,7 +75,8 @@ priv fn require_arch(m: Module, req: Arch) -> () fails { Error } {
     }
 }
 
-priv fn verify_addr_reg(space: StateSpace, addr: VReg) -> () fails { Error } {
+priv fn verify_addr_reg(k: KernelIr, space: StateSpace, addr: VReg) -> () fails { Error } {
+    verify_vreg(k, addr)?
     match space {
         .Global => {
             if addr.cls != .B64 {
@@ -47,9 +92,10 @@ priv fn verify_addr_reg(space: StateSpace, addr: VReg) -> () fails { Error } {
     }
 }
 
-priv fn verify_pred_opt(p: Option<VReg>) -> () fails { Error } {
+priv fn verify_pred_opt(k: KernelIr, p: Option<VReg>) -> () fails { Error } {
     match p {
         .Some(r) => {
+            verify_vreg(k, r)?
             if r.cls != .Pred {
                 fail Error.TypeMismatch { detail: "guard register must be .pred" }
             }
@@ -108,12 +154,14 @@ priv fn verify_kernel(m: Module, k: KernelIr) -> () fails { Error } {
 
     for inst in k.insts {
         match inst {
+            .Label { .. } | .Ret => {}
             .Bra { target } => {
                 if !label_set.contains(target) {
                     fail Error.UndefinedLabel { name: target.clone() }
                 }
             }
             .BraPred { pred, target, .. } => {
+                verify_vreg(k, pred)?
                 if pred.cls != .Pred {
                     fail Error.TypeMismatch { detail: "branch predicate must be .pred" }
                 }
@@ -121,12 +169,32 @@ priv fn verify_kernel(m: Module, k: KernelIr) -> () fails { Error } {
                     fail Error.UndefinedLabel { name: target.clone() }
                 }
             }
-            .LdParam { param, .. } => {
+            .BarSync { id } => {
+                if id > 15u32 {
+                    fail Error.InvalidDirective { detail: "bar.sync barrier id must be <= 15" }
+                }
+            }
+            .LdParam { dst, ty, param } => {
+                verify_mem_reg(k, ty, dst)?
                 if !param_set.contains(param) {
                     fail Error.UndefinedParam { name: param.clone() }
                 }
             }
+            .CvtaToGlobal { dst, src } => {
+                verify_vreg(k, dst)?
+                verify_vreg(k, src)?
+                if dst.cls != .B64 || src.cls != .B64 {
+                    fail Error.TypeMismatch { detail: "cvta.to.global.u64 expects .b64 operands" }
+                }
+            }
+            .MovSpecial { dst, .. } => {
+                verify_vreg(k, dst)?
+                if !is_b32_like(dst.cls) {
+                    fail Error.TypeMismatch { detail: "special register move destination must be .b32" }
+                }
+            }
             .MovSharedAddr { dst, sym } => {
+                verify_vreg(k, dst)?
                 if !is_b32_like(dst.cls) {
                     fail Error.TypeMismatch { detail: "shared address destination must be .b32" }
                 }
@@ -134,27 +202,104 @@ priv fn verify_kernel(m: Module, k: KernelIr) -> () fails { Error } {
                     fail Error.UndefinedShared { name: sym.clone() }
                 }
             }
+            .MovReg { dst, ty, src } => {
+                verify_vreg(k, dst)?
+                verify_vreg(k, src)?
+                if ty == .B32 {
+                    let ok_d = dst.cls == .B32 || dst.cls == .F32
+                    let ok_s = src.cls == .B32 || src.cls == .F32
+                    if !ok_d || !ok_s {
+                        fail Error.TypeMismatch { detail: "mov.b32 expects .b32 or .f32 operands" }
+                    }
+                } else if ty == .B64 {
+                    let ok_d = dst.cls == .B64 || dst.cls == .F64
+                    let ok_s = src.cls == .B64 || src.cls == .F64
+                    if !ok_d || !ok_s {
+                        fail Error.TypeMismatch { detail: "mov.b64 expects .b64 or .f64 operands" }
+                    }
+                } else {
+                    if dst.cls != src.cls {
+                        fail Error.TypeMismatch { detail: "mov operands must share register class" }
+                    }
+                    verify_mem_reg(k, ty, dst)?
+                }
+            }
+            .MovImmU32 { dst, ty, .. } => {
+                verify_vreg(k, dst)?
+                let ok32 = dst.cls == .B32 && (ty == .B32 || ty == .U32 || ty == .S32)
+                let ok16 = dst.cls == .B16 && (ty == .B16 || ty == .U16)
+                if !ok32 && !ok16 {
+                    fail Error.TypeMismatch { detail: "MovImmU32 expects .b32 with 32-bit int type or .b16 with 16-bit int type" }
+                }
+            }
+            .MovImmU64 { dst, ty, .. } => {
+                verify_vreg(k, dst)?
+                if dst.cls != .B64 || (ty != .B64 && ty != .U64 && ty != .S64) {
+                    fail Error.TypeMismatch { detail: "MovImmU64 expects .b64 with 64-bit integer type" }
+                }
+            }
+            .MovImmF32 { dst, .. } => {
+                verify_vreg(k, dst)?
+                if dst.cls != .F32 {
+                    fail Error.TypeMismatch { detail: "MovImmF32 destination must be .f32" }
+                }
+            }
+            .MovImmF64 { dst, .. } => {
+                verify_vreg(k, dst)?
+                if dst.cls != .F64 {
+                    fail Error.TypeMismatch { detail: "MovImmF64 destination must be .f64" }
+                }
+            }
             .PackB16ToB32 { dst, lo, hi } => {
+                verify_vreg(k, dst)?
+                verify_vreg(k, lo)?
+                verify_vreg(k, hi)?
                 if dst.cls != .B32 || lo.cls != .B16 || hi.cls != .B16 {
                     fail Error.TypeMismatch { detail: "PackB16ToB32 expects .b32 <- {.b16, .b16}" }
                 }
             }
             .UnpackB32ToB16 { lo, hi, src } => {
+                verify_vreg(k, lo)?
+                verify_vreg(k, hi)?
+                verify_vreg(k, src)?
                 if lo.cls != .B16 || hi.cls != .B16 || src.cls != .B32 {
                     fail Error.TypeMismatch { detail: "UnpackB32ToB16 expects {.b16, .b16} <- .b32" }
                 }
             }
-            .AndPred { dst, a, b } | .OrPred { dst, a, b } => {
-                if dst.cls != .Pred || a.cls != .Pred || b.cls != .Pred {
-                    fail Error.TypeMismatch { detail: "predicate logic expects .pred operands" }
+            .BinOp { kind, ty, dst, a, b, .. } => {
+                verify_vreg(k, dst)?
+                verify_vreg(k, a)?
+                verify_vreg(k, b)?
+                if kind == .MulWide {
+                    if (ty != .U32 && ty != .S32) || dst.cls != .B64 || a.cls != .B32 || b.cls != .B32 {
+                        fail Error.TypeMismatch { detail: "mul.wide expects .u32/.s32 with .b64 <- (.b32, .b32)" }
+                    }
+                } else if kind == .Shl || kind == .Shr {
+                    let .Some(exp) = type_reg_class(ty) else {
+                        fail Error.TypeMismatch { detail: "shift requires 16/32/64-bit integer type" }
+                    }
+                    if dst.cls != exp || a.cls != exp || (b.cls != .B32 && b.cls != exp) {
+                        fail Error.TypeMismatch { detail: "shift register class mismatch" }
+                    }
+                } else {
+                    let .Some(exp) = type_reg_class(ty) else {
+                        fail Error.TypeMismatch { detail: "BinOp type not supported on register class" }
+                    }
+                    if dst.cls != exp || a.cls != exp || b.cls != exp {
+                        fail Error.TypeMismatch { detail: "BinOp register class mismatch" }
+                    }
                 }
             }
-            .NotPred { dst, src } => {
-                if dst.cls != .Pred || src.cls != .Pred {
-                    fail Error.TypeMismatch { detail: "NotPred expects .pred operands" }
+            .BinOpImmU64 { ty, dst, a, .. } => {
+                verify_vreg(k, dst)?
+                verify_vreg(k, a)?
+                if dst.cls != .B64 || a.cls != .B64 || (ty != .B64 && ty != .U64 && ty != .S64) {
+                    fail Error.TypeMismatch { detail: "BinOpImmU64 expects .b64 operands with 64-bit integer type" }
                 }
             }
             .UnaryOp { kind, ty, dst, src } => {
+                verify_vreg(k, dst)?
+                verify_vreg(k, src)?
                 match kind {
                     .Ex2Approx | .Lg2Approx => {
                         if ty != .F32 || dst.cls != .F32 || src.cls != .F32 {
@@ -165,15 +310,92 @@ priv fn verify_kernel(m: Module, k: KernelIr) -> () fails { Error } {
                         if (ty != .F32 && ty != .F64) || dst.cls != src.cls {
                             fail Error.TypeMismatch { detail: "sqrt/rcp require matching .f32 or .f64 operands" }
                         }
+                        verify_mem_reg(k, ty, dst)?
                     }
                     .Neg | .Abs => {
                         if dst.cls != src.cls {
                             fail Error.TypeMismatch { detail: "neg/abs operands must share register class" }
                         }
+                        verify_mem_reg(k, ty, dst)?
                     }
                 }
             }
+            .MadLo { ty, dst, a, b, c } => {
+                verify_vreg(k, dst)?
+                verify_vreg(k, a)?
+                verify_vreg(k, b)?
+                verify_vreg(k, c)?
+                let ok32 = (ty == .U32 || ty == .S32) && dst.cls == .B32 && a.cls == .B32 && b.cls == .B32 && c.cls == .B32
+                let ok64 = (ty == .U64 || ty == .S64) && dst.cls == .B64 && a.cls == .B64 && b.cls == .B64 && c.cls == .B64
+                if !ok32 && !ok64 {
+                    fail Error.TypeMismatch { detail: "mad.lo expects matching .b32 (.u32/.s32) or .b64 (.u64/.s64) operands" }
+                }
+            }
+            .Fma { ty, dst, a, b, c } => {
+                verify_vreg(k, dst)?
+                verify_vreg(k, a)?
+                verify_vreg(k, b)?
+                verify_vreg(k, c)?
+                let ok32 = ty == .F32 && dst.cls == .F32 && a.cls == .F32 && b.cls == .F32 && c.cls == .F32
+                let ok64 = ty == .F64 && dst.cls == .F64 && a.cls == .F64 && b.cls == .F64 && c.cls == .F64
+                if !ok32 && !ok64 {
+                    fail Error.TypeMismatch { detail: "fma.rn expects matching .f32 or .f64 operands" }
+                }
+            }
+            .Setp { ty, dst, a, b, .. } => {
+                verify_vreg(k, dst)?
+                verify_vreg(k, a)?
+                verify_vreg(k, b)?
+                if dst.cls != .Pred {
+                    fail Error.TypeMismatch { detail: "setp destination must be .pred" }
+                }
+                let .Some(exp) = type_reg_class(ty) else {
+                    fail Error.TypeMismatch { detail: "setp type unsupported" }
+                }
+                if a.cls != exp || b.cls != exp {
+                    fail Error.TypeMismatch { detail: "setp source register class mismatch" }
+                }
+            }
+            .SetpImmU64 { ty, dst, a, .. } => {
+                verify_vreg(k, dst)?
+                verify_vreg(k, a)?
+                if dst.cls != .Pred || a.cls != .B64 || (ty != .U64 && ty != .S64 && ty != .B64) {
+                    fail Error.TypeMismatch { detail: "SetpImmU64 expects .pred <- (.b64, u64 imm)" }
+                }
+            }
+            .Selp { ty, dst, a, b, pred } => {
+                verify_vreg(k, dst)?
+                verify_vreg(k, a)?
+                verify_vreg(k, b)?
+                verify_vreg(k, pred)?
+                if pred.cls != .Pred {
+                    fail Error.TypeMismatch { detail: "selp predicate must be .pred" }
+                }
+                let .Some(exp) = type_reg_class(ty) else {
+                    fail Error.TypeMismatch { detail: "selp type unsupported" }
+                }
+                if dst.cls != exp || a.cls != exp || b.cls != exp {
+                    fail Error.TypeMismatch { detail: "selp operand register class mismatch" }
+                }
+            }
+            .AndPred { dst, a, b } | .OrPred { dst, a, b } => {
+                verify_vreg(k, dst)?
+                verify_vreg(k, a)?
+                verify_vreg(k, b)?
+                if dst.cls != .Pred || a.cls != .Pred || b.cls != .Pred {
+                    fail Error.TypeMismatch { detail: "predicate logic expects .pred operands" }
+                }
+            }
+            .NotPred { dst, src } => {
+                verify_vreg(k, dst)?
+                verify_vreg(k, src)?
+                if dst.cls != .Pred || src.cls != .Pred {
+                    fail Error.TypeMismatch { detail: "NotPred expects .pred operands" }
+                }
+            }
             .ShflSync { dst, src, .. } => {
+                verify_vreg(k, dst)?
+                verify_vreg(k, src)?
                 require_arch(m, .Sm70)?
                 require_version(m, PTX_V7_0)?
                 let ok_dst = dst.cls == .B32 || dst.cls == .F32
@@ -183,38 +405,60 @@ priv fn verify_kernel(m: Module, k: KernelIr) -> () fails { Error } {
                 }
             }
             .AtomGlobalAdd { pred, ty, dst, addr, val } => {
-                verify_pred_opt(pred)?
-                verify_addr_reg(.Global, addr)?
-                if ty != .F32 && ty != .U32 && ty != .U64 {
+                verify_pred_opt(k, pred)?
+                verify_addr_reg(k, .Global, addr)?
+                verify_vreg(k, dst)?
+                verify_vreg(k, val)?
+                if ty == .F32 {
+                    if dst.cls != .F32 || val.cls != .F32 {
+                        fail Error.TypeMismatch { detail: "atom.global.add.f32 expects .f32 operands" }
+                    }
+                } else if ty == .U32 {
+                    if dst.cls != .B32 || val.cls != .B32 {
+                        fail Error.TypeMismatch { detail: "atom.global.add.u32 expects .b32 operands" }
+                    }
+                } else if ty == .U64 {
+                    if dst.cls != .B64 || val.cls != .B64 {
+                        fail Error.TypeMismatch { detail: "atom.global.add.u64 expects .b64 operands" }
+                    }
+                } else {
                     fail Error.TypeMismatch { detail: "atom.global.add supports .f32, .u32, or .u64" }
                 }
-                if ty == .F32 && (dst.cls != .F32 || val.cls != .F32) {
-                    fail Error.TypeMismatch { detail: "atom.global.add.f32 expects .f32 operands" }
-                }
             }
-            .Cvt { dst_ty, src_ty, .. } => {
+            .Cvt { dst_ty, src_ty, dst, src, .. } => {
                 if is_fp8_type(dst_ty) || is_fp8_type(src_ty) {
                     require_arch(m, .Sm89)?
                     require_version(m, PTX_V8_4)?
                 }
-                if dst_ty == .Bf16 || src_ty == .Bf16 {
+                if dst_ty == .Bf16 {
                     require_arch(m, .Sm80)?
-                    require_version(m, PTX_V7_1)?
+                    require_version(m, PTX_V7_0)?
                 }
+                if src_ty == .Bf16 {
+                    require_arch(m, .Sm89)?
+                    require_version(m, PTX_V8_0)?
+                }
+                verify_mem_reg(k, dst_ty, dst)?
+                verify_mem_reg(k, src_ty, src)?
             }
             .CvtPack2 { dst_ty, dst, hi_src, lo_src, .. } => {
+                verify_vreg(k, dst)?
+                verify_vreg(k, hi_src)?
+                verify_vreg(k, lo_src)?
                 if hi_src.cls != .F32 || lo_src.cls != .F32 {
                     fail Error.TypeMismatch { detail: "CvtPack2 sources must be .f32" }
                 }
                 match dst_ty {
                     .F16x2 => {
+                        require_arch(m, .Sm89)?
+                        require_version(m, PTX_V8_0)?
                         if dst.cls != .B32 {
                             fail Error.TypeMismatch { detail: "cvt.f16x2.f32 dst must be .b32" }
                         }
                     }
                     .Bf16x2 => {
                         require_arch(m, .Sm80)?
-                        require_version(m, PTX_V7_1)?
+                        require_version(m, PTX_V7_0)?
                         if dst.cls != .B32 {
                             fail Error.TypeMismatch { detail: "cvt.bf16x2.f32 dst must be .b32" }
                         }
@@ -230,6 +474,8 @@ priv fn verify_kernel(m: Module, k: KernelIr) -> () fails { Error } {
                 }
             }
             .CvtUnpackF16x2 { src_ty, dst, src } => {
+                verify_vreg(k, dst)?
+                verify_vreg(k, src)?
                 if src_ty != .E4m3 && src_ty != .E5m2 {
                     fail Error.TypeMismatch { detail: "CvtUnpackF16x2 requires E4m3 or E5m2" }
                 }
@@ -239,38 +485,52 @@ priv fn verify_kernel(m: Module, k: KernelIr) -> () fails { Error } {
                     fail Error.TypeMismatch { detail: "CvtUnpackF16x2 expects .b32 <- .b16" }
                 }
             }
-            .Ld { pred, space, addr, .. } => {
-                verify_pred_opt(pred)?
-                verify_addr_reg(space, addr)?
+            .Ld { pred, space, ty, dst, addr, .. } => {
+                verify_pred_opt(k, pred)?
+                verify_addr_reg(k, space, addr)?
+                verify_mem_reg(k, ty, dst)?
             }
-            .LdV2 { pred, space, addr, d0, d1, .. } => {
-                verify_pred_opt(pred)?
-                verify_addr_reg(space, addr)?
+            .LdV2 { pred, space, ty, d0, d1, addr, .. } => {
+                verify_pred_opt(k, pred)?
+                verify_addr_reg(k, space, addr)?
+                verify_mem_reg(k, ty, d0)?
+                verify_mem_reg(k, ty, d1)?
                 if d0.cls != d1.cls {
                     fail Error.TypeMismatch { detail: "LdV2 registers must share class" }
                 }
             }
-            .LdV4 { pred, space, addr, d0, d1, d2, d3, .. } => {
-                verify_pred_opt(pred)?
-                verify_addr_reg(space, addr)?
+            .LdV4 { pred, space, ty, d0, d1, d2, d3, addr, .. } => {
+                verify_pred_opt(k, pred)?
+                verify_addr_reg(k, space, addr)?
+                verify_mem_reg(k, ty, d0)?
+                verify_mem_reg(k, ty, d1)?
+                verify_mem_reg(k, ty, d2)?
+                verify_mem_reg(k, ty, d3)?
                 if d0.cls != d1.cls || d0.cls != d2.cls || d0.cls != d3.cls {
                     fail Error.TypeMismatch { detail: "LdV4 registers must share class" }
                 }
             }
-            .St { pred, space, addr, .. } => {
-                verify_pred_opt(pred)?
-                verify_addr_reg(space, addr)?
+            .St { pred, space, ty, addr, src, .. } => {
+                verify_pred_opt(k, pred)?
+                verify_addr_reg(k, space, addr)?
+                verify_mem_reg(k, ty, src)?
             }
-            .StV2 { pred, space, addr, s0, s1, .. } => {
-                verify_pred_opt(pred)?
-                verify_addr_reg(space, addr)?
+            .StV2 { pred, space, ty, addr, s0, s1, .. } => {
+                verify_pred_opt(k, pred)?
+                verify_addr_reg(k, space, addr)?
+                verify_mem_reg(k, ty, s0)?
+                verify_mem_reg(k, ty, s1)?
                 if s0.cls != s1.cls {
                     fail Error.TypeMismatch { detail: "StV2 registers must share class" }
                 }
             }
-            .StV4 { pred, space, addr, s0, s1, s2, s3, .. } => {
-                verify_pred_opt(pred)?
-                verify_addr_reg(space, addr)?
+            .StV4 { pred, space, ty, addr, s0, s1, s2, s3, .. } => {
+                verify_pred_opt(k, pred)?
+                verify_addr_reg(k, space, addr)?
+                verify_mem_reg(k, ty, s0)?
+                verify_mem_reg(k, ty, s1)?
+                verify_mem_reg(k, ty, s2)?
+                verify_mem_reg(k, ty, s3)?
                 if s0.cls != s1.cls || s0.cls != s2.cls || s0.cls != s3.cls {
                     fail Error.TypeMismatch { detail: "StV4 registers must share class" }
                 }
@@ -278,6 +538,7 @@ priv fn verify_kernel(m: Module, k: KernelIr) -> () fails { Error } {
             .LdMatrix { dst, shared_addr, .. } => {
                 require_arch(m, .Sm75)?
                 require_version(m, PTX_V7_0)?
+                verify_vreg(k, shared_addr)?
                 if dst.len() != 2u64 && dst.len() != 4u64 {
                     fail Error.TypeMismatch { detail: "LdMatrix supports .x2 or .x4 destinations" }
                 }
@@ -285,6 +546,7 @@ priv fn verify_kernel(m: Module, k: KernelIr) -> () fails { Error } {
                     fail Error.TypeMismatch { detail: "LdMatrix shared address must be .b32" }
                 }
                 for r in dst {
+                    verify_vreg(k, r)?
                     if r.cls != .B32 {
                         fail Error.TypeMismatch { detail: "LdMatrix destination regs must be .b32" }
                     }
@@ -320,11 +582,13 @@ priv fn verify_kernel(m: Module, k: KernelIr) -> () fails { Error } {
                     fail Error.TypeMismatch { detail: "mma requires 4 A regs and 2 B regs" }
                 }
                 for r in a {
+                    verify_vreg(k, r)?
                     if r.cls != .B32 {
                         fail Error.TypeMismatch { detail: "mma A regs must be .b32" }
                     }
                 }
                 for r in b {
+                    verify_vreg(k, r)?
                     if r.cls != .B32 {
                         fail Error.TypeMismatch { detail: "mma B regs must be .b32" }
                     }
@@ -337,17 +601,18 @@ priv fn verify_kernel(m: Module, k: KernelIr) -> () fails { Error } {
                     fail Error.TypeMismatch { detail: "mma D/C register count mismatch" }
                 }
                 for r in d {
+                    verify_vreg(k, r)?
                     if r.cls != exp_cls {
                         fail Error.TypeMismatch { detail: "mma D reg class mismatch" }
                     }
                 }
                 for r in c {
+                    verify_vreg(k, r)?
                     if r.cls != exp_cls {
                         fail Error.TypeMismatch { detail: "mma C reg class mismatch" }
                     }
                 }
             }
-            _ => {}
         }
     }
 }

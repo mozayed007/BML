@@ -331,10 +331,47 @@ priv fn emit_sm70_f32_64x64(mut mb: ModuleBuilder, name: str, has_bias_relu: boo
 }
 
 // ---------------------------------------------------------------------------
-// 2. sm_89 cast, quantize, dequantize, and row-bias kernels
+// 2. Portable sm_70/sm_80/sm_89 cast, quantize, dequantize, and row-bias kernels
 // ---------------------------------------------------------------------------
 
-priv fn emit_cast_f32_to_16(mut mb: ModuleBuilder, name: str, dst_ty: Type) {
+priv fn emit_pack_f32x2_to_16x2(
+    mut kb: KernelBuilder,
+    arch: Arch,
+    dst_elem_ty: Type,
+    dst_b32: VReg,
+    hi_src: VReg,
+    lo_src: VReg,
+    tmp_h0: VReg,
+    tmp_h1: VReg,
+) {
+    if dst_elem_ty == .Bf16 || arch.sm_number() >= 89u32 {
+        let pack_ty = if dst_elem_ty == .Bf16 { Type.Bf16x2 } else { Type.F16x2 }
+        kb.push(Inst.CvtPack2 { satfinite: false, dst_ty: pack_ty, dst: dst_b32, hi_src, lo_src })
+    } else {
+        kb.push(Inst.Cvt { rm: .Rn, satfinite: false, dst_ty: .F16, src_ty: .F32, dst: tmp_h0, src: lo_src })
+        kb.push(Inst.Cvt { rm: .Rn, satfinite: false, dst_ty: .F16, src_ty: .F32, dst: tmp_h1, src: hi_src })
+        kb.push(Inst.PackB16ToB32 { dst: dst_b32, lo: tmp_h0, hi: tmp_h1 })
+    }
+}
+
+priv fn emit_cvt_16_to_f32_portable(
+    mut kb: KernelBuilder,
+    arch: Arch,
+    src_ty: Type,
+    dst_f32: VReg,
+    src_b16: VReg,
+    zero_b16: VReg,
+    tmp_b32: VReg,
+) {
+    if src_ty == .Bf16 && arch.sm_number() < 89u32 {
+        kb.push(Inst.PackB16ToB32 { dst: tmp_b32, lo: zero_b16, hi: src_b16 })
+        kb.push(Inst.MovReg { dst: dst_f32, ty: .B32, src: tmp_b32 })
+    } else {
+        kb.push(Inst.Cvt { rm: .Implicit, satfinite: false, dst_ty: .F32, src_ty, dst: dst_f32, src: src_b16 })
+    }
+}
+
+priv fn emit_cast_f32_to_16(mut mb: ModuleBuilder, name: str, dst_ty: Type, arch: Arch) {
     let kb = KernelBuilder.new(name)
     kb.add_param("param_x", .U64)
     kb.add_param("param_out", .U64)
@@ -346,7 +383,6 @@ priv fn emit_cast_f32_to_16(mut mb: ModuleBuilder, name: str, dst_ty: Type) {
     let g_out = kb.cvta_global(po)
     let (gid, stride) = emit_grid_1d_setup(mut kb)
 
-    let pack_ty = if dst_ty == .Bf16 { Type.Bf16x2 } else { Type.F16x2 }
     let p0 = kb.reg(.Pred)
     let align_x = kb.reg(.B64)
     let align_o = kb.reg(.B64)
@@ -373,6 +409,7 @@ priv fn emit_cast_f32_to_16(mut mb: ModuleBuilder, name: str, dst_ty: Type) {
     let f1 = kb.reg(.F32)
     let r_pack = kb.reg(.B32)
     let h0 = kb.reg(.B16)
+    let h1 = kb.reg(.B16)
 
     kb.label(lbl_loop)
     kb.setp(.Ge, .U64, p0, idx, n2)
@@ -382,8 +419,8 @@ priv fn emit_cast_f32_to_16(mut mb: ModuleBuilder, name: str, dst_ty: Type) {
     kb.bin(.Add, .Implicit, .U64, ax, g_x, off8)
     kb.bin(.Add, .Implicit, .U64, ao, g_out, off4)
     kb.push(Inst.LdV2 { pred: .None, space: .Global, ty: .F32, d0: f0, d1: f1, addr: ax, offset: 0i32 })
-    // CvtPack2: FIRST source -> upper lane (2*i+1 = f1), SECOND -> lower lane (2*i = f0).
-    kb.push(Inst.CvtPack2 { satfinite: false, dst_ty: pack_ty, dst: r_pack, hi_src: f1, lo_src: f0 })
+    // Pack pair: lower 16 bits = index 2*i (f0), upper 16 bits = index 2*i+1 (f1).
+    emit_pack_f32x2_to_16x2(mut kb, arch, dst_ty, r_pack, f1, f0, h0, h1)
     kb.push(Inst.St { pred: .None, space: .Global, ty: .B32, addr: ao, offset: 0i32, src: r_pack })
     kb.bin(.Add, .Implicit, .U64, idx, idx, stride)
     kb.bra(lbl_loop)
@@ -423,7 +460,7 @@ priv fn emit_cast_f32_to_16(mut mb: ModuleBuilder, name: str, dst_ty: Type) {
     mb.add_kernel(move kb.finish())
 }
 
-priv fn emit_cast_16_to_f32(mut mb: ModuleBuilder, name: str, src_ty: Type) {
+priv fn emit_cast_16_to_f32(mut mb: ModuleBuilder, name: str, src_ty: Type, arch: Arch) {
     let kb = KernelBuilder.new(name)
     kb.add_param("param_x", .U64)
     kb.add_param("param_out", .U64)
@@ -447,6 +484,9 @@ priv fn emit_cast_16_to_f32(mut mb: ModuleBuilder, name: str, src_ty: Type) {
     let lbl_tail = kb.fresh_label("L_u16_tail")
     let lbl_sloop = kb.fresh_label("L_u16_sloop")
     let lbl_done = kb.fresh_label("L_u16_done")
+    let h_zero = kb.reg(.B16)
+    kb.push(Inst.MovImmU32 { dst: h_zero, ty: .B16, val: 0u32 })
+    let r_tmp = kb.reg(.B32)
     kb.bra_if(p0, lbl_scalar)
 
     let n2 = kb.reg(.B64)
@@ -472,8 +512,8 @@ priv fn emit_cast_16_to_f32(mut mb: ModuleBuilder, name: str, src_ty: Type) {
     kb.bin(.Add, .Implicit, .U64, ao, g_out, off8)
     kb.push(Inst.Ld { pred: .None, space: .Global, ty: .B32, dst: r_pack, addr: ax, offset: 0i32 })
     kb.push(Inst.UnpackB32ToB16 { lo: h_lo, hi: h_hi, src: r_pack })
-    kb.push(Inst.Cvt { rm: .Implicit, satfinite: false, dst_ty: .F32, src_ty, dst: f0, src: h_lo })
-    kb.push(Inst.Cvt { rm: .Implicit, satfinite: false, dst_ty: .F32, src_ty, dst: f1, src: h_hi })
+    emit_cvt_16_to_f32_portable(mut kb, arch, src_ty, f0, h_lo, h_zero, r_tmp)
+    emit_cvt_16_to_f32_portable(mut kb, arch, src_ty, f1, h_hi, h_zero, r_tmp)
     kb.push(Inst.StV2 { pred: .None, space: .Global, ty: .F32, addr: ao, offset: 0i32, s0: f0, s1: f1 })
     kb.bin(.Add, .Implicit, .U64, idx, idx, stride)
     kb.bra(lbl_loop)
@@ -489,7 +529,7 @@ priv fn emit_cast_16_to_f32(mut mb: ModuleBuilder, name: str, src_ty: Type) {
     kb.bin(.Add, .Implicit, .U64, ax, g_x, off4)
     kb.bin(.Add, .Implicit, .U64, ao, g_out, off8)
     kb.push(Inst.Ld { pred: .None, space: .Global, ty: .B16, dst: h_lo, addr: ax, offset: 0i32 })
-    kb.push(Inst.Cvt { rm: .Implicit, satfinite: false, dst_ty: .F32, src_ty, dst: f0, src: h_lo })
+    emit_cvt_16_to_f32_portable(mut kb, arch, src_ty, f0, h_lo, h_zero, r_tmp)
     kb.push(Inst.St { pred: .None, space: .Global, ty: .F32, addr: ao, offset: 0i32, src: f0 })
     kb.ret()
 
@@ -503,7 +543,7 @@ priv fn emit_cast_16_to_f32(mut mb: ModuleBuilder, name: str, src_ty: Type) {
     kb.bin(.Add, .Implicit, .U64, ax, g_x, off4)
     kb.bin(.Add, .Implicit, .U64, ao, g_out, off8)
     kb.push(Inst.Ld { pred: .None, space: .Global, ty: .B16, dst: h_lo, addr: ax, offset: 0i32 })
-    kb.push(Inst.Cvt { rm: .Implicit, satfinite: false, dst_ty: .F32, src_ty, dst: f0, src: h_lo })
+    emit_cvt_16_to_f32_portable(mut kb, arch, src_ty, f0, h_lo, h_zero, r_tmp)
     kb.push(Inst.St { pred: .None, space: .Global, ty: .F32, addr: ao, offset: 0i32, src: f0 })
     kb.bin(.Add, .Implicit, .U64, idx, idx, stride)
     kb.bra(lbl_sloop)
@@ -704,7 +744,7 @@ priv fn emit_dequant_fp8_to_f32(mut mb: ModuleBuilder, name: str, src_ty: MmaDTy
     mb.add_kernel(move kb.finish())
 }
 
-priv fn emit_row_bias_16(mut mb: ModuleBuilder, name: str, elem_ty: Type) {
+priv fn emit_row_bias_16(mut mb: ModuleBuilder, name: str, elem_ty: Type, arch: Arch) {
     let kb = KernelBuilder.new(name)
     kb.add_param("param_x", .U64)
     kb.add_param("param_bias", .U64)
@@ -736,6 +776,9 @@ priv fn emit_row_bias_16(mut mb: ModuleBuilder, name: str, elem_ty: Type) {
     let h_x = kb.reg(.B16)
     let h_b = kb.reg(.B16)
     let h_o = kb.reg(.B16)
+    let h_zero = kb.reg(.B16)
+    kb.push(Inst.MovImmU32 { dst: h_zero, ty: .B16, val: 0u32 })
+    let r_tmp = kb.reg(.B32)
     let f_x = kb.reg(.F32)
     let f_b = kb.reg(.F32)
     let f_o = kb.reg(.F32)
@@ -753,7 +796,7 @@ priv fn emit_row_bias_16(mut mb: ModuleBuilder, name: str, elem_ty: Type) {
     emit_shl_u64_imm(mut kb, off, col, 1u64)
     kb.bin(.Add, .Implicit, .U64, addr_b, g_b, off)
     kb.push(Inst.Ld { pred: .None, space: .Global, ty: .B16, dst: h_b, addr: addr_b, offset: 0i32 })
-    kb.push(Inst.Cvt { rm: .Implicit, satfinite: false, dst_ty: .F32, src_ty: elem_ty, dst: f_b, src: h_b })
+    emit_cvt_16_to_f32_portable(mut kb, arch, elem_ty, f_b, h_b, h_zero, r_tmp)
 
     kb.push(Inst.MovReg { dst: row, ty: .U64, src: row0 })
     kb.label(lbl_row)
@@ -764,7 +807,7 @@ priv fn emit_row_bias_16(mut mb: ModuleBuilder, name: str, elem_ty: Type) {
     kb.bin(.Add, .Implicit, .U64, addr_x, g_x, off)
     kb.bin(.Add, .Implicit, .U64, addr_o, g_o, off)
     kb.push(Inst.Ld { pred: .None, space: .Global, ty: .B16, dst: h_x, addr: addr_x, offset: 0i32 })
-    kb.push(Inst.Cvt { rm: .Implicit, satfinite: false, dst_ty: .F32, src_ty: elem_ty, dst: f_x, src: h_x })
+    emit_cvt_16_to_f32_portable(mut kb, arch, elem_ty, f_x, h_x, h_zero, r_tmp)
     kb.bin(.Add, .Rn, .F32, f_o, f_x, f_b)
     kb.push(Inst.Cvt { rm: .Rn, satfinite: false, dst_ty: elem_ty, src_ty: .F32, dst: h_o, src: f_o })
     kb.push(Inst.St { pred: .None, space: .Global, ty: .B16, addr: addr_o, offset: 0i32, src: h_o })
@@ -787,7 +830,7 @@ priv fn emit_row_bias_16(mut mb: ModuleBuilder, name: str, elem_ty: Type) {
 /// Emit one Tensor Core GEMM kernel using `ldmatrix.sync.aligned.m8n8` and
 /// `mma.sync.aligned.{m16n8k16,m16n8k32}` with software-pipelined double-buffered
 /// shared memory (`stage 0` / `stage 1`, 1 `bar.sync 0` per K-tile).
-priv fn emit_tc_gemm(mut mb: ModuleBuilder, cfg: TcGemmConfig) {
+priv fn emit_tc_gemm(mut mb: ModuleBuilder, cfg: TcGemmConfig, arch: Arch) {
     let is_fp8 = cfg.a_ty == .E4m3 || cfg.a_ty == .E5m2
     let elem_bytes: u64 = if is_fp8 { 1u64 } else { 2u64 }
     let elem_shift: u64 = if is_fp8 { 0u64 } else { 1u64 }
@@ -1366,6 +1409,8 @@ priv fn emit_tc_gemm(mut mb: ModuleBuilder, cfg: TcGemmConfig) {
     let h_lo = kb.reg(.B16)
     let h_hi = kb.reg(.B16)
     let h_out = kb.reg(.B16)
+    let h_zero = kb.reg(.B16)
+    kb.push(Inst.MovImmU32 { dst: h_zero, ty: .B16, val: 0u32 })
     let r_out = kb.reg(.B32)
 
     let out_elem_shift: u64 = match cfg.out_ty {
@@ -1408,8 +1453,8 @@ priv fn emit_tc_gemm(mut mb: ModuleBuilder, cfg: TcGemmConfig) {
                 kb.push(Inst.MovImmU32 { dst: h_hi, ty: .B16, val: 0u32 })
                 kb.push(Inst.Ld { pred: .Some(pc0), space: .Global, ty: .B16, dst: h_lo, addr: t64_1, offset: 0i32 })
                 kb.push(Inst.Ld { pred: .Some(pc1), space: .Global, ty: .B16, dst: h_hi, addr: t64_1, offset: 2i32 })
-                kb.push(Inst.Cvt { rm: .Implicit, satfinite: false, dst_ty: .F32, src_ty: bias_src_ty, dst: b0, src: h_lo })
-                kb.push(Inst.Cvt { rm: .Implicit, satfinite: false, dst_ty: .F32, src_ty: bias_src_ty, dst: b1, src: h_hi })
+                emit_cvt_16_to_f32_portable(mut kb, arch, bias_src_ty, b0, h_lo, h_zero, r_out)
+                emit_cvt_16_to_f32_portable(mut kb, arch, bias_src_ty, b1, h_hi, h_zero, r_out)
             }
         }
 
@@ -1479,7 +1524,6 @@ priv fn emit_tc_gemm(mut mb: ModuleBuilder, cfg: TcGemmConfig) {
                     }
                     .F16 | .Bf16 => {
                         let out_ptx = if cfg.out_ty == .Bf16 { Type.Bf16 } else { Type.F16 }
-                        let pack_ptx = if cfg.out_ty == .Bf16 { Type.Bf16x2 } else { Type.F16x2 }
                         let lbl_pair = kb.fresh_label("L_tc_p16")
                         let lbl_end = kb.fresh_label("L_tc_e16")
                         emit_and_u64_imm(mut kb, t64_0, t64_2, 3u64)
@@ -1492,7 +1536,7 @@ priv fn emit_tc_gemm(mut mb: ModuleBuilder, cfg: TcGemmConfig) {
                         kb.push(Inst.St { pred: .Some(pc1), space: .Global, ty: .B16, addr: t64_2, offset: 2i32, src: h_hi })
                         kb.bra(lbl_end)
                         kb.label(lbl_pair)
-                        kb.push(Inst.CvtPack2 { satfinite: false, dst_ty: pack_ptx, dst: r_out, hi_src: val_r, lo_src: val_l })
+                        emit_pack_f32x2_to_16x2(mut kb, arch, out_ptx, r_out, val_r, val_l, h_lo, h_hi)
                         kb.push(Inst.St { pred: .None, space: .Global, ty: .B32, addr: t64_2, offset: 0i32, src: r_out })
                         kb.label(lbl_end)
                     }
@@ -1549,20 +1593,145 @@ pub fn build_sm70_small_f32_module() -> str fails { Error } {
     compile_module(mb.finish())?
 }
 
+/// Compile the portable `sm_70` PTX 7.0 `f16` conversion and row-bias module
+/// (`cast_f32_to_f16`, `cast_f16_to_f32`, `add_row_bias_f16`).
+pub fn build_sm70_f16_cast_module() -> str fails { Error } {
+    let mb = ModuleBuilder.new(PTX_V7_0, .Sm70)
+    emit_cast_f32_to_16(mut mb, KERNEL_CAST_F32_TO_F16, .F16, .Sm70)
+    emit_cast_16_to_f32(mut mb, KERNEL_CAST_F16_TO_F32, .F16, .Sm70)
+    emit_row_bias_16(mut mb, KERNEL_ADD_ROW_BIAS_F16, .F16, .Sm70)
+    compile_module(mb.finish())?
+}
+
+/// Compile the Ampere+ `sm_80` PTX 7.1 `bf16` cast/bias and `f16`/`bf16`
+/// Tensor Core (`mma.sync.m16n8k16`) GEMM module, including `.f32`-output
+/// NN/NT/TN kernels used by `Autograd` and `GpuTensorBackend` mixed precision.
+pub fn build_sm80_tensor_module() -> str fails { Error } {
+    let mb = ModuleBuilder.new(PTX_V7_1, .Sm80)
+
+    emit_cast_f32_to_16(mut mb, KERNEL_CAST_F32_TO_BF16, .Bf16, .Sm80)
+    emit_cast_16_to_f32(mut mb, KERNEL_CAST_BF16_TO_F32, .Bf16, .Sm80)
+    emit_row_bias_16(mut mb, KERNEL_ADD_ROW_BIAS_BF16, .Bf16, .Sm80)
+
+    let tile_sizes: [(u32, str); 2] = [(64u32, "64"), (128u32, "128")]
+    for (ts, tag) in tile_sizes {
+        emit_tc_gemm(mut mb, TcGemmConfig {
+            name: "matmul_f16_f32acc_${tag}",
+            a_ty: .F16, b_ty: .F16, acc_ty: .F32, out_ty: .F16,
+            tile_m: ts, tile_n: ts, tile_k: 32u32,
+            b_transposed: false, has_alpha: false, has_bias: false, bias_f32: false, has_relu: false, has_out_scale: false,
+        }, .Sm80)
+        emit_tc_gemm(mut mb, TcGemmConfig {
+            name: "matmul_bias_relu_f16_f32acc_${tag}",
+            a_ty: .F16, b_ty: .F16, acc_ty: .F32, out_ty: .F16,
+            tile_m: ts, tile_n: ts, tile_k: 32u32,
+            b_transposed: false, has_alpha: false, has_bias: true, bias_f32: false, has_relu: true, has_out_scale: false,
+        }, .Sm80)
+        emit_tc_gemm(mut mb, TcGemmConfig {
+            name: "matmul_f16_f16acc_${tag}",
+            a_ty: .F16, b_ty: .F16, acc_ty: .F16, out_ty: .F16,
+            tile_m: ts, tile_n: ts, tile_k: 32u32,
+            b_transposed: false, has_alpha: false, has_bias: false, bias_f32: false, has_relu: false, has_out_scale: false,
+        }, .Sm80)
+        emit_tc_gemm(mut mb, TcGemmConfig {
+            name: "matmul_bias_relu_f16_f16acc_${tag}",
+            a_ty: .F16, b_ty: .F16, acc_ty: .F16, out_ty: .F16,
+            tile_m: ts, tile_n: ts, tile_k: 32u32,
+            b_transposed: false, has_alpha: false, has_bias: true, bias_f32: false, has_relu: true, has_out_scale: false,
+        }, .Sm80)
+        emit_tc_gemm(mut mb, TcGemmConfig {
+            name: "matmul_bf16_f32acc_${tag}",
+            a_ty: .Bf16, b_ty: .Bf16, acc_ty: .F32, out_ty: .Bf16,
+            tile_m: ts, tile_n: ts, tile_k: 32u32,
+            b_transposed: false, has_alpha: false, has_bias: false, bias_f32: false, has_relu: false, has_out_scale: false,
+        }, .Sm80)
+        emit_tc_gemm(mut mb, TcGemmConfig {
+            name: "matmul_bias_relu_bf16_f32acc_${tag}",
+            a_ty: .Bf16, b_ty: .Bf16, acc_ty: .F32, out_ty: .Bf16,
+            tile_m: ts, tile_n: ts, tile_k: 32u32,
+            b_transposed: false, has_alpha: false, has_bias: true, bias_f32: false, has_relu: true, has_out_scale: false,
+        }, .Sm80)
+        emit_tc_gemm(mut mb, TcGemmConfig {
+            name: "matmul_nt_f16_f32acc_${tag}",
+            a_ty: .F16, b_ty: .F16, acc_ty: .F32, out_ty: .F16,
+            tile_m: ts, tile_n: ts, tile_k: 32u32,
+            a_transposed: false, b_transposed: true, has_alpha: false, has_bias: false, bias_f32: false, has_relu: false, has_out_scale: false,
+        }, .Sm80)
+        emit_tc_gemm(mut mb, TcGemmConfig {
+            name: "matmul_tn_f16_f32acc_${tag}",
+            a_ty: .F16, b_ty: .F16, acc_ty: .F32, out_ty: .F16,
+            tile_m: ts, tile_n: ts, tile_k: 32u32,
+            a_transposed: true, b_transposed: false, has_alpha: false, has_bias: false, bias_f32: false, has_relu: false, has_out_scale: false,
+        }, .Sm80)
+        emit_tc_gemm(mut mb, TcGemmConfig {
+            name: "matmul_nt_bf16_f32acc_${tag}",
+            a_ty: .Bf16, b_ty: .Bf16, acc_ty: .F32, out_ty: .Bf16,
+            tile_m: ts, tile_n: ts, tile_k: 32u32,
+            a_transposed: false, b_transposed: true, has_alpha: false, has_bias: false, bias_f32: false, has_relu: false, has_out_scale: false,
+        }, .Sm80)
+        emit_tc_gemm(mut mb, TcGemmConfig {
+            name: "matmul_tn_bf16_f32acc_${tag}",
+            a_ty: .Bf16, b_ty: .Bf16, acc_ty: .F32, out_ty: .Bf16,
+            tile_m: ts, tile_n: ts, tile_k: 32u32,
+            a_transposed: true, b_transposed: false, has_alpha: false, has_bias: false, bias_f32: false, has_relu: false, has_out_scale: false,
+        }, .Sm80)
+
+        // F32-output F16 & BF16 Tensor Core GEMMs for mixed-precision Autograd (NN/NT/TN)
+        emit_tc_gemm(mut mb, TcGemmConfig {
+            name: "matmul_f16_f32out_${tag}",
+            a_ty: .F16, b_ty: .F16, acc_ty: .F32, out_ty: .F32,
+            tile_m: ts, tile_n: ts, tile_k: 32u32,
+            a_transposed: false, b_transposed: false, has_alpha: false, has_bias: false, bias_f32: false, has_relu: false, has_out_scale: false,
+        }, .Sm80)
+        emit_tc_gemm(mut mb, TcGemmConfig {
+            name: "matmul_nt_f16_f32out_${tag}",
+            a_ty: .F16, b_ty: .F16, acc_ty: .F32, out_ty: .F32,
+            tile_m: ts, tile_n: ts, tile_k: 32u32,
+            a_transposed: false, b_transposed: true, has_alpha: false, has_bias: false, bias_f32: false, has_relu: false, has_out_scale: false,
+        }, .Sm80)
+        emit_tc_gemm(mut mb, TcGemmConfig {
+            name: "matmul_tn_f16_f32out_${tag}",
+            a_ty: .F16, b_ty: .F16, acc_ty: .F32, out_ty: .F32,
+            tile_m: ts, tile_n: ts, tile_k: 32u32,
+            a_transposed: true, b_transposed: false, has_alpha: false, has_bias: false, bias_f32: false, has_relu: false, has_out_scale: false,
+        }, .Sm80)
+        emit_tc_gemm(mut mb, TcGemmConfig {
+            name: "matmul_bf16_f32out_${tag}",
+            a_ty: .Bf16, b_ty: .Bf16, acc_ty: .F32, out_ty: .F32,
+            tile_m: ts, tile_n: ts, tile_k: 32u32,
+            a_transposed: false, b_transposed: false, has_alpha: false, has_bias: false, bias_f32: false, has_relu: false, has_out_scale: false,
+        }, .Sm80)
+        emit_tc_gemm(mut mb, TcGemmConfig {
+            name: "matmul_nt_bf16_f32out_${tag}",
+            a_ty: .Bf16, b_ty: .Bf16, acc_ty: .F32, out_ty: .F32,
+            tile_m: ts, tile_n: ts, tile_k: 32u32,
+            a_transposed: false, b_transposed: true, has_alpha: false, has_bias: false, bias_f32: false, has_relu: false, has_out_scale: false,
+        }, .Sm80)
+        emit_tc_gemm(mut mb, TcGemmConfig {
+            name: "matmul_tn_bf16_f32out_${tag}",
+            a_ty: .Bf16, b_ty: .Bf16, acc_ty: .F32, out_ty: .F32,
+            tile_m: ts, tile_n: ts, tile_k: 32u32,
+            a_transposed: true, b_transposed: false, has_alpha: false, has_bias: false, bias_f32: false, has_relu: false, has_out_scale: false,
+        }, .Sm80)
+    }
+
+    compile_module(mb.finish())?
+}
+
 /// Compile the Ada Lovelace `sm_89` PTX 8.7 Tensor Core + precision conversion module.
 pub fn build_sm89_tensor_module() -> str fails { Error } {
     let mb = ModuleBuilder.new(PTX_V8_7, .Sm89)
 
-    emit_cast_f32_to_16(mut mb, KERNEL_CAST_F32_TO_F16, .F16)
-    emit_cast_16_to_f32(mut mb, KERNEL_CAST_F16_TO_F32, .F16)
-    emit_cast_f32_to_16(mut mb, KERNEL_CAST_F32_TO_BF16, .Bf16)
-    emit_cast_16_to_f32(mut mb, KERNEL_CAST_BF16_TO_F32, .Bf16)
+    emit_cast_f32_to_16(mut mb, KERNEL_CAST_F32_TO_F16, .F16, .Sm89)
+    emit_cast_16_to_f32(mut mb, KERNEL_CAST_F16_TO_F32, .F16, .Sm89)
+    emit_cast_f32_to_16(mut mb, KERNEL_CAST_F32_TO_BF16, .Bf16, .Sm89)
+    emit_cast_16_to_f32(mut mb, KERNEL_CAST_BF16_TO_F32, .Bf16, .Sm89)
     emit_quant_f32_to_fp8(mut mb, KERNEL_QUANT_F32_TO_E4M3, .E4m3)
     emit_dequant_fp8_to_f32(mut mb, KERNEL_DEQUANT_E4M3_TO_F32, .E4m3)
     emit_quant_f32_to_fp8(mut mb, KERNEL_QUANT_F32_TO_E5M2, .E5m2)
     emit_dequant_fp8_to_f32(mut mb, KERNEL_DEQUANT_E5M2_TO_F32, .E5m2)
-    emit_row_bias_16(mut mb, KERNEL_ADD_ROW_BIAS_F16, .F16)
-    emit_row_bias_16(mut mb, KERNEL_ADD_ROW_BIAS_BF16, .Bf16)
+    emit_row_bias_16(mut mb, KERNEL_ADD_ROW_BIAS_F16, .F16, .Sm89)
+    emit_row_bias_16(mut mb, KERNEL_ADD_ROW_BIAS_BF16, .Bf16, .Sm89)
 
     // F16 & BF16 Tensor Core GEMMs (64x64x32 and 128x128x32)
     let tile_sizes: [(u32, str); 2] = [(64u32, "64"), (128u32, "128")]
@@ -1572,37 +1741,37 @@ pub fn build_sm89_tensor_module() -> str fails { Error } {
             a_ty: .F16, b_ty: .F16, acc_ty: .F32, out_ty: .F16,
             tile_m: ts, tile_n: ts, tile_k: 32u32,
             b_transposed: false, has_alpha: false, has_bias: false, bias_f32: false, has_relu: false, has_out_scale: false,
-        })
+        }, .Sm89)
         emit_tc_gemm(mut mb, TcGemmConfig {
             name: "matmul_bias_relu_f16_f32acc_${tag}",
             a_ty: .F16, b_ty: .F16, acc_ty: .F32, out_ty: .F16,
             tile_m: ts, tile_n: ts, tile_k: 32u32,
             b_transposed: false, has_alpha: false, has_bias: true, bias_f32: false, has_relu: true, has_out_scale: false,
-        })
+        }, .Sm89)
         emit_tc_gemm(mut mb, TcGemmConfig {
             name: "matmul_f16_f16acc_${tag}",
             a_ty: .F16, b_ty: .F16, acc_ty: .F16, out_ty: .F16,
             tile_m: ts, tile_n: ts, tile_k: 32u32,
             b_transposed: false, has_alpha: false, has_bias: false, bias_f32: false, has_relu: false, has_out_scale: false,
-        })
+        }, .Sm89)
         emit_tc_gemm(mut mb, TcGemmConfig {
             name: "matmul_bias_relu_f16_f16acc_${tag}",
             a_ty: .F16, b_ty: .F16, acc_ty: .F16, out_ty: .F16,
             tile_m: ts, tile_n: ts, tile_k: 32u32,
             b_transposed: false, has_alpha: false, has_bias: true, bias_f32: false, has_relu: true, has_out_scale: false,
-        })
+        }, .Sm89)
         emit_tc_gemm(mut mb, TcGemmConfig {
             name: "matmul_bf16_f32acc_${tag}",
             a_ty: .Bf16, b_ty: .Bf16, acc_ty: .F32, out_ty: .Bf16,
             tile_m: ts, tile_n: ts, tile_k: 32u32,
             b_transposed: false, has_alpha: false, has_bias: false, bias_f32: false, has_relu: false, has_out_scale: false,
-        })
+        }, .Sm89)
         emit_tc_gemm(mut mb, TcGemmConfig {
             name: "matmul_bias_relu_bf16_f32acc_${tag}",
             a_ty: .Bf16, b_ty: .Bf16, acc_ty: .F32, out_ty: .Bf16,
             tile_m: ts, tile_n: ts, tile_k: 32u32,
             b_transposed: false, has_alpha: false, has_bias: true, bias_f32: false, has_relu: true, has_out_scale: false,
-        })
+        }, .Sm89)
 
         // F16 & BF16 NT/TN Tensor Core backward GEMMs (dX = dY @ W^T, dW = X^T @ dY)
         emit_tc_gemm(mut mb, TcGemmConfig {
@@ -1610,25 +1779,25 @@ pub fn build_sm89_tensor_module() -> str fails { Error } {
             a_ty: .F16, b_ty: .F16, acc_ty: .F32, out_ty: .F16,
             tile_m: ts, tile_n: ts, tile_k: 32u32,
             a_transposed: false, b_transposed: true, has_alpha: false, has_bias: false, bias_f32: false, has_relu: false, has_out_scale: false,
-        })
+        }, .Sm89)
         emit_tc_gemm(mut mb, TcGemmConfig {
             name: "matmul_tn_f16_f32acc_${tag}",
             a_ty: .F16, b_ty: .F16, acc_ty: .F32, out_ty: .F16,
             tile_m: ts, tile_n: ts, tile_k: 32u32,
             a_transposed: true, b_transposed: false, has_alpha: false, has_bias: false, bias_f32: false, has_relu: false, has_out_scale: false,
-        })
+        }, .Sm89)
         emit_tc_gemm(mut mb, TcGemmConfig {
             name: "matmul_nt_bf16_f32acc_${tag}",
             a_ty: .Bf16, b_ty: .Bf16, acc_ty: .F32, out_ty: .Bf16,
             tile_m: ts, tile_n: ts, tile_k: 32u32,
             a_transposed: false, b_transposed: true, has_alpha: false, has_bias: false, bias_f32: false, has_relu: false, has_out_scale: false,
-        })
+        }, .Sm89)
         emit_tc_gemm(mut mb, TcGemmConfig {
             name: "matmul_tn_bf16_f32acc_${tag}",
             a_ty: .Bf16, b_ty: .Bf16, acc_ty: .F32, out_ty: .Bf16,
             tile_m: ts, tile_n: ts, tile_k: 32u32,
             a_transposed: true, b_transposed: false, has_alpha: false, has_bias: false, bias_f32: false, has_relu: false, has_out_scale: false,
-        })
+        }, .Sm89)
 
         // FP8 E4M3 Tensor Core GEMMs (64x64x64 and 128x128x64)
         emit_tc_gemm(mut mb, TcGemmConfig {
@@ -1636,49 +1805,49 @@ pub fn build_sm89_tensor_module() -> str fails { Error } {
             a_ty: .E4m3, b_ty: .E4m3, acc_ty: .F32, out_ty: .F32,
             tile_m: ts, tile_n: ts, tile_k: 64u32,
             b_transposed: false, has_alpha: true, has_bias: false, bias_f32: true, has_relu: false, has_out_scale: false,
-        })
+        }, .Sm89)
         emit_tc_gemm(mut mb, TcGemmConfig {
             name: "matmul_nt_fp8_e4m3_f32acc_${tag}",
             a_ty: .E4m3, b_ty: .E4m3, acc_ty: .F32, out_ty: .F32,
             tile_m: ts, tile_n: ts, tile_k: 64u32,
             b_transposed: true, has_alpha: true, has_bias: false, bias_f32: true, has_relu: false, has_out_scale: false,
-        })
+        }, .Sm89)
         emit_tc_gemm(mut mb, TcGemmConfig {
             name: "matmul_nt_bias_relu_fp8_e4m3_f32acc_${tag}",
             a_ty: .E4m3, b_ty: .E4m3, acc_ty: .F32, out_ty: .QuantE4m3,
             tile_m: ts, tile_n: ts, tile_k: 64u32,
             b_transposed: true, has_alpha: true, has_bias: true, bias_f32: true, has_relu: true, has_out_scale: true,
-        })
+        }, .Sm89)
         emit_tc_gemm(mut mb, TcGemmConfig {
             name: "matmul_nt_bias_fp8_e4m3_f32acc_${tag}",
             a_ty: .E4m3, b_ty: .E4m3, acc_ty: .F32, out_ty: .F32,
             tile_m: ts, tile_n: ts, tile_k: 64u32,
             b_transposed: true, has_alpha: true, has_bias: true, bias_f32: true, has_relu: false, has_out_scale: true,
-        })
+        }, .Sm89)
         emit_tc_gemm(mut mb, TcGemmConfig {
             name: "matmul_fp8_e4m3_f16acc_${tag}",
             a_ty: .E4m3, b_ty: .E4m3, acc_ty: .F16, out_ty: .F32,
             tile_m: ts, tile_n: ts, tile_k: 64u32,
             b_transposed: false, has_alpha: true, has_bias: false, bias_f32: true, has_relu: false, has_out_scale: false,
-        })
+        }, .Sm89)
         emit_tc_gemm(mut mb, TcGemmConfig {
             name: "matmul_nt_fp8_e4m3_f16acc_${tag}",
             a_ty: .E4m3, b_ty: .E4m3, acc_ty: .F16, out_ty: .F32,
             tile_m: ts, tile_n: ts, tile_k: 64u32,
             b_transposed: true, has_alpha: true, has_bias: false, bias_f32: true, has_relu: false, has_out_scale: false,
-        })
+        }, .Sm89)
         emit_tc_gemm(mut mb, TcGemmConfig {
             name: "matmul_nt_bias_relu_fp8_e4m3_f16acc_${tag}",
             a_ty: .E4m3, b_ty: .E4m3, acc_ty: .F16, out_ty: .QuantE4m3,
             tile_m: ts, tile_n: ts, tile_k: 64u32,
             b_transposed: true, has_alpha: true, has_bias: true, bias_f32: true, has_relu: true, has_out_scale: true,
-        })
+        }, .Sm89)
         emit_tc_gemm(mut mb, TcGemmConfig {
             name: "matmul_nt_bias_fp8_e4m3_f16acc_${tag}",
             a_ty: .E4m3, b_ty: .E4m3, acc_ty: .F16, out_ty: .F32,
             tile_m: ts, tile_n: ts, tile_k: 64u32,
             b_transposed: true, has_alpha: true, has_bias: true, bias_f32: true, has_relu: false, has_out_scale: true,
-        })
+        }, .Sm89)
     }
 
     compile_module(mb.finish())?

@@ -157,6 +157,91 @@ test "verifier rejects invalid versions, arch gates, labels, params, shared mem,
     mb10.add_kernel(move k10.finish())
     let r10 = try { let _ = compile_module(mb10.finish())?; false } catch { Error.VersionTooLow { .. } => true, _ => ? }
     assert r10
+
+    // 11. Out-of-bounds VReg id rejected
+    let mb11 = ModuleBuilder.new(PTX_V7_0, .Sm70)
+    let k11 = KernelBuilder.new("oob_reg")
+    k11.push(Inst.MovImmF32 { dst: VReg { id: 9u32, cls: .F32 }, val: 1.0f32 })
+    mb11.add_kernel(move k11.finish())
+    let r11 = try { let _ = compile_module(mb11.finish())?; false } catch { Error.TypeMismatch { .. } => true, _ => ? }
+    assert r11
+
+    // 12. Fma register class mismatch rejected
+    let mb12 = ModuleBuilder.new(PTX_V7_0, .Sm70)
+    let k12 = KernelBuilder.new("bad_fma")
+    let f_ok = k12.reg(.F32)
+    let r_bad = k12.reg(.B32)
+    k12.push(Inst.Fma { ty: .F32, dst: f_ok, a: r_bad, b: f_ok, c: f_ok })
+    mb12.add_kernel(move k12.finish())
+    let r12 = try { let _ = compile_module(mb12.finish())?; false } catch { Error.TypeMismatch { .. } => true, _ => ? }
+    assert r12
+
+    // 13. Setp non-predicate destination rejected
+    let mb13 = ModuleBuilder.new(PTX_V7_0, .Sm70)
+    let k13 = KernelBuilder.new("bad_setp")
+    let x13 = k13.reg(.B32)
+    k13.push(Inst.Setp { cmp: .Lt, ty: .U32, dst: x13, a: x13, b: x13 })
+    mb13.add_kernel(move k13.finish())
+    let r13 = try { let _ = compile_module(mb13.finish())?; false } catch { Error.TypeMismatch { .. } => true, _ => ? }
+    assert r13
+
+    // 14. MovImmF32 into .B32 rejected
+    let mb14 = ModuleBuilder.new(PTX_V7_0, .Sm70)
+    let k14 = KernelBuilder.new("bad_movf")
+    let r14_reg = k14.reg(.B32)
+    k14.push(Inst.MovImmF32 { dst: r14_reg, val: 2.0f32 })
+    mb14.add_kernel(move k14.finish())
+    let r14 = try { let _ = compile_module(mb14.finish())?; false } catch { Error.TypeMismatch { .. } => true, _ => ? }
+    assert r14
+
+    // 15. Ld .F32 into .B32 rejected
+    let mb15 = ModuleBuilder.new(PTX_V7_0, .Sm70)
+    let k15 = KernelBuilder.new("bad_ld")
+    let a15 = k15.reg(.B64)
+    let d15 = k15.reg(.B32)
+    k15.push(Inst.Ld { pred: .None, space: .Global, ty: .F32, dst: d15, addr: a15, offset: 0i32 })
+    mb15.add_kernel(move k15.finish())
+    let r15 = try { let _ = compile_module(mb15.finish())?; false } catch { Error.TypeMismatch { .. } => true, _ => ? }
+    assert r15
+
+    // 16. AtomGlobalAdd .U32 with .F32 register rejected
+    let mb16 = ModuleBuilder.new(PTX_V7_0, .Sm70)
+    let k16 = KernelBuilder.new("bad_atom")
+    let a16 = k16.reg(.B64)
+    let f16 = k16.reg(.F32)
+    k16.push(Inst.AtomGlobalAdd { pred: .None, ty: .U32, dst: f16, addr: a16, val: f16 })
+    mb16.add_kernel(move k16.finish())
+    let r16 = try { let _ = compile_module(mb16.finish())?; false } catch { Error.TypeMismatch { .. } => true, _ => ? }
+    assert r16
+
+    // 17. BarSync barrier id > 15 rejected
+    let mb17 = ModuleBuilder.new(PTX_V7_0, .Sm70)
+    let k17 = KernelBuilder.new("bad_bar")
+    k17.bar_sync(16u32)
+    mb17.add_kernel(move k17.finish())
+    let r17 = try { let _ = compile_module(mb17.finish())?; false } catch { Error.InvalidDirective { .. } => true, _ => ? }
+    assert r17
+
+    // 18. cvt.rn.f16x2.f32 rejected on sm_70 (hardware requires sm_89+)
+    let mb18 = ModuleBuilder.new(PTX_V7_0, .Sm70)
+    let k18 = KernelBuilder.new("bad_f16x2")
+    let f18a = k18.reg(.F32)
+    let f18b = k18.reg(.F32)
+    let r18d = k18.reg(.B32)
+    k18.push(Inst.CvtPack2 { satfinite: false, dst_ty: .F16x2, dst: r18d, hi_src: f18b, lo_src: f18a })
+    mb18.add_kernel(move k18.finish())
+    let r18 = try { let _ = compile_module(mb18.finish())?; false } catch { Error.ArchTooLow { .. } => true, _ => ? }
+    assert r18
+
+    // 19. cvt.f32.bf16 rejected on sm_80 (hardware requires sm_89+)
+    let mb19 = ModuleBuilder.new(PTX_V7_1, .Sm80)
+    let k19 = KernelBuilder.new("bad_bf16_to_f32")
+    let h19 = k19.reg(.B16)
+    let f19 = k19.reg(.F32)
+    k19.push(Inst.Cvt { rm: .Implicit, satfinite: false, dst_ty: .F32, src_ty: .Bf16, dst: f19, src: h19 })
+    mb19.add_kernel(move k19.finish())
+    let r19 = try { let _ = compile_module(mb19.finish())?; false } catch { Error.ArchTooLow { .. } => true, _ => ? }
+    assert r19
 }
 
 test "build_sm70_small_f32_module and build_sm89_tensor_module compile cleanly" {
@@ -166,6 +251,26 @@ test "build_sm70_small_f32_module and build_sm89_tensor_module compile cleanly" 
     assert contains_sub(sm70, KERNEL_MATMUL_F32_64X64)
     assert contains_sub(sm70, KERNEL_MATMUL_BIAS_RELU_F32_64X64)
     assert contains_sub(sm70, "fma.rn.f32")
+
+    let sm70_f16 = build_sm70_f16_cast_module()?
+    assert contains_sub(sm70_f16, ".version 7.0")
+    assert contains_sub(sm70_f16, ".target sm_70")
+    assert contains_sub(sm70_f16, KERNEL_CAST_F32_TO_F16)
+    assert contains_sub(sm70_f16, KERNEL_CAST_F16_TO_F32)
+    assert contains_sub(sm70_f16, KERNEL_ADD_ROW_BIAS_F16)
+
+    let sm80 = build_sm80_tensor_module()?
+    assert contains_sub(sm80, ".version 7.1")
+    assert contains_sub(sm80, ".target sm_80")
+    assert contains_sub(sm80, KERNEL_CAST_F32_TO_BF16)
+    assert contains_sub(sm80, KERNEL_CAST_BF16_TO_F32)
+    assert contains_sub(sm80, KERNEL_ADD_ROW_BIAS_BF16)
+    assert contains_sub(sm80, "matmul_f16_f32out_64")
+    assert contains_sub(sm80, "matmul_nt_f16_f32out_128")
+    assert contains_sub(sm80, "matmul_tn_f16_f32out_64")
+    assert contains_sub(sm80, "matmul_bf16_f32out_64")
+    assert contains_sub(sm80, "matmul_nt_bf16_f32out_128")
+    assert contains_sub(sm80, "matmul_tn_bf16_f32out_64")
 
     let sm89 = build_sm89_tensor_module()?
     assert contains_sub(sm89, ".version 8.7")
@@ -215,6 +320,8 @@ test "build_sm70_small_f32_module and build_sm89_tensor_module compile cleanly" 
     assert contains_sub(sm70_train, KERNEL_ROW_LAYERNORM_BWD_F32)
     assert contains_sub(sm70_train, KERNEL_ROW_LAYERNORM_AFFINE_FWD_F32)
     assert contains_sub(sm70_train, KERNEL_ROW_LAYERNORM_AFFINE_BWD_F32)
+    assert contains_sub(sm70_train, KERNEL_ROW_RMSNORM_FWD_F32)
+    assert contains_sub(sm70_train, KERNEL_ROW_RMSNORM_BWD_F32)
     assert contains_sub(sm70_train, KERNEL_MSE_FWD_F32)
     assert contains_sub(sm70_train, KERNEL_MSE_BWD_F32)
     assert contains_sub(sm70_train, KERNEL_CROSS_ENTROPY_FWD_F32)
@@ -288,4 +395,19 @@ test "freestanding pure-Blood GPU kernels execute correctly on CPU" {
     let ln_var = (out_ln[0] * out_ln[0] + out_ln[1] * out_ln[1] + out_ln[2] * out_ln[2] + out_ln[3] * out_ln[3]) * 0.25f32
     assert ln_mean.abs() < 1.0e-5f32
     assert (ln_var - 1.0f32).abs() < 1.0e-4f32
+
+    let out_si: Vec<f32> = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    blood_nv_silu_f32(x, mut out_si)
+    assert (out_si[0] - (-2.0f32 / (1.0f32 + 2.0f64.exp().to_f32()))).abs() < 1.0e-4f32
+    assert out_si[1] == 0.0f32
+    assert (out_si[2] - (1.0f32 / (1.0f32 + (-1.0f64).exp().to_f32()))).abs() < 1.0e-4f32
+
+    let w_rms: Vec<f32> = [1.0f32, 2.0f32, 0.5f32, 1.5f32]
+    let out_rms: Vec<f32> = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    blood_nv_row_rmsnorm_f32(x, w_rms, mut out_rms, 1u64, 4u64, 1.0e-5f32)
+    let rms_inv = 1.0f32 / ((4.0f32 + 0.0f32 + 1.0f32 + 9.0f32) * 0.25f32 + 1.0e-5f32).to_f64().sqrt().to_f32()
+    assert (out_rms[0] - x[0] * rms_inv * w_rms[0]).abs() < 1.0e-4f32
+    assert (out_rms[1] - 0.0f32).abs() < 1.0e-6f32
+    assert (out_rms[2] - x[2] * rms_inv * w_rms[2]).abs() < 1.0e-4f32
+    assert (out_rms[3] - x[3] * rms_inv * w_rms[3]).abs() < 1.0e-4f32
 }

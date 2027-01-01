@@ -121,8 +121,12 @@ pub linear struct Session {
     priv compute_cap: i32
     priv sm70_small_ptx: Option<str>
     priv sm70_small_key: gpu.CacheKey
+    priv sm70_f16_ptx: Option<str>
+    priv sm70_f16_key: gpu.CacheKey
     priv sm70_train_ptx: Option<str>
     priv sm70_train_key: gpu.CacheKey
+    priv sm80_tc_ptx: Option<str>
+    priv sm80_tc_key: gpu.CacheKey
     priv sm89_ptx: Option<str>
     priv sm89_key: gpu.CacheKey
     priv managed: Vec<Option<DeviceArray>>
@@ -387,6 +391,40 @@ priv fn ensure_sm70_small_kernel(mut s: Session, kernel_name: str, kernel_cstr: 
     ensure_kernel_from_module(mut s, ref_ptx, s.sm70_small_key, kernel_name, kernel_cstr)?
 }
 
+priv fn ensure_sm70_f16_kernel(mut s: Session, kernel_name: str, kernel_cstr: std.ffi.CStr) -> KernelSlot needs { CudaDriver } fails { bml.core.Error } {
+    if s.compute_cap < 70i32 {
+        fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNSUPPORTED_ARCH }
+    }
+    if s.sm70_f16_ptx is .None {
+        let ptx = try {
+            bml.ptx.build_sm70_f16_cast_module()?
+        } catch {
+            _ => fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER },
+        }
+        s.sm70_f16_key = gpu.CacheKey.hash_bytes(std.bytes.of_str(ptx))
+        s.sm70_f16_ptx = .Some(move ptx)
+    }
+    let .Some(ref_ptx) = s.sm70_f16_ptx else { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER } }
+    ensure_kernel_from_module(mut s, ref_ptx, s.sm70_f16_key, kernel_name, kernel_cstr)?
+}
+
+priv fn ensure_sm80_tc_kernel(mut s: Session, kernel_name: str, kernel_cstr: std.ffi.CStr) -> KernelSlot needs { CudaDriver } fails { bml.core.Error } {
+    if s.compute_cap < 80i32 {
+        fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNSUPPORTED_ARCH }
+    }
+    if s.sm80_tc_ptx is .None {
+        let ptx = try {
+            bml.ptx.build_sm80_tensor_module()?
+        } catch {
+            _ => fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER },
+        }
+        s.sm80_tc_key = gpu.CacheKey.hash_bytes(std.bytes.of_str(ptx))
+        s.sm80_tc_ptx = .Some(move ptx)
+    }
+    let .Some(ref_ptx) = s.sm80_tc_ptx else { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER } }
+    ensure_kernel_from_module(mut s, ref_ptx, s.sm80_tc_key, kernel_name, kernel_cstr)?
+}
+
 priv fn ensure_sm89_kernel(mut s: Session, req_cc: i32, kernel_name: str, kernel_cstr: std.ffi.CStr) -> KernelSlot needs { CudaDriver } fails { bml.core.Error } {
     if s.compute_cap < req_cc {
         fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNSUPPORTED_ARCH }
@@ -419,7 +457,7 @@ priv fn ensure_sm70_training_kernel(mut s: Session, kernel_name: str, kernel_cst
 }
 
 priv fn ensure_blood_nvptx_kernel(mut s: Session, kernel_name: str, kernel_cstr: std.ffi.CStr) -> KernelSlot needs { CudaDriver } fails { bml.core.Error } {
-    if s.compute_cap < 89i32 {
+    if s.compute_cap < 70i32 {
         fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNSUPPORTED_ARCH }
     }
     ensure_kernel_from_module(mut s, BLOOD_NVPTX_PTX, s.blood_nvptx_key, kernel_name, kernel_cstr)?
@@ -677,8 +715,12 @@ pub fn Session.new() -> Session needs { CudaDriver } fails { bml.core.Error } {
         compute_cap,
         sm70_small_ptx: .None,
         sm70_small_key: gpu.CacheKey { lo: 0u64, hi: 0u64 },
+        sm70_f16_ptx: .None,
+        sm70_f16_key: gpu.CacheKey { lo: 0u64, hi: 0u64 },
         sm70_train_ptx: .None,
         sm70_train_key: gpu.CacheKey { lo: 0u64, hi: 0u64 },
+        sm80_tc_ptx: .None,
+        sm80_tc_key: gpu.CacheKey { lo: 0u64, hi: 0u64 },
         sm89_ptx: .None,
         sm89_key: gpu.CacheKey { lo: 0u64, hi: 0u64 },
         managed: [],
@@ -777,8 +819,12 @@ pub fn Session.close(move s: Session) needs { CudaDriver } {
         compute_cap: _,
         sm70_small_ptx: _,
         sm70_small_key: _,
+        sm70_f16_ptx: _,
+        sm70_f16_key: _,
         sm70_train_ptx: _,
         sm70_train_key: _,
+        sm80_tc_ptx: _,
+        sm80_tc_key: _,
         sm89_ptx: _,
         sm89_key: _,
         managed,
@@ -1530,8 +1576,8 @@ pub fn Session.bias_add_into(
     let slot = match x.dev_dtype {
         .F32 => ensure_kernel(mut s, KERNEL_ADD_ROW_BIAS_F32, c"add_row_bias_f32")?,
         .F64 => ensure_kernel(mut s, KERNEL_ADD_ROW_BIAS_F64, c"add_row_bias_f64")?,
-        .F16 => ensure_sm89_kernel(mut s, 89i32, bml.ptx.KERNEL_ADD_ROW_BIAS_F16, c"add_row_bias_f16")?,
-        .Bf16 => ensure_sm89_kernel(mut s, 89i32, bml.ptx.KERNEL_ADD_ROW_BIAS_BF16, c"add_row_bias_bf16")?,
+        .F16 => ensure_sm70_f16_kernel(mut s, bml.ptx.KERNEL_ADD_ROW_BIAS_F16, c"add_row_bias_f16")?,
+        .Bf16 => ensure_sm80_tc_kernel(mut s, bml.ptx.KERNEL_ADD_ROW_BIAS_BF16, c"add_row_bias_bf16")?,
         _ => fail bml.core.Error.InvalidFormat,
     }
     CudaDriver.launch_row_bias(slot, s.stream, x.dev_buf, bias.dev_buf, out.dev_buf, x.rows, x.cols)?
@@ -1901,19 +1947,19 @@ pub fn Session.cast_into(
     if count == 0 { return }
     match (src.dev_dtype, dst.dev_dtype) {
         (.F32, .F16) => {
-            let slot = ensure_sm89_kernel(mut s, 89i32, bml.ptx.KERNEL_CAST_F32_TO_F16, c"cast_f32_to_f16")?
+            let slot = ensure_sm70_f16_kernel(mut s, bml.ptx.KERNEL_CAST_F32_TO_F16, c"cast_f32_to_f16")?
             CudaDriver.launch_unary(slot, s.stream, src.dev_buf, dst.dev_buf, count)?
         }
         (.F16, .F32) => {
-            let slot = ensure_sm89_kernel(mut s, 89i32, bml.ptx.KERNEL_CAST_F16_TO_F32, c"cast_f16_to_f32")?
+            let slot = ensure_sm70_f16_kernel(mut s, bml.ptx.KERNEL_CAST_F16_TO_F32, c"cast_f16_to_f32")?
             CudaDriver.launch_unary(slot, s.stream, src.dev_buf, dst.dev_buf, count)?
         }
         (.F32, .Bf16) => {
-            let slot = ensure_sm89_kernel(mut s, 89i32, bml.ptx.KERNEL_CAST_F32_TO_BF16, c"cast_f32_to_bf16")?
+            let slot = ensure_sm80_tc_kernel(mut s, bml.ptx.KERNEL_CAST_F32_TO_BF16, c"cast_f32_to_bf16")?
             CudaDriver.launch_unary(slot, s.stream, src.dev_buf, dst.dev_buf, count)?
         }
         (.Bf16, .F32) => {
-            let slot = ensure_sm89_kernel(mut s, 89i32, bml.ptx.KERNEL_CAST_BF16_TO_F32, c"cast_bf16_to_f32")?
+            let slot = ensure_sm80_tc_kernel(mut s, bml.ptx.KERNEL_CAST_BF16_TO_F32, c"cast_bf16_to_f32")?
             CudaDriver.launch_unary(slot, s.stream, src.dev_buf, dst.dev_buf, count)?
         }
         (.F32, .Fp8E4m3) => {
@@ -1945,21 +1991,72 @@ priv fn pick_tc_f16_kernel(
     dt: DeviceDType,
     acc: AccumMode,
     bias_relu: bool,
+    f32_out: bool,
     big: bool,
 ) -> KernelSlot needs { CudaDriver } fails { bml.core.Error } {
+    if f32_out {
+        if acc != .F32 || bias_relu {
+            fail bml.core.Error.InvalidFormat
+        }
+        return match (dt, big) {
+            (.F16, false) => ensure_sm80_tc_kernel(mut s, "matmul_f16_f32out_64", c"matmul_f16_f32out_64")?,
+            (.F16, true) => ensure_sm80_tc_kernel(mut s, "matmul_f16_f32out_128", c"matmul_f16_f32out_128")?,
+            (.Bf16, false) => ensure_sm80_tc_kernel(mut s, "matmul_bf16_f32out_64", c"matmul_bf16_f32out_64")?,
+            (.Bf16, true) => ensure_sm80_tc_kernel(mut s, "matmul_bf16_f32out_128", c"matmul_bf16_f32out_128")?,
+            _ => fail bml.core.Error.InvalidFormat,
+        }
+    }
     match (dt, acc, bias_relu, big) {
-        (.F16, .F32, false, false) => ensure_sm89_kernel(mut s, 89i32, "matmul_f16_f32acc_64", c"matmul_f16_f32acc_64")?,
-        (.F16, .F32, false, true) => ensure_sm89_kernel(mut s, 89i32, "matmul_f16_f32acc_128", c"matmul_f16_f32acc_128")?,
-        (.F16, .F32, true, false) => ensure_sm89_kernel(mut s, 89i32, "matmul_bias_relu_f16_f32acc_64", c"matmul_bias_relu_f16_f32acc_64")?,
-        (.F16, .F32, true, true) => ensure_sm89_kernel(mut s, 89i32, "matmul_bias_relu_f16_f32acc_128", c"matmul_bias_relu_f16_f32acc_128")?,
-        (.F16, .F16, false, false) => ensure_sm89_kernel(mut s, 89i32, "matmul_f16_f16acc_64", c"matmul_f16_f16acc_64")?,
-        (.F16, .F16, false, true) => ensure_sm89_kernel(mut s, 89i32, "matmul_f16_f16acc_128", c"matmul_f16_f16acc_128")?,
-        (.F16, .F16, true, false) => ensure_sm89_kernel(mut s, 89i32, "matmul_bias_relu_f16_f16acc_64", c"matmul_bias_relu_f16_f16acc_64")?,
-        (.F16, .F16, true, true) => ensure_sm89_kernel(mut s, 89i32, "matmul_bias_relu_f16_f16acc_128", c"matmul_bias_relu_f16_f16acc_128")?,
-        (.Bf16, .F32, false, false) => ensure_sm89_kernel(mut s, 89i32, "matmul_bf16_f32acc_64", c"matmul_bf16_f32acc_64")?,
-        (.Bf16, .F32, false, true) => ensure_sm89_kernel(mut s, 89i32, "matmul_bf16_f32acc_128", c"matmul_bf16_f32acc_128")?,
-        (.Bf16, .F32, true, false) => ensure_sm89_kernel(mut s, 89i32, "matmul_bias_relu_bf16_f32acc_64", c"matmul_bias_relu_bf16_f32acc_64")?,
-        (.Bf16, .F32, true, true) => ensure_sm89_kernel(mut s, 89i32, "matmul_bias_relu_bf16_f32acc_128", c"matmul_bias_relu_bf16_f32acc_128")?,
+        (.F16, .F32, false, false) => ensure_sm80_tc_kernel(mut s, "matmul_f16_f32acc_64", c"matmul_f16_f32acc_64")?,
+        (.F16, .F32, false, true) => ensure_sm80_tc_kernel(mut s, "matmul_f16_f32acc_128", c"matmul_f16_f32acc_128")?,
+        (.F16, .F32, true, false) => ensure_sm80_tc_kernel(mut s, "matmul_bias_relu_f16_f32acc_64", c"matmul_bias_relu_f16_f32acc_64")?,
+        (.F16, .F32, true, true) => ensure_sm80_tc_kernel(mut s, "matmul_bias_relu_f16_f32acc_128", c"matmul_bias_relu_f16_f32acc_128")?,
+        (.F16, .F16, false, false) => ensure_sm80_tc_kernel(mut s, "matmul_f16_f16acc_64", c"matmul_f16_f16acc_64")?,
+        (.F16, .F16, false, true) => ensure_sm80_tc_kernel(mut s, "matmul_f16_f16acc_128", c"matmul_f16_f16acc_128")?,
+        (.F16, .F16, true, false) => ensure_sm80_tc_kernel(mut s, "matmul_bias_relu_f16_f16acc_64", c"matmul_bias_relu_f16_f16acc_64")?,
+        (.F16, .F16, true, true) => ensure_sm80_tc_kernel(mut s, "matmul_bias_relu_f16_f16acc_128", c"matmul_bias_relu_f16_f16acc_128")?,
+        (.Bf16, .F32, false, false) => ensure_sm80_tc_kernel(mut s, "matmul_bf16_f32acc_64", c"matmul_bf16_f32acc_64")?,
+        (.Bf16, .F32, false, true) => ensure_sm80_tc_kernel(mut s, "matmul_bf16_f32acc_128", c"matmul_bf16_f32acc_128")?,
+        (.Bf16, .F32, true, false) => ensure_sm80_tc_kernel(mut s, "matmul_bias_relu_bf16_f32acc_64", c"matmul_bias_relu_bf16_f32acc_64")?,
+        (.Bf16, .F32, true, true) => ensure_sm80_tc_kernel(mut s, "matmul_bias_relu_bf16_f32acc_128", c"matmul_bias_relu_bf16_f32acc_128")?,
+        _ => fail bml.core.Error.InvalidFormat,
+    }
+}
+
+priv fn pick_tc_f16_nt_kernel(
+    mut s: Session,
+    dt: DeviceDType,
+    f32_out: bool,
+    big: bool,
+) -> KernelSlot needs { CudaDriver } fails { bml.core.Error } {
+    match (dt, f32_out, big) {
+        (.F16, false, false) => ensure_sm80_tc_kernel(mut s, "matmul_nt_f16_f32acc_64", c"matmul_nt_f16_f32acc_64")?,
+        (.F16, false, true) => ensure_sm80_tc_kernel(mut s, "matmul_nt_f16_f32acc_128", c"matmul_nt_f16_f32acc_128")?,
+        (.Bf16, false, false) => ensure_sm80_tc_kernel(mut s, "matmul_nt_bf16_f32acc_64", c"matmul_nt_bf16_f32acc_64")?,
+        (.Bf16, false, true) => ensure_sm80_tc_kernel(mut s, "matmul_nt_bf16_f32acc_128", c"matmul_nt_bf16_f32acc_128")?,
+        (.F16, true, false) => ensure_sm80_tc_kernel(mut s, "matmul_nt_f16_f32out_64", c"matmul_nt_f16_f32out_64")?,
+        (.F16, true, true) => ensure_sm80_tc_kernel(mut s, "matmul_nt_f16_f32out_128", c"matmul_nt_f16_f32out_128")?,
+        (.Bf16, true, false) => ensure_sm80_tc_kernel(mut s, "matmul_nt_bf16_f32out_64", c"matmul_nt_bf16_f32out_64")?,
+        (.Bf16, true, true) => ensure_sm80_tc_kernel(mut s, "matmul_nt_bf16_f32out_128", c"matmul_nt_bf16_f32out_128")?,
+        _ => fail bml.core.Error.InvalidFormat,
+    }
+}
+
+priv fn pick_tc_f16_tn_kernel(
+    mut s: Session,
+    dt: DeviceDType,
+    f32_out: bool,
+    big: bool,
+) -> KernelSlot needs { CudaDriver } fails { bml.core.Error } {
+    match (dt, f32_out, big) {
+        (.F16, false, false) => ensure_sm80_tc_kernel(mut s, "matmul_tn_f16_f32acc_64", c"matmul_tn_f16_f32acc_64")?,
+        (.F16, false, true) => ensure_sm80_tc_kernel(mut s, "matmul_tn_f16_f32acc_128", c"matmul_tn_f16_f32acc_128")?,
+        (.Bf16, false, false) => ensure_sm80_tc_kernel(mut s, "matmul_tn_bf16_f32acc_64", c"matmul_tn_bf16_f32acc_64")?,
+        (.Bf16, false, true) => ensure_sm80_tc_kernel(mut s, "matmul_tn_bf16_f32acc_128", c"matmul_tn_bf16_f32acc_128")?,
+        (.F16, true, false) => ensure_sm80_tc_kernel(mut s, "matmul_tn_f16_f32out_64", c"matmul_tn_f16_f32out_64")?,
+        (.F16, true, true) => ensure_sm80_tc_kernel(mut s, "matmul_tn_f16_f32out_128", c"matmul_tn_f16_f32out_128")?,
+        (.Bf16, true, false) => ensure_sm80_tc_kernel(mut s, "matmul_tn_bf16_f32out_64", c"matmul_tn_bf16_f32out_64")?,
+        (.Bf16, true, true) => ensure_sm80_tc_kernel(mut s, "matmul_tn_bf16_f32out_128", c"matmul_tn_bf16_f32out_128")?,
         _ => fail bml.core.Error.InvalidFormat,
     }
 }
@@ -1982,7 +2079,7 @@ priv fn pick_tc_fp8_kernel(
     }
 }
 
-/// Resident Tensor Core NN GEMM (`F16 -> F16`, `Bf16 -> Bf16`, `Fp8E4m3 -> F32`).
+/// Resident Tensor Core NN GEMM (`F16 -> F16/F32`, `Bf16 -> Bf16/F32`, `Fp8E4m3 -> F32`).
 pub fn Session.matmul_tc_into(
     mut s: Session,
     a: DeviceArray,
@@ -2004,8 +2101,11 @@ pub fn Session.matmul_tc_into(
     let big = tm == 128u32
     match a.dev_dtype {
         .F16 | .Bf16 => {
-            require_same_dev_dtype(a.dev_dtype, out.dev_dtype)?
-            let slot = pick_tc_f16_kernel(mut s, a.dev_dtype, acc, false, big)?
+            let f32_out = out.dev_dtype == .F32
+            if !f32_out {
+                require_same_dev_dtype(a.dev_dtype, out.dev_dtype)?
+            }
+            let slot = pick_tc_f16_kernel(mut s, a.dev_dtype, acc, false, f32_out, big)?
             CudaDriver.launch_tc_matmul(slot, s.stream, a.dev_buf, b.dev_buf, out.dev_buf, a.rows, a.cols, b.cols, tm, tn, bt)?
         }
         .Fp8E4m3 => {
@@ -2021,7 +2121,8 @@ pub fn Session.matmul_tc_into(
     record_pending_use(mut s, out.resource)?
 }
 
-/// Resident Tensor Core NT GEMM for FP8 E4M3 (`A (MxK) @ B^T (NxK) -> F32 (MxN)`).
+/// Resident Tensor Core NT GEMM (`A (MxK) @ B^T (NxK) -> (MxN)`) for
+/// `F16 -> F16/F32`, `Bf16 -> Bf16/F32` (`sm_80+`), and `Fp8E4m3 -> F32` (`sm_89+`).
 pub fn Session.matmul_nt_tc_into(
     mut s: Session,
     a: DeviceArray,
@@ -2032,9 +2133,7 @@ pub fn Session.matmul_nt_tc_into(
     validate_owned(s, a)
     validate_owned(s, b_t)
     validate_owned(s, out)
-    if a.dev_dtype != .Fp8E4m3 || b_t.dev_dtype != .Fp8E4m3 || out.dev_dtype != .F32 {
-        fail bml.core.Error.InvalidFormat
-    }
+    require_same_dev_dtype(a.dev_dtype, b_t.dev_dtype)?
     if a.cols != b_t.cols { fail bml.core.Error.DimensionMismatch { lhs: a.cols, rhs: b_t.cols } }
     let expected_len = checked_shape_len(a.rows, b_t.rows)?
     if out.rows != a.rows || out.cols != b_t.rows {
@@ -2042,11 +2141,59 @@ pub fn Session.matmul_nt_tc_into(
     }
     if a.rows == 0 || b_t.rows == 0 { return }
     let (tm, tn, bt) = pick_tc_tile(a.rows, b_t.rows)
-    let slot = pick_tc_fp8_kernel(mut s, acc, true, tm == 128u32)?
-    let alpha = a.scale * b_t.scale
-    CudaDriver.launch_tc_fp8_matmul(slot, s.stream, a.dev_buf, b_t.dev_buf, out.dev_buf, a.rows, a.cols, b_t.rows, alpha, tm, tn, bt)?
+    let big = tm == 128u32
+    match a.dev_dtype {
+        .F16 | .Bf16 => {
+            if acc != .F32 { fail bml.core.Error.InvalidFormat }
+            let f32_out = out.dev_dtype == .F32
+            if !f32_out {
+                require_same_dev_dtype(a.dev_dtype, out.dev_dtype)?
+            }
+            let slot = pick_tc_f16_nt_kernel(mut s, a.dev_dtype, f32_out, big)?
+            CudaDriver.launch_tc_matmul(slot, s.stream, a.dev_buf, b_t.dev_buf, out.dev_buf, a.rows, a.cols, b_t.rows, tm, tn, bt)?
+        }
+        .Fp8E4m3 => {
+            if out.dev_dtype != .F32 { fail bml.core.Error.InvalidFormat }
+            let slot = pick_tc_fp8_kernel(mut s, acc, true, big)?
+            let alpha = a.scale * b_t.scale
+            CudaDriver.launch_tc_fp8_matmul(slot, s.stream, a.dev_buf, b_t.dev_buf, out.dev_buf, a.rows, a.cols, b_t.rows, alpha, tm, tn, bt)?
+        }
+        _ => fail bml.core.Error.InvalidFormat,
+    }
     record_pending_use(mut s, a.resource)?
     record_pending_use(mut s, b_t.resource)?
+    record_pending_use(mut s, out.resource)?
+}
+
+/// Resident Tensor Core TN GEMM (`A^T (KxM)^T @ B (KxN) -> (MxN)`) for
+/// `F16 -> F16/F32` and `Bf16 -> Bf16/F32` (`sm_80+`).
+pub fn Session.matmul_tn_tc_into(
+    mut s: Session,
+    a: DeviceArray,
+    b: DeviceArray,
+    mut out: DeviceArray,
+    acc: AccumMode,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    validate_owned(s, a)
+    validate_owned(s, b)
+    validate_owned(s, out)
+    require_same_dev_dtype(a.dev_dtype, b.dev_dtype)?
+    if acc != .F32 { fail bml.core.Error.InvalidFormat }
+    if a.rows != b.rows { fail bml.core.Error.DimensionMismatch { lhs: a.rows, rhs: b.rows } }
+    let expected_len = checked_shape_len(a.cols, b.cols)?
+    if out.rows != a.cols || out.cols != b.cols {
+        fail bml.core.Error.ShapeMismatch { rows: out.rows, cols: out.cols, len: expected_len }
+    }
+    if a.cols == 0 || b.cols == 0 { return }
+    let f32_out = out.dev_dtype == .F32
+    if !f32_out {
+        require_same_dev_dtype(a.dev_dtype, out.dev_dtype)?
+    }
+    let (tm, tn, bt) = pick_tc_tile(a.cols, b.cols)
+    let slot = pick_tc_f16_tn_kernel(mut s, a.dev_dtype, f32_out, tm == 128u32)?
+    CudaDriver.launch_tc_matmul(slot, s.stream, a.dev_buf, b.dev_buf, out.dev_buf, a.cols, a.rows, b.cols, tm, tn, bt)?
+    record_pending_use(mut s, a.resource)?
+    record_pending_use(mut s, b.resource)?
     record_pending_use(mut s, out.resource)?
 }
 
@@ -2076,7 +2223,7 @@ pub fn Session.matmul_bias_relu_tc_into(
     }
     if a.rows == 0 || b.cols == 0 { return }
     let (tm, tn, bt) = pick_tc_tile(a.rows, b.cols)
-    let slot = pick_tc_f16_kernel(mut s, a.dev_dtype, acc, true, tm == 128u32)?
+    let slot = pick_tc_f16_kernel(mut s, a.dev_dtype, acc, true, false, tm == 128u32)?
     CudaDriver.launch_tc_matmul_bias_relu(slot, s.stream, a.dev_buf, b.dev_buf, bias.dev_buf, out.dev_buf, a.rows, a.cols, b.cols, tm, tn, bt)?
     record_pending_use(mut s, a.resource)?
     record_pending_use(mut s, b.resource)?
@@ -2168,10 +2315,10 @@ pub fn Session.matmul_nt_bias_fp8_into(
 }
 
 // ---------------------------------------------------------------------------
-// Elementwise & row-wise neural ops (sm_89 Blood-NVPTX + sm_70+ PTX fallback)
+// Elementwise & row-wise neural ops (sm_70+ Blood-NVPTX + sm_70+ PTX fallback)
 // ---------------------------------------------------------------------------
 
-/// `out[i] = a * x[i] + y[i]` on `sm_70+` (uses `blood_nv_saxpy_f32` on `sm_89+`).
+/// `out[i] = a * x[i] + y[i]` on `sm_70+` (uses `blood_nv_saxpy_f32` on `sm_70+`).
 pub fn Session.saxpy_f32_into(
     mut s: Session,
     a: f32,
@@ -2193,7 +2340,7 @@ pub fn Session.saxpy_f32_into(
         fail bml.core.Error.ShapeMismatch { rows: out.rows, cols: out.cols, len: count }
     }
     if count == 0u64 { return }
-    let slot = if s.compute_cap >= 89i32 {
+    let slot = if s.compute_cap >= 70i32 {
         ensure_blood_nvptx_kernel(mut s, KERNEL_BLOOD_NV_SAXPY_F32, c"blood_nv_saxpy_f32")?
     } else {
         ensure_sm70_training_kernel(mut s, bml.ptx.KERNEL_SAXPY_F32_SM70, c"saxpy_f32_sm70")?
@@ -2204,7 +2351,7 @@ pub fn Session.saxpy_f32_into(
     record_pending_use(mut s, out.resource)?
 }
 
-/// Tanh-approximation GELU on `sm_70+` (uses `blood_nv_gelu_f32` on `sm_89+`).
+/// Tanh-approximation GELU on `sm_70+` (uses `blood_nv_gelu_f32` on `sm_70+`).
 pub fn Session.gelu_f32_into(
     mut s: Session,
     x: DeviceArray,
@@ -2220,7 +2367,7 @@ pub fn Session.gelu_f32_into(
         fail bml.core.Error.ShapeMismatch { rows: out.rows, cols: out.cols, len: count }
     }
     if count == 0u64 { return }
-    let slot = if s.compute_cap >= 89i32 {
+    let slot = if s.compute_cap >= 70i32 {
         ensure_blood_nvptx_kernel(mut s, KERNEL_BLOOD_NV_GELU_F32, c"blood_nv_gelu_f32")?
     } else {
         ensure_sm70_training_kernel(mut s, bml.ptx.KERNEL_GELU_FWD_F32, c"gelu_fwd_f32")?
@@ -2230,7 +2377,7 @@ pub fn Session.gelu_f32_into(
     record_pending_use(mut s, out.resource)?
 }
 
-/// Row-wise numerically stable softmax on `sm_70+` (uses `blood_nv_row_softmax_f32` on `sm_89+`).
+/// Row-wise numerically stable softmax on `sm_70+` (uses `blood_nv_row_softmax_f32` on `sm_70+`).
 pub fn Session.row_softmax_f32_into(
     mut s: Session,
     x: DeviceArray,
@@ -2246,7 +2393,7 @@ pub fn Session.row_softmax_f32_into(
         fail bml.core.Error.ShapeMismatch { rows: out.rows, cols: out.cols, len: count }
     }
     if count == 0u64 { return }
-    let slot = if s.compute_cap >= 89i32 {
+    let slot = if s.compute_cap >= 70i32 {
         ensure_blood_nvptx_kernel(mut s, KERNEL_BLOOD_NV_ROW_SOFTMAX_F32, c"blood_nv_row_softmax_f32")?
     } else {
         ensure_sm70_training_kernel(mut s, bml.ptx.KERNEL_ROW_SOFTMAX_FWD_F32, c"row_softmax_fwd_f32")?
@@ -2256,7 +2403,7 @@ pub fn Session.row_softmax_f32_into(
     record_pending_use(mut s, out.resource)?
 }
 
-/// Row-wise LayerNorm on `sm_70+` (uses `blood_nv_row_layernorm_f32` on `sm_89+`).
+/// Row-wise LayerNorm on `sm_70+` (uses `blood_nv_row_layernorm_f32` on `sm_70+`).
 pub fn Session.row_layernorm_f32_into(
     mut s: Session,
     x: DeviceArray,
@@ -2273,13 +2420,47 @@ pub fn Session.row_layernorm_f32_into(
         fail bml.core.Error.ShapeMismatch { rows: out.rows, cols: out.cols, len: count }
     }
     if count == 0u64 { return }
-    let slot = if s.compute_cap >= 89i32 {
+    let slot = if s.compute_cap >= 70i32 {
         ensure_blood_nvptx_kernel(mut s, KERNEL_BLOOD_NV_ROW_LAYERNORM_F32, c"blood_nv_row_layernorm_f32")?
     } else {
         ensure_sm70_training_kernel(mut s, bml.ptx.KERNEL_ROW_LAYERNORM_FWD_F32, c"row_layernorm_fwd_f32")?
     }
     CudaDriver.launch_row_f32_param(slot, s.stream, x.dev_buf, out.dev_buf, x.rows, x.cols, eps)?
     record_pending_use(mut s, x.resource)?
+    record_pending_use(mut s, out.resource)?
+}
+
+/// Row-wise RMSNorm on `sm_70+` (uses `blood_nv_row_rmsnorm_f32` on `sm_70+`).
+pub fn Session.row_rmsnorm_f32_into(
+    mut s: Session,
+    x: DeviceArray,
+    weight: DeviceArray,
+    eps: f32,
+    mut out: DeviceArray,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    validate_owned(s, x)
+    validate_owned(s, weight)
+    validate_owned(s, out)
+    if x.dev_dtype != .F32 || weight.dev_dtype != .F32 || out.dev_dtype != .F32 {
+        fail bml.core.Error.InvalidFormat
+    }
+    let count = checked_shape_len(x.rows, x.cols)?
+    let w_len = checked_shape_len(weight.rows, weight.cols)?
+    if w_len != x.cols {
+        fail bml.core.Error.DimensionMismatch { lhs: w_len, rhs: x.cols }
+    }
+    if out.rows != x.rows || out.cols != x.cols {
+        fail bml.core.Error.ShapeMismatch { rows: out.rows, cols: out.cols, len: count }
+    }
+    if count == 0u64 { return }
+    let slot = if s.compute_cap >= 70i32 {
+        ensure_blood_nvptx_kernel(mut s, KERNEL_BLOOD_NV_ROW_RMSNORM_F32, c"blood_nv_row_rmsnorm_f32")?
+    } else {
+        ensure_sm70_training_kernel(mut s, bml.ptx.KERNEL_ROW_RMSNORM_FWD_F32, c"row_rmsnorm_fwd_f32")?
+    }
+    CudaDriver.launch_row_binary_f32_param(slot, s.stream, x.dev_buf, weight.dev_buf, out.dev_buf, x.rows, x.cols, eps)?
+    record_pending_use(mut s, x.resource)?
+    record_pending_use(mut s, weight.resource)?
     record_pending_use(mut s, out.resource)?
 }
 

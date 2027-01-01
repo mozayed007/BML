@@ -34,11 +34,18 @@ mkdir -p "$ws/packages/gpubench"
 cat > "$ws/workspace.blood" <<'EOF'
 Workspace {
     members: ["packages/*"]
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
 }
 EOF
 
 cp "$root/package.lock" "$ws/package.lock"
-cp -r "$root/packages/core" "$root/packages/array" "$root/packages/linalg" "$root/packages/sci" "$root/packages/torch" "$root/packages/vision" "$root/packages/audio" "$root/packages/ptx" "$root/packages/gpu" "$ws/packages/"
+for d in "$root"/packages/*; do
+  cp -r "$d" "$ws/packages/"
+done
 
 cat > "$ws/packages/gpubench/package.blood" <<'EOF'
 Package {
@@ -312,6 +319,7 @@ priv fn bench_gemm_tc_size(
     mut s: bml.gpu.Session,
     mut json: str,
     n: u64,
+    has_sm80: bool,
     has_sm89: bool,
 ) -> () needs { bml.gpu.CudaDriver } fails { bml.core.Error } {
     let shape = "${n}x${n}@${n}x${n}"
@@ -347,7 +355,7 @@ priv fn bench_gemm_tc_size(
         push_row(mut json, false, "gemm_tc", "gpu_resident", shape, "f32_simt", compute_stats(5, mut ts, flops, mae, rel))
     }
 
-    if !has_sm89 {
+    if !has_sm80 {
         return
     }
 
@@ -402,6 +410,10 @@ priv fn bench_gemm_tc_size(
         }
         let (mae, rel) = diff_metrics(slice_rows_f64(s.download_to_f32(dcb)?, check_rows)?, ref64)?
         push_row(mut json, false, "gemm_tc", "gpu_resident", shape, "bf16_f32acc", compute_stats(5, mut ts, flops, mae, rel))
+    }
+
+    if !has_sm89 {
+        return
     }
 
     // FP8 E4M3 (NN & NT x f32acc & f16acc)
@@ -482,6 +494,7 @@ priv fn bench_mlp_suite(
     cpu_warmup: u64,
     cpu_reps: u64,
     include_per_call: bool,
+    has_sm80: bool,
     has_sm89: bool,
 ) -> () needs { bml.gpu.CudaDriver } fails { bml.core.Error } {
     let shape = "${batch}x${d0}->${d1}->${d2}->${d3}"
@@ -699,7 +712,7 @@ priv fn bench_mlp_suite(
         push_row(mut json, false, workload, "gpu_resident_compute", shape, "f64", compute_stats(5, mut cmp_ts, flops, cm, cr))
     }
 
-    if !has_sm89 {
+    if !has_sm80 {
         return
     }
 
@@ -828,6 +841,10 @@ priv fn bench_mlp_suite(
         }
         let (cm, cr) = diff_metrics(s.download_to_f32(dout)?, ref_out)?
         push_row(mut json, false, workload, "gpu_resident_compute", shape, "bf16_f32acc", compute_stats(5, mut cmp_ts, flops, cm, cr))
+    }
+
+    if !has_sm89 {
+        return
     }
 
     // 7. Resident bml.gpu.Session: FP8 E4M3 fused NT Tensor Core (f32acc uses +/-448, f16acc uses +/-8)
@@ -964,9 +981,9 @@ priv fn diff_vec_f32(actual: Vec<f32>, ref_v: Vec<f32>) -> (f64, f64) fails { bm
 priv fn bench_blood_nvptx_suite(
     mut s: bml.gpu.Session,
     mut json: str,
-    has_sm89: bool,
+    has_sm70: bool,
 ) -> () needs { bml.gpu.CudaDriver } fails { bml.core.Error } {
-    if !has_sm89 {
+    if !has_sm70 {
         return
     }
     let rows: u64 = 4096
@@ -1239,6 +1256,107 @@ priv fn bench_blood_nvptx_suite(
             e2e_ts.push(std.perf.now_ns() - t0)
         }
         push_row_bw(mut json, false, "blood_nvptx", "gpu_resident_e2e", shape, "saxpy_16m_f32", bytes_moved, bytes_moved, compute_stats(5, mut e2e_ts, flops, c_mae, c_rel))
+    }
+
+    // 6. SiLU 4M (2 * 4 * n bytes)
+    {
+        let shape = "4194304"
+        let bytes_moved = 2u64 * 4u64 * n
+        let flops = 6.0 * n.to_f64()
+        let cpu_out = std.Vec.filled<f32>(n, 0.0f32)
+        for _ in 0..2 { bml.ptx.blood_nv_silu_f32(xs, mut cpu_out) }
+        let cpu_ts: Vec<u64> = []
+        for _ in 0..10 {
+            let t0 = std.perf.now_ns()
+            bml.ptx.blood_nv_silu_f32(xs, mut cpu_out)
+            cpu_ts.push(std.perf.now_ns() - t0)
+        }
+        push_row_bw(mut json, false, "blood_nvptx", "cpu_pure", shape, "silu_f32", bytes_moved, bytes_moved, compute_stats(2, mut cpu_ts, flops, 0.0, 0.0))
+
+        for _ in 0..5 {
+            s.silu_f32_into(dx_res, mut dout)?
+            s.sync()?
+        }
+        let cmp_ts: Vec<u64> = []
+        for _ in 0..30 {
+            let t0 = std.perf.now_ns()
+            s.silu_f32_into(dx_res, mut dout)?
+            s.sync()?
+            cmp_ts.push(std.perf.now_ns() - t0)
+        }
+        let gpu_arr = s.download(dout)?
+        let .Some(gs) = gpu_arr.as_f32_slice() else { fail bml.core.Error.InvalidFormat }
+        let gvec: Vec<f32> = []
+        for v in gs { gvec.push(v) }
+        let (c_mae, c_rel) = diff_vec_f32(gvec, cpu_out)?
+        push_row_bw(mut json, false, "blood_nvptx", "gpu_resident_compute", shape, "silu_f32", bytes_moved, bytes_moved, compute_stats(5, mut cmp_ts, flops, c_mae, c_rel))
+
+        for _ in 0..5 {
+            let dx = s.upload(x_arr)?; defer s.destroy(move dx)
+            s.silu_f32_into(dx, mut dout)?
+            let _ = s.download(dout)?
+        }
+        let e2e_ts: Vec<u64> = []
+        for _ in 0..30 {
+            let t0 = std.perf.now_ns()
+            let dx = s.upload(x_arr)?; defer s.destroy(move dx)
+            s.silu_f32_into(dx, mut dout)?
+            let _ = s.download(dout)?
+            e2e_ts.push(std.perf.now_ns() - t0)
+        }
+        push_row_bw(mut json, false, "blood_nvptx", "gpu_resident_e2e", shape, "silu_f32", bytes_moved, bytes_moved, compute_stats(5, mut e2e_ts, flops, c_mae, c_rel))
+    }
+
+    // 7. Row-RMSNorm 4096x1024 (2 * 4 * n bytes)
+    {
+        let shape = "4096x1024"
+        let bytes_moved = 2u64 * 4u64 * n
+        let flops = 5.0 * n.to_f64()
+        let w_arr = gen_f32_mat(12005, 1, cols, 1.0)?
+        let .Some(ws) = w_arr.as_f32_slice() else { fail bml.core.Error.InvalidFormat }
+        let dw_res = s.upload(w_arr)?; defer s.destroy(move dw_res)
+        let cpu_out = std.Vec.filled<f32>(n, 0.0f32)
+        for _ in 0..2 { bml.ptx.blood_nv_row_rmsnorm_f32(xs, ws, mut cpu_out, rows, cols, eps) }
+        let cpu_ts: Vec<u64> = []
+        for _ in 0..10 {
+            let t0 = std.perf.now_ns()
+            bml.ptx.blood_nv_row_rmsnorm_f32(xs, ws, mut cpu_out, rows, cols, eps)
+            cpu_ts.push(std.perf.now_ns() - t0)
+        }
+        push_row_bw(mut json, false, "blood_nvptx", "cpu_pure", shape, "row_rmsnorm_f32", bytes_moved, 3u64 * 4u64 * n, compute_stats(2, mut cpu_ts, flops, 0.0, 0.0))
+
+        for _ in 0..5 {
+            s.row_rmsnorm_f32_into(dx_res, dw_res, eps, mut dout)?
+            s.sync()?
+        }
+        let cmp_ts: Vec<u64> = []
+        for _ in 0..30 {
+            let t0 = std.perf.now_ns()
+            s.row_rmsnorm_f32_into(dx_res, dw_res, eps, mut dout)?
+            s.sync()?
+            cmp_ts.push(std.perf.now_ns() - t0)
+        }
+        let gpu_arr = s.download(dout)?
+        let .Some(gs) = gpu_arr.as_f32_slice() else { fail bml.core.Error.InvalidFormat }
+        let gvec: Vec<f32> = []
+        for v in gs { gvec.push(v) }
+        let (c_mae, c_rel) = diff_vec_f32(gvec, cpu_out)?
+        push_row_bw(mut json, false, "blood_nvptx", "gpu_resident_compute", shape, "row_rmsnorm_f32", bytes_moved, 3u64 * 4u64 * n, compute_stats(5, mut cmp_ts, flops, c_mae, c_rel))
+
+        for _ in 0..5 {
+            let dx = s.upload(x_arr)?; defer s.destroy(move dx)
+            s.row_rmsnorm_f32_into(dx, dw_res, eps, mut dout)?
+            let _ = s.download(dout)?
+        }
+        let e2e_ts: Vec<u64> = []
+        for _ in 0..30 {
+            let t0 = std.perf.now_ns()
+            let dx = s.upload(x_arr)?; defer s.destroy(move dx)
+            s.row_rmsnorm_f32_into(dx, dw_res, eps, mut dout)?
+            let _ = s.download(dout)?
+            e2e_ts.push(std.perf.now_ns() - t0)
+        }
+        push_row_bw(mut json, false, "blood_nvptx", "gpu_resident_e2e", shape, "row_rmsnorm_f32", bytes_moved, 3u64 * 4u64 * n, compute_stats(5, mut e2e_ts, flops, c_mae, c_rel))
     }
 }
 
@@ -1527,7 +1645,10 @@ pub fn main() -> u8 {
                 std.sys.Stdio.write_out(std.bytes.of_str("CUDA unavailable; skipping GPU scaling benchmark\n"))?
                 return 0u8
             }
-            let has_sm89 = info.compute_major * 10i32 + info.compute_minor >= 89i32
+            let cc = info.compute_major * 10i32 + info.compute_minor
+            let has_sm70 = cc >= 70i32
+            let has_sm80 = cc >= 80i32
+            let has_sm89 = cc >= 89i32
             let s = bml.gpu.Session.new()?
             defer bml.gpu.Session.close(move s)
 
@@ -1550,16 +1671,16 @@ pub fn main() -> u8 {
                 first = bench_gemm_size(mut s, mut rows_json, first, 2048, "f32_exact", true, true, 1, 5, 2, 5, 5, 30)?
                 first = bench_gemm_size(mut s, mut rows_json, first, 2048, "f64", false, false, 1, 5, 2, 5, 5, 30)?
 
-                bench_gemm_tc_size(mut s, mut rows_json, 512, has_sm89)?
-                bench_gemm_tc_size(mut s, mut rows_json, 1024, has_sm89)?
-                bench_gemm_tc_size(mut s, mut rows_json, 2048, has_sm89)?
-                bench_gemm_tc_size(mut s, mut rows_json, 4096, has_sm89)?
+                bench_gemm_tc_size(mut s, mut rows_json, 512, has_sm80, has_sm89)?
+                bench_gemm_tc_size(mut s, mut rows_json, 1024, has_sm80, has_sm89)?
+                bench_gemm_tc_size(mut s, mut rows_json, 2048, has_sm80, has_sm89)?
+                bench_gemm_tc_size(mut s, mut rows_json, 4096, has_sm80, has_sm89)?
 
-                bench_mlp_suite(mut s, mut rows_json, "mlp_infer", 256, 512, 512, 256, 10, 0.05, 9100, 2, 10, true, has_sm89)?
-                bench_mlp_suite(mut s, mut rows_json, "mlp_large", 2048, 2048, 2048, 2048, 64, 0.03, 9500, 1, 5, false, has_sm89)?
-                bench_blood_nvptx_suite(mut s, mut rows_json, has_sm89)?
+                bench_mlp_suite(mut s, mut rows_json, "mlp_infer", 256, 512, 512, 256, 10, 0.05, 9100, 2, 10, true, has_sm80, has_sm89)?
+                bench_mlp_suite(mut s, mut rows_json, "mlp_large", 2048, 2048, 2048, 2048, 64, 0.03, 9500, 1, 5, false, has_sm80, has_sm89)?
+                bench_blood_nvptx_suite(mut s, mut rows_json, has_sm70)?
             } else {
-                bench_mlp_suite(mut s, mut rows_json, "mlp_infer", 256, 512, 512, 256, 10, 0.05, 9100, 1, 3, true, has_sm89)?
+                bench_mlp_suite(mut s, mut rows_json, "mlp_infer", 256, 512, 512, 256, 10, 0.05, 9100, 1, 3, true, has_sm80, has_sm89)?
             }
 
             let (_, cnn_h2d, cnn_d2h, sdpa_h2d, sdpa_d2h) = bench_gpu_autograd_zero_pcie(mut rows_json, first)?

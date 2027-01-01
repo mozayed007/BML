@@ -72,7 +72,7 @@ priv struct SdpaOpMeta {
     priv q: u64
     priv k: u64
     priv v: u64
-    priv bh: u32
+    priv bh: u64
     priv s_q: u32
     priv s_k: u32
     priv d_k: u32
@@ -94,6 +94,7 @@ priv enum GpuOp {
     Silu(u64)
     LayerNorm(u64, u32)
     LayerNormAffine(u64, u64, u64, u32)
+    RmsNorm(u64, u64, u32)
     SoftmaxRows(u64)
     Mse(u64, u64)
     CrossEntropyLogits(u64, u64, u32)
@@ -120,6 +121,7 @@ priv struct GpuNode {
     priv cols: u64
     priv shape: bml.torch.TensorShape
     priv is_param: bool
+    priv is_dead: bool
     priv op: GpuOp
     priv val_dev: Option<ManagedId>
     priv grad_dev: Option<ManagedId>
@@ -146,6 +148,7 @@ priv struct GpuNode {
 pub linear struct Autograd {
     priv session: Option<Session>
     priv use_cuda: bool
+    priv tc_mode: bml.torch.PrecisionMode
     priv nodes: Vec<GpuNode>
     priv params: Vec<u64>
     priv epoch: u64
@@ -200,9 +203,159 @@ priv fn ag_bcast_shape(ar: u64, ac: u64, br: u64, bc: u64) -> (u64, u64) fails {
 }
 
 priv fn ensure_valid_node(ag: Autograd, id: u64) -> () fails { bml.core.Error } {
-    if id >= ag.nodes.len() {
+    if id >= ag.nodes.len() || ag.nodes[id].is_dead {
         fail bml.core.Error.IndexOutOfBounds { index: id, len: ag.nodes.len() }
     }
+}
+
+priv fn ensure_float_node(ag: Autograd, id: u64) -> () fails { bml.core.Error } {
+    ensure_valid_node(ag, id)?
+    let is_idx = match ag.nodes[id].op { .Indices => true, _ => false }
+    if is_idx {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG }
+    }
+}
+
+priv fn node_dev_indices(ag: Autograd, id: u64) -> ManagedId fails { bml.core.Error } {
+    ensure_valid_node(ag, id)?
+    let is_idx = match ag.nodes[id].op { .Indices => true, _ => false }
+    if !is_idx {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG }
+    }
+    match ag.nodes[id].val_dev {
+        .Some(r) => r,
+        .None => fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG },
+    }
+}
+
+priv fn flat_2d_rows_cols_node(node: GpuNode) -> (u64, u64, Option<(u64, u64)>) fails { bml.core.Error } {
+    let rank = node.shape.ndim()
+    if rank == 3u64 {
+        let (b, t, d) = node.shape.as_btd()?
+        (b * t, d, .Some((b, t)))
+    } else if rank <= 2u64 {
+        (node.rows, node.cols, .None)
+    } else {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG }
+    }
+}
+
+priv fn ag_binary_eff_dims(
+    ash: bml.torch.TensorShape,
+    ar: u64,
+    ac: u64,
+    bsh: bml.torch.TensorShape,
+    br: u64,
+    bc: u64,
+) -> (u64, u64, u64, u64, u64, u64, bml.torch.TensorShape) fails { bml.core.Error } {
+    if ash.ndim() == 3u64 && bsh.ndim() <= 2u64 && bsh.numel() == ash.dims[2] {
+        let bt = ash.dims[0] * ash.dims[1]
+        let d = ash.dims[2]
+        return (bt, d, 1u64, d, bt, d, ash.clone())
+    }
+    if bsh.ndim() == 3u64 && ash.ndim() <= 2u64 && ash.numel() == bsh.dims[2] {
+        let bt = bsh.dims[0] * bsh.dims[1]
+        let d = bsh.dims[2]
+        return (1u64, d, bt, d, bt, d, bsh.clone())
+    }
+    let (orows, ocols) = ag_bcast_shape(ar, ac, br, bc)?
+    let out_sh = if ash == bsh {
+        ash.clone()
+    } else if ash.ndim() > 2u64 && ar == orows && ac == ocols {
+        ash.clone()
+    } else if bsh.ndim() > 2u64 && br == orows && bc == ocols {
+        bsh.clone()
+    } else {
+        bml.torch.TensorShape { dims: [orows, ocols] }
+    }
+    (ar, ac, br, bc, orows, ocols, out_sh)
+}
+
+priv fn cpu_array_view_2d(a: bml.array.Array, rows: u64, cols: u64) -> bml.array.Array fails { bml.core.Error } {
+    if a.rows() == rows && a.cols() == cols {
+        return a.clone()
+    }
+    bml.array.Array.from_vec_f32(rows, cols, a.to_f32_vec())?
+}
+
+@overflow(wrap)
+priv fn cpu_rmsnorm_fwd_f32(
+    x: bml.array.Array,
+    w: bml.array.Array,
+    eff_rows: u64,
+    cols: u64,
+    out_rows: u64,
+    out_cols: u64,
+    eps: f32,
+) -> bml.array.Array fails { bml.core.Error } {
+    let xv = x.to_f32_vec()
+    let wv = w.to_f32_vec()
+    let out = std.Vec.filled<f32>(eff_rows * cols, 0.0f32)
+    let inv_c = 1.0 / cols.to_f64()
+    let eps64 = eps.to_f64()
+    for r in 0..eff_rows {
+        let base = r * cols
+        let sq: f64 = 0.0
+        for c in 0..cols {
+            let v = xv[base + c].to_f64()
+            sq += v * v
+        }
+        let inv_rms = 1.0 / (sq * inv_c + eps64).sqrt()
+        for c in 0..cols {
+            out[base + c] = (xv[base + c].to_f64() * inv_rms * wv[c].to_f64()).to_f32()
+        }
+    }
+    bml.array.Array.from_vec_f32(out_rows, out_cols, move out)?
+}
+
+@overflow(wrap)
+priv fn cpu_rmsnorm_bwd_f32(
+    x: bml.array.Array,
+    w: bml.array.Array,
+    dy: bml.array.Array,
+    eff_rows: u64,
+    cols: u64,
+    out_rows: u64,
+    out_cols: u64,
+    w_rows: u64,
+    w_cols: u64,
+    eps: f32,
+) -> (bml.array.Array, bml.array.Array) fails { bml.core.Error } {
+    let xv = x.to_f32_vec()
+    let wv = w.to_f32_vec()
+    let dyv = dy.to_f32_vec()
+    let dx = std.Vec.filled<f32>(eff_rows * cols, 0.0f32)
+    let dw64 = std.Vec.filled<f64>(cols, 0.0)
+    let inv_c = 1.0 / cols.to_f64()
+    let eps64 = eps.to_f64()
+    for r in 0..eff_rows {
+        let base = r * cols
+        let sq: f64 = 0.0
+        for c in 0..cols {
+            let v = xv[base + c].to_f64()
+            sq += v * v
+        }
+        let inv_rms = 1.0 / (sq * inv_c + eps64).sqrt()
+        let dot_dhx: f64 = 0.0
+        for c in 0..cols {
+            let xhat = xv[base + c].to_f64() * inv_rms
+            let dh = dyv[base + c].to_f64() * wv[c].to_f64()
+            dot_dhx += dh * xhat
+            dw64[c] += dyv[base + c].to_f64() * xhat
+        }
+        let mean_dhx = dot_dhx * inv_c
+        for c in 0..cols {
+            let xhat = xv[base + c].to_f64() * inv_rms
+            let dh = dyv[base + c].to_f64() * wv[c].to_f64()
+            dx[base + c] = (inv_rms * (dh - xhat * mean_dhx)).to_f32()
+        }
+    }
+    let dw = std.Vec.with_capacity<f32>(cols)
+    for v in dw64 { dw.push(v.to_f32()) }
+    (
+        bml.array.Array.from_vec_f32(out_rows, out_cols, move dx)?,
+        bml.array.Array.from_vec_f32(w_rows, w_cols, move dw)?,
+    )
 }
 
 priv fn ensure_param_node(ag: Autograd, id: u64) -> () fails { bml.core.Error } {
@@ -672,6 +825,7 @@ pub fn Autograd.new() -> Autograd needs { CudaDriver } fails { bml.core.Error } 
         .Ok(s) => Autograd {
             session: .Some(move s),
             use_cuda: true,
+            tc_mode: .Fp32,
             nodes: [],
             params: [],
             epoch: 0u64,
@@ -691,6 +845,7 @@ pub fn Autograd.new_strict_cuda() -> Autograd needs { CudaDriver } fails { bml.c
     Autograd {
         session: .Some(move s),
         use_cuda: true,
+        tc_mode: .Fp32,
         nodes: [],
         params: [],
         epoch: 0u64,
@@ -702,6 +857,7 @@ pub fn Autograd.new_cpu() -> Autograd {
     Autograd {
         session: .None,
         use_cuda: false,
+        tc_mode: .Fp32,
         nodes: [],
         params: [],
         epoch: 0u64,
@@ -709,6 +865,16 @@ pub fn Autograd.new_cpu() -> Autograd {
 }
 
 pub fn Autograd.is_cuda(ag: Autograd) -> bool { ag.use_cuda }
+pub fn Autograd.set_precision_mode(mut ag: Autograd, mode: bml.torch.PrecisionMode) { ag.tc_mode = mode }
+pub fn Autograd.uses_tensor_cores(ag: Autograd) -> bool {
+    if !ag.use_cuda || ag.tc_mode == .Fp32 {
+        return false
+    }
+    match ag.session {
+        .Some(s) => s.compute_cap >= 80i32,
+        .None => false,
+    }
+}
 pub fn Autograd.node_count(ag: Autograd) -> u64 { ag.nodes.len() }
 pub fn Autograd.param_count(ag: Autograd) -> u64 { ag.params.len() }
 
@@ -849,7 +1015,7 @@ pub fn Autograd.set_scratch_aliasing(mut ag: Autograd, enabled: bool) -> () need
 /// Consume the linear `Autograd`, destroy every resident `DeviceArray` owned
 /// by the tape and optimizers, assert zero leaked VRAM buffers, and close `Session`.
 pub fn Autograd.close(move ag: Autograd) needs { CudaDriver } {
-    let Autograd { session, use_cuda: _, nodes, params: _, epoch: _ } = move ag
+    let Autograd { session, use_cuda: _, tc_mode: _, nodes, params: _, epoch: _ } = move ag
     match move session {
         .Some(s) => {
             for node in nodes {
@@ -914,7 +1080,7 @@ pub fn Autograd.truncate_tape(mut ag: Autograd, mark: u64) needs { CudaDriver } 
             }
             node.grad_cpu = .None
             node.stamp = 0u64
-            if i >= keep_len && !node.is_param {
+            if i >= mark && !node.is_param {
                 if node.val_dev is .Some(rv) {
                     node.val_dev = .None
                     free_managed(mut s, rv)
@@ -931,14 +1097,26 @@ pub fn Autograd.truncate_tape(mut ag: Autograd, mark: u64) needs { CudaDriver } 
                 node.aux_u32_cpu = .None
                 node.aux0_cpu = .None
                 node.aux1_cpu = .None
+                node.op = .Leaf
+                node.is_dead = true
             }
             i += 1u64
         }
         put_session(mut ag, move s)
     } else {
+        let i: u64 = 0u64
         for node in mut ag.nodes {
             node.grad_cpu = .None
             node.stamp = 0u64
+            if i >= mark && !node.is_param {
+                node.val_cpu = .None
+                node.aux_u32_cpu = .None
+                node.aux0_cpu = .None
+                node.aux1_cpu = .None
+                node.op = .Leaf
+                node.is_dead = true
+            }
+            i += 1u64
         }
     }
     ag.nodes.truncate(keep_len)
@@ -971,6 +1149,7 @@ priv fn push_dev_node_nd(
         cols,
         shape: shape.clone(),
         is_param,
+        is_dead: false,
         op,
         val_dev: .Some(slot),
         grad_dev: .None,
@@ -1025,6 +1204,7 @@ priv fn push_cpu_node_nd(
         cols,
         shape: shape.clone(),
         is_param,
+        is_dead: false,
         op,
         val_dev: .None,
         grad_dev: .None,
@@ -1062,7 +1242,7 @@ priv fn push_cpu_node(
 }
 
 priv fn node_dev_val(ag: Autograd, id: u64) -> ManagedId fails { bml.core.Error } {
-    ensure_valid_node(ag, id)?
+    ensure_float_node(ag, id)?
     match ag.nodes[id].val_dev {
         .Some(r) => r,
         .None => fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG },
@@ -1070,7 +1250,7 @@ priv fn node_dev_val(ag: Autograd, id: u64) -> ManagedId fails { bml.core.Error 
 }
 
 priv fn node_cpu_val(ag: Autograd, id: u64) -> bml.array.Array fails { bml.core.Error } {
-    ensure_valid_node(ag, id)?
+    ensure_float_node(ag, id)?
     match ag.nodes[id].val_cpu {
         .Some(a) => a.clone(),
         .None => fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG },
@@ -1079,7 +1259,7 @@ priv fn node_cpu_val(ag: Autograd, id: u64) -> bml.array.Array fails { bml.core.
 
 /// Read the forward value of node `id` as an `F32` host `bml.array.Array`.
 pub fn Autograd.value(mut ag: Autograd, id: u64) -> bml.array.Array needs { CudaDriver } fails { bml.core.Error } {
-    ensure_valid_node(ag, id)?
+    ensure_float_node(ag, id)?
     if ag.use_cuda {
         let rv = node_dev_val(ag, id)?
         let s = take_session(mut ag)?
@@ -1101,7 +1281,7 @@ pub fn Autograd.value(mut ag: Autograd, id: u64) -> bml.array.Array needs { Cuda
 /// Read the accumulated gradient of node `id` as an `F32` host `bml.array.Array`.
 /// Returns zeros of matching shape if no gradient has been accumulated yet.
 pub fn Autograd.grad(mut ag: Autograd, id: u64) -> bml.array.Array needs { CudaDriver } fails { bml.core.Error } {
-    ensure_valid_node(ag, id)?
+    ensure_float_node(ag, id)?
     let rows = ag.nodes[id].rows
     let cols = ag.nodes[id].cols
     if ag.use_cuda {
@@ -1179,39 +1359,26 @@ pub fn Autograd.input(mut ag: Autograd, value: bml.array.Array) -> u64 needs { C
     }
 }
 
-priv fn bcast_nd_shape(ag: Autograd, a_id: u64, b_id: u64, out_rows: u64, out_cols: u64) -> bml.torch.TensorShape {
-    let ash = ag.nodes[a_id].shape.clone()
-    let bsh = ag.nodes[b_id].shape.clone()
-    if ash == bsh {
-        return ash
-    }
-    if ash.ndim() > 2u64 && ag.nodes[a_id].rows == out_rows && ag.nodes[a_id].cols == out_cols {
-        return ash
-    }
-    if bsh.ndim() > 2u64 && ag.nodes[b_id].rows == out_rows && ag.nodes[b_id].cols == out_cols {
-        return bsh
-    }
-    bml.torch.TensorShape { dims: [out_rows, out_cols] }
-}
-
-/// Elementwise addition supporting full 2D NumPy-style broadcasting
-/// (`(R, C)`, `(1, C)`, `(R, 1)`, `(1, 1)`), 100% on-device with zero PCIe.
+/// Elementwise addition supporting 2D NumPy-style broadcasting and 3D `[B, T, D]`
+/// trailing-axis broadcast with `[1, D]` or `[D]`, 100% on-device with zero PCIe.
 pub fn Autograd.add(mut ag: Autograd, a_id: u64, b_id: u64) -> u64 needs { CudaDriver } fails { bml.core.Error } {
-    ensure_valid_node(ag, a_id)?
-    ensure_valid_node(ag, b_id)?
-    let (out_rows, out_cols) = ag_bcast_shape(
+    ensure_float_node(ag, a_id)?
+    ensure_float_node(ag, b_id)?
+    let (ear, eac, ebr, ebc, _, _, out_sh) = ag_binary_eff_dims(
+        ag.nodes[a_id].shape.clone(),
         ag.nodes[a_id].rows,
         ag.nodes[a_id].cols,
+        ag.nodes[b_id].shape.clone(),
         ag.nodes[b_id].rows,
         ag.nodes[b_id].cols,
     )?
-    let out_sh = bcast_nd_shape(ag, a_id, b_id, out_rows, out_cols)
+    let (out_rows, out_cols) = out_sh.as_2d_storage()
     if ag.use_cuda {
         let ra = node_dev_val(ag, a_id)?
         let rb = node_dev_val(ag, b_id)?
         let s = take_session(mut ag)?
         let res: Result<ManagedId, bml.core.Error> = try {
-            Result.Ok(managed_add(mut s, ra, rb)?)
+            Result.Ok(managed_add_view(mut s, ra, ear, eac, rb, ebr, ebc, out_rows, out_cols)?)
         } catch {
             e => Result.Err(e),
         }
@@ -1222,31 +1389,33 @@ pub fn Autograd.add(mut ag: Autograd, a_id: u64, b_id: u64) -> u64 needs { CudaD
         }
         push_dev_node_nd(mut ag, out_rows, out_cols, out_sh, false, .Add(a_id, b_id), slot, .None, .None)
     } else {
-        let a = node_cpu_val(ag, a_id)?
-        let b = node_cpu_val(ag, b_id)?
-        let out = a.add(b)?
+        let a = cpu_array_view_2d(node_cpu_val(ag, a_id)?, ear, eac)?
+        let b = cpu_array_view_2d(node_cpu_val(ag, b_id)?, ebr, ebc)?
+        let out = cpu_array_view_2d(a.add(b)?, out_rows, out_cols)?
         push_cpu_node_nd(mut ag, out_sh, false, .Add(a_id, b_id), move out, .None, .None, .None)
     }
 }
 
-/// Elementwise multiplication supporting full 2D NumPy-style broadcasting
-/// (`(R, C)`, `(1, C)`, `(R, 1)`, `(1, 1)`), 100% on-device with zero PCIe.
+/// Elementwise multiplication supporting 2D NumPy-style broadcasting and 3D `[B, T, D]`
+/// trailing-axis broadcast with `[1, D]` or `[D]`, 100% on-device with zero PCIe.
 pub fn Autograd.mul(mut ag: Autograd, a_id: u64, b_id: u64) -> u64 needs { CudaDriver } fails { bml.core.Error } {
-    ensure_valid_node(ag, a_id)?
-    ensure_valid_node(ag, b_id)?
-    let (out_rows, out_cols) = ag_bcast_shape(
+    ensure_float_node(ag, a_id)?
+    ensure_float_node(ag, b_id)?
+    let (ear, eac, ebr, ebc, _, _, out_sh) = ag_binary_eff_dims(
+        ag.nodes[a_id].shape.clone(),
         ag.nodes[a_id].rows,
         ag.nodes[a_id].cols,
+        ag.nodes[b_id].shape.clone(),
         ag.nodes[b_id].rows,
         ag.nodes[b_id].cols,
     )?
-    let out_sh = bcast_nd_shape(ag, a_id, b_id, out_rows, out_cols)
+    let (out_rows, out_cols) = out_sh.as_2d_storage()
     if ag.use_cuda {
         let ra = node_dev_val(ag, a_id)?
         let rb = node_dev_val(ag, b_id)?
         let s = take_session(mut ag)?
         let res: Result<ManagedId, bml.core.Error> = try {
-            Result.Ok(managed_mul(mut s, ra, rb)?)
+            Result.Ok(managed_mul_view(mut s, ra, ear, eac, rb, ebr, ebc, out_rows, out_cols)?)
         } catch {
             e => Result.Err(e),
         }
@@ -1257,30 +1426,38 @@ pub fn Autograd.mul(mut ag: Autograd, a_id: u64, b_id: u64) -> u64 needs { CudaD
         }
         push_dev_node_nd(mut ag, out_rows, out_cols, out_sh, false, .Mul(a_id, b_id), slot, .None, .None)
     } else {
-        let a = node_cpu_val(ag, a_id)?
-        let b = node_cpu_val(ag, b_id)?
-        let out = a.mul(b)?
+        let a = cpu_array_view_2d(node_cpu_val(ag, a_id)?, ear, eac)?
+        let b = cpu_array_view_2d(node_cpu_val(ag, b_id)?, ebr, ebc)?
+        let out = cpu_array_view_2d(a.mul(b)?, out_rows, out_cols)?
         push_cpu_node_nd(mut ag, out_sh, false, .Mul(a_id, b_id), move out, .None, .None, .None)
     }
 }
 
-/// Matrix multiplication `(M, K) @ (K, N) -> (M, N)`.
+/// Matrix multiplication `(M, K) @ (K, N) -> (M, N)` or 3D `(B, T, K) @ (K, N) -> (B, T, N)`.
 pub fn Autograd.matmul(mut ag: Autograd, a_id: u64, b_id: u64) -> u64 needs { CudaDriver } fails { bml.core.Error } {
-    ensure_valid_node(ag, a_id)?
-    ensure_valid_node(ag, b_id)?
-    let m = ag.nodes[a_id].rows
-    let k = ag.nodes[a_id].cols
+    ensure_float_node(ag, a_id)?
+    ensure_float_node(ag, b_id)?
+    let (m, k, bt_opt) = flat_2d_rows_cols_node(ag.nodes[a_id])?
+    if ag.nodes[b_id].shape.ndim() > 2u64 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG }
+    }
     let br = ag.nodes[b_id].rows
     let n = ag.nodes[b_id].cols
     if k != br {
         fail bml.core.Error.DimensionMismatch { lhs: k, rhs: br }
     }
+    let out_sh = match bt_opt {
+        .Some((b_dim, t_dim)) => bml.torch.TensorShape.d3(b_dim, t_dim, n)?,
+        .None => bml.torch.TensorShape.d2(m, n)?,
+    }
+    let (out_r, out_c) = out_sh.as_2d_storage()
+    let tc_mode = ag.tc_mode
     if ag.use_cuda {
         let ra = node_dev_val(ag, a_id)?
         let rb = node_dev_val(ag, b_id)?
         let s = take_session(mut ag)?
         let res: Result<ManagedId, bml.core.Error> = try {
-            Result.Ok(managed_matmul(mut s, ra, rb)?)
+            Result.Ok(managed_matmul_view(mut s, ra, m, k, rb, out_r, out_c, tc_mode)?)
         } catch {
             e => Result.Err(e),
         }
@@ -1289,27 +1466,29 @@ pub fn Autograd.matmul(mut ag: Autograd, a_id: u64, b_id: u64) -> u64 needs { Cu
             .Ok(v) => v,
             .Err(e) => fail e,
         }
-        push_dev_node(mut ag, m, n, false, .Matmul(a_id, b_id), slot)
+        push_dev_node_nd(mut ag, out_r, out_c, out_sh, false, .Matmul(a_id, b_id), slot, .None, .None)
     } else {
-        let a = node_cpu_val(ag, a_id)?
+        let a = cpu_array_view_2d(node_cpu_val(ag, a_id)?, m, k)?
         let b = node_cpu_val(ag, b_id)?
-        let out = a.matmul(b)?
-        push_cpu_node(mut ag, false, .Matmul(a_id, b_id), move out)
+        let out = cpu_array_view_2d(a.matmul(b)?, out_r, out_c)?
+        push_cpu_node_nd(mut ag, out_sh, false, .Matmul(a_id, b_id), move out, .None, .None, .None)
     }
 }
 
-/// Linear layer `x @ W + b` for `x: (M, K)`, `W: (K, N)`, `b: (1, N)`.
+/// Linear layer `x @ W + b` for `x: (M, K)` or `(B, T, K)`, `W: (K, N)`, `b: (1, N)`.
 pub fn Autograd.linear(
     mut ag: Autograd,
     x_id: u64,
     w_id: u64,
     b_id: u64,
 ) -> u64 needs { CudaDriver } fails { bml.core.Error } {
-    ensure_valid_node(ag, x_id)?
-    ensure_valid_node(ag, w_id)?
-    ensure_valid_node(ag, b_id)?
-    let m = ag.nodes[x_id].rows
-    let k = ag.nodes[x_id].cols
+    ensure_float_node(ag, x_id)?
+    ensure_float_node(ag, w_id)?
+    ensure_float_node(ag, b_id)?
+    let (m, k, bt_opt) = flat_2d_rows_cols_node(ag.nodes[x_id])?
+    if ag.nodes[w_id].shape.ndim() > 2u64 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG }
+    }
     let wr = ag.nodes[w_id].rows
     let n = ag.nodes[w_id].cols
     let br = ag.nodes[b_id].rows
@@ -1320,15 +1499,21 @@ pub fn Autograd.linear(
     if br != 1u64 || bc != n {
         fail bml.core.Error.BroadcastMismatch { lhs_rows: m, lhs_cols: n, rhs_rows: br, rhs_cols: bc }
     }
+    let out_sh = match bt_opt {
+        .Some((b_dim, t_dim)) => bml.torch.TensorShape.d3(b_dim, t_dim, n)?,
+        .None => bml.torch.TensorShape.d2(m, n)?,
+    }
+    let (out_r, out_c) = out_sh.as_2d_storage()
+    let tc_mode = ag.tc_mode
     if ag.use_cuda {
         let rx = node_dev_val(ag, x_id)?
         let rw = node_dev_val(ag, w_id)?
         let rb = node_dev_val(ag, b_id)?
         let s = take_session(mut ag)?
         let res: Result<ManagedId, bml.core.Error> = try {
-            let mm = managed_matmul(mut s, rx, rw)?
+            let mm = managed_matmul_view(mut s, rx, m, k, rw, m, n, tc_mode)?
             let bias_res: Result<ManagedId, bml.core.Error> = try {
-                Result.Ok(managed_add(mut s, mm, rb)?)
+                Result.Ok(managed_add_view(mut s, mm, m, n, rb, 1u64, n, out_r, out_c)?)
             } catch {
                 e => Result.Err(e),
             }
@@ -1345,13 +1530,13 @@ pub fn Autograd.linear(
             .Ok(v) => v,
             .Err(e) => fail e,
         }
-        push_dev_node(mut ag, m, n, false, .Linear(x_id, w_id, b_id), slot)
+        push_dev_node_nd(mut ag, out_r, out_c, out_sh, false, .Linear(x_id, w_id, b_id), slot, .None, .None)
     } else {
-        let x = node_cpu_val(ag, x_id)?
+        let x = cpu_array_view_2d(node_cpu_val(ag, x_id)?, m, k)?
         let w = node_cpu_val(ag, w_id)?
         let b = node_cpu_val(ag, b_id)?
-        let out = x.matmul(w)?.add(b)?
-        push_cpu_node(mut ag, false, .Linear(x_id, w_id, b_id), move out)
+        let out = cpu_array_view_2d(x.matmul(w)?.add(b)?, out_r, out_c)?
+        push_cpu_node_nd(mut ag, out_sh, false, .Linear(x_id, w_id, b_id), move out, .None, .None, .None)
     }
 }
 
@@ -1436,20 +1621,22 @@ pub fn Autograd.silu(mut ag: Autograd, x_id: u64) -> u64 needs { CudaDriver } fa
     }
 }
 
-/// Row-wise unit-gamma LayerNorm (warp-cooperative on-device across `sm_70+`).
+/// Row-wise unit-gamma LayerNorm over last axis for 2D `(R, D)` or 3D `(B, T, D)`.
 pub fn Autograd.layer_norm(mut ag: Autograd, x_id: u64, eps: f32) -> u64 needs { CudaDriver } fails { bml.core.Error } {
-    ensure_valid_node(ag, x_id)?
+    ensure_float_node(ag, x_id)?
     if !eps.is_finite() || eps <= 0.0f32 {
         fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG }
     }
-    let rows = ag.nodes[x_id].rows
-    let cols = ag.nodes[x_id].cols
+    let (eff_rows, eff_cols, _) = flat_2d_rows_cols_node(ag.nodes[x_id])?
+    let out_rows = ag.nodes[x_id].rows
+    let out_cols = ag.nodes[x_id].cols
+    let out_sh = ag.nodes[x_id].shape.clone()
     let eps_bits = std.f32.to_bits(eps)
     if ag.use_cuda {
         let rx = node_dev_val(ag, x_id)?
         let s = take_session(mut ag)?
         let res: Result<ManagedId, bml.core.Error> = try {
-            Result.Ok(managed_layernorm(mut s, rx, eps)?)
+            Result.Ok(managed_layernorm_view(mut s, rx, eff_rows, eff_cols, out_rows, out_cols, eps)?)
         } catch {
             e => Result.Err(e),
         }
@@ -1458,16 +1645,16 @@ pub fn Autograd.layer_norm(mut ag: Autograd, x_id: u64, eps: f32) -> u64 needs {
             .Ok(v) => v,
             .Err(e) => fail e,
         }
-        push_dev_node(mut ag, rows, cols, false, .LayerNorm(x_id, eps_bits), slot)
+        push_dev_node_nd(mut ag, out_rows, out_cols, out_sh, false, .LayerNorm(x_id, eps_bits), slot, .None, .None)
     } else {
-        let x = node_cpu_val(ag, x_id)?
-        let out = cpu_layernorm_f32(x, eps)?
-        push_cpu_node(mut ag, false, .LayerNorm(x_id, eps_bits), move out)
+        let x = cpu_array_view_2d(node_cpu_val(ag, x_id)?, eff_rows, eff_cols)?
+        let out = cpu_array_view_2d(cpu_layernorm_f32(x, eps)?, out_rows, out_cols)?
+        push_cpu_node_nd(mut ag, out_sh, false, .LayerNorm(x_id, eps_bits), move out, .None, .None, .None)
     }
 }
 
-/// Row-wise affine LayerNorm `norm(x) * gamma + beta` with full on-device
-/// `grad_x`, `grad_gamma`, and `grad_beta` across `sm_70+`.
+/// Row-wise affine LayerNorm `norm(x) * gamma + beta` over last axis for 2D `(R, D)`
+/// or 3D `(B, T, D)` with full on-device `grad_x`, `grad_gamma`, and `grad_beta`.
 pub fn Autograd.layer_norm_affine(
     mut ag: Autograd,
     x_id: u64,
@@ -1475,23 +1662,25 @@ pub fn Autograd.layer_norm_affine(
     beta_id: u64,
     eps: f32,
 ) -> u64 needs { CudaDriver } fails { bml.core.Error } {
-    ensure_valid_node(ag, x_id)?
-    ensure_valid_node(ag, gamma_id)?
-    ensure_valid_node(ag, beta_id)?
+    ensure_float_node(ag, x_id)?
+    ensure_float_node(ag, gamma_id)?
+    ensure_float_node(ag, beta_id)?
     if !eps.is_finite() || eps <= 0.0f32 {
         fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG }
     }
-    let rows = ag.nodes[x_id].rows
-    let cols = ag.nodes[x_id].cols
+    let (eff_rows, eff_cols, _) = flat_2d_rows_cols_node(ag.nodes[x_id])?
+    let out_rows = ag.nodes[x_id].rows
+    let out_cols = ag.nodes[x_id].cols
+    let out_sh = ag.nodes[x_id].shape.clone()
     let gr = ag.nodes[gamma_id].rows
     let gc = ag.nodes[gamma_id].cols
     let br = ag.nodes[beta_id].rows
     let bc = ag.nodes[beta_id].cols
-    if gr != 1u64 || gc != cols {
-        fail bml.core.Error.BroadcastMismatch { lhs_rows: rows, lhs_cols: cols, rhs_rows: gr, rhs_cols: gc }
+    if gr != 1u64 || gc != eff_cols {
+        fail bml.core.Error.BroadcastMismatch { lhs_rows: eff_rows, lhs_cols: eff_cols, rhs_rows: gr, rhs_cols: gc }
     }
-    if br != 1u64 || bc != cols {
-        fail bml.core.Error.BroadcastMismatch { lhs_rows: rows, lhs_cols: cols, rhs_rows: br, rhs_cols: bc }
+    if br != 1u64 || bc != eff_cols {
+        fail bml.core.Error.BroadcastMismatch { lhs_rows: eff_rows, lhs_cols: eff_cols, rhs_rows: br, rhs_cols: bc }
     }
     let eps_bits = std.f32.to_bits(eps)
     if ag.use_cuda {
@@ -1500,7 +1689,7 @@ pub fn Autograd.layer_norm_affine(
         let rb = node_dev_val(ag, beta_id)?
         let s = take_session(mut ag)?
         let res: Result<ManagedId, bml.core.Error> = try {
-            Result.Ok(managed_layernorm_affine(mut s, rx, rg, rb, eps)?)
+            Result.Ok(managed_layernorm_affine_view(mut s, rx, rg, rb, eff_rows, eff_cols, out_rows, out_cols, eps)?)
         } catch {
             e => Result.Err(e),
         }
@@ -1509,26 +1698,77 @@ pub fn Autograd.layer_norm_affine(
             .Ok(v) => v,
             .Err(e) => fail e,
         }
-        push_dev_node(mut ag, rows, cols, false, .LayerNormAffine(x_id, gamma_id, beta_id, eps_bits), slot)
+        push_dev_node_nd(mut ag, out_rows, out_cols, out_sh, false, .LayerNormAffine(x_id, gamma_id, beta_id, eps_bits), slot, .None, .None)
     } else {
-        let x = node_cpu_val(ag, x_id)?
+        let x = cpu_array_view_2d(node_cpu_val(ag, x_id)?, eff_rows, eff_cols)?
         let g = node_cpu_val(ag, gamma_id)?
         let b = node_cpu_val(ag, beta_id)?
-        let out = cpu_layernorm_affine_f32(x, g, b, eps)?
-        push_cpu_node(mut ag, false, .LayerNormAffine(x_id, gamma_id, beta_id, eps_bits), move out)
+        let out = cpu_array_view_2d(cpu_layernorm_affine_f32(x, g, b, eps)?, out_rows, out_cols)?
+        push_cpu_node_nd(mut ag, out_sh, false, .LayerNormAffine(x_id, gamma_id, beta_id, eps_bits), move out, .None, .None, .None)
     }
 }
 
-/// Row-wise numerically stable softmax (warp-cooperative on-device across `sm_70+`).
+/// Fused single-node RMSNorm over the last axis for 2D `(R, D)` or 3D `(B, T, D)`
+/// with weight of `D` elements (`[1, D]` or `[D]`), 0 PCIe on CUDA `sm_70+`.
+pub fn Autograd.rms_norm(
+    mut ag: Autograd,
+    x_id: u64,
+    weight_id: u64,
+    eps: f32,
+) -> u64 needs { CudaDriver } fails { bml.core.Error } {
+    ensure_float_node(ag, x_id)?
+    ensure_float_node(ag, weight_id)?
+    if !eps.is_finite() || eps <= 0.0f32 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG }
+    }
+    let rank = ag.nodes[x_id].shape.ndim()
+    if rank != 2u64 && rank != 3u64 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG }
+    }
+    let (eff_rows, eff_cols, _) = flat_2d_rows_cols_node(ag.nodes[x_id])?
+    let w_numel = ag.nodes[weight_id].shape.numel()
+    if w_numel != eff_cols {
+        fail bml.core.Error.DimensionMismatch { lhs: w_numel, rhs: eff_cols }
+    }
+    let out_rows = ag.nodes[x_id].rows
+    let out_cols = ag.nodes[x_id].cols
+    let out_sh = ag.nodes[x_id].shape.clone()
+    let eps_bits = std.f32.to_bits(eps)
+    if ag.use_cuda {
+        let rx = node_dev_val(ag, x_id)?
+        let rw = node_dev_val(ag, weight_id)?
+        let s = take_session(mut ag)?
+        let res: Result<ManagedId, bml.core.Error> = try {
+            Result.Ok(managed_rmsnorm_view(mut s, rx, rw, eff_rows, eff_cols, out_rows, out_cols, eps)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        put_session(mut ag, move s)
+        let slot = match res {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+        push_dev_node_nd(mut ag, out_rows, out_cols, out_sh, false, .RmsNorm(x_id, weight_id, eps_bits), slot, .None, .None)
+    } else {
+        let x = node_cpu_val(ag, x_id)?
+        let w = node_cpu_val(ag, weight_id)?
+        let out = cpu_rmsnorm_fwd_f32(x, w, eff_rows, eff_cols, out_rows, out_cols, eps)?
+        push_cpu_node_nd(mut ag, out_sh, false, .RmsNorm(x_id, weight_id, eps_bits), move out, .None, .None, .None)
+    }
+}
+
+/// Row-wise numerically stable softmax over last axis for 2D `(R, D)` or 3D `(B, T, D)`.
 pub fn Autograd.softmax_rows(mut ag: Autograd, x_id: u64) -> u64 needs { CudaDriver } fails { bml.core.Error } {
-    ensure_valid_node(ag, x_id)?
-    let rows = ag.nodes[x_id].rows
-    let cols = ag.nodes[x_id].cols
+    ensure_float_node(ag, x_id)?
+    let (eff_rows, eff_cols, _) = flat_2d_rows_cols_node(ag.nodes[x_id])?
+    let out_rows = ag.nodes[x_id].rows
+    let out_cols = ag.nodes[x_id].cols
+    let out_sh = ag.nodes[x_id].shape.clone()
     if ag.use_cuda {
         let rx = node_dev_val(ag, x_id)?
         let s = take_session(mut ag)?
         let res: Result<ManagedId, bml.core.Error> = try {
-            Result.Ok(managed_softmax_rows(mut s, rx)?)
+            Result.Ok(managed_softmax_rows_view(mut s, rx, eff_rows, eff_cols, out_rows, out_cols)?)
         } catch {
             e => Result.Err(e),
         }
@@ -1537,11 +1777,11 @@ pub fn Autograd.softmax_rows(mut ag: Autograd, x_id: u64) -> u64 needs { CudaDri
             .Ok(v) => v,
             .Err(e) => fail e,
         }
-        push_dev_node(mut ag, rows, cols, false, .SoftmaxRows(x_id), slot)
+        push_dev_node_nd(mut ag, out_rows, out_cols, out_sh, false, .SoftmaxRows(x_id), slot, .None, .None)
     } else {
-        let x = node_cpu_val(ag, x_id)?
-        let out = cpu_softmax_rows_f32(x)?
-        push_cpu_node(mut ag, false, .SoftmaxRows(x_id), move out)
+        let x = cpu_array_view_2d(node_cpu_val(ag, x_id)?, eff_rows, eff_cols)?
+        let out = cpu_array_view_2d(cpu_softmax_rows_f32(x)?, out_rows, out_cols)?
+        push_cpu_node_nd(mut ag, out_sh, false, .SoftmaxRows(x_id), move out, .None, .None, .None)
     }
 }
 
@@ -1711,11 +1951,63 @@ priv fn reduce_grad_cpu(g: bml.array.Array, target_rows: u64, target_cols: u64) 
     }
 }
 
+priv fn managed_reduce_to_shape_view(
+    mut s: Session,
+    g: ManagedId,
+    gr: u64,
+    gc: u64,
+    tr: u64,
+    tc: u64,
+    out_r: u64,
+    out_c: u64,
+) -> ManagedId needs { CudaDriver } fails { bml.core.Error } {
+    let gm = buf_meta_view(managed_meta(s, g)?, gr, gc)?
+    if gr == tr && gc == tc {
+        let out = managed_new_f32(mut s, out_r, out_c)?
+        let res: Result<(), bml.core.Error> = try {
+            raw_copy_dtod(mut s, gm, buf_meta_view(managed_meta(s, out)?, gr, gc)?)?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e),
+        }
+        return match res {
+            .Ok(_) => out,
+            .Err(e) => { free_managed(mut s, out); fail e }
+        }
+    }
+    if tr == 1u64 && tc == gc {
+        return managed_sum_rows_view(mut s, g, gr, gc)?
+    }
+    if tr == gr && tc == 1u64 {
+        let out = managed_new_f32(mut s, out_r, out_c)?
+        let res: Result<(), bml.core.Error> = try {
+            raw_sum_cols_f32(mut s, gm, buf_meta_view(managed_meta(s, out)?, gr, 1u64)?)?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e),
+        }
+        return match res {
+            .Ok(_) => out,
+            .Err(e) => { free_managed(mut s, out); fail e }
+        }
+    }
+    if tr == 1u64 && tc == 1u64 {
+        return managed_sum_all(mut s, g)?
+    }
+    fail bml.core.Error.BroadcastMismatch {
+        lhs_rows: gr,
+        lhs_cols: gc,
+        rhs_rows: tr,
+        rhs_cols: tc,
+    }
+}
+
 priv fn backward_cuda_pass(
     mut s: Session,
     mut nodes: Vec<GpuNode>,
     loss_id: u64,
     epoch: u64,
+    tc_mode: bml.torch.PrecisionMode,
 ) -> () needs { CudaDriver } fails { bml.core.Error } {
     // Seed scalar [1.0f32] directly on-device via fill_f32 (0 PCIe transfers!).
     let seed_dev = managed_fill_f32(mut s, 1u64, 1u64, 1.0f32)?
@@ -1728,29 +2020,31 @@ priv fn backward_cuda_pass(
             let .Some(g_slot) = nodes[idx].grad_dev else {
                 fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG }
             }
-            let gr = nodes[idx].rows
-            let gc = nodes[idx].cols
             match nodes[idx].op {
                 .Leaf => {}
                 .Add(a, b) => {
-                    let da = managed_reduce_to_shape(mut s, g_slot, nodes[a].rows, nodes[a].cols)?
+                    let (ear, eac, ebr, ebc, egr, egc, _) = ag_binary_eff_dims(
+                        nodes[a].shape.clone(), nodes[a].rows, nodes[a].cols,
+                        nodes[b].shape.clone(), nodes[b].rows, nodes[b].cols,
+                    )?
+                    let da = managed_reduce_to_shape_view(mut s, g_slot, egr, egc, ear, eac, nodes[a].rows, nodes[a].cols)?
                     accum_dev_grad(mut s, mut nodes, a, da, epoch)?
-                    let db = managed_reduce_to_shape(mut s, g_slot, nodes[b].rows, nodes[b].cols)?
+                    let db = managed_reduce_to_shape_view(mut s, g_slot, egr, egc, ebr, ebc, nodes[b].rows, nodes[b].cols)?
                     accum_dev_grad(mut s, mut nodes, b, db, epoch)?
                 }
                 .Mul(a, b) => {
                     let .Some(ra) = nodes[a].val_dev else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
                     let .Some(rb) = nodes[b].val_dev else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
-                    let ar = nodes[a].rows
-                    let ac = nodes[a].cols
-                    let br = nodes[b].rows
-                    let bc = nodes[b].cols
-                    let prod_a = managed_mul(mut s, g_slot, rb)?
-                    let da = if ar == gr && ac == gc {
+                    let (ear, eac, ebr, ebc, egr, egc, _) = ag_binary_eff_dims(
+                        nodes[a].shape.clone(), nodes[a].rows, nodes[a].cols,
+                        nodes[b].shape.clone(), nodes[b].rows, nodes[b].cols,
+                    )?
+                    let prod_a = managed_mul_view(mut s, g_slot, egr, egc, rb, ebr, ebc, egr, egc)?
+                    let da = if ear == egr && eac == egc && nodes[a].rows == egr && nodes[a].cols == egc {
                         prod_a
                     } else {
                         let red_res: Result<ManagedId, bml.core.Error> = try {
-                            Result.Ok(managed_reduce_to_shape(mut s, prod_a, ar, ac)?)
+                            Result.Ok(managed_reduce_to_shape_view(mut s, prod_a, egr, egc, ear, eac, nodes[a].rows, nodes[a].cols)?)
                         } catch {
                             e => Result.Err(e),
                         }
@@ -1761,12 +2055,12 @@ priv fn backward_cuda_pass(
                         }
                     }
                     accum_dev_grad(mut s, mut nodes, a, da, epoch)?
-                    let prod_b = managed_mul(mut s, g_slot, ra)?
-                    let db = if br == gr && bc == gc {
+                    let prod_b = managed_mul_view(mut s, g_slot, egr, egc, ra, ear, eac, egr, egc)?
+                    let db = if ebr == egr && ebc == egc && nodes[b].rows == egr && nodes[b].cols == egc {
                         prod_b
                     } else {
                         let red_res: Result<ManagedId, bml.core.Error> = try {
-                            Result.Ok(managed_reduce_to_shape(mut s, prod_b, br, bc)?)
+                            Result.Ok(managed_reduce_to_shape_view(mut s, prod_b, egr, egc, ebr, ebc, nodes[b].rows, nodes[b].cols)?)
                         } catch {
                             e => Result.Err(e),
                         }
@@ -1781,19 +2075,23 @@ priv fn backward_cuda_pass(
                 .Matmul(a, b) => {
                     let .Some(ra) = nodes[a].val_dev else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
                     let .Some(rb) = nodes[b].val_dev else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
-                    let da = managed_matmul_nt(mut s, g_slot, rb)?
+                    let (m, k, _) = flat_2d_rows_cols_node(nodes[a])?
+                    let n = nodes[b].cols
+                    let da = managed_matmul_nt_view(mut s, g_slot, m, n, rb, nodes[a].rows, nodes[a].cols, tc_mode)?
                     accum_dev_grad(mut s, mut nodes, a, da, epoch)?
-                    let db = managed_matmul_tn(mut s, ra, g_slot)?
+                    let db = managed_matmul_tn_view(mut s, ra, m, k, g_slot, m, n, tc_mode)?
                     accum_dev_grad(mut s, mut nodes, b, db, epoch)?
                 }
                 .Linear(x, w, b) => {
                     let .Some(rx) = nodes[x].val_dev else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
                     let .Some(rw) = nodes[w].val_dev else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
-                    let dx = managed_matmul_nt(mut s, g_slot, rw)?
+                    let (m, k, _) = flat_2d_rows_cols_node(nodes[x])?
+                    let n = nodes[w].cols
+                    let dx = managed_matmul_nt_view(mut s, g_slot, m, n, rw, nodes[x].rows, nodes[x].cols, tc_mode)?
                     accum_dev_grad(mut s, mut nodes, x, dx, epoch)?
-                    let dw = managed_matmul_tn(mut s, rx, g_slot)?
+                    let dw = managed_matmul_tn_view(mut s, rx, m, k, g_slot, m, n, tc_mode)?
                     accum_dev_grad(mut s, mut nodes, w, dw, epoch)?
-                    let db = managed_sum_rows(mut s, g_slot)?
+                    let db = managed_sum_rows_view(mut s, g_slot, m, n)?
                     accum_dev_grad(mut s, mut nodes, b, db, epoch)?
                 }
                 .Relu(x) => {
@@ -1813,15 +2111,19 @@ priv fn backward_cuda_pass(
                 }
                 .LayerNorm(x, eps_bits) => {
                     let .Some(rx) = nodes[x].val_dev else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
+                    let (eff_r, eff_c, _) = flat_2d_rows_cols_node(nodes[x])?
                     let eps = std.f32.from_bits(eps_bits)
-                    let dx = managed_layernorm_bwd(mut s, rx, g_slot, eps)?
+                    let dx = managed_layernorm_bwd_view(mut s, rx, g_slot, eff_r, eff_c, nodes[x].rows, nodes[x].cols, eps)?
                     accum_dev_grad(mut s, mut nodes, x, dx, epoch)?
                 }
                 .LayerNormAffine(x, gamma, beta, eps_bits) => {
                     let .Some(rx) = nodes[x].val_dev else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
                     let .Some(rgam) = nodes[gamma].val_dev else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
+                    let (eff_r, eff_c, _) = flat_2d_rows_cols_node(nodes[x])?
                     let eps = std.f32.from_bits(eps_bits)
-                    let (dx, dgam, dbeta) = managed_layernorm_affine_bwd(mut s, rx, rgam, g_slot, eps)?
+                    let (dx, dgam, dbeta) = managed_layernorm_affine_bwd_view(
+                        mut s, rx, rgam, g_slot, eff_r, eff_c, nodes[x].rows, nodes[x].cols, eps,
+                    )?
                     let res_x: Result<(), bml.core.Error> = try {
                         accum_dev_grad(mut s, mut nodes, x, dx, epoch)?
                         Result.Ok(())
@@ -1845,9 +2147,31 @@ priv fn backward_cuda_pass(
                     match res_g { .Ok(_) => {}, .Err(e) => fail e }
                     accum_dev_grad(mut s, mut nodes, beta, dbeta, epoch)?
                 }
+                .RmsNorm(x, weight, eps_bits) => {
+                    let .Some(rx) = nodes[x].val_dev else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
+                    let .Some(rw) = nodes[weight].val_dev else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
+                    let (eff_r, eff_c, _) = flat_2d_rows_cols_node(nodes[x])?
+                    let eps = std.f32.from_bits(eps_bits)
+                    let (dx, dw) = managed_rmsnorm_bwd_view(
+                        mut s, rx, rw, g_slot, eff_r, eff_c,
+                        nodes[x].rows, nodes[x].cols, nodes[weight].rows, nodes[weight].cols, eps,
+                    )?
+                    let res_x: Result<(), bml.core.Error> = try {
+                        accum_dev_grad(mut s, mut nodes, x, dx, epoch)?
+                        Result.Ok(())
+                    } catch {
+                        e => {
+                            free_managed(mut s, dw)
+                            Result.Err(e)
+                        }
+                    }
+                    match res_x { .Ok(_) => {}, .Err(e) => fail e }
+                    accum_dev_grad(mut s, mut nodes, weight, dw, epoch)?
+                }
                 .SoftmaxRows(x) => {
                     let .Some(ry) = nodes[idx].val_dev else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
-                    let dx = managed_softmax_rows_bwd(mut s, ry, g_slot)?
+                    let (eff_r, eff_c, _) = flat_2d_rows_cols_node(nodes[x])?
+                    let dx = managed_softmax_rows_bwd_view(mut s, ry, g_slot, eff_r, eff_c, nodes[x].rows, nodes[x].cols)?
                     accum_dev_grad(mut s, mut nodes, x, dx, epoch)?
                 }
                 .Mse(p, t) => {
@@ -1963,33 +2287,53 @@ priv fn backward_cpu_pass(
             match nodes[idx].op {
                 .Leaf => {}
                 .Add(a, b) => {
-                    let da = reduce_grad_cpu(g, nodes[a].rows, nodes[a].cols)?
-                    let db = reduce_grad_cpu(g, nodes[b].rows, nodes[b].cols)?
+                    let (ear, eac, ebr, ebc, egr, egc, _) = ag_binary_eff_dims(
+                        nodes[a].shape.clone(), nodes[a].rows, nodes[a].cols,
+                        nodes[b].shape.clone(), nodes[b].rows, nodes[b].cols,
+                    )?
+                    let gv = cpu_array_view_2d(g, egr, egc)?
+                    let da = cpu_array_view_2d(reduce_grad_cpu(gv, ear, eac)?, nodes[a].rows, nodes[a].cols)?
+                    let db = cpu_array_view_2d(reduce_grad_cpu(gv, ebr, ebc)?, nodes[b].rows, nodes[b].cols)?
                     accum_cpu_grad(mut nodes, a, move da, epoch)?
                     accum_cpu_grad(mut nodes, b, move db, epoch)?
                 }
                 .Mul(a, b) => {
-                    let .Some(av) = nodes[a].val_cpu else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
-                    let .Some(bv) = nodes[b].val_cpu else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
-                    let da = reduce_grad_cpu(g.mul(bv)?, nodes[a].rows, nodes[a].cols)?
-                    let db = reduce_grad_cpu(g.mul(av)?, nodes[b].rows, nodes[b].cols)?
+                    let .Some(av_raw) = nodes[a].val_cpu else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
+                    let .Some(bv_raw) = nodes[b].val_cpu else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
+                    let (ear, eac, ebr, ebc, egr, egc, _) = ag_binary_eff_dims(
+                        nodes[a].shape.clone(), nodes[a].rows, nodes[a].cols,
+                        nodes[b].shape.clone(), nodes[b].rows, nodes[b].cols,
+                    )?
+                    let av = cpu_array_view_2d(av_raw, ear, eac)?
+                    let bv = cpu_array_view_2d(bv_raw, ebr, ebc)?
+                    let gv = cpu_array_view_2d(g, egr, egc)?
+                    let da = cpu_array_view_2d(reduce_grad_cpu(gv.mul(bv)?, ear, eac)?, nodes[a].rows, nodes[a].cols)?
+                    let db = cpu_array_view_2d(reduce_grad_cpu(gv.mul(av)?, ebr, ebc)?, nodes[b].rows, nodes[b].cols)?
                     accum_cpu_grad(mut nodes, a, move da, epoch)?
                     accum_cpu_grad(mut nodes, b, move db, epoch)?
                 }
                 .Matmul(a, b) => {
-                    let .Some(av) = nodes[a].val_cpu else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
+                    let .Some(av_raw) = nodes[a].val_cpu else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
                     let .Some(bv) = nodes[b].val_cpu else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
-                    let da = g.matmul(bv.transpose())?
-                    let db = av.transpose().matmul(g)?
+                    let (m, k, _) = flat_2d_rows_cols_node(nodes[a])?
+                    let n = nodes[b].cols
+                    let av = cpu_array_view_2d(av_raw, m, k)?
+                    let gv = cpu_array_view_2d(g, m, n)?
+                    let da = cpu_array_view_2d(gv.matmul(bv.transpose())?, nodes[a].rows, nodes[a].cols)?
+                    let db = av.transpose().matmul(gv)?
                     accum_cpu_grad(mut nodes, a, move da, epoch)?
                     accum_cpu_grad(mut nodes, b, move db, epoch)?
                 }
                 .Linear(x, w, b) => {
-                    let .Some(xv) = nodes[x].val_cpu else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
+                    let .Some(xv_raw) = nodes[x].val_cpu else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
                     let .Some(wv) = nodes[w].val_cpu else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
-                    let dx = g.matmul(wv.transpose())?
-                    let dw = xv.transpose().matmul(g)?
-                    let db = cpu_sum_rows_f32(g)?
+                    let (m, k, _) = flat_2d_rows_cols_node(nodes[x])?
+                    let n = nodes[w].cols
+                    let xv = cpu_array_view_2d(xv_raw, m, k)?
+                    let gv = cpu_array_view_2d(g, m, n)?
+                    let dx = cpu_array_view_2d(gv.matmul(wv.transpose())?, nodes[x].rows, nodes[x].cols)?
+                    let dw = xv.transpose().matmul(gv)?
+                    let db = cpu_sum_rows_f32(gv)?
                     accum_cpu_grad(mut nodes, x, move dx, epoch)?
                     accum_cpu_grad(mut nodes, w, move dw, epoch)?
                     accum_cpu_grad(mut nodes, b, move db, epoch)?
@@ -2010,23 +2354,45 @@ priv fn backward_cpu_pass(
                     accum_cpu_grad(mut nodes, x, move dx, epoch)?
                 }
                 .LayerNorm(x, eps_bits) => {
-                    let .Some(xv) = nodes[x].val_cpu else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
+                    let .Some(xv_raw) = nodes[x].val_cpu else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
+                    let (eff_r, eff_c, _) = flat_2d_rows_cols_node(nodes[x])?
+                    let xv = cpu_array_view_2d(xv_raw, eff_r, eff_c)?
+                    let gv = cpu_array_view_2d(g, eff_r, eff_c)?
                     let eps = std.f32.from_bits(eps_bits)
-                    let dx = cpu_layernorm_bwd_f32(xv, g, eps)?
+                    let dx = cpu_array_view_2d(cpu_layernorm_bwd_f32(xv, gv, eps)?, nodes[x].rows, nodes[x].cols)?
                     accum_cpu_grad(mut nodes, x, move dx, epoch)?
                 }
                 .LayerNormAffine(x, gamma, beta, eps_bits) => {
-                    let .Some(xv) = nodes[x].val_cpu else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
+                    let .Some(xv_raw) = nodes[x].val_cpu else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
                     let .Some(gamv) = nodes[gamma].val_cpu else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
+                    let (eff_r, eff_c, _) = flat_2d_rows_cols_node(nodes[x])?
+                    let xv = cpu_array_view_2d(xv_raw, eff_r, eff_c)?
+                    let gv = cpu_array_view_2d(g, eff_r, eff_c)?
                     let eps = std.f32.from_bits(eps_bits)
-                    let (dx, dgam, dbeta) = cpu_layernorm_affine_bwd_f32(xv, gamv, g, eps)?
+                    let (dx_2d, dgam, dbeta) = cpu_layernorm_affine_bwd_f32(xv, gamv, gv, eps)?
+                    let dx = cpu_array_view_2d(dx_2d, nodes[x].rows, nodes[x].cols)?
                     accum_cpu_grad(mut nodes, x, move dx, epoch)?
                     accum_cpu_grad(mut nodes, gamma, move dgam, epoch)?
                     accum_cpu_grad(mut nodes, beta, move dbeta, epoch)?
                 }
+                .RmsNorm(x, weight, eps_bits) => {
+                    let .Some(xv_raw) = nodes[x].val_cpu else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
+                    let .Some(wv) = nodes[weight].val_cpu else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
+                    let (eff_r, eff_c, _) = flat_2d_rows_cols_node(nodes[x])?
+                    let eps = std.f32.from_bits(eps_bits)
+                    let (dx, dw) = cpu_rmsnorm_bwd_f32(
+                        xv_raw, wv, g, eff_r, eff_c,
+                        nodes[x].rows, nodes[x].cols, nodes[weight].rows, nodes[weight].cols, eps,
+                    )?
+                    accum_cpu_grad(mut nodes, x, move dx, epoch)?
+                    accum_cpu_grad(mut nodes, weight, move dw, epoch)?
+                }
                 .SoftmaxRows(x) => {
-                    let .Some(yv) = nodes[idx].val_cpu else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
-                    let dx = cpu_softmax_rows_bwd_f32(yv, g)?
+                    let .Some(yv_raw) = nodes[idx].val_cpu else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
+                    let (eff_r, eff_c, _) = flat_2d_rows_cols_node(nodes[x])?
+                    let yv = cpu_array_view_2d(yv_raw, eff_r, eff_c)?
+                    let gv = cpu_array_view_2d(g, eff_r, eff_c)?
+                    let dx = cpu_array_view_2d(cpu_softmax_rows_bwd_f32(yv, gv)?, nodes[x].rows, nodes[x].cols)?
                     accum_cpu_grad(mut nodes, x, move dx, epoch)?
                 }
                 .Mse(p, t) => {
@@ -2119,10 +2485,11 @@ pub fn Autograd.backward(mut ag: Autograd, loss_id: u64) -> () needs { CudaDrive
     }
     ag.epoch += 1u64
     let epoch = ag.epoch
+    let tc_mode = ag.tc_mode
     if ag.use_cuda {
         let s = take_session(mut ag)?
         let res: Result<(), bml.core.Error> = try {
-            backward_cuda_pass(mut s, mut ag.nodes, loss_id, epoch)?
+            backward_cuda_pass(mut s, mut ag.nodes, loss_id, epoch, tc_mode)?
             Result.Ok(())
         } catch {
             e => Result.Err(e),

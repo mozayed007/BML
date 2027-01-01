@@ -24,6 +24,7 @@ Writes nine vector SVG plots to docs/plots/:
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
 from collections import Counter
@@ -1482,8 +1483,10 @@ def plot_blood_nvptx64_kernels(gpu_bench: dict) -> None:
         ("saxpy_f32", "SAXPY 4M (L2)", "48 MiB | 18 regs | 0B spill"),
         ("saxpy_16m_f32", "SAXPY 16M (DRAM)", "192 MiB > L2/L3 | 18 regs | 0B spill"),
         ("gelu_f32", "GELU 4M", "32 MiB | 22 regs | 0B spill"),
+        ("silu_f32", "SiLU 4M", "32 MiB | 0B spill"),
         ("row_softmax_f32", "Row-Softmax 4096x1024", "32 MiB ideal (80 MiB 3-pass) | warp shfl"),
         ("row_layernorm_f32", "Row-LayerNorm 4096x1024", "32 MiB ideal (64 MiB 3-pass) | warp shfl"),
+        ("row_rmsnorm_f32", "Row-RMSNorm 4096x1024", "32 MiB ideal (48 MiB 2-pass) | warp shfl"),
     ]
     specs = [s for s in specs if (s[0], "cpu_pure") in idx and (s[0], "gpu_resident_compute") in idx]
 
@@ -1600,10 +1603,32 @@ def plot_blood_nvptx64_kernels(gpu_bench: dict) -> None:
 
 
 def main() -> int:
+    ap = argparse.ArgumentParser(description="Generate reproducible vector SVG plots from verified BML benchmark receipts.")
+    ap.add_argument(
+        "--gpu-only",
+        action="store_true",
+        help="Regenerate only the 3 GPU plots from artifacts/gpu-benchmarks-raw.json",
+    )
+    args = ap.parse_args()
+
     OUT_DIR.mkdir(parents=True, exist_ok=True)
+    gpu_bench = json.loads((ARTIFACTS / "gpu-benchmarks-raw.json").read_text(encoding="utf-8"))
+
+    if args.gpu_only:
+        plot_gpu_ptx_vs_cpu_scaling(gpu_bench)
+        plot_gpu_tensorcore_precisions(gpu_bench)
+        plot_blood_nvptx64_kernels(gpu_bench)
+        for name in (
+            "gpu_ptx_vs_cpu_scaling.svg",
+            "gpu_tensorcore_precisions.svg",
+            "blood_nvptx64_kernels.svg",
+        ):
+            p = OUT_DIR / name
+            print(f"wrote {p.relative_to(ROOT)} ({p.stat().st_size} B)")
+        return 0
+
     kaggle = json.loads((ARTIFACTS / "kaggle-benchmarks-raw.json").read_text(encoding="utf-8"))
     bench = json.loads((ARTIFACTS / "benchmarks-raw.json").read_text(encoding="utf-8"))
-    gpu_bench = json.loads((ARTIFACTS / "gpu-benchmarks-raw.json").read_text(encoding="utf-8"))
     judge = json.loads((ARTIFACTS / "stage1-judge-report.json").read_text(encoding="utf-8"))
 
     plot_kaggle_speedup_diverging(kaggle)

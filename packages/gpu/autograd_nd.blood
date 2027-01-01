@@ -262,7 +262,7 @@ pub fn Autograd.reshape(
     x_id: u64,
     new_shape: bml.torch.TensorShape,
 ) -> u64 needs { CudaDriver } fails { bml.core.Error } {
-    ensure_valid_node(ag, x_id)?
+    ensure_float_node(ag, x_id)?
     let cur_n = ag.nodes[x_id].shape.numel()
     let new_n = new_shape.numel()
     if cur_n != new_n {
@@ -303,7 +303,7 @@ pub fn Autograd.reshape(
 
 /// Flatten `(N, d1, d2, ...)` into 2D `(N, d1 * d2 * ...)` (0 PCIe on CUDA).
 pub fn Autograd.flatten(mut ag: Autograd, x_id: u64) -> u64 needs { CudaDriver } fails { bml.core.Error } {
-    ensure_valid_node(ag, x_id)?
+    ensure_float_node(ag, x_id)?
     let d = ag.nodes[x_id].shape.dims.view_of()
     let n = d[0]
     let rest = ag.nodes[x_id].shape.numel() / n
@@ -768,7 +768,11 @@ pub fn Autograd.conv2d(
 ) -> u64 needs { CudaDriver } fails { bml.core.Error } {
     let (n_batch, c_in, h_in, w_in) = nd_shape_4d(ag, x_id)?
     let (c_out, w_cin, kh, kw) = nd_shape_4d(ag, w_id)?
-    if groups == 0u64 || c_in % groups != 0u64 || c_out % groups != 0u64 {
+    if groups == 0u64 || c_in % groups != 0u64 || c_out % groups != 0u64
+        || stride_h > 0xFFFF_FFFFu64 || stride_w > 0xFFFF_FFFFu64
+        || pad_h > 0xFFFF_FFFFu64 || pad_w > 0xFFFF_FFFFu64
+        || dilation_h > 0xFFFF_FFFFu64 || dilation_w > 0xFFFF_FFFFu64
+        || groups > 0xFFFF_FFFFu64 {
         fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG }
     }
     let c_in_g = c_in / groups
@@ -842,7 +846,9 @@ pub fn Autograd.conv1d(
 ) -> u64 needs { CudaDriver } fails { bml.core.Error } {
     let (n_batch, c_in, l_in) = nd_shape_3d(ag, x_id)?
     let (c_out, w_cin, kw) = nd_shape_3d(ag, w_id)?
-    if groups == 0u64 || c_in % groups != 0u64 || c_out % groups != 0u64 {
+    if groups == 0u64 || c_in % groups != 0u64 || c_out % groups != 0u64
+        || stride > 0xFFFF_FFFFu64 || pad > 0xFFFF_FFFFu64
+        || dilation > 0xFFFF_FFFFu64 || groups > 0xFFFF_FFFFu64 {
         fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG }
     }
     if c_in / groups != w_cin {
@@ -916,6 +922,9 @@ pub fn Autograd.batch_norm2d_train_running(
         fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG }
     }
     let (n_batch, channels, h, w) = nd_shape_4d(ag, x_id)?
+    if n_batch * h * w < 2u64 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG }
+    }
     ensure_valid_node(ag, gamma_id)?
     ensure_valid_node(ag, beta_id)?
     ensure_valid_node(ag, run_mean_id)?
@@ -984,6 +993,9 @@ pub fn Autograd.batch_norm2d_train(
         fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG }
     }
     let (n_batch, channels, h, w) = nd_shape_4d(ag, x_id)?
+    if n_batch * h * w < 2u64 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG }
+    }
     ensure_valid_node(ag, gamma_id)?
     ensure_valid_node(ag, beta_id)?
     if ag.nodes[gamma_id].shape.numel() != channels || ag.nodes[beta_id].shape.numel() != channels {
@@ -1105,6 +1117,12 @@ pub fn Autograd.max_pool2d(
     pad_w: u64,
 ) -> u64 needs { CudaDriver } fails { bml.core.Error } {
     let (n_batch, channels, h_in, w_in) = nd_shape_4d(ag, x_id)?
+    if pad_h > kh / 2u64 || pad_w > kw / 2u64 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG }
+    }
+    if w_in > 0u64 && h_in > 0xFFFF_FFFFu64 / w_in {
+        fail bml.core.Error.InvalidShape { rows: h_in, cols: w_in }
+    }
     let h_out = nd_conv_out_dim(h_in, kh, stride_h, pad_h, 1u64)?
     let w_out = nd_conv_out_dim(w_in, kw, stride_w, pad_w, 1u64)?
     let out_sh = bml.torch.TensorShape.d4(n_batch, channels, h_out, w_out)?
@@ -1164,7 +1182,7 @@ pub fn Autograd.embedding(
     let (orows, ocols) = out_sh.as_2d_storage()
     if ag.use_cuda {
         let rw = node_dev_val(ag, weight_id)?
-        let ri = node_dev_val(ag, indices_id)?
+        let ri = node_dev_indices(ag, indices_id)?
         let s = take_session(mut ag)?
         let res: Result<ManagedId, bml.core.Error> = try {
             Result.Ok(managed_embedding_fwd(mut s, rw, ri, num_idx, vocab, dim, orows, ocols)?)
@@ -1266,10 +1284,13 @@ pub fn Autograd.scaled_dot_product_attention(
         ag.nodes[k_id].shape.clone(),
         ag.nodes[v_id].shape.clone(),
     )?
+    if s_q > 0xFFFF_FFFFu64 || s_k > 0xFFFF_FFFFu64 || d_k > 0xFFFF_FFFFu64 || d_v > 0xFFFF_FFFFu64 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG }
+    }
     let (orows, ocols) = out_sh.as_2d_storage()
     let meta = SdpaOpMeta {
         q: q_id, k: k_id, v: v_id,
-        bh: bh.to_u32(), s_q: s_q.to_u32(), s_k: s_k.to_u32(), d_k: d_k.to_u32(), d_v: d_v.to_u32(),
+        bh, s_q: s_q.to_u32(), s_k: s_k.to_u32(), d_k: d_k.to_u32(), d_v: d_v.to_u32(),
         causal,
     }
     if ag.use_cuda {
@@ -1516,7 +1537,7 @@ priv fn backward_cuda_sdpa(
     let .Some(rlse) = nodes[idx].aux0_dev else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
     let (dq, dk, dv) = managed_sdpa_bwd(
         mut s, rq, rk, rv, ro, g_slot, rlse,
-        meta.bh.to_u64(), meta.s_q.to_u64(), meta.s_k.to_u64(), meta.d_k.to_u64(), meta.d_v.to_u64(), meta.causal,
+        meta.bh, meta.s_q.to_u64(), meta.s_k.to_u64(), meta.d_k.to_u64(), meta.d_v.to_u64(), meta.causal,
     )?
     let res_q: Result<(), bml.core.Error> = try {
         accum_dev_grad(mut s, mut nodes, meta.q, dq, epoch)?
@@ -1741,7 +1762,7 @@ priv fn backward_cpu_sdpa(
     let (dq_v, dk_v, dv_v) = cpu_sdpa_bwd_f32(
         q_arr.to_f32_vec(), k_arr.to_f32_vec(), v_arr.to_f32_vec(),
         o_arr.to_f32_vec(), g.to_f32_vec(), lse,
-        meta.bh.to_u64(), meta.s_q.to_u64(), meta.s_k.to_u64(), meta.d_k.to_u64(), meta.d_v.to_u64(), meta.causal,
+        meta.bh, meta.s_q.to_u64(), meta.s_k.to_u64(), meta.d_k.to_u64(), meta.d_v.to_u64(), meta.causal,
     )
     let dq = bml.array.Array.from_vec_f32(nodes[meta.q].rows, nodes[meta.q].cols, move dq_v)?
     let dk = bml.array.Array.from_vec_f32(nodes[meta.k].rows, nodes[meta.k].cols, move dk_v)?

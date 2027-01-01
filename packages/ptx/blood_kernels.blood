@@ -1,9 +1,9 @@
 /// Freestanding pure-Blood GPU kernels (`caps: []`, zero `std.Unsafe`, zero FFI).
 ///
 /// These functions run directly on CPU during `blood test` using the default
-/// intrinsic stubs below, and compile with stock unforked `blood 0.0.25 --emit ir`
-/// -> `tools/compile-blood-nvptx.py` -> `opt-18 -O3` -> `llc-18 -mtriple=nvptx64-nvidia-cuda`
-/// into live `sm_89` PTX kernels executed by `bml.gpu`.
+/// intrinsic stubs below, and compile with stock unforked `blood 0.0.29 --emit ir`
+/// -> `tools/compile-blood-nvptx.py` -> `opt-18 -O3` -> `llc-18 -mtriple=nvptx64-nvidia-cuda -mcpu=sm_70`
+/// into live `sm_70+` PTX kernels executed by `bml.gpu`.
 namespace bml.ptx
 
 /// GPU thread/block index and fast math intrinsic placeholders (CPU-runnable defaults).
@@ -172,6 +172,75 @@ pub fn blood_nv_row_layernorm_f32(x: [f32], mut out: [f32], rows: u64, cols: u64
             let c = lane
             while c < cols {
                 out[base + c] = (x[base + c] - mean) * inv_std
+                c = c + ws
+            }
+        }
+        row = row + num_warps
+    }
+}
+
+/// Grid-stride overflow-safe SiLU (Swish): `x * sigmoid(x)`.
+@overflow(wrap)
+pub fn blood_nv_silu_f32(x: [f32], mut out: [f32]) {
+    let tid = (nv_ctaid_x() * nv_ntid_x() + nv_tid_x()).to_u64()
+    let stride = (nv_nctaid_x() * nv_ntid_x()).to_u64()
+    let n = x.len()
+    if out.len() < n { n = out.len() }
+    let i = tid
+    while i < n && stride > 0u64 {
+        let v = x[i]
+        let sig = if v >= 0.0f32 {
+            1.0f32 / (1.0f32 + nv_exp_f32(0.0f32 - v))
+        } else {
+            let e = nv_exp_f32(v)
+            e / (1.0f32 + e)
+        }
+        out[i] = v * sig
+        i = i + stride
+    }
+}
+
+/// Warp-cooperative RMSNorm over row-major `(rows, cols)` with per-column weight:
+/// `out[r, c] = x[r, c] * rsqrt(mean(x[r, :]^2) + eps) * weight[c]`.
+/// Runs 1 warp (32 coalesced lanes on NVPTX64, 1 lane on CPU) per row with
+/// zero shared memory and zero register spills.
+@overflow(wrap)
+pub fn blood_nv_row_rmsnorm_f32(x: [f32], weight: [f32], mut out: [f32], rows: u64, cols: u64, eps: f32) {
+    if cols == 0u64 || weight.len() < cols || rows > x.len() / cols || rows > out.len() / cols {
+        return
+    }
+    let ws_u32 = nv_warp_size()
+    if ws_u32 == 0u32 {
+        return
+    }
+    let ws = ws_u32.to_u64()
+    let tid = (nv_ctaid_x() * nv_ntid_x() + nv_tid_x()).to_u64()
+    let total_threads = (nv_nctaid_x() * nv_ntid_x()).to_u64()
+    let lane = tid % ws
+    let warp_id = tid / ws
+    let num_warps = total_threads / ws
+    let inv_cols = 1.0f32 / cols.to_f32()
+    let row = warp_id
+    while row < rows && num_warps > 0u64 {
+        let base = row * cols
+        if base < x.len() && cols <= x.len() - base && cols <= out.len() - base {
+            let local_sq: f32 = 0.0f32
+            let j = lane
+            while j < cols {
+                let v = x[base + j]
+                local_sq = local_sq + v * v
+                j = j + ws
+            }
+            let d1 = ws_u32 / 2u32
+            while d1 > 0u32 {
+                local_sq = local_sq + nv_shfl_down_f32(local_sq, d1)
+                d1 = d1 / 2u32
+            }
+            let inv_rms = nv_rsqrt_f32(nv_shfl_idx_f32(local_sq, 0u32) * inv_cols + eps)
+
+            let c = lane
+            while c < cols {
+                out[base + c] = x[base + c] * inv_rms * weight[c]
                 c = c + ws
             }
         }

@@ -806,7 +806,8 @@ test "bml.ptx sm_70 small-grid f32 and sm_89 cast/quantize match software codecs
             assert_close_f32(s.download(dbr)?, cpu_relu(a.matmul(b)?.add(bias)?)?)
         }
 
-        if info.compute_major * 10i32 + info.compute_minor < 89i32 {
+        let cc = info.compute_major * 10i32 + info.compute_minor
+        if cc < 70i32 {
             return
         }
 
@@ -831,6 +832,10 @@ test "bml.ptx sm_70 small-grid f32 and sm_89 cast/quantize match software codecs
             assert f16_back[i] == bml.ptx.f16_bits_to_f32(raw_f16[i])
         }
 
+        if cc < 80i32 {
+            return
+        }
+
         let d_bf16 = s.alloc_device_zeros(.Bf16, 1, 513, 1.0f32)?
         defer s.destroy(move d_bf16)
         s.cast_into(dx, mut d_bf16)?
@@ -844,6 +849,10 @@ test "bml.ptx sm_70 small-grid f32 and sm_89 cast/quantize match software codecs
         let bf16_back = s.download(d_bf16_back)?.to_f32_vec()
         for i in 0..xs.len() {
             assert bf16_back[i] == bml.ptx.bf16_bits_to_f32(raw_bf16[i])
+        }
+
+        if cc < 89i32 {
+            return
         }
 
         let sc4 = 0.01f32
@@ -882,10 +891,11 @@ test "bml.ptx sm_70 small-grid f32 and sm_89 cast/quantize match software codecs
     }
 }
 
-test "bml.ptx sm_89 Tensor Core GEMMs (f16, bf16, fp8 NN/NT) match f64 CPU across aligned and odd shapes" {
+test "bml.ptx sm_80/sm_89 Tensor Core GEMMs (f16, bf16 NN/NT/TN, fp8 NN/NT) match f64 CPU across aligned and odd shapes" {
     provide { LiveCuda } {
         let info = probe_cuda()
-        if !info.available || info.compute_major * 10i32 + info.compute_minor < 89i32 { return }
+        let cc = info.compute_major * 10i32 + info.compute_minor
+        if !info.available || cc < 80i32 { return }
         let s = Session.new()?
         defer Session.close(move s)
         let rng = bml.core.SplitMix64.new(8940)
@@ -900,18 +910,28 @@ test "bml.ptx sm_89 Tensor Core GEMMs (f16, bf16, fp8 NN/NT) match f64 CPU acros
         for (m, k, n) in dims {
             let a = random_f32_array(m, k, mut rng)?
             let b = random_f32_array(k, n, mut rng)?
+            let a_t = a.transpose()
             let b_t = b.transpose()
             let bias = random_f32_array(1, n, mut rng)?
             let ref64 = to_f64_array(a)?.matmul(to_f64_array(b)?)?
             let ref_br64 = cpu_relu(ref64.add(to_f64_array(bias)?)?)?
 
-            // F16 (f32acc and f16acc)
+            // F16 (NN, NT, TN with F16 & F32 output, f32acc and f16acc)
             let da16 = s.upload_f16(a)?; defer s.destroy(move da16)
+            let dat16 = s.upload_f16(a_t)?; defer s.destroy(move dat16)
             let db16 = s.upload_f16(b)?; defer s.destroy(move db16)
+            let dbt16 = s.upload_f16(b_t)?; defer s.destroy(move dbt16)
             let dbi16 = s.upload_f16(bias)?; defer s.destroy(move dbi16)
             let dc16 = s.alloc_device_zeros(.F16, m, n, 1.0f32)?; defer s.destroy(move dc16)
+            let dc32 = s.alloc_device_zeros(.F32, m, n, 1.0f32)?; defer s.destroy(move dc32)
             s.matmul_tc_into(da16, db16, mut dc16, .F32)?
             assert rel_l2_f32_vs_f64(s.download_to_f32(dc16)?, ref64) < 3.0e-3
+            s.matmul_tc_into(da16, db16, mut dc32, .F32)?
+            assert rel_l2_f32_vs_f64(s.download_to_f32(dc32)?, ref64) < 3.0e-3
+            s.matmul_nt_tc_into(da16, dbt16, mut dc32, .F32)?
+            assert rel_l2_f32_vs_f64(s.download_to_f32(dc32)?, ref64) < 3.0e-3
+            s.matmul_tn_tc_into(dat16, db16, mut dc32, .F32)?
+            assert rel_l2_f32_vs_f64(s.download_to_f32(dc32)?, ref64) < 3.0e-3
             s.matmul_tc_into(da16, db16, mut dc16, .F16)?
             assert rel_l2_f32_vs_f64(s.download_to_f32(dc16)?, ref64) < 5.0e-3
             s.matmul_bias_relu_tc_into(da16, db16, dbi16, mut dc16, .F32)?
@@ -920,15 +940,27 @@ test "bml.ptx sm_89 Tensor Core GEMMs (f16, bf16, fp8 NN/NT) match f64 CPU acros
             s.bias_add_into(dc16, dbi16, mut d_ba16)?
             assert rel_l2_f32_vs_f64(s.download_to_f32(d_ba16)?, ref_br64.add(to_f64_array(bias)?)?) < 4.0e-3
 
-            // BF16 (f32acc)
+            // BF16 (NN, NT, TN with Bf16 & F32 output)
             let dab = s.upload_bf16(a)?; defer s.destroy(move dab)
+            let datb = s.upload_bf16(a_t)?; defer s.destroy(move datb)
             let dbb = s.upload_bf16(b)?; defer s.destroy(move dbb)
+            let dbtb = s.upload_bf16(b_t)?; defer s.destroy(move dbtb)
             let dbib = s.upload_bf16(bias)?; defer s.destroy(move dbib)
             let dcb = s.alloc_device_zeros(.Bf16, m, n, 1.0f32)?; defer s.destroy(move dcb)
             s.matmul_tc_into(dab, dbb, mut dcb, .F32)?
             assert rel_l2_f32_vs_f64(s.download_to_f32(dcb)?, ref64) < 2.0e-2
+            s.matmul_tc_into(dab, dbb, mut dc32, .F32)?
+            assert rel_l2_f32_vs_f64(s.download_to_f32(dc32)?, ref64) < 2.0e-2
+            s.matmul_nt_tc_into(dab, dbtb, mut dc32, .F32)?
+            assert rel_l2_f32_vs_f64(s.download_to_f32(dc32)?, ref64) < 2.0e-2
+            s.matmul_tn_tc_into(datb, dbb, mut dc32, .F32)?
+            assert rel_l2_f32_vs_f64(s.download_to_f32(dc32)?, ref64) < 2.0e-2
             s.matmul_bias_relu_tc_into(dab, dbb, dbib, mut dcb, .F32)?
             assert rel_l2_f32_vs_f64(s.download_to_f32(dcb)?, ref_br64) < 2.0e-2
+
+            if cc < 89i32 {
+                continue
+            }
 
             // FP8 E4M3 NN and NT (f32acc uses full +/-448 range; f16acc scales to +/-8 so dot products fit f16 <= 65504)
             let da8 = s.upload_fp8_e4m3(a)?; defer s.destroy(move da8)
@@ -1091,7 +1123,7 @@ test "3-layer MLP matches exact f64 CPU across f64, f32, f16, bf16, and fp8 e4m3
 test "zero-fork Blood-source NVPTX64 kernels match pure-Blood CPU across odd shapes" {
     provide { LiveCuda } {
         let info = probe_cuda()
-        if !info.available || info.compute_major * 10i32 + info.compute_minor < 89i32 { return }
+        if !info.available || info.compute_major * 10i32 + info.compute_minor < 70i32 { return }
         let s = Session.new()?
         defer Session.close(move s)
         let rng = bml.core.SplitMix64.new(1800)
@@ -1138,6 +1170,19 @@ test "zero-fork Blood-source NVPTX64 kernels match pure-Blood CPU across odd sha
             den_g += r * r
         }
         assert (num_g / den_g).sqrt() < 1.0e-5
+
+        s.silu_f32_into(dx1, mut do1)?
+        let gpu_si = s.download(do1)?.to_f32_vec()
+        let num_si: f64 = 0.0
+        let den_si: f64 = 0.0
+        for i in 0..1025 {
+            let v = xv[i].to_f64()
+            let r = v / (1.0 + (-v).exp())
+            let d = gpu_si[i].to_f64() - r
+            num_si += d * d
+            den_si += r * r
+        }
+        assert (num_si / den_si).sqrt() < 1.0e-5
 
         // 2D odd shape: 131x257
         let rows: u64 = 131
@@ -1231,6 +1276,18 @@ test "zero-fork Blood-source NVPTX64 kernels match pure-Blood CPU across odd sha
             bml.ptx.blood_nv_row_layernorm_f32(exv, mut cln, er, ec, eps)
             for idx in 0..(er * ec) {
                 assert (gln[idx].to_f64() - cln[idx].to_f64()).abs() < 1.0e-4
+            }
+
+            let ew = random_f32_array(1, ec, mut rng)?
+            let ewv = ew.to_f32_vec()
+            let dew = s.upload(ew)?
+            defer s.destroy(move dew)
+            s.row_rmsnorm_f32_into(dex, dew, eps, mut deo)?
+            let grms = s.download(deo)?.to_f32_vec()
+            let crms = std.Vec.filled<f32>(er * ec, 0.0f32)
+            bml.ptx.blood_nv_row_rmsnorm_f32(exv, ewv, mut crms, er, ec, eps)
+            for idx in 0..(er * ec) {
+                assert (grms[idx].to_f64() - crms[idx].to_f64()).abs() < 1.0e-4
             }
         }
     }

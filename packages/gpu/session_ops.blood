@@ -253,7 +253,7 @@ priv fn raw_relu_bwd_f32(mut s: Session, x: BufMeta, dy: BufMeta, dx: BufMeta) -
 priv fn raw_gelu_fwd_f32(mut s: Session, x: BufMeta, out: BufMeta) -> () needs { CudaDriver } fails { bml.core.Error } {
     let count = checked_shape_len(x.rows, x.cols)?
     if count == 0u64 { return }
-    let slot = if s.compute_cap >= 89i32 {
+    let slot = if s.compute_cap >= 70i32 {
         ensure_blood_nvptx_kernel(mut s, KERNEL_BLOOD_NV_GELU_F32, c"blood_nv_gelu_f32")?
     } else {
         ensure_sm70_training_kernel(mut s, bml.ptx.KERNEL_GELU_FWD_F32, c"gelu_fwd_f32")?
@@ -276,7 +276,11 @@ priv fn raw_gelu_bwd_f32(mut s: Session, x: BufMeta, dy: BufMeta, dx: BufMeta) -
 priv fn raw_silu_fwd_f32(mut s: Session, x: BufMeta, out: BufMeta) -> () needs { CudaDriver } fails { bml.core.Error } {
     let count = checked_shape_len(x.rows, x.cols)?
     if count == 0u64 { return }
-    let slot = ensure_sm70_training_kernel(mut s, bml.ptx.KERNEL_SILU_FWD_F32, c"silu_fwd_f32")?
+    let slot = if s.compute_cap >= 70i32 {
+        ensure_blood_nvptx_kernel(mut s, KERNEL_BLOOD_NV_SILU_F32, c"blood_nv_silu_f32")?
+    } else {
+        ensure_sm70_training_kernel(mut s, bml.ptx.KERNEL_SILU_FWD_F32, c"silu_fwd_f32")?
+    }
     CudaDriver.launch_unary(slot, s.stream, x.dev_buf, out.dev_buf, count)?
     record_pending_use(mut s, x.resource)?
     record_pending_use(mut s, out.resource)?
@@ -294,7 +298,7 @@ priv fn raw_silu_bwd_f32(mut s: Session, x: BufMeta, dy: BufMeta, dx: BufMeta) -
 
 priv fn raw_row_softmax_fwd_f32(mut s: Session, x: BufMeta, out: BufMeta) -> () needs { CudaDriver } fails { bml.core.Error } {
     if x.rows == 0u64 || x.cols == 0u64 { return }
-    let slot = if s.compute_cap >= 89i32 {
+    let slot = if s.compute_cap >= 70i32 {
         ensure_blood_nvptx_kernel(mut s, KERNEL_BLOOD_NV_ROW_SOFTMAX_F32, c"blood_nv_row_softmax_f32")?
     } else {
         ensure_sm70_training_kernel(mut s, bml.ptx.KERNEL_ROW_SOFTMAX_FWD_F32, c"row_softmax_fwd_f32")?
@@ -315,7 +319,7 @@ priv fn raw_row_softmax_bwd_f32(mut s: Session, y: BufMeta, dy: BufMeta, dx: Buf
 
 priv fn raw_row_layernorm_fwd_f32(mut s: Session, x: BufMeta, eps: f32, out: BufMeta) -> () needs { CudaDriver } fails { bml.core.Error } {
     if x.rows == 0u64 || x.cols == 0u64 { return }
-    let slot = if s.compute_cap >= 89i32 {
+    let slot = if s.compute_cap >= 70i32 {
         ensure_blood_nvptx_kernel(mut s, KERNEL_BLOOD_NV_ROW_LAYERNORM_F32, c"blood_nv_row_layernorm_f32")?
     } else {
         ensure_sm70_training_kernel(mut s, bml.ptx.KERNEL_ROW_LAYERNORM_FWD_F32, c"row_layernorm_fwd_f32")?
@@ -829,63 +833,6 @@ priv fn managed_mul(mut s: Session, a: ManagedId, b: ManagedId) -> ManagedId nee
     }
 }
 
-priv fn managed_matmul(mut s: Session, a: ManagedId, b: ManagedId) -> ManagedId needs { CudaDriver } fails { bml.core.Error } {
-    let am = managed_meta(s, a)?
-    let bm = managed_meta(s, b)?
-    let out = managed_new_f32(mut s, am.rows, bm.cols)?
-    let res: Result<(), bml.core.Error> = try {
-        raw_matmul_f32(mut s, am, bm, managed_meta(s, out)?)?
-        Result.Ok(())
-    } catch {
-        e => Result.Err(e),
-    }
-    match res {
-        .Ok(_) => out,
-        .Err(e) => {
-            free_managed(mut s, out)
-            fail e
-        }
-    }
-}
-
-priv fn managed_matmul_nt(mut s: Session, a: ManagedId, b: ManagedId) -> ManagedId needs { CudaDriver } fails { bml.core.Error } {
-    let am = managed_meta(s, a)?
-    let bm = managed_meta(s, b)?
-    let out = managed_new_f32(mut s, am.rows, bm.rows)?
-    let res: Result<(), bml.core.Error> = try {
-        raw_matmul_nt_f32(mut s, am, bm, managed_meta(s, out)?)?
-        Result.Ok(())
-    } catch {
-        e => Result.Err(e),
-    }
-    match res {
-        .Ok(_) => out,
-        .Err(e) => {
-            free_managed(mut s, out)
-            fail e
-        }
-    }
-}
-
-priv fn managed_matmul_tn(mut s: Session, a: ManagedId, b: ManagedId) -> ManagedId needs { CudaDriver } fails { bml.core.Error } {
-    let am = managed_meta(s, a)?
-    let bm = managed_meta(s, b)?
-    let out = managed_new_f32(mut s, am.cols, bm.cols)?
-    let res: Result<(), bml.core.Error> = try {
-        raw_matmul_tn_f32(mut s, am, bm, managed_meta(s, out)?)?
-        Result.Ok(())
-    } catch {
-        e => Result.Err(e),
-    }
-    match res {
-        .Ok(_) => out,
-        .Err(e) => {
-            free_managed(mut s, out)
-            fail e
-        }
-    }
-}
-
 priv fn managed_relu(mut s: Session, x: ManagedId) -> ManagedId needs { CudaDriver } fails { bml.core.Error } {
     let xm = managed_meta(s, x)?
     let out = managed_new_f32(mut s, xm.rows, xm.cols)?
@@ -992,160 +939,6 @@ priv fn managed_silu_bwd(mut s: Session, x: ManagedId, dy: ManagedId) -> Managed
         .Ok(_) => out,
         .Err(e) => {
             free_managed(mut s, out)
-            fail e
-        }
-    }
-}
-
-priv fn managed_softmax_rows(mut s: Session, x: ManagedId) -> ManagedId needs { CudaDriver } fails { bml.core.Error } {
-    let xm = managed_meta(s, x)?
-    let out = managed_new_f32(mut s, xm.rows, xm.cols)?
-    let res: Result<(), bml.core.Error> = try {
-        raw_row_softmax_fwd_f32(mut s, xm, managed_meta(s, out)?)?
-        Result.Ok(())
-    } catch {
-        e => Result.Err(e),
-    }
-    match res {
-        .Ok(_) => out,
-        .Err(e) => {
-            free_managed(mut s, out)
-            fail e
-        }
-    }
-}
-
-priv fn managed_softmax_rows_bwd(mut s: Session, y: ManagedId, dy: ManagedId) -> ManagedId needs { CudaDriver } fails { bml.core.Error } {
-    let ym = managed_meta(s, y)?
-    let dym = managed_meta(s, dy)?
-    let out = managed_new_f32(mut s, ym.rows, ym.cols)?
-    let res: Result<(), bml.core.Error> = try {
-        raw_row_softmax_bwd_f32(mut s, ym, dym, managed_meta(s, out)?)?
-        Result.Ok(())
-    } catch {
-        e => Result.Err(e),
-    }
-    match res {
-        .Ok(_) => out,
-        .Err(e) => {
-            free_managed(mut s, out)
-            fail e
-        }
-    }
-}
-
-priv fn managed_layernorm(mut s: Session, x: ManagedId, eps: f32) -> ManagedId needs { CudaDriver } fails { bml.core.Error } {
-    let xm = managed_meta(s, x)?
-    let out = managed_new_f32(mut s, xm.rows, xm.cols)?
-    let res: Result<(), bml.core.Error> = try {
-        raw_row_layernorm_fwd_f32(mut s, xm, eps, managed_meta(s, out)?)?
-        Result.Ok(())
-    } catch {
-        e => Result.Err(e),
-    }
-    match res {
-        .Ok(_) => out,
-        .Err(e) => {
-            free_managed(mut s, out)
-            fail e
-        }
-    }
-}
-
-priv fn managed_layernorm_bwd(mut s: Session, x: ManagedId, dy: ManagedId, eps: f32) -> ManagedId needs { CudaDriver } fails { bml.core.Error } {
-    let xm = managed_meta(s, x)?
-    let dym = managed_meta(s, dy)?
-    let out = managed_new_f32(mut s, xm.rows, xm.cols)?
-    let res: Result<(), bml.core.Error> = try {
-        raw_row_layernorm_bwd_f32(mut s, xm, dym, eps, managed_meta(s, out)?)?
-        Result.Ok(())
-    } catch {
-        e => Result.Err(e),
-    }
-    match res {
-        .Ok(_) => out,
-        .Err(e) => {
-            free_managed(mut s, out)
-            fail e
-        }
-    }
-}
-
-priv fn managed_layernorm_affine(
-    mut s: Session,
-    x: ManagedId,
-    gamma: ManagedId,
-    beta: ManagedId,
-    eps: f32,
-) -> ManagedId needs { CudaDriver } fails { bml.core.Error } {
-    let xm = managed_meta(s, x)?
-    let gm = managed_meta(s, gamma)?
-    let bm = managed_meta(s, beta)?
-    let out = managed_new_f32(mut s, xm.rows, xm.cols)?
-    let res: Result<(), bml.core.Error> = try {
-        raw_row_layernorm_affine_fwd_f32(mut s, xm, gm, bm, eps, managed_meta(s, out)?)?
-        Result.Ok(())
-    } catch {
-        e => Result.Err(e),
-    }
-    match res {
-        .Ok(_) => out,
-        .Err(e) => {
-            free_managed(mut s, out)
-            fail e
-        }
-    }
-}
-
-priv fn managed_layernorm_affine_bwd(
-    mut s: Session,
-    x: ManagedId,
-    gamma: ManagedId,
-    dy: ManagedId,
-    eps: f32,
-) -> (ManagedId, ManagedId, ManagedId) needs { CudaDriver } fails { bml.core.Error } {
-    let xm = managed_meta(s, x)?
-    let gm = managed_meta(s, gamma)?
-    let dym = managed_meta(s, dy)?
-    let dx = managed_new_f32(mut s, xm.rows, xm.cols)?
-    let dg = try {
-        managed_new_f32(mut s, 1u64, xm.cols)?
-    } catch {
-        e => {
-            free_managed(mut s, dx)
-            fail e
-        }
-    }
-    let db = try {
-        managed_new_f32(mut s, 1u64, xm.cols)?
-    } catch {
-        e => {
-            free_managed(mut s, dg)
-            free_managed(mut s, dx)
-            fail e
-        }
-    }
-    let res: Result<(), bml.core.Error> = try {
-        raw_row_layernorm_affine_bwd_f32(
-            mut s,
-            xm,
-            gm,
-            dym,
-            eps,
-            managed_meta(s, dx)?,
-            managed_meta(s, dg)?,
-            managed_meta(s, db)?,
-        )?
-        Result.Ok(())
-    } catch {
-        e => Result.Err(e),
-    }
-    match res {
-        .Ok(_) => (dx, dg, db),
-        .Err(e) => {
-            free_managed(mut s, db)
-            free_managed(mut s, dg)
-            free_managed(mut s, dx)
             fail e
         }
     }
@@ -1317,34 +1110,6 @@ priv fn managed_sum_all(mut s: Session, x: ManagedId) -> ManagedId needs { CudaD
     }
 }
 
-/// Reduce a gradient buffer `(gr, gc)` on-device to target broadcast shape `(tr, tc)`.
-priv fn managed_reduce_to_shape(
-    mut s: Session,
-    g: ManagedId,
-    target_rows: u64,
-    target_cols: u64,
-) -> ManagedId needs { CudaDriver } fails { bml.core.Error } {
-    let gm = managed_meta(s, g)?
-    if gm.rows == target_rows && gm.cols == target_cols {
-        return managed_clone(mut s, g)?
-    }
-    if target_rows == 1u64 && target_cols == gm.cols {
-        return managed_sum_rows(mut s, g)?
-    }
-    if target_rows == gm.rows && target_cols == 1u64 {
-        return managed_sum_cols(mut s, g)?
-    }
-    if target_rows == 1u64 && target_cols == 1u64 {
-        return managed_sum_all(mut s, g)?
-    }
-    fail bml.core.Error.BroadcastMismatch {
-        lhs_rows: gm.rows,
-        lhs_cols: gm.cols,
-        rhs_rows: target_rows,
-        rhs_cols: target_cols,
-    }
-}
-
 priv fn managed_sum_sq_accum(mut s: Session, x: ManagedId, acc: ManagedId) -> () needs { CudaDriver } fails { bml.core.Error } {
     raw_sum_sq_accum_f32(mut s, managed_meta(s, x)?, managed_meta(s, acc)?)?
 }
@@ -1396,4 +1161,643 @@ priv fn managed_adamw_step(
     let mm = managed_meta(s, m_id)?
     let vm = managed_meta(s, v_id)?
     raw_adamw_step_f32(mut s, pm, gm, mm, vm, lr, beta1, beta2, eps, weight_decay, inv_bc1, inv_bc2)?
+}
+
+// ---------------------------------------------------------------------------
+// Zero-copy 2D views, fused RMSNorm, and sm_80+ Tensor Core mixed-precision GEMM
+// ---------------------------------------------------------------------------
+
+priv fn buf_meta_view(m: BufMeta, rows: u64, cols: u64) -> BufMeta fails { bml.core.Error } {
+    let want = checked_shape_len(rows, cols)?
+    let have = checked_shape_len(m.rows, m.cols)?
+    if want != have {
+        fail bml.core.Error.ShapeMismatch { rows, cols, len: have }
+    }
+    BufMeta {
+        resource: m.resource,
+        dev_buf: m.dev_buf,
+        rows,
+        cols,
+        dtype: m.dtype,
+        dev_dtype: m.dev_dtype,
+        scale: m.scale,
+        nbytes: m.nbytes,
+    }
+}
+
+priv fn raw_row_rmsnorm_fwd_f32(
+    mut s: Session,
+    x: BufMeta,
+    weight: BufMeta,
+    eps: f32,
+    out: BufMeta,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    if x.rows == 0u64 || x.cols == 0u64 { return }
+    let slot = if s.compute_cap >= 70i32 {
+        ensure_blood_nvptx_kernel(mut s, KERNEL_BLOOD_NV_ROW_RMSNORM_F32, c"blood_nv_row_rmsnorm_f32")?
+    } else {
+        ensure_sm70_training_kernel(mut s, bml.ptx.KERNEL_ROW_RMSNORM_FWD_F32, c"row_rmsnorm_fwd_f32")?
+    }
+    CudaDriver.launch_row_binary_f32_param(slot, s.stream, x.dev_buf, weight.dev_buf, out.dev_buf, x.rows, x.cols, eps)?
+    record_pending_use(mut s, x.resource)?
+    record_pending_use(mut s, weight.resource)?
+    record_pending_use(mut s, out.resource)?
+}
+
+priv fn raw_row_rmsnorm_bwd_f32(
+    mut s: Session,
+    x: BufMeta,
+    weight: BufMeta,
+    dy: BufMeta,
+    eps: f32,
+    dx: BufMeta,
+    dweight: BufMeta,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    if x.rows == 0u64 || x.cols == 0u64 { return }
+    CudaDriver.memset_zero_async(dweight.dev_buf, dweight.nbytes, s.stream)?
+    let slot = ensure_sm70_training_kernel(mut s, bml.ptx.KERNEL_ROW_RMSNORM_BWD_F32, c"row_rmsnorm_bwd_f32")?
+    CudaDriver.launch_ce_bwd(
+        slot,
+        s.stream,
+        x.dev_buf,
+        weight.dev_buf,
+        dy.dev_buf,
+        dx.dev_buf,
+        dweight.dev_buf,
+        x.rows,
+        x.cols,
+        eps,
+    )?
+    record_pending_use(mut s, x.resource)?
+    record_pending_use(mut s, weight.resource)?
+    record_pending_use(mut s, dy.resource)?
+    record_pending_use(mut s, dx.resource)?
+    record_pending_use(mut s, dweight.resource)?
+}
+
+priv fn raw_cast_f32_to_tc(
+    mut s: Session,
+    src: BufMeta,
+    dst: BufMeta,
+    dt: DeviceDType,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    let count = checked_shape_len(src.rows, src.cols)?
+    if count == 0u64 { return }
+    let slot = match dt {
+        .F16 => ensure_sm70_f16_kernel(mut s, bml.ptx.KERNEL_CAST_F32_TO_F16, c"cast_f32_to_f16")?,
+        .Bf16 => ensure_sm80_tc_kernel(mut s, bml.ptx.KERNEL_CAST_F32_TO_BF16, c"cast_f32_to_bf16")?,
+        _ => fail bml.core.Error.InvalidFormat,
+    }
+    CudaDriver.launch_unary(slot, s.stream, src.dev_buf, dst.dev_buf, count)?
+    record_pending_use(mut s, src.resource)?
+    record_pending_use(mut s, dst.resource)?
+}
+
+priv fn raw_matmul_tc_mixed_f32(
+    mut s: Session,
+    a: BufMeta,
+    b: BufMeta,
+    out: BufMeta,
+    mode: bml.torch.PrecisionMode,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    if a.rows == 0u64 || b.cols == 0u64 { return }
+    if a.cols == 0u64 {
+        CudaDriver.memset_zero_async(out.dev_buf, out.nbytes, s.stream)?
+        record_pending_use(mut s, out.resource)?
+        return
+    }
+    let dt = match mode {
+        .Fp16 => DeviceDType.F16,
+        .Bf16 => DeviceDType.Bf16,
+        .Fp32 => return raw_matmul_f32(mut s, a, b, out)?,
+    }
+    let da_tc = make_device_array_dev(mut s, dt, a.rows, a.cols, 1.0f32, false)?
+    let db_tc = try {
+        make_device_array_dev(mut s, dt, b.rows, b.cols, 1.0f32, false)?
+    } catch {
+        e => { s.destroy(move da_tc); fail e }
+    }
+    let res: Result<(), bml.core.Error> = try {
+        raw_cast_f32_to_tc(mut s, a, da_meta(da_tc), dt)?
+        raw_cast_f32_to_tc(mut s, b, da_meta(db_tc), dt)?
+        let (tm, tn, bt) = pick_tc_tile(a.rows, b.cols)
+        let slot = pick_tc_f16_kernel(mut s, dt, .F32, false, true, tm == 128u32)?
+        CudaDriver.launch_tc_matmul(slot, s.stream, da_tc.dev_buf, db_tc.dev_buf, out.dev_buf, a.rows, a.cols, b.cols, tm, tn, bt)?
+        record_pending_use(mut s, da_tc.resource)?
+        record_pending_use(mut s, db_tc.resource)?
+        record_pending_use(mut s, out.resource)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    s.destroy(move db_tc)
+    s.destroy(move da_tc)
+    match res {
+        .Ok(_) => {}
+        .Err(e) => fail e,
+    }
+}
+
+priv fn raw_matmul_nt_tc_mixed_f32(
+    mut s: Session,
+    a: BufMeta,
+    b: BufMeta,
+    out: BufMeta,
+    mode: bml.torch.PrecisionMode,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    if a.rows == 0u64 || b.rows == 0u64 { return }
+    if a.cols == 0u64 {
+        CudaDriver.memset_zero_async(out.dev_buf, out.nbytes, s.stream)?
+        record_pending_use(mut s, out.resource)?
+        return
+    }
+    let dt = match mode {
+        .Fp16 => DeviceDType.F16,
+        .Bf16 => DeviceDType.Bf16,
+        .Fp32 => return raw_matmul_nt_f32(mut s, a, b, out)?,
+    }
+    let da_tc = make_device_array_dev(mut s, dt, a.rows, a.cols, 1.0f32, false)?
+    let db_tc = try {
+        make_device_array_dev(mut s, dt, b.rows, b.cols, 1.0f32, false)?
+    } catch {
+        e => { s.destroy(move da_tc); fail e }
+    }
+    let res: Result<(), bml.core.Error> = try {
+        raw_cast_f32_to_tc(mut s, a, da_meta(da_tc), dt)?
+        raw_cast_f32_to_tc(mut s, b, da_meta(db_tc), dt)?
+        let (tm, tn, bt) = pick_tc_tile(a.rows, b.rows)
+        let slot = pick_tc_f16_nt_kernel(mut s, dt, true, tm == 128u32)?
+        CudaDriver.launch_tc_matmul(slot, s.stream, da_tc.dev_buf, db_tc.dev_buf, out.dev_buf, a.rows, a.cols, b.rows, tm, tn, bt)?
+        record_pending_use(mut s, da_tc.resource)?
+        record_pending_use(mut s, db_tc.resource)?
+        record_pending_use(mut s, out.resource)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    s.destroy(move db_tc)
+    s.destroy(move da_tc)
+    match res {
+        .Ok(_) => {}
+        .Err(e) => fail e,
+    }
+}
+
+priv fn raw_matmul_tn_tc_mixed_f32(
+    mut s: Session,
+    a: BufMeta,
+    b: BufMeta,
+    out: BufMeta,
+    mode: bml.torch.PrecisionMode,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    if a.cols == 0u64 || b.cols == 0u64 { return }
+    if a.rows == 0u64 {
+        CudaDriver.memset_zero_async(out.dev_buf, out.nbytes, s.stream)?
+        record_pending_use(mut s, out.resource)?
+        return
+    }
+    let dt = match mode {
+        .Fp16 => DeviceDType.F16,
+        .Bf16 => DeviceDType.Bf16,
+        .Fp32 => return raw_matmul_tn_f32(mut s, a, b, out)?,
+    }
+    let da_tc = make_device_array_dev(mut s, dt, a.rows, a.cols, 1.0f32, false)?
+    let db_tc = try {
+        make_device_array_dev(mut s, dt, b.rows, b.cols, 1.0f32, false)?
+    } catch {
+        e => { s.destroy(move da_tc); fail e }
+    }
+    let res: Result<(), bml.core.Error> = try {
+        raw_cast_f32_to_tc(mut s, a, da_meta(da_tc), dt)?
+        raw_cast_f32_to_tc(mut s, b, da_meta(db_tc), dt)?
+        let (tm, tn, bt) = pick_tc_tile(a.cols, b.cols)
+        let slot = pick_tc_f16_tn_kernel(mut s, dt, true, tm == 128u32)?
+        CudaDriver.launch_tc_matmul(slot, s.stream, da_tc.dev_buf, db_tc.dev_buf, out.dev_buf, a.cols, a.rows, b.cols, tm, tn, bt)?
+        record_pending_use(mut s, da_tc.resource)?
+        record_pending_use(mut s, db_tc.resource)?
+        record_pending_use(mut s, out.resource)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    s.destroy(move db_tc)
+    s.destroy(move da_tc)
+    match res {
+        .Ok(_) => {}
+        .Err(e) => fail e,
+    }
+}
+
+priv fn managed_matmul_view(
+    mut s: Session,
+    a: ManagedId,
+    ar: u64,
+    ac: u64,
+    b: ManagedId,
+    out_r: u64,
+    out_c: u64,
+    tc_mode: bml.torch.PrecisionMode,
+) -> ManagedId needs { CudaDriver } fails { bml.core.Error } {
+    let am = buf_meta_view(managed_meta(s, a)?, ar, ac)?
+    let bm = managed_meta(s, b)?
+    let out = managed_new_f32(mut s, out_r, out_c)?
+    let res: Result<(), bml.core.Error> = try {
+        let om = buf_meta_view(managed_meta(s, out)?, ar, bm.cols)?
+        if tc_mode != .Fp32 && s.compute_cap >= 80i32 {
+            raw_matmul_tc_mixed_f32(mut s, am, bm, om, tc_mode)?
+        } else {
+            raw_matmul_f32(mut s, am, bm, om)?
+        }
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    match res {
+        .Ok(_) => out,
+        .Err(e) => { free_managed(mut s, out); fail e }
+    }
+}
+
+priv fn managed_matmul_nt_view(
+    mut s: Session,
+    a: ManagedId,
+    ar: u64,
+    ac: u64,
+    b: ManagedId,
+    out_r: u64,
+    out_c: u64,
+    tc_mode: bml.torch.PrecisionMode,
+) -> ManagedId needs { CudaDriver } fails { bml.core.Error } {
+    let am = buf_meta_view(managed_meta(s, a)?, ar, ac)?
+    let bm = managed_meta(s, b)?
+    let out = managed_new_f32(mut s, out_r, out_c)?
+    let res: Result<(), bml.core.Error> = try {
+        let om = buf_meta_view(managed_meta(s, out)?, ar, bm.rows)?
+        if tc_mode != .Fp32 && s.compute_cap >= 80i32 {
+            raw_matmul_nt_tc_mixed_f32(mut s, am, bm, om, tc_mode)?
+        } else {
+            raw_matmul_nt_f32(mut s, am, bm, om)?
+        }
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    match res {
+        .Ok(_) => out,
+        .Err(e) => { free_managed(mut s, out); fail e }
+    }
+}
+
+priv fn managed_matmul_tn_view(
+    mut s: Session,
+    a: ManagedId,
+    ar: u64,
+    ac: u64,
+    b: ManagedId,
+    br: u64,
+    bc: u64,
+    tc_mode: bml.torch.PrecisionMode,
+) -> ManagedId needs { CudaDriver } fails { bml.core.Error } {
+    let am = buf_meta_view(managed_meta(s, a)?, ar, ac)?
+    let bm = buf_meta_view(managed_meta(s, b)?, br, bc)?
+    let out = managed_new_f32(mut s, ac, bc)?
+    let res: Result<(), bml.core.Error> = try {
+        let om = managed_meta(s, out)?
+        if tc_mode != .Fp32 && s.compute_cap >= 80i32 {
+            raw_matmul_tn_tc_mixed_f32(mut s, am, bm, om, tc_mode)?
+        } else {
+            raw_matmul_tn_f32(mut s, am, bm, om)?
+        }
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    match res {
+        .Ok(_) => out,
+        .Err(e) => { free_managed(mut s, out); fail e }
+    }
+}
+
+priv fn managed_add_view(
+    mut s: Session,
+    a: ManagedId,
+    ar: u64,
+    ac: u64,
+    b: ManagedId,
+    br: u64,
+    bc: u64,
+    out_r: u64,
+    out_c: u64,
+) -> ManagedId needs { CudaDriver } fails { bml.core.Error } {
+    let am = buf_meta_view(managed_meta(s, a)?, ar, ac)?
+    let bm = buf_meta_view(managed_meta(s, b)?, br, bc)?
+    let eff_r = if ar >= br { ar } else { br }
+    let eff_c = if ac >= bc { ac } else { bc }
+    let out = managed_new_f32(mut s, out_r, out_c)?
+    let res: Result<(), bml.core.Error> = try {
+        let om = buf_meta_view(managed_meta(s, out)?, eff_r, eff_c)?
+        if ar == br && ac == bc {
+            raw_add_f32(mut s, am, bm, om)?
+        } else if ac == bc && br == 1u64 {
+            raw_bias_add_f32(mut s, am, bm, om)?
+        } else if ac == bc && ar == 1u64 {
+            raw_bias_add_f32(mut s, bm, am, om)?
+        } else {
+            raw_bcast_binary_f32(mut s, am, bm, om, .Add)?
+        }
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    match res {
+        .Ok(_) => out,
+        .Err(e) => { free_managed(mut s, out); fail e }
+    }
+}
+
+priv fn managed_mul_view(
+    mut s: Session,
+    a: ManagedId,
+    ar: u64,
+    ac: u64,
+    b: ManagedId,
+    br: u64,
+    bc: u64,
+    out_r: u64,
+    out_c: u64,
+) -> ManagedId needs { CudaDriver } fails { bml.core.Error } {
+    let am = buf_meta_view(managed_meta(s, a)?, ar, ac)?
+    let bm = buf_meta_view(managed_meta(s, b)?, br, bc)?
+    let eff_r = if ar >= br { ar } else { br }
+    let eff_c = if ac >= bc { ac } else { bc }
+    let out = managed_new_f32(mut s, out_r, out_c)?
+    let res: Result<(), bml.core.Error> = try {
+        let om = buf_meta_view(managed_meta(s, out)?, eff_r, eff_c)?
+        if ar == br && ac == bc {
+            raw_mul_f32(mut s, am, bm, om)?
+        } else {
+            raw_bcast_binary_f32(mut s, am, bm, om, .Mul)?
+        }
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    match res {
+        .Ok(_) => out,
+        .Err(e) => { free_managed(mut s, out); fail e }
+    }
+}
+
+priv fn managed_sum_rows_view(
+    mut s: Session,
+    x: ManagedId,
+    xr: u64,
+    xc: u64,
+) -> ManagedId needs { CudaDriver } fails { bml.core.Error } {
+    let xm = buf_meta_view(managed_meta(s, x)?, xr, xc)?
+    let out = managed_new_f32(mut s, 1u64, xc)?
+    let res: Result<(), bml.core.Error> = try {
+        raw_sum_rows_f32(mut s, xm, managed_meta(s, out)?)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    match res {
+        .Ok(_) => out,
+        .Err(e) => { free_managed(mut s, out); fail e }
+    }
+}
+
+priv fn managed_layernorm_view(
+    mut s: Session,
+    x: ManagedId,
+    xr: u64,
+    xc: u64,
+    out_r: u64,
+    out_c: u64,
+    eps: f32,
+) -> ManagedId needs { CudaDriver } fails { bml.core.Error } {
+    let xm = buf_meta_view(managed_meta(s, x)?, xr, xc)?
+    let out = managed_new_f32(mut s, out_r, out_c)?
+    let res: Result<(), bml.core.Error> = try {
+        raw_row_layernorm_fwd_f32(mut s, xm, eps, buf_meta_view(managed_meta(s, out)?, xr, xc)?)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    match res {
+        .Ok(_) => out,
+        .Err(e) => { free_managed(mut s, out); fail e }
+    }
+}
+
+priv fn managed_layernorm_bwd_view(
+    mut s: Session,
+    x: ManagedId,
+    dy: ManagedId,
+    xr: u64,
+    xc: u64,
+    out_r: u64,
+    out_c: u64,
+    eps: f32,
+) -> ManagedId needs { CudaDriver } fails { bml.core.Error } {
+    let xm = buf_meta_view(managed_meta(s, x)?, xr, xc)?
+    let dym = buf_meta_view(managed_meta(s, dy)?, xr, xc)?
+    let out = managed_new_f32(mut s, out_r, out_c)?
+    let res: Result<(), bml.core.Error> = try {
+        raw_row_layernorm_bwd_f32(mut s, xm, dym, eps, buf_meta_view(managed_meta(s, out)?, xr, xc)?)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    match res {
+        .Ok(_) => out,
+        .Err(e) => { free_managed(mut s, out); fail e }
+    }
+}
+
+priv fn managed_layernorm_affine_view(
+    mut s: Session,
+    x: ManagedId,
+    gamma: ManagedId,
+    beta: ManagedId,
+    xr: u64,
+    xc: u64,
+    out_r: u64,
+    out_c: u64,
+    eps: f32,
+) -> ManagedId needs { CudaDriver } fails { bml.core.Error } {
+    let xm = buf_meta_view(managed_meta(s, x)?, xr, xc)?
+    let gm = managed_meta(s, gamma)?
+    let bm = managed_meta(s, beta)?
+    let out = managed_new_f32(mut s, out_r, out_c)?
+    let res: Result<(), bml.core.Error> = try {
+        raw_row_layernorm_affine_fwd_f32(mut s, xm, gm, bm, eps, buf_meta_view(managed_meta(s, out)?, xr, xc)?)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    match res {
+        .Ok(_) => out,
+        .Err(e) => { free_managed(mut s, out); fail e }
+    }
+}
+
+priv fn managed_layernorm_affine_bwd_view(
+    mut s: Session,
+    x: ManagedId,
+    gamma: ManagedId,
+    dy: ManagedId,
+    xr: u64,
+    xc: u64,
+    out_r: u64,
+    out_c: u64,
+    eps: f32,
+) -> (ManagedId, ManagedId, ManagedId) needs { CudaDriver } fails { bml.core.Error } {
+    let xm = buf_meta_view(managed_meta(s, x)?, xr, xc)?
+    let gm = managed_meta(s, gamma)?
+    let dym = buf_meta_view(managed_meta(s, dy)?, xr, xc)?
+    let dx = managed_new_f32(mut s, out_r, out_c)?
+    let dg = try {
+        managed_new_f32(mut s, 1u64, xc)?
+    } catch {
+        e => { free_managed(mut s, dx); fail e }
+    }
+    let db = try {
+        managed_new_f32(mut s, 1u64, xc)?
+    } catch {
+        e => { free_managed(mut s, dg); free_managed(mut s, dx); fail e }
+    }
+    let res: Result<(), bml.core.Error> = try {
+        raw_row_layernorm_affine_bwd_f32(
+            mut s,
+            xm,
+            gm,
+            dym,
+            eps,
+            buf_meta_view(managed_meta(s, dx)?, xr, xc)?,
+            managed_meta(s, dg)?,
+            managed_meta(s, db)?,
+        )?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    match res {
+        .Ok(_) => (dx, dg, db),
+        .Err(e) => { free_managed(mut s, db); free_managed(mut s, dg); free_managed(mut s, dx); fail e }
+    }
+}
+
+priv fn managed_rmsnorm_view(
+    mut s: Session,
+    x: ManagedId,
+    weight: ManagedId,
+    xr: u64,
+    xc: u64,
+    out_r: u64,
+    out_c: u64,
+    eps: f32,
+) -> ManagedId needs { CudaDriver } fails { bml.core.Error } {
+    let xm = buf_meta_view(managed_meta(s, x)?, xr, xc)?
+    let wm = managed_meta(s, weight)?
+    let out = managed_new_f32(mut s, out_r, out_c)?
+    let res: Result<(), bml.core.Error> = try {
+        raw_row_rmsnorm_fwd_f32(mut s, xm, wm, eps, buf_meta_view(managed_meta(s, out)?, xr, xc)?)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    match res {
+        .Ok(_) => out,
+        .Err(e) => { free_managed(mut s, out); fail e }
+    }
+}
+
+priv fn managed_rmsnorm_bwd_view(
+    mut s: Session,
+    x: ManagedId,
+    weight: ManagedId,
+    dy: ManagedId,
+    xr: u64,
+    xc: u64,
+    out_r: u64,
+    out_c: u64,
+    w_r: u64,
+    w_c: u64,
+    eps: f32,
+) -> (ManagedId, ManagedId) needs { CudaDriver } fails { bml.core.Error } {
+    let xm = buf_meta_view(managed_meta(s, x)?, xr, xc)?
+    let wm = managed_meta(s, weight)?
+    let dym = buf_meta_view(managed_meta(s, dy)?, xr, xc)?
+    let dx = managed_new_f32(mut s, out_r, out_c)?
+    let dw = try {
+        managed_new_f32(mut s, w_r, w_c)?
+    } catch {
+        e => { free_managed(mut s, dx); fail e }
+    }
+    let res: Result<(), bml.core.Error> = try {
+        raw_row_rmsnorm_bwd_f32(
+            mut s,
+            xm,
+            wm,
+            dym,
+            eps,
+            buf_meta_view(managed_meta(s, dx)?, xr, xc)?,
+            managed_meta(s, dw)?,
+        )?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    match res {
+        .Ok(_) => (dx, dw),
+        .Err(e) => { free_managed(mut s, dw); free_managed(mut s, dx); fail e }
+    }
+}
+
+priv fn managed_softmax_rows_view(
+    mut s: Session,
+    x: ManagedId,
+    xr: u64,
+    xc: u64,
+    out_r: u64,
+    out_c: u64,
+) -> ManagedId needs { CudaDriver } fails { bml.core.Error } {
+    let xm = buf_meta_view(managed_meta(s, x)?, xr, xc)?
+    let out = managed_new_f32(mut s, out_r, out_c)?
+    let res: Result<(), bml.core.Error> = try {
+        raw_row_softmax_fwd_f32(mut s, xm, buf_meta_view(managed_meta(s, out)?, xr, xc)?)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    match res {
+        .Ok(_) => out,
+        .Err(e) => { free_managed(mut s, out); fail e }
+    }
+}
+
+priv fn managed_softmax_rows_bwd_view(
+    mut s: Session,
+    y: ManagedId,
+    dy: ManagedId,
+    xr: u64,
+    xc: u64,
+    out_r: u64,
+    out_c: u64,
+) -> ManagedId needs { CudaDriver } fails { bml.core.Error } {
+    let ym = buf_meta_view(managed_meta(s, y)?, xr, xc)?
+    let dym = buf_meta_view(managed_meta(s, dy)?, xr, xc)?
+    let out = managed_new_f32(mut s, out_r, out_c)?
+    let res: Result<(), bml.core.Error> = try {
+        raw_row_softmax_bwd_f32(mut s, ym, dym, buf_meta_view(managed_meta(s, out)?, xr, xc)?)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    match res {
+        .Ok(_) => out,
+        .Err(e) => { free_managed(mut s, out); fail e }
+    }
 }

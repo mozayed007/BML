@@ -234,6 +234,7 @@ pub enum Op {
     Dropout(u64, u64)
     LayerNorm(u64, u64)
     LayerNormAffine(u64, u64, u64, u64)
+    RmsNorm(u64, u64, u64)
     BatchNormTrain(u64, u64, u64, u64)
     BatchNormInfer(u64, u64, u64, u64, u64, u64)
     BatchNorm2dTrain(u64, u64, u64, u64)

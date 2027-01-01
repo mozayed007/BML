@@ -128,6 +128,52 @@ pub fn layer_norm_affine(mut s: Session, a_id: u64, gamma_id: u64, beta_id: u64,
     push_node(mut s, move out, Op.LayerNormAffine(a_id, gamma_id, beta_id, std.f64.to_bits(eps)))
 }
 
+/// Fused RMSNorm over the last dimension of a 2D `(rows, dim)` or 3D `(B, T, dim)` tensor:
+/// `y[..., c] = x[..., c] / sqrt(mean(x[..., :]^2) + eps) * weight[c]`.
+@overflow(wrap)
+pub fn rms_norm(mut s: Session, a_id: u64, weight_id: u64, eps: f64) -> u64 fails { bml.core.Error } {
+    norm_eps_ok(eps)?
+    valid_id(s, a_id)?
+    valid_id(s, weight_id)?
+    let x_sh = s.nodes[a_id].shape.clone()
+    let rank = x_sh.ndim()
+    if rank != 2 && rank != 3 {
+        fail bml.core.Error.InvalidConfig { code: ERR_NORM_CONFIG }
+    }
+    let eff_rows: u64 = if rank == 3 { x_sh.dims[0] * x_sh.dims[1] } else { x_sh.dims[0] }
+    let cols: u64 = if rank == 3 { x_sh.dims[2] } else { x_sh.dims[1] }
+    if eff_rows == 0 || cols == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let w_numel = s.nodes[weight_id].shape.numel()
+    if w_numel != cols {
+        fail bml.core.Error.DimensionMismatch { lhs: w_numel, rhs: cols }
+    }
+    let ys = alloc_f64_vec(mut s, eff_rows * cols, false)
+    {
+        let xv = node_f64_slice(s, a_id)?
+        let wv = node_f64_slice(s, weight_id)?
+        let dst = ys.view_of_mut()
+        let inv_c = 1.0 / cols.to_f64()
+        for r in 0..eff_rows {
+            let base = r * cols
+            let sq_sum: f64 = 0.0
+            for j in 0..cols {
+                let v = xv[base + j]
+                sq_sum += v * v
+            }
+            let inv_rms = 1.0 / (sq_sum * inv_c + eps).sqrt()
+            for j in 0..cols {
+                dst[base + j] = xv[base + j] * inv_rms * wv[j]
+            }
+        }
+    }
+    let (sr, sc) = x_sh.as_2d_storage()
+    let out = bml.array.Array.from_vec_f64(sr, sc, move ys)?
+    out.require_finite()?
+    push_node_shaped(mut s, move out, move x_sh, Op.RmsNorm(a_id, weight_id, std.f64.to_bits(eps)))
+}
+
 /// BatchNorm in train mode: normalize each feature column over the batch
 /// rows using batch statistics, then apply gamma/beta. Running statistics
 /// are not updated by this op; use BatchNorm.forward_train for that.

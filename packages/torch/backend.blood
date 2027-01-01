@@ -264,6 +264,7 @@ pub service TensorBackend {
     fn softmax_rows(x_id: u64) -> u64 fails { bml.core.Error };
     fn layer_norm(x_id: u64, eps: f64) -> u64 fails { bml.core.Error };
     fn layer_norm_affine(x_id: u64, gamma_id: u64, beta_id: u64, eps: f64) -> u64 fails { bml.core.Error };
+    fn rms_norm(x_id: u64, weight_id: u64, eps: f64) -> u64 fails { bml.core.Error };
 
     fn conv1d(
         x_id: u64,
@@ -687,13 +688,49 @@ pub layer CpuTensorBackend(mp: MixedPrecisionConfig): TensorBackend fails { bml.
 
     fn add(a_id: u64, b_id: u64) -> u64 fails { bml.core.Error } {
         std.sync.Shared.with_mutex(store) { st =>
-            bml.torch.add(mut st.session, a_id, b_id)?
+            let ash = Session.shape_nd(st.session, a_id)?
+            let bsh = Session.shape_nd(st.session, b_id)?
+            if ash.ndim() == 3 && bsh.ndim() <= 2 && bsh.numel() == ash.dims[2] {
+                let rows = ash.dims[0] * ash.dims[1]
+                let dim = ash.dims[2]
+                let a2 = bml.torch.reshape_nd(mut st.session, a_id, TensorShape.d2(rows, dim)?)?
+                let b2 = bml.torch.reshape_nd(mut st.session, b_id, TensorShape.d2(1, dim)?)?
+                let y2 = bml.torch.add(mut st.session, a2, b2)?
+                bml.torch.reshape_nd(mut st.session, y2, ash)?
+            } else if bsh.ndim() == 3 && ash.ndim() <= 2 && ash.numel() == bsh.dims[2] {
+                let rows = bsh.dims[0] * bsh.dims[1]
+                let dim = bsh.dims[2]
+                let a2 = bml.torch.reshape_nd(mut st.session, a_id, TensorShape.d2(1, dim)?)?
+                let b2 = bml.torch.reshape_nd(mut st.session, b_id, TensorShape.d2(rows, dim)?)?
+                let y2 = bml.torch.add(mut st.session, a2, b2)?
+                bml.torch.reshape_nd(mut st.session, y2, bsh)?
+            } else {
+                bml.torch.add(mut st.session, a_id, b_id)?
+            }
         }
     }
 
     fn mul(a_id: u64, b_id: u64) -> u64 fails { bml.core.Error } {
         std.sync.Shared.with_mutex(store) { st =>
-            bml.torch.mul(mut st.session, a_id, b_id)?
+            let ash = Session.shape_nd(st.session, a_id)?
+            let bsh = Session.shape_nd(st.session, b_id)?
+            if ash.ndim() == 3 && bsh.ndim() <= 2 && bsh.numel() == ash.dims[2] {
+                let rows = ash.dims[0] * ash.dims[1]
+                let dim = ash.dims[2]
+                let a2 = bml.torch.reshape_nd(mut st.session, a_id, TensorShape.d2(rows, dim)?)?
+                let b2 = bml.torch.reshape_nd(mut st.session, b_id, TensorShape.d2(1, dim)?)?
+                let y2 = bml.torch.mul(mut st.session, a2, b2)?
+                bml.torch.reshape_nd(mut st.session, y2, ash)?
+            } else if bsh.ndim() == 3 && ash.ndim() <= 2 && ash.numel() == bsh.dims[2] {
+                let rows = bsh.dims[0] * bsh.dims[1]
+                let dim = bsh.dims[2]
+                let a2 = bml.torch.reshape_nd(mut st.session, a_id, TensorShape.d2(1, dim)?)?
+                let b2 = bml.torch.reshape_nd(mut st.session, b_id, TensorShape.d2(rows, dim)?)?
+                let y2 = bml.torch.mul(mut st.session, a2, b2)?
+                bml.torch.reshape_nd(mut st.session, y2, bsh)?
+            } else {
+                bml.torch.mul(mut st.session, a_id, b_id)?
+            }
         }
     }
 
@@ -709,7 +746,16 @@ pub layer CpuTensorBackend(mp: MixedPrecisionConfig): TensorBackend fails { bml.
 
     fn matmul(a_id: u64, b_id: u64) -> u64 fails { bml.core.Error } {
         std.sync.Shared.with_mutex(store) { st =>
-            let out_id = bml.torch.matmul(mut st.session, a_id, b_id)?
+            let ash = Session.shape_nd(st.session, a_id)?
+            let out_id = if ash.ndim() == 3 {
+                let (b_dim, t_dim, k_dim) = ash.as_btd()?
+                let (_, n_dim) = Session.value_shape(st.session, b_id)?
+                let a2 = bml.torch.reshape_nd(mut st.session, a_id, TensorShape.d2(b_dim * t_dim, k_dim)?)?
+                let y2 = bml.torch.matmul(mut st.session, a2, b_id)?
+                bml.torch.reshape_nd(mut st.session, y2, TensorShape.d3(b_dim, t_dim, n_dim)?)?
+            } else {
+                bml.torch.matmul(mut st.session, a_id, b_id)?
+            }
             cpu_apply_precision_node(mut st, out_id)?
         }
     }
@@ -718,7 +764,15 @@ pub layer CpuTensorBackend(mp: MixedPrecisionConfig): TensorBackend fails { bml.
         std.sync.Shared.with_mutex(store) { st =>
             let (in_f, out_f) = Session.value_shape(st.session, w_id)?
             let l = Linear { weight: w_id, bias: b_id, in_features: in_f, out_features: out_f }
-            let out_id = Linear.forward(l, mut st.session, x_id)?
+            let xsh = Session.shape_nd(st.session, x_id)?
+            let out_id = if xsh.ndim() == 3 {
+                let (b_dim, t_dim, k_dim) = xsh.as_btd()?
+                let x2 = bml.torch.reshape_nd(mut st.session, x_id, TensorShape.d2(b_dim * t_dim, k_dim)?)?
+                let y2 = Linear.forward(l, mut st.session, x2)?
+                bml.torch.reshape_nd(mut st.session, y2, TensorShape.d3(b_dim, t_dim, out_f)?)?
+            } else {
+                Linear.forward(l, mut st.session, x_id)?
+            }
             cpu_apply_precision_node(mut st, out_id)?
         }
     }
@@ -749,19 +803,49 @@ pub layer CpuTensorBackend(mp: MixedPrecisionConfig): TensorBackend fails { bml.
 
     fn softmax_rows(x_id: u64) -> u64 fails { bml.core.Error } {
         std.sync.Shared.with_mutex(store) { st =>
-            bml.torch.softmax_rows(mut st.session, x_id)?
+            let xsh = Session.shape_nd(st.session, x_id)?
+            if xsh.ndim() == 3 {
+                let (b_dim, t_dim, d_dim) = xsh.as_btd()?
+                let x2 = bml.torch.reshape_nd(mut st.session, x_id, TensorShape.d2(b_dim * t_dim, d_dim)?)?
+                let y2 = bml.torch.softmax_rows(mut st.session, x2)?
+                bml.torch.reshape_nd(mut st.session, y2, xsh)?
+            } else {
+                bml.torch.softmax_rows(mut st.session, x_id)?
+            }
         }
     }
 
     fn layer_norm(x_id: u64, eps: f64) -> u64 fails { bml.core.Error } {
         std.sync.Shared.with_mutex(store) { st =>
-            bml.torch.layer_norm(mut st.session, x_id, eps)?
+            let xsh = Session.shape_nd(st.session, x_id)?
+            if xsh.ndim() == 3 {
+                let (b_dim, t_dim, d_dim) = xsh.as_btd()?
+                let x2 = bml.torch.reshape_nd(mut st.session, x_id, TensorShape.d2(b_dim * t_dim, d_dim)?)?
+                let y2 = bml.torch.layer_norm(mut st.session, x2, eps)?
+                bml.torch.reshape_nd(mut st.session, y2, xsh)?
+            } else {
+                bml.torch.layer_norm(mut st.session, x_id, eps)?
+            }
         }
     }
 
     fn layer_norm_affine(x_id: u64, gamma_id: u64, beta_id: u64, eps: f64) -> u64 fails { bml.core.Error } {
         std.sync.Shared.with_mutex(store) { st =>
-            bml.torch.layer_norm_affine(mut st.session, x_id, gamma_id, beta_id, eps)?
+            let xsh = Session.shape_nd(st.session, x_id)?
+            if xsh.ndim() == 3 {
+                let (b_dim, t_dim, d_dim) = xsh.as_btd()?
+                let x2 = bml.torch.reshape_nd(mut st.session, x_id, TensorShape.d2(b_dim * t_dim, d_dim)?)?
+                let y2 = bml.torch.layer_norm_affine(mut st.session, x2, gamma_id, beta_id, eps)?
+                bml.torch.reshape_nd(mut st.session, y2, xsh)?
+            } else {
+                bml.torch.layer_norm_affine(mut st.session, x_id, gamma_id, beta_id, eps)?
+            }
+        }
+    }
+
+    fn rms_norm(x_id: u64, weight_id: u64, eps: f64) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            bml.torch.rms_norm(mut st.session, x_id, weight_id, eps)?
         }
     }
 

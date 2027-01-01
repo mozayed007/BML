@@ -226,10 +226,9 @@ pub fn RmsNorm.backward(
 }
 
 /// Differentiable, zero-PCIe `RmsNorm` on `bml.torch.TensorBackend`.
-/// Uses the exact antisymmetric identity: concatenating `[x, -x]` forces the
-/// row mean to zero and the row variance to `mean(x^2)`, so `layer_norm([x, -x], eps)`
-/// sliced to `[0..dim]` produces the exact `RmsNorm` forward AND exact analytic
-/// backward on both `CpuTensorBackend` and `GpuTensorBackend`.
+/// Dispatches directly to the native fused single-node `TensorBackend.rms_norm`
+/// operator (`blood_nv_row_rmsnorm_f32` forward and `row_rmsnorm_bwd_f32`
+/// backward on CUDA `sm_70+`, native `bml.torch.rms_norm` on CPU).
 pub fn rms_norm_backend(
     x_id: u64,
     weight_id: u64,
@@ -241,35 +240,7 @@ pub fn rms_norm_backend(
     if rank != 2 && rank != 3 {
         fail bml.core.Error.InvalidConfig { code: ERR_LLM_LAYER_CONFIG }
     }
-    let rows: u64 = if rank == 3 { x_sh.dims[0] * x_sh.dims[1] } else { x_sh.dims[0] }
-    let dim: u64 = if rank == 3 { x_sh.dims[2] } else { x_sh.dims[1] }
-
-    let w_sh = bml.torch.TensorBackend.shape_nd(weight_id)?
-    if w_sh.numel() != dim {
-        fail bml.core.Error.DimensionMismatch { lhs: w_sh.numel(), rhs: dim }
-    }
-    let w_row = bml.torch.TensorBackend.reshape_nd(weight_id, bml.torch.TensorShape.d2(1, dim)?)?
-    let x_2d = if rank == 3 {
-        bml.torch.TensorBackend.reshape_nd(x_id, bml.torch.TensorShape.d2(rows, dim)?)?
-    } else {
-        x_id
-    }
-
-    let neg_x = bml.torch.TensorBackend.scale_const(x_2d, -1.0)?
-    let sym_x = bml.torch.TensorBackend.concat_cols(x_2d, neg_x)?
-    let normed_sym = bml.torch.TensorBackend.layer_norm(sym_x, eps)?
-    let x_hat = bml.torch.TensorBackend.slice_cols(normed_sym, 0, dim)?
-    let w_mat = if rows == 1 {
-        w_row
-    } else {
-        bml.torch.TensorBackend.repeat_rows(w_row, rows)?
-    }
-    let y_2d = bml.torch.TensorBackend.mul(x_hat, w_mat)?
-    if rank == 3 {
-        bml.torch.TensorBackend.reshape_nd(y_2d, x_sh)?
-    } else {
-        y_2d
-    }
+    bml.torch.TensorBackend.rms_norm(x_id, weight_id, eps)?
 }
 
 /// Backend-agnostic trainable `RmsNorm` module over `bml.torch.TensorBackend`.

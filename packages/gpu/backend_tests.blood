@@ -615,3 +615,121 @@ test "Session topological scratch-lifetime VRAM buffer aliasing recycles buffers
         }
     }
 }
+
+priv struct RmsNormBackendParity {
+    priv out2d: Vec<f64>
+    priv gx2d: Vec<f64>
+    priv gw2d: Vec<f64>
+    priv out3d: Vec<f64>
+    priv gx3d: Vec<f64>
+    priv gw3d: Vec<f64>
+}
+
+priv fn run_rms_norm_backend_check(
+    x2_v: [f64],
+    t2_v: [f64],
+    x3_v: [f64],
+    t3_v: [f64],
+    w_v: [f64],
+) -> RmsNormBackendParity needs { bml.torch.TensorBackend } fails { bml.core.Error } {
+    let eps = 1.0e-5
+
+    // 2D BackendRmsNorm single-node check
+    let norm2 = bml.llm.BackendRmsNorm.from_weights(w_v, eps)?
+    let x2 = bml.torch.TensorBackend.param_nd(bml.torch.TensorShape.d2(4u64, 8u64)?, x2_v)?
+    let t2 = bml.torch.TensorBackend.input_nd(bml.torch.TensorShape.d2(4u64, 8u64)?, t2_v)?
+    let mark2 = bml.torch.TensorBackend.node_count()
+    bml.torch.TensorBackend.reset_pci_counters()
+    let y2 = bml.llm.BackendRmsNorm.forward(norm2, x2)?
+    // Native fused single-node op: exactly +1 tape node (no 6-node concat workaround)
+    assert bml.torch.TensorBackend.node_count() == mark2 + 1u64
+    let l2 = bml.torch.TensorBackend.mse(y2, t2)?
+    bml.torch.TensorBackend.zero_grad()
+    bml.torch.TensorBackend.backward(l2)?
+    assert bml.torch.TensorBackend.pci_step_transfers() == 0u64
+    let out2d = bml.torch.TensorBackend.read_f64_vec(y2)?
+    let gx2d = bml.torch.TensorBackend.grad_f64_vec(x2)?
+    let gw2d = bml.torch.TensorBackend.grad_f64_vec(norm2.weight)?
+
+    // 3D BackendRmsNorm single-node check
+    let norm3 = bml.llm.BackendRmsNorm.from_weights(w_v, eps)?
+    let x3 = bml.torch.TensorBackend.param_nd(bml.torch.TensorShape.d3(2u64, 3u64, 8u64)?, x3_v)?
+    let t3 = bml.torch.TensorBackend.input_nd(bml.torch.TensorShape.d3(2u64, 3u64, 8u64)?, t3_v)?
+    let mark3 = bml.torch.TensorBackend.node_count()
+    bml.torch.TensorBackend.reset_pci_counters()
+    let y3 = bml.llm.BackendRmsNorm.forward(norm3, x3)?
+    assert bml.torch.TensorBackend.node_count() == mark3 + 1u64
+    assert bml.torch.TensorBackend.shape_nd(y3)? == bml.torch.TensorShape.d3(2u64, 3u64, 8u64)?
+    let l3 = bml.torch.TensorBackend.mse(y3, t3)?
+    bml.torch.TensorBackend.zero_grad()
+    bml.torch.TensorBackend.backward(l3)?
+    assert bml.torch.TensorBackend.pci_step_transfers() == 0u64
+    let out3d = bml.torch.TensorBackend.read_f64_vec(y3)?
+    let gx3d = bml.torch.TensorBackend.grad_f64_vec(x3)?
+    let gw3d = bml.torch.TensorBackend.grad_f64_vec(norm3.weight)?
+
+    RmsNormBackendParity {
+        out2d: move out2d,
+        gx2d: move gx2d,
+        gw2d: move gw2d,
+        out3d: move out3d,
+        gx3d: move gx3d,
+        gw3d: move gw3d,
+    }
+}
+
+priv fn assert_backend_vecs_close(lhs: [f64], rhs: [f64], tol: f64) {
+    assert lhs.len() == rhs.len()
+    for i in 0..lhs.len() {
+        assert (lhs[i] - rhs[i]).abs() <= tol + tol * rhs[i].abs()
+    }
+}
+
+test "TensorBackend.rms_norm and bml.llm.BackendRmsNorm single-node 2D/3D parity across LiveCuda, Disabled, and CpuTensorBackend" {
+    let rng = bml.core.SplitMix64.new(20260505)
+    let x2_v = std.Vec.with_capacity<f64>(32u64)
+    let t2_v = std.Vec.with_capacity<f64>(32u64)
+    for _ in 0..32u64 {
+        x2_v.push((2.0 * rng.next_f64() - 1.0) * 1.2)
+        t2_v.push((2.0 * rng.next_f64() - 1.0) * 0.7)
+    }
+    let x3_v = std.Vec.with_capacity<f64>(48u64)
+    let t3_v = std.Vec.with_capacity<f64>(48u64)
+    for _ in 0..48u64 {
+        x3_v.push((2.0 * rng.next_f64() - 1.0) * 1.2)
+        t3_v.push((2.0 * rng.next_f64() - 1.0) * 0.7)
+    }
+    let w_v = std.Vec.with_capacity<f64>(8u64)
+    for _ in 0..8u64 {
+        w_v.push(0.5 + rng.next_f64())
+    }
+
+    let mp = bml.torch.MixedPrecisionConfig.fp32()
+    let cpu = provide { bml.torch.CpuTensorBackend(mp) } {
+        run_rms_norm_backend_check(x2_v.view_of(), t2_v.view_of(), x3_v.view_of(), t3_v.view_of(), w_v.view_of())?
+    }
+    let gpu = provide { LiveCuda } {
+        provide { GpuTensorBackend(mp) } {
+            run_rms_norm_backend_check(x2_v.view_of(), t2_v.view_of(), x3_v.view_of(), t3_v.view_of(), w_v.view_of())?
+        }
+    }
+    let fb = provide { CudaDriver.Disabled } {
+        provide { GpuTensorBackend(mp) } {
+            run_rms_norm_backend_check(x2_v.view_of(), t2_v.view_of(), x3_v.view_of(), t3_v.view_of(), w_v.view_of())?
+        }
+    }
+
+    assert_backend_vecs_close(gpu.out2d.view_of(), cpu.out2d.view_of(), 5.0e-4)
+    assert_backend_vecs_close(gpu.gx2d.view_of(), cpu.gx2d.view_of(), 5.0e-4)
+    assert_backend_vecs_close(gpu.gw2d.view_of(), cpu.gw2d.view_of(), 5.0e-4)
+    assert_backend_vecs_close(gpu.out3d.view_of(), cpu.out3d.view_of(), 5.0e-4)
+    assert_backend_vecs_close(gpu.gx3d.view_of(), cpu.gx3d.view_of(), 5.0e-4)
+    assert_backend_vecs_close(gpu.gw3d.view_of(), cpu.gw3d.view_of(), 5.0e-4)
+
+    assert_backend_vecs_close(fb.out2d.view_of(), cpu.out2d.view_of(), 5.0e-4)
+    assert_backend_vecs_close(fb.gx2d.view_of(), cpu.gx2d.view_of(), 5.0e-4)
+    assert_backend_vecs_close(fb.gw2d.view_of(), cpu.gw2d.view_of(), 5.0e-4)
+    assert_backend_vecs_close(fb.out3d.view_of(), cpu.out3d.view_of(), 5.0e-4)
+    assert_backend_vecs_close(fb.gx3d.view_of(), cpu.gx3d.view_of(), 5.0e-4)
+    assert_backend_vecs_close(fb.gw3d.view_of(), cpu.gw3d.view_of(), 5.0e-4)
+}

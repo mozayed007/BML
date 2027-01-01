@@ -1172,3 +1172,355 @@ test "Session DeviceTensor N-D upload, zero-copy reshape, download, and linear c
         assert s.live_buffer_count() == 0u64
     }
 }
+
+priv fn ag_assert_err_oob<T>(res: Result<T, bml.core.Error>) {
+    match res {
+        .Ok(_) => assert false,
+        .Err(e) => match e {
+            .IndexOutOfBounds { index: _, len: _ } => {}
+            _ => assert false,
+        }
+    }
+}
+
+priv fn ag_assert_err_invalid_cfg<T>(res: Result<T, bml.core.Error>) {
+    match res {
+        .Ok(_) => assert false,
+        .Err(e) => match e {
+            .InvalidConfig { code: _ } => {}
+            _ => assert false,
+        }
+    }
+}
+
+priv fn run_truncate_late_param_check(mut ag: Autograd) -> () needs { CudaDriver } fails { bml.core.Error } {
+    let w1 = ag.param(bml.array.Array.from_f32(2u64, 2u64, [1.0f32, 2.0f32, 3.0f32, 4.0f32])?)?
+    let x = ag.input(bml.array.Array.from_f32(2u64, 2u64, [0.5f32, -0.5f32, 0.25f32, 1.0f32])?)?
+    let mark = ag.mark_tape()
+
+    // Non-param activation created BEFORE a late param registration
+    let dead_act = ag.add(x, w1)?
+    let late_param = ag.param(bml.array.Array.from_f32(2u64, 2u64, [0.1f32, 0.2f32, 0.3f32, 0.4f32])?)?
+    let post_act = ag.mul(dead_act, late_param)?
+    let _ = post_act
+
+    let before_live = ag.live_buffer_count()
+    ag.truncate_tape(mark)
+
+    // Freed pre-late-param activation must reject access while late_param stays live and trainable
+    let r_val: Result<bml.array.Array, bml.core.Error> = try { Result.Ok(ag.value(dead_act)?) } catch { e => Result.Err(e) }
+    ag_assert_err_oob(r_val)
+    let r_add: Result<u64, bml.core.Error> = try { Result.Ok(ag.add(dead_act, x)?) } catch { e => Result.Err(e) }
+    ag_assert_err_oob(r_add)
+
+    if ag.is_cuda() {
+        // w1 + x + late_param = 3 live buffers; dead_act and post_act were freed
+        assert ag.live_buffer_count() == 3u64
+        assert before_live >= 5u64
+    }
+
+    // late_param remains trainable across forward, backward, and AdamW update
+    let y = ag.mul(x, late_param)?
+    let target = ag.input(bml.array.Array.zeros(.F32, 2u64, 2u64)?)?
+    let loss = ag.mse(y, target)?
+    let l0 = ag.value(loss)?.get(0u64, 0u64)?
+    ag.zero_grad()
+    ag.backward(loss)?
+    let g_late = ag.grad(late_param)?.to_f32_vec()
+    assert g_late.len() == 4u64
+    let params: Vec<u64> = [late_param]
+    ag.adamw_step(params, 0.1f32, 0.9f32, 0.999f32, 1.0e-8f32, 0.0f32)?
+    let y2 = ag.mul(x, late_param)?
+    let loss2 = ag.mse(y2, target)?
+    let l1 = ag.value(loss2)?.get(0u64, 0u64)?
+    assert l1 < l0
+}
+
+test "Autograd truncate_tape frees pre-late-param activations and keeps late params live on CUDA and CPU" {
+    provide { LiveCuda } {
+        let ag = Autograd.new()?
+        defer Autograd.close(move ag)
+        run_truncate_late_param_check(mut ag)?
+    }
+    provide { CudaDriver.Disabled } {
+        let ag_cpu = Autograd.new_cpu()
+        defer Autograd.close(move ag_cpu)
+        run_truncate_late_param_check(mut ag_cpu)?
+    }
+}
+
+priv fn run_indices_rejection_check(mut ag: Autograd) -> () needs { CudaDriver } fails { bml.core.Error } {
+    let ids = ag.indices_2d(2u64, 2u64, [0u64, 1u64, 2u64, 3u64])?
+    let f = ag.input(bml.array.Array.zeros(.F32, 2u64, 2u64)?)?
+
+    let r_val: Result<bml.array.Array, bml.core.Error> = try { Result.Ok(ag.value(ids)?) } catch { e => Result.Err(e) }
+    ag_assert_err_invalid_cfg(r_val)
+    let r_grad: Result<bml.array.Array, bml.core.Error> = try { Result.Ok(ag.grad(ids)?) } catch { e => Result.Err(e) }
+    ag_assert_err_invalid_cfg(r_grad)
+    let r_add: Result<u64, bml.core.Error> = try { Result.Ok(ag.add(ids, f)?) } catch { e => Result.Err(e) }
+    ag_assert_err_invalid_cfg(r_add)
+    let r_reshape: Result<u64, bml.core.Error> = try {
+        Result.Ok(ag.reshape(ids, bml.torch.TensorShape.d2(1u64, 4u64)?)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    ag_assert_err_invalid_cfg(r_reshape)
+}
+
+test "Autograd rejects Indices nodes in value, grad, add, and reshape on CUDA and CPU" {
+    provide { LiveCuda } {
+        let ag = Autograd.new()?
+        defer Autograd.close(move ag)
+        run_indices_rejection_check(mut ag)?
+    }
+    provide { CudaDriver.Disabled } {
+        let ag_cpu = Autograd.new_cpu()
+        defer Autograd.close(move ag_cpu)
+        run_indices_rejection_check(mut ag_cpu)?
+    }
+}
+
+priv fn run_nd_validation_guards_check(mut ag: Autograd) -> () needs { CudaDriver } fails { bml.core.Error } {
+    // max_pool2d must reject pad * 2 > kernel
+    let x_mp = ag.input_4d(1u64, 1u64, 4u64, 4u64, std.Vec.filled<f32>(16u64, 1.0f32))?
+    let r_mp: Result<u64, bml.core.Error> = try {
+        Result.Ok(ag.max_pool2d(x_mp, 2u64, 2u64, 1u64, 1u64, 2u64, 0u64)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    ag_assert_err_invalid_cfg(r_mp)
+
+    // batch_norm2d_train must reject N * H * W < 2
+    let x_bn = ag.input_4d(1u64, 2u64, 1u64, 1u64, [1.0f32, 2.0f32])?
+    let g_bn = ag.param(bml.array.Array.filled(.F32, 1u64, 2u64, 1.0)?)?
+    let b_bn = ag.param(bml.array.Array.zeros(.F32, 1u64, 2u64)?)?
+    let r_bn: Result<u64, bml.core.Error> = try {
+        Result.Ok(ag.batch_norm2d_train(x_bn, g_bn, b_bn, 1.0e-5f32)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    ag_assert_err_invalid_cfg(r_bn)
+}
+
+test "Autograd max_pool2d pad guard and batch_norm2d_train spatial count guard fail cleanly" {
+    provide { LiveCuda } {
+        let ag = Autograd.new()?
+        defer Autograd.close(move ag)
+        run_nd_validation_guards_check(mut ag)?
+    }
+    provide { CudaDriver.Disabled } {
+        let ag_cpu = Autograd.new_cpu()
+        defer Autograd.close(move ag_cpu)
+        run_nd_validation_guards_check(mut ag_cpu)?
+    }
+}
+
+priv struct Parity3dOut {
+    priv out: Vec<f64>
+    priv gx: Vec<f64>
+    priv gw1: Vec<f64>
+    priv gw2: Vec<f64>
+    priv gb2: Vec<f64>
+    priv ggamma: Vec<f64>
+    priv gbeta: Vec<f64>
+    priv grmsw: Vec<f64>
+}
+
+priv fn run_3d_ops_autograd(
+    mut ag: Autograd,
+    x_v: [f32],
+    w1_v: [f32],
+    w2_v: [f32],
+    b2_v: [f32],
+    gam_v: [f32],
+    bet_v: [f32],
+    rmsw_v: [f32],
+    tgt_v: [f32],
+) -> Parity3dOut needs { CudaDriver } fails { bml.core.Error } {
+    let b: u64 = 2
+    let t: u64 = 3
+    let d: u64 = 4
+    let h: u64 = 6
+
+    let x_leaf = ag.param(bml.array.Array.from_f32(b * t, d, x_v)?)?
+    let w1 = ag.param(bml.array.Array.from_f32(d, h, w1_v)?)?
+    let w2 = ag.param(bml.array.Array.from_f32(h, d, w2_v)?)?
+    let b2 = ag.param(bml.array.Array.from_f32(1u64, d, b2_v)?)?
+    let gam = ag.param(bml.array.Array.from_f32(1u64, d, gam_v)?)?
+    let bet = ag.param(bml.array.Array.from_f32(1u64, d, bet_v)?)?
+    let rmsw = ag.param(bml.array.Array.from_f32(1u64, d, rmsw_v)?)?
+    let tgt_leaf = ag.input(bml.array.Array.from_f32(b * t, d, tgt_v)?)?
+
+    ag.reset_pci_counters()
+    let x3 = ag.reshape(x_leaf, bml.torch.TensorShape.d3(b, t, d)?)?
+    let tgt3 = ag.reshape(tgt_leaf, bml.torch.TensorShape.d3(b, t, d)?)?
+
+    let r3 = ag.rms_norm(x3, rmsw, 1.0e-5f32)?
+    assert ag.shape(r3)? == bml.torch.TensorShape.d3(b, t, d)?
+    let ln3 = ag.layer_norm(r3, 1.0e-5f32)?
+    assert ag.shape(ln3)? == bml.torch.TensorShape.d3(b, t, d)?
+    let lna3 = ag.layer_norm_affine(ln3, gam, bet, 1.0e-5f32)?
+    assert ag.shape(lna3)? == bml.torch.TensorShape.d3(b, t, d)?
+    let m3 = ag.matmul(lna3, w1)?
+    assert ag.shape(m3)? == bml.torch.TensorShape.d3(b, t, h)?
+    let lin3 = ag.linear(m3, w2, b2)?
+    assert ag.shape(lin3)? == bml.torch.TensorShape.d3(b, t, d)?
+    let sm3 = ag.softmax_rows(lin3)?
+    assert ag.shape(sm3)? == bml.torch.TensorShape.d3(b, t, d)?
+    let added3 = ag.add(sm3, b2)?
+    assert ag.shape(added3)? == bml.torch.TensorShape.d3(b, t, d)?
+    let mul3 = ag.mul(added3, rmsw)?
+    assert ag.shape(mul3)? == bml.torch.TensorShape.d3(b, t, d)?
+    let loss = ag.mse(mul3, tgt3)?
+    ag.backward(loss)?
+    assert ag.h2d_count() == 0u64 && ag.d2h_count() == 0u64
+
+    Parity3dOut {
+        out: ag.value(mul3)?.to_f64_vec(),
+        gx: ag.grad(x_leaf)?.to_f64_vec(),
+        gw1: ag.grad(w1)?.to_f64_vec(),
+        gw2: ag.grad(w2)?.to_f64_vec(),
+        gb2: ag.grad(b2)?.to_f64_vec(),
+        ggamma: ag.grad(gam)?.to_f64_vec(),
+        gbeta: ag.grad(bet)?.to_f64_vec(),
+        grmsw: ag.grad(rmsw)?.to_f64_vec(),
+    }
+}
+
+priv fn ag_assert_f64_vecs_close(lhs: [f64], rhs: [f64], atol: f64, rtol: f64) {
+    assert lhs.len() == rhs.len()
+    for i in 0..lhs.len() {
+        let diff = (lhs[i] - rhs[i]).abs()
+        let tol = atol + rtol * rhs[i].abs()
+        assert diff <= tol
+    }
+}
+
+test "Autograd direct 3D [B, T, D] ops forward and backward parity across LiveCuda, Disabled, and CpuTensorBackend" {
+    let rng = bml.core.SplitMix64.new(20260303)
+    let x_v = ag_rand_vec_f32(2u64 * 3u64 * 4u64, 0.8f32, mut rng)
+    let w1_v = ag_rand_vec_f32(4u64 * 6u64, 0.5f32, mut rng)
+    let w2_v = ag_rand_vec_f32(6u64 * 4u64, 0.5f32, mut rng)
+    let b2_v = ag_rand_vec_f32(4u64, 0.3f32, mut rng)
+    let gam_v = ag_rand_vec_f32(4u64, 0.4f32, mut rng)
+    let bet_v = ag_rand_vec_f32(4u64, 0.3f32, mut rng)
+    let rmsw_v = ag_rand_vec_f32(4u64, 0.6f32, mut rng)
+    let tgt_v = ag_rand_vec_f32(2u64 * 3u64 * 4u64, 0.5f32, mut rng)
+
+    let gpu_res = provide { LiveCuda } {
+        let ag = Autograd.new()?
+        defer Autograd.close(move ag)
+        run_3d_ops_autograd(mut ag, x_v, w1_v, w2_v, b2_v, gam_v, bet_v, rmsw_v, tgt_v)?
+    }
+
+    let fb_res = provide { CudaDriver.Disabled } {
+        let ag_cpu = Autograd.new_cpu()
+        defer Autograd.close(move ag_cpu)
+        run_3d_ops_autograd(mut ag_cpu, x_v, w1_v, w2_v, b2_v, gam_v, bet_v, rmsw_v, tgt_v)?
+    }
+
+    let cpu_ref = provide { bml.torch.CpuTensorBackend(bml.torch.MixedPrecisionConfig.fp32()) } {
+        let x3 = bml.torch.TensorBackend.param_nd(bml.torch.TensorShape.d3(2u64, 3u64, 4u64)?, ag_f32_to_f64_vec(x_v))?
+        let w1 = bml.torch.TensorBackend.param_nd(bml.torch.TensorShape.d2(4u64, 6u64)?, ag_f32_to_f64_vec(w1_v))?
+        let w2 = bml.torch.TensorBackend.param_nd(bml.torch.TensorShape.d2(6u64, 4u64)?, ag_f32_to_f64_vec(w2_v))?
+        let b2 = bml.torch.TensorBackend.param_nd(bml.torch.TensorShape.d2(1u64, 4u64)?, ag_f32_to_f64_vec(b2_v))?
+        let gam = bml.torch.TensorBackend.param_nd(bml.torch.TensorShape.d2(1u64, 4u64)?, ag_f32_to_f64_vec(gam_v))?
+        let bet = bml.torch.TensorBackend.param_nd(bml.torch.TensorShape.d2(1u64, 4u64)?, ag_f32_to_f64_vec(bet_v))?
+        let rmsw = bml.torch.TensorBackend.param_nd(bml.torch.TensorShape.d2(1u64, 4u64)?, ag_f32_to_f64_vec(rmsw_v))?
+        let tgt3 = bml.torch.TensorBackend.input_nd(bml.torch.TensorShape.d3(2u64, 3u64, 4u64)?, ag_f32_to_f64_vec(tgt_v))?
+
+        let r3 = bml.torch.TensorBackend.rms_norm(x3, rmsw, 1.0e-5)?
+        let ln3 = bml.torch.TensorBackend.layer_norm(r3, 1.0e-5)?
+        let lna3 = bml.torch.TensorBackend.layer_norm_affine(ln3, gam, bet, 1.0e-5)?
+        let m3 = bml.torch.TensorBackend.matmul(lna3, w1)?
+        let lin3 = bml.torch.TensorBackend.linear(m3, w2, b2)?
+        let sm3 = bml.torch.TensorBackend.softmax_rows(lin3)?
+        let added3 = bml.torch.TensorBackend.add(sm3, b2)?
+        let mul3 = bml.torch.TensorBackend.mul(added3, rmsw)?
+        let loss = bml.torch.TensorBackend.mse(mul3, tgt3)?
+        bml.torch.TensorBackend.backward(loss)?
+
+        Parity3dOut {
+            out: bml.torch.TensorBackend.read_f64_vec(mul3)?,
+            gx: bml.torch.TensorBackend.grad_f64_vec(x3)?,
+            gw1: bml.torch.TensorBackend.grad_f64_vec(w1)?,
+            gw2: bml.torch.TensorBackend.grad_f64_vec(w2)?,
+            gb2: bml.torch.TensorBackend.grad_f64_vec(b2)?,
+            ggamma: bml.torch.TensorBackend.grad_f64_vec(gam)?,
+            gbeta: bml.torch.TensorBackend.grad_f64_vec(bet)?,
+            grmsw: bml.torch.TensorBackend.grad_f64_vec(rmsw)?,
+        }
+    }
+
+    ag_assert_f64_vecs_close(gpu_res.out, cpu_ref.out, 5.0e-4, 5.0e-4)
+    ag_assert_f64_vecs_close(gpu_res.gx, cpu_ref.gx, 5.0e-4, 5.0e-4)
+    ag_assert_f64_vecs_close(gpu_res.gw1, cpu_ref.gw1, 5.0e-4, 5.0e-4)
+    ag_assert_f64_vecs_close(gpu_res.gw2, cpu_ref.gw2, 5.0e-4, 5.0e-4)
+    ag_assert_f64_vecs_close(gpu_res.gb2, cpu_ref.gb2, 5.0e-4, 5.0e-4)
+    ag_assert_f64_vecs_close(gpu_res.ggamma, cpu_ref.ggamma, 5.0e-4, 5.0e-4)
+    ag_assert_f64_vecs_close(gpu_res.gbeta, cpu_ref.gbeta, 5.0e-4, 5.0e-4)
+    ag_assert_f64_vecs_close(gpu_res.grmsw, cpu_ref.grmsw, 5.0e-4, 5.0e-4)
+
+    ag_assert_f64_vecs_close(fb_res.out, cpu_ref.out, 5.0e-4, 5.0e-4)
+    ag_assert_f64_vecs_close(fb_res.gx, cpu_ref.gx, 5.0e-4, 5.0e-4)
+    ag_assert_f64_vecs_close(fb_res.gw1, cpu_ref.gw1, 5.0e-4, 5.0e-4)
+    ag_assert_f64_vecs_close(fb_res.gw2, cpu_ref.gw2, 5.0e-4, 5.0e-4)
+    ag_assert_f64_vecs_close(fb_res.gb2, cpu_ref.gb2, 5.0e-4, 5.0e-4)
+    ag_assert_f64_vecs_close(fb_res.ggamma, cpu_ref.ggamma, 5.0e-4, 5.0e-4)
+    ag_assert_f64_vecs_close(fb_res.gbeta, cpu_ref.gbeta, 5.0e-4, 5.0e-4)
+    ag_assert_f64_vecs_close(fb_res.grmsw, cpu_ref.grmsw, 5.0e-4, 5.0e-4)
+}
+
+test "Autograd sm_80+ Tensor Core mixed precision (BF16 and FP16) forward and backward parity vs FP32 with 0 PCIe" {
+    provide { LiveCuda } {
+        let info = probe_cuda()
+        let rng = bml.core.SplitMix64.new(20260404)
+        let m: u64 = 64
+        let k: u64 = 64
+        let n: u64 = 64
+        let x_arr = ag_rand_f32(m, k, 0.5f32, mut rng)?
+        let w_arr = ag_rand_f32(k, n, 0.4f32, mut rng)?
+        let b_arr = ag_rand_f32(1u64, n, 0.2f32, mut rng)?
+        let t_arr = ag_rand_f32(m, n, 0.5f32, mut rng)?
+
+        let ag_fp32 = Autograd.new()?
+        defer Autograd.close(move ag_fp32)
+        assert !ag_fp32.uses_tensor_cores()
+        let x32 = ag_fp32.param(x_arr)?
+        let w32 = ag_fp32.param(w_arr)?
+        let b32 = ag_fp32.param(b_arr)?
+        let t32 = ag_fp32.input(t_arr)?
+        let y32 = ag_fp32.linear(x32, w32, b32)?
+        let l32 = ag_fp32.mse(y32, t32)?
+        ag_fp32.backward(l32)?
+        let ref_y = ag_fp32.value(y32)?.to_f64_vec()
+        let ref_gx = ag_fp32.grad(x32)?.to_f64_vec()
+        let ref_gw = ag_fp32.grad(w32)?.to_f64_vec()
+        let ref_gb = ag_fp32.grad(b32)?.to_f64_vec()
+
+        let modes: Vec<bml.torch.PrecisionMode> = [.Bf16, .Fp16]
+        for mode in modes {
+            let ag = Autograd.new()?
+            defer Autograd.close(move ag)
+            ag.set_precision_mode(mode)
+            let expect_tc = info.available && info.compute_major >= 8i32
+            assert ag.uses_tensor_cores() == expect_tc
+
+            let x = ag.param(x_arr)?
+            let w = ag.param(w_arr)?
+            let b = ag.param(b_arr)?
+            let t = ag.input(t_arr)?
+            ag.reset_pci_counters()
+            let y = ag.linear(x, w, b)?
+            let loss = ag.mse(y, t)?
+            ag.backward(loss)?
+            assert ag.h2d_count() == 0u64 && ag.d2h_count() == 0u64
+
+            let tol = if mode == .Bf16 { 5.0e-2 } else { 1.5e-2 }
+            ag_assert_f64_vecs_close(ag.value(y)?.to_f64_vec(), ref_y, tol, tol)
+            ag_assert_f64_vecs_close(ag.grad(x)?.to_f64_vec(), ref_gx, tol, tol)
+            ag_assert_f64_vecs_close(ag.grad(w)?.to_f64_vec(), ref_gw, tol, tol)
+            ag_assert_f64_vecs_close(ag.grad(b)?.to_f64_vec(), ref_gb, tol, tol)
+        }
+    }
+}
