@@ -19,11 +19,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Install pinned Blood 0.0.29 compiler
+      - name: Install pinned Blood 0.0.30 compiler
         run: |
           bash tools/bootstrap-blood.sh
           mkdir -p "$HOME/.local/bin"
-          ln -sfn "$HOME/.local/blood-0.0.29/blood" "$HOME/.local/bin/blood"
+          ln -sfn "$HOME/.local/blood-0.0.30/blood" "$HOME/.local/bin/blood"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/blood" --version
 
