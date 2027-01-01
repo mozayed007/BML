@@ -2703,6 +2703,308 @@ def emit_case(fx: dict[str, Any]) -> str:
                 ("gqa_prefill", "gqa_prefill", "jarray"),
                 ("gqa_cached", "gqa_cached", "jarray"),
             ]
+        elif op == "tokenizer_bpe_utf8_and_specials":
+            lines.append("let vocab: Vec<str> = []")
+            lines.append("for b in 0..256u64 { vocab.push(bml.tokenizer.gpt2_byte_str(b.to_u8())) }")
+            for tok_str in opts["extra_vocab"]:
+                hx = tok_str.encode("utf-8").hex()
+                lines.append(f'vocab.push(utf8_from_hex("{hx}")?)')
+            lines.append("let merges: Vec<(str, str)> = []")
+            for lhs, rhs in opts["merges"]:
+                lhx = lhs.encode("utf-8").hex()
+                rhx = rhs.encode("utf-8").hex()
+                lines.append(f'merges.push((utf8_from_hex("{lhx}")?, utf8_from_hex("{rhx}")?))')
+            lines.append("let specials: Vec<bml.tokenizer.SpecialToken> = []")
+            for sid, sp_str in opts["specials"]:
+                shx = sp_str.encode("utf-8").hex()
+                lines.append(f'specials.push(bml.tokenizer.SpecialToken {{ id: {int(sid)}u32, content: utf8_from_hex("{shx}")? }})')
+            bos_id = int(opts["bos_id"])
+            eos_id = int(opts["eos_id"])
+            unk_id = int(opts["unk_id"])
+            lines.append(
+                f"let tok = bml.tokenizer.BpeTokenizer.new(vocab, merges, specials, .Some({bos_id}u32), .Some({eos_id}u32), .Some({unk_id}u32), .None, true, true)?"
+            )
+            a_hx = str(inputs["ascii_text"]).encode("utf-8").hex()
+            u_hx = str(inputs["utf8_text"]).encode("utf-8").hex()
+            p_hx = str(inputs["special_text"]).encode("utf-8").hex()
+            lines.append(f'let ascii_text = utf8_from_hex("{a_hx}")?')
+            lines.append(f'let utf8_text = utf8_from_hex("{u_hx}")?')
+            lines.append(f'let special_text = utf8_from_hex("{p_hx}")?')
+            lines.append("let ascii_ids = tok.encode(ascii_text, false)?")
+            lines.append("let ascii_ids_special = tok.encode(ascii_text, true)?")
+            lines.append("let ascii_dec_skip = tok.decode(ascii_ids_special, true)?")
+            lines.append("let ascii_dec_keep = tok.decode(ascii_ids_special, false)?")
+            lines.append("let utf8_ids = tok.encode(utf8_text, false)?")
+            lines.append("let utf8_roundtrip = tok.decode(utf8_ids, false)?")
+            lines.append("let special_ids = tok.encode(special_text, true)?")
+            lines.append("let special_dec_skip = tok.decode(special_ids, true)?")
+            lines.append("let special_dec_keep = tok.decode(special_ids, false)?")
+            outputs += [
+                ("ascii_ids", "ascii_ids", "jvec_u32"),
+                ("ascii_ids_special", "ascii_ids_special", "jvec_u32"),
+                ("ascii_dec_skip", "ascii_dec_skip", "jstr"),
+                ("ascii_dec_keep", "ascii_dec_keep", "jstr"),
+                ("utf8_ids", "utf8_ids", "jvec_u32"),
+                ("utf8_roundtrip", "utf8_roundtrip", "jstr"),
+                ("special_ids", "special_ids", "jvec_u32"),
+                ("special_dec_skip", "special_dec_skip", "jstr"),
+                ("special_dec_keep", "special_dec_keep", "jstr"),
+            ]
+        elif op == "tokenizer_unigram_viterbi_dp":
+            lines.append("let vocab: Vec<str> = []")
+            for tok_str in opts["vocab"]:
+                hx = tok_str.encode("utf-8").hex()
+                lines.append(f'vocab.push(utf8_from_hex("{hx}")?)')
+            sc_lit = ", ".join(flit(float(val), "f64") for val in opts["scores"])
+            lines.append(f"let scores: Vec<f64> = [{sc_lit}]")
+            bos_id = int(opts["bos_id"])
+            eos_id = int(opts["eos_id"])
+            unk_id = int(opts["unk_id"])
+            dp_lit = "true" if opts["add_dummy_prefix"] else "false"
+            lines.append(
+                f"let tok = bml.tokenizer.UnigramTokenizer.new(vocab, scores, [], .Some({bos_id}u32), .Some({eos_id}u32), .Some({unk_id}u32), .None, {dp_lit})?"
+            )
+            vt_hx = str(inputs["viterbi_text"]).encode("utf-8").hex()
+            ut_hx = str(inputs["unk_text"]).encode("utf-8").hex()
+            lines.append(f'let viterbi_text = utf8_from_hex("{vt_hx}")?')
+            lines.append(f'let unk_text = utf8_from_hex("{ut_hx}")?')
+            lines.append("let viterbi_ids = tok.encode(viterbi_text, false)?")
+            lines.append("let viterbi_ids_special = tok.encode(viterbi_text, true)?")
+            lines.append("let viterbi_roundtrip = tok.decode(viterbi_ids, false)?")
+            lines.append("let viterbi_dec_skip = tok.decode(viterbi_ids_special, true)?")
+            lines.append("let viterbi_dec_keep = tok.decode(viterbi_ids_special, false)?")
+            lines.append("let unk_ids = tok.encode(unk_text, false)?")
+            lines.append("let unk_decoded = tok.decode(unk_ids, false)?")
+            outputs += [
+                ("viterbi_ids", "viterbi_ids", "jvec_u32"),
+                ("viterbi_ids_special", "viterbi_ids_special", "jvec_u32"),
+                ("viterbi_roundtrip", "viterbi_roundtrip", "jstr"),
+                ("viterbi_dec_skip", "viterbi_dec_skip", "jstr"),
+                ("viterbi_dec_keep", "viterbi_dec_keep", "jstr"),
+                ("unk_ids", "unk_ids", "jvec_u32"),
+                ("unk_decoded", "unk_decoded", "jstr"),
+            ]
+        elif op == "tokenizer_hf_json_and_gguf_vocab":
+            hf_hx = str(inputs["hf_json"]).encode("utf-8").hex()
+            gguf_hx = str(inputs["gguf_hex"])
+            txt_hx = str(inputs["text"]).encode("utf-8").hex()
+            lines.append(f'let hf_raw = hex_to_bytes("{hf_hx}")?')
+            lines.append(f'let gguf_raw = hex_to_bytes("{gguf_hx}")?')
+            lines.append(f'let text = utf8_from_hex("{txt_hx}")?')
+            lines.append("let hf_tok = bml.tokenizer.load_hf_tokenizer_json(hf_raw.view_of())?")
+            lines.append("let gguf_tok = bml.tokenizer.load_gguf_tokenizer(gguf_raw.view_of())?")
+            lines.append("let hf_ids = hf_tok.encode(text, false)?")
+            lines.append("let gguf_ids = gguf_tok.encode(text, false)?")
+            lines.append("let hf_ids_special = hf_tok.encode(text, true)?")
+            lines.append("let gguf_ids_special = gguf_tok.encode(text, true)?")
+            lines.append("let hf_decoded = hf_tok.decode(hf_ids_special, true)?")
+            lines.append("let gguf_decoded = gguf_tok.decode(gguf_ids_special, true)?")
+            lines.append("let hf_decoded_keep = hf_tok.decode(hf_ids_special, false)?")
+            lines.append("let gguf_decoded_keep = gguf_tok.decode(gguf_ids_special, false)?")
+            lines.append(
+                "let parity_ok: u64 = if hf_ids == gguf_ids && hf_ids_special == gguf_ids_special && hf_tok.vocab_size() == gguf_tok.vocab_size() { 1u64 } else { 0u64 }"
+            )
+            outputs += [
+                ("hf_ids", "hf_ids", "jvec_u32"),
+                ("gguf_ids", "gguf_ids", "jvec_u32"),
+                ("hf_ids_special", "hf_ids_special", "jvec_u32"),
+                ("gguf_ids_special", "gguf_ids_special", "jvec_u32"),
+                ("hf_decoded", "hf_decoded", "jstr"),
+                ("gguf_decoded", "gguf_decoded", "jstr"),
+                ("hf_decoded_keep", "hf_decoded_keep", "jstr"),
+                ("gguf_decoded_keep", "gguf_decoded_keep", "jstr"),
+                ("parity_ok", "parity_ok", "ju64"),
+            ]
+        elif op == "llm_rope_interleaved_vs_neox":
+            seq_len = int(opts["seq_len"])
+            n_heads = int(opts["n_heads"])
+            head_dim = int(opts["head_dim"])
+            max_seq = int(opts["max_seq_len"])
+            start_pos = int(opts["start_pos"])
+            theta_v = flit(float(opts["rope_theta"]), "f64")
+            x_flat = ", ".join(flit(val, "f64") for val in flatten_nested(inputs["x"]["data"]))
+            lines.append(f"let x_raw: Vec<f64> = [{x_flat}]")
+            lines.append(f"let rope_n = bml.llm.RotaryEmbedding.new({head_dim}u64, {max_seq}u64, {theta_v}, .NeoX)?")
+            lines.append(f"let rope_i = bml.llm.RotaryEmbedding.new({head_dim}u64, {max_seq}u64, {theta_v}, .Interleaved)?")
+            lines.append(
+                f"let y_neox = bml.llm.RotaryEmbedding.apply(rope_n, x_raw.view_of(), {seq_len}u64, {n_heads}u64, {start_pos}u64)?"
+            )
+            lines.append(
+                f"let y_inter = bml.llm.RotaryEmbedding.apply(rope_i, x_raw.view_of(), {seq_len}u64, {n_heads}u64, {start_pos}u64)?"
+            )
+            lines.append(f"let rope_neox = bml.array.NdArray.from_vec_f64([{seq_len}u64, {n_heads}u64, {head_dim}u64], move y_neox)?")
+            lines.append(f"let rope_interleaved = bml.array.NdArray.from_vec_f64([{seq_len}u64, {n_heads}u64, {head_dim}u64], move y_inter)?")
+            outputs += [
+                ("rope_neox", "rope_neox", "jndarray"),
+                ("rope_interleaved", "rope_interleaved", "jndarray"),
+            ]
+        elif op == "llm_gqa_kv_cache_prefill_step_parity":
+            arch = json.dumps(str(opts["architecture"]))
+            vocab_sz = int(opts["vocab_size"])
+            hid = int(opts["hidden_size"])
+            inter = int(opts["intermediate_size"])
+            n_lay = int(opts["n_layers"])
+            n_h = int(opts["n_heads"])
+            n_kv = int(opts["n_kv_heads"])
+            hd = int(opts["head_dim"])
+            max_seq = int(opts["max_seq_len"])
+            eps_v = flit(float(opts["rms_norm_eps"]), "f64")
+            theta_v = flit(float(opts["rope_theta"]), "f64")
+            seed_v = int(opts["seed"])
+            p_toks = [int(x) for x in inputs["prompt_tokens"]["data"]]
+            s_toks = [int(x) for x in inputs["step_tokens"]["data"]]
+            all_toks = p_toks + s_toks
+            all_lit = ", ".join(f"{t}u64" for t in all_toks)
+            p_lit = ", ".join(f"{t}u64" for t in p_toks)
+            lines.append("let cfg = bml.llm.LlamaConfig {")
+            lines.append(f"    architecture: {arch},")
+            lines.append(f"    vocab_size: {vocab_sz}u64,")
+            lines.append(f"    hidden_size: {hid}u64,")
+            lines.append(f"    intermediate_size: {inter}u64,")
+            lines.append(f"    n_layers: {n_lay}u64,")
+            lines.append(f"    n_heads: {n_h}u64,")
+            lines.append(f"    n_kv_heads: {n_kv}u64,")
+            lines.append(f"    head_dim: {hd}u64,")
+            lines.append(f"    max_seq_len: {max_seq}u64,")
+            lines.append(f"    rms_norm_eps: {eps_v},")
+            lines.append(f"    rope_theta: {theta_v},")
+            lines.append("    rope_mode: .Interleaved,")
+            lines.append("    tie_word_embeddings: true,")
+            lines.append("    attention_bias: true,")
+            lines.append("}")
+            lines.append(f"let model = bml.llm.LlamaModel.new(cfg, {seed_v}u64)?")
+            lines.append(f"let pf_v = bml.llm.LlamaModel.forward_prefill(model, [{all_lit}])?")
+            lines.append(f"let prefill_logits = bml.array.Array.from_vec_f64({len(all_toks)}u64, {vocab_sz}u64, move pf_v)?")
+            lines.append("let cache = bml.llm.LlamaModel.new_kv_cache(model)?")
+            lines.append(f"let pfc_v = bml.llm.LlamaModel.forward_prefill_cached(model, [{p_lit}], mut cache)?")
+            lines.append(f"let prefill_cached_logits = bml.array.Array.from_vec_f64({len(p_toks)}u64, {vocab_sz}u64, move pfc_v)?")
+            lines.append(f"let st1_v = bml.llm.LlamaModel.forward_step(model, {s_toks[0]}u64, mut cache)?")
+            lines.append(f"let st2_v = bml.llm.LlamaModel.forward_step(model, {s_toks[1]}u64, mut cache)?")
+            lines.append("let step1_logits = bml.array.Vector.from_vec_f64(move st1_v)")
+            lines.append("let step2_logits = bml.array.Vector.from_vec_f64(move st2_v)")
+            outputs += [
+                ("prefill_logits", "prefill_logits", "jarray"),
+                ("prefill_cached_logits", "prefill_cached_logits", "jarray"),
+                ("step1_logits", "step1_logits", "jvec_f64"),
+                ("step2_logits", "step2_logits", "jvec_f64"),
+            ]
+        elif op == "llm_untied_head_and_rmsnorm":
+            arch = json.dumps(str(opts["architecture"]))
+            vocab_sz = int(opts["vocab_size"])
+            hid = int(opts["hidden_size"])
+            inter = int(opts["intermediate_size"])
+            n_lay = int(opts["n_layers"])
+            n_h = int(opts["n_heads"])
+            n_kv = int(opts["n_kv_heads"])
+            hd = int(opts["head_dim"])
+            max_seq = int(opts["max_seq_len"])
+            eps_v = flit(float(opts["rms_norm_eps"]), "f64")
+            theta_v = flit(float(opts["rope_theta"]), "f64")
+            seed_v = int(opts["seed"])
+            toks = [int(x) for x in inputs["tokens"]["data"]]
+            tok_lit = ", ".join(f"{t}u64" for t in toks)
+            rms_rows, rms_dim = [int(d) for d in inputs["x_rms"]["shape"]]
+            lines.append("let cfg = bml.llm.LlamaConfig {")
+            lines.append(f"    architecture: {arch},")
+            lines.append(f"    vocab_size: {vocab_sz}u64,")
+            lines.append(f"    hidden_size: {hid}u64,")
+            lines.append(f"    intermediate_size: {inter}u64,")
+            lines.append(f"    n_layers: {n_lay}u64,")
+            lines.append(f"    n_heads: {n_h}u64,")
+            lines.append(f"    n_kv_heads: {n_kv}u64,")
+            lines.append(f"    head_dim: {hd}u64,")
+            lines.append(f"    max_seq_len: {max_seq}u64,")
+            lines.append(f"    rms_norm_eps: {eps_v},")
+            lines.append(f"    rope_theta: {theta_v},")
+            lines.append("    rope_mode: .NeoX,")
+            lines.append("    tie_word_embeddings: false,")
+            lines.append("    attention_bias: false,")
+            lines.append("}")
+            lines.append(f"let model = bml.llm.LlamaModel.new(cfg, {seed_v}u64)?")
+            lines.append(f"let pf_v = bml.llm.LlamaModel.forward_prefill(model, [{tok_lit}])?")
+            lines.append(f"let prefill_logits = bml.array.Array.from_vec_f64({len(toks)}u64, {vocab_sz}u64, move pf_v)?")
+            lines.append(f"let rms = bml.llm.RmsNorm.from_weights({v['w_rms']}.to_f64_vec(), {eps_v})?")
+            lines.append(f"let x_rms_v = {v['x_rms']}.to_f64_vec()")
+            lines.append(f"let dy_rms_v = {v['dy_rms']}.to_f64_vec()")
+            lines.append(f"let rms_y_v = bml.llm.RmsNorm.forward(rms, x_rms_v.view_of(), {rms_rows}u64)?")
+            lines.append(f"let (rms_dx_v, rms_dw_v) = bml.llm.RmsNorm.backward(rms, x_rms_v.view_of(), dy_rms_v.view_of(), {rms_rows}u64)?")
+            lines.append(f"let rms_y = bml.array.Array.from_vec_f64({rms_rows}u64, {rms_dim}u64, move rms_y_v)?")
+            lines.append(f"let rms_dx = bml.array.Array.from_vec_f64({rms_rows}u64, {rms_dim}u64, move rms_dx_v)?")
+            lines.append("let rms_dw = bml.array.Vector.from_vec_f64(move rms_dw_v)")
+            outputs += [
+                ("prefill_logits", "prefill_logits", "jarray"),
+                ("rms_y", "rms_y", "jarray"),
+                ("rms_dx", "rms_dx", "jarray"),
+                ("rms_dw", "rms_dw", "jvec_f64"),
+            ]
+        elif op == "llm_gguf_q8_0_and_q4_0_model_parity":
+            gguf_hx = str(inputs["gguf_hex"])
+            p_toks = [int(x) for x in inputs["prompt_tokens"]["data"]]
+            st_tok = int(inputs["step_token"])
+            all_toks = p_toks + [st_tok]
+            all_lit = ", ".join(f"{t}u64" for t in all_toks)
+            p_lit = ", ".join(f"{t}u64" for t in p_toks)
+            lines.append(f'let raw = hex_to_bytes("{gguf_hx}")?')
+            lines.append("let model = bml.llm.LlamaModel.from_gguf(raw.view_of())?")
+            lines.append("let vocab_sz = model.config.vocab_size")
+            lines.append(f"let pf_v = bml.llm.LlamaModel.forward_prefill(model, [{all_lit}])?")
+            lines.append(f"let prefill_logits = bml.array.Array.from_vec_f64({len(all_toks)}u64, vocab_sz, move pf_v)?")
+            lines.append("let cache = bml.llm.LlamaModel.new_kv_cache(model)?")
+            lines.append(f"let pfc_v = bml.llm.LlamaModel.forward_prefill_cached(model, [{p_lit}], mut cache)?")
+            lines.append(f"let prefill_cached_logits = bml.array.Array.from_vec_f64({len(p_toks)}u64, vocab_sz, move pfc_v)?")
+            lines.append(f"let st_v = bml.llm.LlamaModel.forward_step(model, {st_tok}u64, mut cache)?")
+            lines.append("let step_logits = bml.array.Vector.from_vec_f64(move st_v)")
+            outputs += [
+                ("prefill_logits", "prefill_logits", "jarray"),
+                ("prefill_cached_logits", "prefill_cached_logits", "jarray"),
+                ("step_logits", "step_logits", "jvec_f64"),
+            ]
+        elif op == "llm_lora_adapter_forward_backward_merge":
+            rank = int(opts["rank"])
+            alpha_v = flit(float(opts["alpha"]), "f64")
+            lr_v = flit(float(opts["lr"]), "f64")
+            wd_v = flit(float(opts["weight_decay"]), "f64")
+            seed0 = int(opts["seed0"])
+            seed1 = int(opts["seed1"])
+            lines.append(
+                f"let (initial_out, loss_step0, loss_step1, unmerged_out, merged_out, lora_a0, lora_b0, base_frozen_ok) = run_lora_adapter_parity_case({v['X']}, {v['Y']}, {v['w0']}, {v['b0']}, {v['w1']}, {rank}u64, {alpha_v}, {lr_v}, {wd_v}, {seed0}u64, {seed1}u64)?"
+            )
+            outputs += [
+                ("initial_out", "initial_out", "jarray"),
+                ("loss_step0", "loss_step0", "jf64"),
+                ("loss_step1", "loss_step1", "jf64"),
+                ("unmerged_out", "unmerged_out", "jarray"),
+                ("merged_out", "merged_out", "jarray"),
+                ("lora_a0", "lora_a0", "jarray"),
+                ("lora_b0", "lora_b0", "jarray"),
+                ("base_frozen_ok", "base_frozen_ok", "ju64"),
+            ]
+        elif op == "llm_error_token_out_of_vocab":
+            vocab_sz = int(opts["vocab_size"])
+            toks = [int(x) for x in inputs["tokens"]["data"]]
+            tok_lit = ", ".join(f"{t}u64" for t in toks)
+            lines.append("let cfg = bml.llm.LlamaConfig {")
+            lines.append("    architecture: \"llama\",")
+            lines.append(f"    vocab_size: {vocab_sz}u64,")
+            lines.append("    hidden_size: 8u64,")
+            lines.append("    intermediate_size: 16u64,")
+            lines.append("    n_layers: 1u64,")
+            lines.append("    n_heads: 2u64,")
+            lines.append("    n_kv_heads: 2u64,")
+            lines.append("    head_dim: 4u64,")
+            lines.append("    max_seq_len: 8u64,")
+            lines.append("    rms_norm_eps: 1.0e-5f64,")
+            lines.append("    rope_theta: 10000.0f64,")
+            lines.append("    rope_mode: .NeoX,")
+            lines.append("    tie_word_embeddings: true,")
+            lines.append("    attention_bias: false,")
+            lines.append("}")
+            lines.append("let model = bml.llm.LlamaModel.new(cfg, 123u64)?")
+            lines.append(f"let _ = bml.llm.LlamaModel.forward_prefill(model, [{tok_lit}])?")
+        elif op == "tokenizer_error_malformed_hf_json":
+            bad_hx = str(inputs["malformed_json"]).encode("utf-8").hex()
+            lines.append(f'let bad_raw = hex_to_bytes("{bad_hx}")?')
+            lines.append("let _ = bml.tokenizer.load_hf_tokenizer_json(bad_raw.view_of())?")
         else:
             raise ValueError(f"unsupported torch operation {op}")
     elif module == "statsmodels":
@@ -5813,6 +6115,95 @@ pub fn run_tensor_backend_parity_case(
     (logits, loss, grad_cw, grad_lw, upd_lw, rm_vec, rv_vec, pci_cnt, scaler_ok)
 }
 
+pub fn utf8_from_hex(h: str) -> str fails { bml.core.Error } {
+    let raw = hex_to_bytes(h)?
+    try {
+        std.text.from_utf8_slice(raw.view_of())?
+    } catch {
+        std.Malformed { .. } => fail bml.core.Error.InvalidFormat
+    }
+}
+
+pub fn run_lora_adapter_parity_case(
+    x_arr: bml.array.Array,
+    y_arr: bml.array.Array,
+    w0_arr: bml.array.Array,
+    b0_vec: bml.array.Vector,
+    w1_arr: bml.array.Array,
+    rank: u64,
+    alpha: f64,
+    lr: f64,
+    wd: f64,
+    seed0: u64,
+    seed1: u64,
+) -> (
+    bml.array.Array,
+    f64,
+    f64,
+    bml.array.Array,
+    bml.array.Array,
+    bml.array.Array,
+    bml.array.Array,
+    u64,
+) fails { bml.core.Error } {
+    provide { bml.torch.CpuTensorBackend(bml.torch.MixedPrecisionConfig.fp32()) } {
+        let x_v = x_arr.to_f64_vec()
+        let y_v = y_arr.to_f64_vec()
+        let w0_v = w0_arr.to_f64_vec()
+        let b0_v = b0_vec.to_f64_vec()
+        let w1_v = w1_arr.to_f64_vec()
+        let x_id = bml.torch.TensorBackend.input_nd(bml.torch.TensorShape.d2(3u64, 6u64)?, x_v.view_of())?
+        let y_id = bml.torch.TensorBackend.input_nd(bml.torch.TensorShape.d2(3u64, 3u64)?, y_v.view_of())?
+        let cfg = bml.llm.LoraConfig.new(rank, alpha)?
+        let adapter = bml.llm.LoraAdapter.new(cfg)?
+        let l0 = bml.llm.LoraAdapter.add_linear(mut adapter, "blk.0.q_proj", w0_v.view_of(), .Some(b0_v.view_of()), 6u64, 4u64, seed0)?
+        let l1 = bml.llm.LoraAdapter.add_linear(mut adapter, "blk.0.o_proj", w1_v.view_of(), .None, 4u64, 3u64, seed1)?
+        let mark = bml.torch.TensorBackend.mark_tape()
+
+        let init_h = bml.torch.TensorBackend.silu(bml.llm.LoraAdapter.forward_layer(adapter, l0, x_id, .Eval, 0u64)?)?
+        let init_id = bml.llm.LoraAdapter.forward_layer(adapter, l1, init_h, .Eval, 0u64)?
+        let init_out = bml.array.Array.from_vec_f64(3u64, 3u64, bml.torch.TensorBackend.read_f64_vec(init_id)?)?
+        bml.torch.TensorBackend.truncate_tape(mark)
+
+        let params = bml.llm.LoraAdapter.parameters(adapter)
+        let h0 = bml.torch.TensorBackend.silu(bml.llm.LoraAdapter.forward_layer(adapter, l0, x_id, .Train, 0u64)?)?
+        let o0 = bml.llm.LoraAdapter.forward_layer(adapter, l1, h0, .Train, 0u64)?
+        let loss0_id = bml.torch.TensorBackend.mse(o0, y_id)?
+        let loss0 = bml.torch.TensorBackend.read_f64_vec(loss0_id)?[0]
+        bml.torch.TensorBackend.backward(loss0_id)?
+        bml.torch.TensorBackend.adamw_step_group(params.view_of(), lr, 0.9f64, 0.999f64, 1.0e-8f64, wd)?
+        bml.torch.TensorBackend.truncate_tape(mark)
+
+        let h1 = bml.torch.TensorBackend.silu(bml.llm.LoraAdapter.forward_layer(adapter, l0, x_id, .Train, 1u64)?)?
+        let o1 = bml.llm.LoraAdapter.forward_layer(adapter, l1, h1, .Train, 1u64)?
+        let loss1_id = bml.torch.TensorBackend.mse(o1, y_id)?
+        let loss1 = bml.torch.TensorBackend.read_f64_vec(loss1_id)?[0]
+        bml.torch.TensorBackend.backward(loss1_id)?
+        bml.torch.TensorBackend.adamw_step_group(params.view_of(), lr, 0.9f64, 0.999f64, 1.0e-8f64, wd)?
+        bml.torch.TensorBackend.truncate_tape(mark)
+
+        let w0_after = bml.torch.TensorBackend.read_f64_vec(adapter.layers[0].base_weight)?
+        let w1_after = bml.torch.TensorBackend.read_f64_vec(adapter.layers[1].base_weight)?
+        let base_frozen_ok: u64 = if w0_after == w0_v && w1_after == w1_v { 1u64 } else { 0u64 }
+
+        let la0 = bml.array.Array.from_vec_f64(6u64, rank, bml.torch.TensorBackend.read_f64_vec(adapter.layers[0].lora_a)?)?
+        let lb0 = bml.array.Array.from_vec_f64(rank, 4u64, bml.torch.TensorBackend.read_f64_vec(adapter.layers[0].lora_b)?)?
+
+        let hu = bml.torch.TensorBackend.silu(bml.llm.LoraAdapter.forward_layer(adapter, l0, x_id, .Eval, 0u64)?)?
+        let ou = bml.llm.LoraAdapter.forward_layer(adapter, l1, hu, .Eval, 0u64)?
+        let unmerged_out = bml.array.Array.from_vec_f64(3u64, 3u64, bml.torch.TensorBackend.read_f64_vec(ou)?)?
+        bml.torch.TensorBackend.truncate_tape(mark)
+
+        bml.llm.LoraAdapter.merge_into_base(mut adapter)?
+        let hm = bml.torch.TensorBackend.silu(bml.llm.LoraAdapter.forward_layer(adapter, l0, x_id, .Eval, 0u64)?)?
+        let om = bml.llm.LoraAdapter.forward_layer(adapter, l1, hm, .Eval, 0u64)?
+        let merged_out = bml.array.Array.from_vec_f64(3u64, 3u64, bml.torch.TensorBackend.read_f64_vec(om)?)?
+        bml.torch.TensorBackend.truncate_tape(mark)
+
+        (init_out, loss0, loss1, unmerged_out, merged_out, la0, lb0, base_frozen_ok)
+    }
+}
+
 pub fn jstr(s: str) -> str {
     std.json.encode<str>(s)
 }
@@ -5942,6 +6333,16 @@ pub fn jvec_f64(v: bml.array.Vector) -> str {
     for i in 0..v.len() {
         if i > 0 { out.push(", ") }
         out.push(jf64(v.get(i) ?? 0.0))
+    }
+    out.push("]")
+    out
+}
+
+pub fn jvec_u32(v: Vec<u32>) -> str {
+    let out = "["
+    for i in 0..v.len() {
+        if i > 0 { out.push(", ") }
+        std.text.push_u64(mut out, v[i].to_u64())
     }
     out.push("]")
     out

@@ -1,0 +1,156 @@
+{
+  "schema": "bml.conformance.v2",
+  "id": "torch/tokenizer_unigram_viterbi_dp",
+  "module": "torch",
+  "upstream": {
+    "package": "torch",
+    "version": "2.16.0+cpu",
+    "function": "torch.tensor"
+  },
+  "operation": "tokenizer_unigram_viterbi_dp",
+  "inputs": {
+    "viterbi_text": "hello world abcd",
+    "unk_text": "hello z world"
+  },
+  "options": {
+    "vocab": [
+      "<unk>",
+      "<s>",
+      "</s>",
+      "\u2581",
+      "h",
+      "e",
+      "l",
+      "o",
+      "w",
+      "r",
+      "d",
+      "a",
+      "b",
+      "c",
+      "lo",
+      "rld",
+      "\u2581hel",
+      "\u2581hello",
+      "\u2581wo",
+      "\u2581world",
+      "\u2581a",
+      "\u2581ab",
+      "cd",
+      "bcd"
+    ],
+    "scores": [
+      0.0,
+      0.0,
+      0.0,
+      -5.0,
+      -6.0,
+      -6.0,
+      -6.0,
+      -6.0,
+      -6.0,
+      -6.0,
+      -6.0,
+      -6.0,
+      -6.0,
+      -6.0,
+      -2.5,
+      -0.4,
+      -2.5,
+      -1.0,
+      -0.4,
+      -2.0,
+      -1.5,
+      -1.0,
+      -3.0,
+      -0.5
+    ],
+    "bos_id": 1,
+    "eos_id": 2,
+    "unk_id": 0,
+    "add_dummy_prefix": true
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "viterbi_ids": {
+        "dtype": "i64",
+        "shape": [
+          5
+        ],
+        "data": [
+          17,
+          18,
+          15,
+          20,
+          23
+        ]
+      },
+      "viterbi_ids_special": {
+        "dtype": "i64",
+        "shape": [
+          7
+        ],
+        "data": [
+          1,
+          17,
+          18,
+          15,
+          20,
+          23,
+          2
+        ]
+      },
+      "viterbi_roundtrip": "hello world abcd",
+      "viterbi_dec_skip": "hello world abcd",
+      "viterbi_dec_keep": "<s>hello world abcd</s>",
+      "unk_ids": {
+        "dtype": "i64",
+        "shape": [
+          5
+        ],
+        "data": [
+          17,
+          3,
+          0,
+          18,
+          15
+        ]
+      },
+      "unk_decoded": "hello <unk> world"
+    }
+  },
+  "comparators": {
+    "viterbi_ids": {
+      "kind": "int_exact"
+    },
+    "viterbi_ids_special": {
+      "kind": "int_exact"
+    },
+    "viterbi_roundtrip": {
+      "kind": "exact"
+    },
+    "viterbi_dec_skip": {
+      "kind": "exact"
+    },
+    "viterbi_dec_keep": {
+      "kind": "exact"
+    },
+    "unk_ids": {
+      "kind": "int_exact"
+    },
+    "unk_decoded": {
+      "kind": "exact"
+    }
+  },
+  "tolerance": {
+    "rtol": 0.0,
+    "atol": 0.0
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_p6_llm_tok.py",
+    "recipe": "SentencePiece Unigram exact Viterbi DP segmentation (beating greedy left-to-right on 'world' and 'abcd'), metaspace U+2581 prefix round-trip, and <unk> fallback.",
+    "notes": "Generated on runtime torch 2.14.1+cu130.",
+    "generated_on": "2026-12-23"
+  }
+}

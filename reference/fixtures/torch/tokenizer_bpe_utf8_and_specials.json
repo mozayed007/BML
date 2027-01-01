@@ -1,0 +1,237 @@
+{
+  "schema": "bml.conformance.v2",
+  "id": "torch/tokenizer_bpe_utf8_and_specials",
+  "module": "torch",
+  "upstream": {
+    "package": "torch",
+    "version": "2.16.0+cpu",
+    "function": "torch.tensor"
+  },
+  "operation": "tokenizer_bpe_utf8_and_specials",
+  "inputs": {
+    "ascii_text": "hello world BML",
+    "utf8_text": "\u0645\u0631\u062d\u0628\u0627 \ud83c\udf0d hello world \ud83d\ude80",
+    "special_text": "hello<|sep_long|>\u0645\u0631\u062d\u0628\u0627<|sep|> world"
+  },
+  "options": {
+    "extra_vocab": [
+      "he",
+      "ll",
+      "hell",
+      "hello",
+      "\u0120w",
+      "\u0120wo",
+      "\u0120wor",
+      "\u0120worl",
+      "\u0120world",
+      "\u0120B",
+      "\u0120BM",
+      "\u0120BML",
+      "\u00d9\u0127",
+      "\u00d8\u00b1",
+      "\u00d9\u0127\u00d8\u00b1",
+      "<|bos|>",
+      "<|eos|>",
+      "<|unk|>",
+      "<|sep|>",
+      "<|sep_long|>"
+    ],
+    "merges": [
+      [
+        "h",
+        "e"
+      ],
+      [
+        "l",
+        "l"
+      ],
+      [
+        "he",
+        "ll"
+      ],
+      [
+        "hell",
+        "o"
+      ],
+      [
+        "\u0120",
+        "w"
+      ],
+      [
+        "\u0120w",
+        "o"
+      ],
+      [
+        "\u0120wo",
+        "r"
+      ],
+      [
+        "\u0120wor",
+        "l"
+      ],
+      [
+        "\u0120worl",
+        "d"
+      ],
+      [
+        "\u0120",
+        "B"
+      ],
+      [
+        "\u0120B",
+        "M"
+      ],
+      [
+        "\u0120BM",
+        "L"
+      ],
+      [
+        "\u00d9",
+        "\u0127"
+      ],
+      [
+        "\u00d8",
+        "\u00b1"
+      ],
+      [
+        "\u00d9\u0127",
+        "\u00d8\u00b1"
+      ]
+    ],
+    "specials": [
+      [
+        274,
+        "<|sep|>"
+      ],
+      [
+        275,
+        "<|sep_long|>"
+      ]
+    ],
+    "bos_id": 271,
+    "eos_id": 272,
+    "unk_id": 273
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "ascii_ids": {
+        "dtype": "i64",
+        "shape": [
+          3
+        ],
+        "data": [
+          259,
+          264,
+          267
+        ]
+      },
+      "ascii_ids_special": {
+        "dtype": "i64",
+        "shape": [
+          5
+        ],
+        "data": [
+          271,
+          259,
+          264,
+          267,
+          272
+        ]
+      },
+      "ascii_dec_skip": "hello world BML",
+      "ascii_dec_keep": "<|bos|>hello world BML<|eos|>",
+      "utf8_ids": {
+        "dtype": "i64",
+        "shape": [
+          20
+        ],
+        "data": [
+          270,
+          216,
+          173,
+          216,
+          168,
+          216,
+          167,
+          32,
+          240,
+          159,
+          140,
+          141,
+          32,
+          259,
+          264,
+          32,
+          240,
+          159,
+          154,
+          128
+        ]
+      },
+      "utf8_roundtrip": "\u0645\u0631\u062d\u0628\u0627 \ud83c\udf0d hello world \ud83d\ude80",
+      "special_ids": {
+        "dtype": "i64",
+        "shape": [
+          13
+        ],
+        "data": [
+          271,
+          259,
+          275,
+          270,
+          216,
+          173,
+          216,
+          168,
+          216,
+          167,
+          274,
+          264,
+          272
+        ]
+      },
+      "special_dec_skip": "hello\u0645\u0631\u062d\u0628\u0627 world",
+      "special_dec_keep": "<|bos|>hello<|sep_long|>\u0645\u0631\u062d\u0628\u0627<|sep|> world<|eos|>"
+    }
+  },
+  "comparators": {
+    "ascii_ids": {
+      "kind": "int_exact"
+    },
+    "ascii_ids_special": {
+      "kind": "int_exact"
+    },
+    "ascii_dec_skip": {
+      "kind": "exact"
+    },
+    "ascii_dec_keep": {
+      "kind": "exact"
+    },
+    "utf8_ids": {
+      "kind": "int_exact"
+    },
+    "utf8_roundtrip": {
+      "kind": "exact"
+    },
+    "special_ids": {
+      "kind": "int_exact"
+    },
+    "special_dec_skip": {
+      "kind": "exact"
+    },
+    "special_dec_keep": {
+      "kind": "exact"
+    }
+  },
+  "tolerance": {
+    "rtol": 0.0,
+    "atol": 0.0
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_p6_llm_tok.py",
+    "recipe": "Byte-Level BPE encode/decode across ASCII, multibyte UTF-8 (Arabic + emoji), and overlapping special tokens with add_special_tokens and skip_special_tokens toggles.",
+    "notes": "Generated on runtime torch 2.14.1+cu130.",
+    "generated_on": "2026-12-23"
+  }
+}

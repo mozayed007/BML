@@ -1,0 +1,41 @@
+{
+  "schema": "bml.conformance.v2",
+  "id": "torch/llm_error_token_out_of_vocab",
+  "module": "torch",
+  "upstream": {
+    "package": "torch",
+    "version": "2.16.0+cpu",
+    "function": "torch.nn.functional.embedding"
+  },
+  "operation": "llm_error_token_out_of_vocab",
+  "inputs": {
+    "tokens": {
+      "dtype": "i64",
+      "shape": [
+        2
+      ],
+      "data": [
+        1,
+        8
+      ]
+    }
+  },
+  "options": {
+    "vocab_size": 8
+  },
+  "expected": {
+    "status": "error",
+    "error_category": "IndexOutOfBounds"
+  },
+  "comparators": {},
+  "tolerance": {
+    "rtol": 0.0,
+    "atol": 0.0
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_p6_llm_tok.py",
+    "recipe": "LlamaModel.forward_prefill rejects token_id >= vocab_size (8 >= 8) with IndexOutOfBounds.",
+    "notes": "Adversarial out-of-vocab token bounds check (torch 2.14.1+cu130).",
+    "generated_on": "2026-12-23"
+  }
+}

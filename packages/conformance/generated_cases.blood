@@ -752,6 +752,95 @@ pub fn run_tensor_backend_parity_case(
     (logits, loss, grad_cw, grad_lw, upd_lw, rm_vec, rv_vec, pci_cnt, scaler_ok)
 }
 
+pub fn utf8_from_hex(h: str) -> str fails { bml.core.Error } {
+    let raw = hex_to_bytes(h)?
+    try {
+        std.text.from_utf8_slice(raw.view_of())?
+    } catch {
+        std.Malformed { .. } => fail bml.core.Error.InvalidFormat
+    }
+}
+
+pub fn run_lora_adapter_parity_case(
+    x_arr: bml.array.Array,
+    y_arr: bml.array.Array,
+    w0_arr: bml.array.Array,
+    b0_vec: bml.array.Vector,
+    w1_arr: bml.array.Array,
+    rank: u64,
+    alpha: f64,
+    lr: f64,
+    wd: f64,
+    seed0: u64,
+    seed1: u64,
+) -> (
+    bml.array.Array,
+    f64,
+    f64,
+    bml.array.Array,
+    bml.array.Array,
+    bml.array.Array,
+    bml.array.Array,
+    u64,
+) fails { bml.core.Error } {
+    provide { bml.torch.CpuTensorBackend(bml.torch.MixedPrecisionConfig.fp32()) } {
+        let x_v = x_arr.to_f64_vec()
+        let y_v = y_arr.to_f64_vec()
+        let w0_v = w0_arr.to_f64_vec()
+        let b0_v = b0_vec.to_f64_vec()
+        let w1_v = w1_arr.to_f64_vec()
+        let x_id = bml.torch.TensorBackend.input_nd(bml.torch.TensorShape.d2(3u64, 6u64)?, x_v.view_of())?
+        let y_id = bml.torch.TensorBackend.input_nd(bml.torch.TensorShape.d2(3u64, 3u64)?, y_v.view_of())?
+        let cfg = bml.llm.LoraConfig.new(rank, alpha)?
+        let adapter = bml.llm.LoraAdapter.new(cfg)?
+        let l0 = bml.llm.LoraAdapter.add_linear(mut adapter, "blk.0.q_proj", w0_v.view_of(), .Some(b0_v.view_of()), 6u64, 4u64, seed0)?
+        let l1 = bml.llm.LoraAdapter.add_linear(mut adapter, "blk.0.o_proj", w1_v.view_of(), .None, 4u64, 3u64, seed1)?
+        let mark = bml.torch.TensorBackend.mark_tape()
+
+        let init_h = bml.torch.TensorBackend.silu(bml.llm.LoraAdapter.forward_layer(adapter, l0, x_id, .Eval, 0u64)?)?
+        let init_id = bml.llm.LoraAdapter.forward_layer(adapter, l1, init_h, .Eval, 0u64)?
+        let init_out = bml.array.Array.from_vec_f64(3u64, 3u64, bml.torch.TensorBackend.read_f64_vec(init_id)?)?
+        bml.torch.TensorBackend.truncate_tape(mark)
+
+        let params = bml.llm.LoraAdapter.parameters(adapter)
+        let h0 = bml.torch.TensorBackend.silu(bml.llm.LoraAdapter.forward_layer(adapter, l0, x_id, .Train, 0u64)?)?
+        let o0 = bml.llm.LoraAdapter.forward_layer(adapter, l1, h0, .Train, 0u64)?
+        let loss0_id = bml.torch.TensorBackend.mse(o0, y_id)?
+        let loss0 = bml.torch.TensorBackend.read_f64_vec(loss0_id)?[0]
+        bml.torch.TensorBackend.backward(loss0_id)?
+        bml.torch.TensorBackend.adamw_step_group(params.view_of(), lr, 0.9f64, 0.999f64, 1.0e-8f64, wd)?
+        bml.torch.TensorBackend.truncate_tape(mark)
+
+        let h1 = bml.torch.TensorBackend.silu(bml.llm.LoraAdapter.forward_layer(adapter, l0, x_id, .Train, 1u64)?)?
+        let o1 = bml.llm.LoraAdapter.forward_layer(adapter, l1, h1, .Train, 1u64)?
+        let loss1_id = bml.torch.TensorBackend.mse(o1, y_id)?
+        let loss1 = bml.torch.TensorBackend.read_f64_vec(loss1_id)?[0]
+        bml.torch.TensorBackend.backward(loss1_id)?
+        bml.torch.TensorBackend.adamw_step_group(params.view_of(), lr, 0.9f64, 0.999f64, 1.0e-8f64, wd)?
+        bml.torch.TensorBackend.truncate_tape(mark)
+
+        let w0_after = bml.torch.TensorBackend.read_f64_vec(adapter.layers[0].base_weight)?
+        let w1_after = bml.torch.TensorBackend.read_f64_vec(adapter.layers[1].base_weight)?
+        let base_frozen_ok: u64 = if w0_after == w0_v && w1_after == w1_v { 1u64 } else { 0u64 }
+
+        let la0 = bml.array.Array.from_vec_f64(6u64, rank, bml.torch.TensorBackend.read_f64_vec(adapter.layers[0].lora_a)?)?
+        let lb0 = bml.array.Array.from_vec_f64(rank, 4u64, bml.torch.TensorBackend.read_f64_vec(adapter.layers[0].lora_b)?)?
+
+        let hu = bml.torch.TensorBackend.silu(bml.llm.LoraAdapter.forward_layer(adapter, l0, x_id, .Eval, 0u64)?)?
+        let ou = bml.llm.LoraAdapter.forward_layer(adapter, l1, hu, .Eval, 0u64)?
+        let unmerged_out = bml.array.Array.from_vec_f64(3u64, 3u64, bml.torch.TensorBackend.read_f64_vec(ou)?)?
+        bml.torch.TensorBackend.truncate_tape(mark)
+
+        bml.llm.LoraAdapter.merge_into_base(mut adapter)?
+        let hm = bml.torch.TensorBackend.silu(bml.llm.LoraAdapter.forward_layer(adapter, l0, x_id, .Eval, 0u64)?)?
+        let om = bml.llm.LoraAdapter.forward_layer(adapter, l1, hm, .Eval, 0u64)?
+        let merged_out = bml.array.Array.from_vec_f64(3u64, 3u64, bml.torch.TensorBackend.read_f64_vec(om)?)?
+        bml.torch.TensorBackend.truncate_tape(mark)
+
+        (init_out, loss0, loss1, unmerged_out, merged_out, la0, lb0, base_frozen_ok)
+    }
+}
+
 pub fn jstr(s: str) -> str {
     std.json.encode<str>(s)
 }
@@ -881,6 +970,16 @@ pub fn jvec_f64(v: bml.array.Vector) -> str {
     for i in 0..v.len() {
         if i > 0 { out.push(", ") }
         out.push(jf64(v.get(i) ?? 0.0))
+    }
+    out.push("]")
+    out
+}
+
+pub fn jvec_u32(v: Vec<u32>) -> str {
+    let out = "["
+    for i in 0..v.len() {
+        if i > 0 { out.push(", ") }
+        std.text.push_u64(mut out, v[i].to_u64())
     }
     out.push("]")
     out
@@ -1227,6 +1326,12 @@ pub fn case_ids() -> Vec<str> {
     ids.push("torch/layer_norm")
     ids.push("torch/layer_norm_affine")
     ids.push("torch/linear_forward")
+    ids.push("torch/llm_error_token_out_of_vocab")
+    ids.push("torch/llm_gguf_q8_0_and_q4_0_model_parity")
+    ids.push("torch/llm_gqa_kv_cache_prefill_step_parity")
+    ids.push("torch/llm_lora_adapter_forward_backward_merge")
+    ids.push("torch/llm_rope_interleaved_vs_neox")
+    ids.push("torch/llm_untied_head_and_rmsnorm")
     ids.push("torch/log_forward")
     ids.push("torch/lstm_seq_backward")
     ids.push("torch/matmul_2x3_3x2")
@@ -1261,6 +1366,10 @@ pub fn case_ids() -> Vec<str> {
     ids.push("torch/sum_axis0")
     ids.push("torch/tanh")
     ids.push("torch/tensor_backend_mlp_conv_grad_scaler")
+    ids.push("torch/tokenizer_bpe_utf8_and_specials")
+    ids.push("torch/tokenizer_error_malformed_hf_json")
+    ids.push("torch/tokenizer_hf_json_and_gguf_vocab")
+    ids.push("torch/tokenizer_unigram_viterbi_dp")
     ids.push("torch/transformer_encoder_layer_backward")
     ids.push("torch/transpose_forward")
     ids.push("frame/bsqlite_sql_queries")
@@ -7102,6 +7211,213 @@ priv fn safe_case_74e99e83_torch_linear_forward() -> str {
     try { case_74e99e83_torch_linear_forward()? } catch { e => case_error("torch/linear_forward", error_variant(e)) }
 }
 
+priv fn case_5a873850_torch_llm_error_token_out_of_vocab() -> str fails { bml.core.Error } {
+    let cfg = bml.llm.LlamaConfig {
+        architecture: "llama",
+        vocab_size: 8u64,
+        hidden_size: 8u64,
+        intermediate_size: 16u64,
+        n_layers: 1u64,
+        n_heads: 2u64,
+        n_kv_heads: 2u64,
+        head_dim: 4u64,
+        max_seq_len: 8u64,
+        rms_norm_eps: 1.0e-5f64,
+        rope_theta: 10000.0f64,
+        rope_mode: .NeoX,
+        tie_word_embeddings: true,
+        attention_bias: false,
+    }
+    let model = bml.llm.LlamaModel.new(cfg, 123u64)?
+    let _ = bml.llm.LlamaModel.forward_prefill(model, [1u64, 8u64])?
+    case_ok("torch/llm_error_token_out_of_vocab", "{}")
+}
+priv fn safe_case_5a873850_torch_llm_error_token_out_of_vocab() -> str {
+    try { case_5a873850_torch_llm_error_token_out_of_vocab()? } catch { e => case_error("torch/llm_error_token_out_of_vocab", error_variant(e)) }
+}
+
+priv fn case_f31a910b_torch_llm_gguf_q8_0_and_q4_0_model_parity() -> str fails { bml.core.Error } {
+    let raw = hex_to_bytes("47475546030000000c000000000000000900000000000000140000000000000067656e6572616c2e6172636869746563747572650800000005000000000000006c6c616d6111000000000000006c6c616d612e626c6f636b5f636f756e74040000000100000016000000000000006c6c616d612e656d62656464696e675f6c656e677468040000002000000019000000000000006c6c616d612e666565645f666f72776172645f6c656e67746804000000200000001a000000000000006c6c616d612e617474656e74696f6e2e686561645f636f756e7404000000040000001d000000000000006c6c616d612e617474656e74696f6e2e686561645f636f756e745f6b76040000000200000014000000000000006c6c616d612e636f6e746578745f6c656e677468040000001000000026000000000000006c6c616d612e617474656e74696f6e2e6c617965725f6e6f726d5f726d735f657073696c6f6e06000000acc5273714000000000000006c6c616d612e726f70652e667265715f626173650600000000401c461100000000000000746f6b656e5f656d62642e776569676874020000002000000000000000080000000000000008000000000000000000000012000000000000006f75747075745f6e6f726d2e7765696768740100000020000000000000000000000020010000000000000d000000000000006f75747075742e776569676874020000002000000000000000080000000000000008000000a0010000000000001600000000000000626c6b2e302e6174746e5f6e6f726d2e77656967687401000000200000000000000000000000c0020000000000001300000000000000626c6b2e302e6174746e5f712e77656967687402000000200000000000000020000000000000000800000040030000000000001300000000000000626c6b2e302e6174746e5f6b2e77656967687402000000200000000000000010000000000000000200000080070000000000001300000000000000626c6b2e302e6174746e5f762e776569676874020000002000000000000000100000000000000002000000a0080000000000001800000000000000626c6b2e302e6174746e5f6f75747075742e776569676874020000002000000000000000200000000000000008000000c0090000000000001500000000000000626c6b2e302e66666e5f6e6f726d2e77656967687401000000200000000000000000000000000e0000000000001500000000000000626c6b2e302e66666e5f676174652e776569676874020000002000000000000000200000000000000002000000800e0000000000001300000000000000626c6b2e302e66666e5f75702e776569676874020000002000000000000000200000000000000002000000c0100000000000001500000000000000626c6b2e302e66666e5f646f776e2e7765696768740200000020000000000000002000000000000000080000000013000000000000000000000000b0f904f6010cfe09fb06f803f5000bfd08fa05f702f4ff0afc07f904f6010cfe09002c0afc07f904f6010cfe09fb06f803f5000bfd08fa05f702f4ff0afc07f904f60100ac02f4ff0afc07f904f6010cfe09fb06f803f5000bfd08fa05f702f4ff0afc07f90028fa05f702f4ff0afc07f904f6010cfe09fb06f803f5000bfd08fa05f702f4ff0a00a80bfd08fa05f702f4ff0afc07f904f6010cfe09fb06f803f5000bfd08fa05f702003003f5000bfd08fa05f702f4ff0afc07f904f6010cfe09fb06f803f5000bfd08fa00b0fb06f803f5000bfd08fa05f702f4ff0afc07f904f6010cfe09fb06f803f5000b002c0cfe09fb06f803f5000bfd08fa05f702f4ff0afc07f904f6010cfe09fb06f803000000000000000000000000000000005555753fc7719c3f8ee3783fe4389e3fc7717c3f0000a03f0000803f0000403f1cc7813f398e433f398e833f721c473f5555853fabaa4a3f721c873fe4384e3f8ee3883f1cc7513fabaa8a3f5555553fc7718c3f8ee3583fe4388e3fc7715c3f0000903f0000603f1cc7913f398e633f398e933f721c673f5555953fabaa6a3f00ac07f904f6010cfe09fb06f803f5000bfd08fa05f702f4ff0afc07f904f6010cfe0028ff0afc07f904f6010cfe09fb06f803f5000bfd08fa05f702f4ff0afc07f904f600a8f702f4ff0afc07f904f6010cfe09fb06f803f5000bfd08fa05f702f4ff0afc07003008fa05f702f4ff0afc07f904f6010cfe09fb06f803f5000bfd08fa05f702f4ff00b0000bfd08fa05f702f4ff0afc07f904f6010cfe09fb06f803f5000bfd08fa05f7002cf803f5000bfd08fa05f702f4ff0afc07f904f6010cfe09fb06f803f5000bfd0800ac09fb06f803f5000bfd08fa05f702f4ff0afc07f904f6010cfe09fb06f803f5000028010cfe09fb06f803f5000bfd08fa05f702f4ff0afc07f904f6010cfe09fb06f8000000000000000000000000000000005555953fabaa6a3f721c973fe4386e3f8ee3983f1cc7713fabaa9a3f5555753fc7719c3f8ee3783fe4389e3fc7717c3f0000a03f0000803f0000403f1cc7813f398e433f398e833f721c473f5555853fabaa4a3f721c873fe4384e3f8ee3883f1cc7513fabaa8a3f5555553fc7718c3f8ee3583fe4388e3fc7715c3f0000903f00b00afc07f904f6010cfe09fb06f803f5000bfd08fa05f702f4ff0afc07f904f601002c02f4ff0afc07f904f6010cfe09fb06f803f5000bfd08fa05f702f4ff0afc07f900acfa05f702f4ff0afc07f904f6010cfe09fb06f803f5000bfd08fa05f702f4ff0a00280bfd08fa05f702f4ff0afc07f904f6010cfe09fb06f803f5000bfd08fa05f70200a803f5000bfd08fa05f702f4ff0afc07f904f6010cfe09fb06f803f5000bfd08fa0030fb06f803f5000bfd08fa05f702f4ff0afc07f904f6010cfe09fb06f803f5000b00b00cfe09fb06f803f5000bfd08fa05f702f4ff0afc07f904f6010cfe09fb06f803002c04f6010cfe09fb06f803f5000bfd08fa05f702f4ff0afc07f904f6010cfe09fb00acfc07f904f6010cfe09fb06f803f5000bfd08fa05f702f4ff0afc07f904f6010c0028f4ff0afc07f904f6010cfe09fb06f803f5000bfd08fa05f702f4ff0afc07f90400a805f702f4ff0afc07f904f6010cfe09fb06f803f5000bfd08fa05f702f4ff0afc0030fd08fa05f702f4ff0afc07f904f6010cfe09fb06f803f5000bfd08fa05f702f400b0f5000bfd08fa05f702f4ff0afc07f904f6010cfe09fb06f803f5000bfd08fa05002c06f803f5000bfd08fa05f702f4ff0afc07f904f6010cfe09fb06f803f5000bfd00acfe09fb06f803f5000bfd08fa05f702f4ff0afc07f904f6010cfe09fb06f803f50028f6010cfe09fb06f803f5000bfd08fa05f702f4ff0afc07f904f6010cfe09fb0600a807f904f6010cfe09fb06f803f5000bfd08fa05f702f4ff0afc07f904f6010cfe0030ff0afc07f904f6010cfe09fb06f803f5000bfd08fa05f702f4ff0afc07f904f600b0f702f4ff0afc07f904f6010cfe09fb06f803f5000bfd08fa05f702f4ff0afc07002c08fa05f702f4ff0afc07f904f6010cfe09fb06f803f5000bfd08fa05f702f4ff00ac000bfd08fa05f702f4ff0afc07f904f6010cfe09fb06f803f5000bfd08fa05f70028f803f5000bfd08fa05f702f4ff0afc07f904f6010cfe09fb06f803f5000bfd0800a809fb06f803f5000bfd08fa05f702f4ff0afc07f904f6010cfe09fb06f803f5000030010cfe09fb06f803f5000bfd08fa05f702f4ff0afc07f904f6010cfe09fb06f800b0f904f6010cfe09fb06f803f5000bfd08fa05f702f4ff0afc07f904f6010cfe09002c0afc07f904f6010cfe09fb06f803f5000bfd08fa05f702f4ff0afc07f904f60100ac02f4ff0afc07f904f6010cfe09fb06f803f5000bfd08fa05f702f4ff0afc07f90028fa05f702f4ff0afc07f904f6010cfe09fb06f803f5000bfd08fa05f702f4ff0a00a80bfd08fa05f702f4ff0afc07f904f6010cfe09fb06f803f5000bfd08fa05f702003003f5000bfd08fa05f702f4ff0afc07f904f6010cfe09fb06f803f5000bfd08fa00b0fb06f803f5000bfd08fa05f702f4ff0afc07f904f6010cfe09fb06f803f5000b002c0cfe09fb06f803f5000bfd08fa05f702f4ff0afc07f904f6010cfe09fb06f80300ac96e94c9fe34699ec4f93e6499cef4396002c1b6eb21568bb1e62b5186bbe1265b81b00a881d4378add3184d73a8dd13487da3d810028f659acff53a6f95caff356a9fc5fa3f600ac7bce2275c82b7ec22578cb2e72c5287b002ce14497ea4d91e4479aed4194e74a9de100a866b91c6fb31669bc1f63b6196cbf13660028db3e82d5388bde3285d83b8ed23588db00ac51a4f75aadf154a7fa5da1f457aafd51002cc6297ccf2376c92c7fc32679cc2f73c600a84b9ee24598eb4e92e5489bee4295e84b0028b11467ba1d61b4176abd1164b71a6db100ac3689dc3f83d6398cdf3386d93c8fd336002cabfe52a5f85baef255a8fb5ea2f558ab00a82174c72a7dc12477ca2d71c4277acd21002896e94c9fe34699ec4f93e6499cef439600acda3d81d4378add3184d73a8dd13487da002c5fa3f659acff53a6f95caff356a9fc5f00a8c5287bce2275c82b7ec22578cb2e72c500284a9de14497ea4d91e4479aed4194e74a00acbf1366b91c6fb31669bc1f63b6196cbf002c3588db3e82d5388bde3285d83b8ed23500a8aafd51a4f75aadf154a7fa5da1f457aa00282f73c6297ccf2376c92c7fc32679cc2f00ac95e84b9ee24598eb4e92e5489bee4295002c1a6db11467ba1d61b4176abd1164b71a00a88fd33689dc3f83d6398cdf3386d93c8f0028f558abfe52a5f85baef255a8fb5ea2f500ac7acd2174c72a7dc12477ca2d71c4277a002cef4396e94c9fe34699ec4f93e6499cef00a865b81b6eb21568bb1e62b5186bbe12650028da3d81d4378add3184d73a8dd13487da00b0fa05f702f4ff0afc07f904f6010cfe09fb06f803f5000bfd08fa05f702f4ff0a002c0bfd08fa05f702f4ff0afc07f904f6010cfe09fb06f803f5000bfd08fa05f70200ac03f5000bfd08fa05f702f4ff0afc07f904f6010cfe09fb06f803f5000bfd08fa0028fb06f803f5000bfd08fa05f702f4ff0afc07f904f6010cfe09fb06f803f5000b00a80cfe09fb06f803f5000bfd08fa05f702f4ff0afc07f904f6010cfe09fb06f803003004f6010cfe09fb06f803f5000bfd08fa05f702f4ff0afc07f904f6010cfe09fb00b0fc07f904f6010cfe09fb06f803f5000bfd08fa05f702f4ff0afc07f904f6010c002cf4ff0afc07f904f6010cfe09fb06f803f5000bfd08fa05f702f4ff0afc07f90400ac05f702f4ff0afc07f904f6010cfe09fb06f803f5000bfd08fa05f702f4ff0afc0028fd08fa05f702f4ff0afc07f904f6010cfe09fb06f803f5000bfd08fa05f702f400a8f5000bfd08fa05f702f4ff0afc07f904f6010cfe09fb06f803f5000bfd08fa05003006f803f5000bfd08fa05f702f4ff0afc07f904f6010cfe09fb06f803f5000bfd00b0fe09fb06f803f5000bfd08fa05f702f4ff0afc07f904f6010cfe09fb06f803f5002cf6010cfe09fb06f803f5000bfd08fa05f702f4ff0afc07f904f6010cfe09fb0600ac07f904f6010cfe09fb06f803f5000bfd08fa05f702f4ff0afc07f904f6010cfe0028ff0afc07f904f6010cfe09fb06f803f5000bfd08fa05f702f4ff0afc07f904f600a8f702f4ff0afc07f904f6010cfe09fb06f803f5000bfd08fa05f702f4ff0afc07003008fa05f702f4ff0afc07f904f6010cfe09fb06f803f5000bfd08fa05f702f4ff00b0000bfd08fa05f702f4ff0afc07f904f6010cfe09fb06f803f5000bfd08fa05f7002cf803f5000bfd08fa05f702f4ff0afc07f904f6010cfe09fb06f803f5000bfd0800ac09fb06f803f5000bfd08fa05f702f4ff0afc07f904f6010cfe09fb06f803f5000028010cfe09fb06f803f5000bfd08fa05f702f4ff0afc07f904f6010cfe09fb06f800a8f904f6010cfe09fb06f803f5000bfd08fa05f702f4ff0afc07f904f6010cfe0900300afc07f904f6010cfe09fb06f803f5000bfd08fa05f702f4ff0afc07f904f60100b002f4ff0afc07f904f6010cfe09fb06f803f5000bfd08fa05f702f4ff0afc07f9002cfa05f702f4ff0afc07f904f6010cfe09fb06f803f5000bfd08fa05f702f4ff0a00ac0bfd08fa05f702f4ff0afc07f904f6010cfe09fb06f803f5000bfd08fa05f702002803f5000bfd08fa05f702f4ff0afc07f904f6010cfe09fb06f803f5000bfd08fa00a8fb06f803f5000bfd08fa05f702f4ff0afc07f904f6010cfe09fb06f803f5000b00300cfe09fb06f803f5000bfd08fa05f702f4ff0afc07f904f6010cfe09fb06f80300b004f6010cfe09fb06f803f5000bfd08fa05f702f4ff0afc07f904f6010cfe09fb002cfc07f904f6010cfe09fb06f803f5000bfd08fa05f702f4ff0afc07f904f6010cc7719c3f8ee3783fe4389e3fc7717c3f0000a03f0000803f0000403f1cc7813f398e433f398e833f721c473f5555853fabaa4a3f721c873fe4384e3f8ee3883f1cc7513fabaa8a3f5555553fc7718c3f8ee3583fe4388e3fc7715c3f0000903f0000603f1cc7913f398e633f398e933f721c673f5555953fabaa6a3f721c973f00ac63b6196cbf1366b91c6fb31669bc1f63002cd83b8ed23588db3e82d5388bde3285d800a85da1f457aafd51a4f75aadf154a7fa5d0028c32679cc2f73c6297ccf2376c92c7fc300ac489bee4295e84b9ee24598eb4e92e548002cbd1164b71a6db11467ba1d61b4176abd00a83386d93c8fd33689dc3f83d6398cdf330028a8fb5ea2f558abfe52a5f85baef255a800ac2d71c4277acd2174c72a7dc12477ca2d002c93e6499cef4396e94c9fe34699ec4f9300a8186bbe1265b81b6eb21568bb1e62b51800288dd13487da3d81d4378add3184d73a8d00acf356a9fc5fa3f659acff53a6f95caff3002c78cb2e72c5287bce2275c82b7ec2257800a8ed4194e74a9de14497ea4d91e4479aed002863b6196cbf1366b91c6fb31669bc1f6300acd83b8ed23588db3e82d5388bde3285d8002c5da1f457aafd51a4f75aadf154a7fa5d00a8c32679cc2f73c6297ccf2376c92c7fc30028489bee4295e84b9ee24598eb4e92e54800acbd1164b71a6db11467ba1d61b4176abd002c3386d93c8fd33689dc3f83d6398cdf3300a8a8fb5ea2f558abfe52a5f85baef255a800282d71c4277acd2174c72a7dc12477ca2d00ac93e6499cef4396e94c9fe34699ec4f93002c186bbe1265b81b6eb21568bb1e62b51800a88dd13487da3d81d4378add3184d73a8d0028f356a9fc5fa3f659acff53a6f95caff300ac78cb2e72c5287bce2275c82b7ec22578002ced4194e74a9de14497ea4d91e4479aed00a863b6196cbf1366b91c6fb31669bc1f630028d83b8ed23588db3e82d5388bde3285d800a8c92c7fc32679cc2f73c6297ccf2376c900284e92e5489bee4295e84b9ee24598eb4e00acb4176abd1164b71a6db11467ba1d61b4002c398cdf3386d93c8fd33689dc3f83d63900a8aef255a8fb5ea2f558abfe52a5f85bae00282477ca2d71c4277acd2174c72a7dc12400ac99ec4f93e6499cef4396e94c9fe34699002c1e62b5186bbe1265b81b6eb21568bb1e00a884d73a8dd13487da3d81d4378add31840028f95caff356a9fc5fa3f659acff53a6f900ac7ec22578cb2e72c5287bce2275c82b7e002ce4479aed4194e74a9de14497ea4d91e400a869bc1f63b6196cbf1366b91c6fb316690028de3285d83b8ed23588db3e82d5388bde00ac54a7fa5da1f457aafd51a4f75aadf154002cc92c7fc32679cc2f73c6297ccf2376c900a84e92e5489bee4295e84b9ee24598eb4e0028b4176abd1164b71a6db11467ba1d61b400ac398cdf3386d93c8fd33689dc3f83d639002caef255a8fb5ea2f558abfe52a5f85bae00a82477ca2d71c4277acd2174c72a7dc124002899ec4f93e6499cef4396e94c9fe3469900ac1e62b5186bbe1265b81b6eb21568bb1e002c84d73a8dd13487da3d81d4378add318400a8f95caff356a9fc5fa3f659acff53a6f900287ec22578cb2e72c5287bce2275c82b7e00ace4479aed4194e74a9de14497ea4d91e4002c69bc1f63b6196cbf1366b91c6fb3166900a8de3285d83b8ed23588db3e82d5388bde002854a7fa5da1f457aafd51a4f75aadf15400acc92c7fc32679cc2f73c6297ccf2376c9002c4e92e5489bee4295e84b9ee24598eb4e00b003f5000bfd08fa05f702f4ff0afc07f904f6010cfe09fb06f803f5000bfd08fa002cfb06f803f5000bfd08fa05f702f4ff0afc07f904f6010cfe09fb06f803f5000b00ac0cfe09fb06f803f5000bfd08fa05f702f4ff0afc07f904f6010cfe09fb06f803002804f6010cfe09fb06f803f5000bfd08fa05f702f4ff0afc07f904f6010cfe09fb00a8fc07f904f6010cfe09fb06f803f5000bfd08fa05f702f4ff0afc07f904f6010c0030f4ff0afc07f904f6010cfe09fb06f803f5000bfd08fa05f702f4ff0afc07f90400b005f702f4ff0afc07f904f6010cfe09fb06f803f5000bfd08fa05f702f4ff0afc002cfd08fa05f702f4ff0afc07f904f6010cfe09fb06f803f5000bfd08fa05f702f400acf5000bfd08fa05f702f4ff0afc07f904f6010cfe09fb06f803f5000bfd08fa05002806f803f5000bfd08fa05f702f4ff0afc07f904f6010cfe09fb06f803f5000bfd00a8fe09fb06f803f5000bfd08fa05f702f4ff0afc07f904f6010cfe09fb06f803f50030f6010cfe09fb06f803f5000bfd08fa05f702f4ff0afc07f904f6010cfe09fb0600b007f904f6010cfe09fb06f803f5000bfd08fa05f702f4ff0afc07f904f6010cfe002cff0afc07f904f6010cfe09fb06f803f5000bfd08fa05f702f4ff0afc07f904f600acf702f4ff0afc07f904f6010cfe09fb06f803f5000bfd08fa05f702f4ff0afc07002808fa05f702f4ff0afc07f904f6010cfe09fb06f803f5000bfd08fa05f702f4ff00a8000bfd08fa05f702f4ff0afc07f904f6010cfe09fb06f803f5000bfd08fa05f70030f803f5000bfd08fa05f702f4ff0afc07f904f6010cfe09fb06f803f5000bfd0800b009fb06f803f5000bfd08fa05f702f4ff0afc07f904f6010cfe09fb06f803f500002c010cfe09fb06f803f5000bfd08fa05f702f4ff0afc07f904f6010cfe09fb06f800acf904f6010cfe09fb06f803f5000bfd08fa05f702f4ff0afc07f904f6010cfe0900280afc07f904f6010cfe09fb06f803f5000bfd08fa05f702f4ff0afc07f904f60100a802f4ff0afc07f904f6010cfe09fb06f803f5000bfd08fa05f702f4ff0afc07f90030fa05f702f4ff0afc07f904f6010cfe09fb06f803f5000bfd08fa05f702f4ff0a00b00bfd08fa05f702f4ff0afc07f904f6010cfe09fb06f803f5000bfd08fa05f702002c03f5000bfd08fa05f702f4ff0afc07f904f6010cfe09fb06f803f5000bfd08fa00acfb06f803f5000bfd08fa05f702f4ff0afc07f904f6010cfe09fb06f803f5000b00280cfe09fb06f803f5000bfd08fa05f702f4ff0afc07f904f6010cfe09fb06f80300a804f6010cfe09fb06f803f5000bfd08fa05f702f4ff0afc07f904f6010cfe09fb0030fc07f904f6010cfe09fb06f803f5000bfd08fa05f702f4ff0afc07f904f6010c00b0f4ff0afc07f904f6010cfe09fb06f803f5000bfd08fa05f702f4ff0afc07f904002c05f702f4ff0afc07f904f6010cfe09fb06f803f5000bfd08fa05f702f4ff0afc")?
+    let model = bml.llm.LlamaModel.from_gguf(raw.view_of())?
+    let vocab_sz = model.config.vocab_size
+    let pf_v = bml.llm.LlamaModel.forward_prefill(model, [1u64, 5u64, 3u64])?
+    let prefill_logits = bml.array.Array.from_vec_f64(3u64, vocab_sz, move pf_v)?
+    let cache = bml.llm.LlamaModel.new_kv_cache(model)?
+    let pfc_v = bml.llm.LlamaModel.forward_prefill_cached(model, [1u64, 5u64], mut cache)?
+    let prefill_cached_logits = bml.array.Array.from_vec_f64(2u64, vocab_sz, move pfc_v)?
+    let st_v = bml.llm.LlamaModel.forward_step(model, 3u64, mut cache)?
+    let step_logits = bml.array.Vector.from_vec_f64(move st_v)
+    let out_json = "{"
+    out_json.push("\"prefill_logits\":")
+    out_json.push(jarray(prefill_logits))
+    out_json.push(",")
+    out_json.push("\"prefill_cached_logits\":")
+    out_json.push(jarray(prefill_cached_logits))
+    out_json.push(",")
+    out_json.push("\"step_logits\":")
+    out_json.push(jvec_f64(step_logits))
+    out_json.push("}")
+    case_ok("torch/llm_gguf_q8_0_and_q4_0_model_parity", out_json)
+}
+priv fn safe_case_f31a910b_torch_llm_gguf_q8_0_and_q4_0_model_parity() -> str {
+    try { case_f31a910b_torch_llm_gguf_q8_0_and_q4_0_model_parity()? } catch { e => case_error("torch/llm_gguf_q8_0_and_q4_0_model_parity", error_variant(e)) }
+}
+
+priv fn case_76ea8ab1_torch_llm_gqa_kv_cache_prefill_step_parity() -> str fails { bml.core.Error } {
+    let cfg = bml.llm.LlamaConfig {
+        architecture: "qwen2",
+        vocab_size: 24u64,
+        hidden_size: 16u64,
+        intermediate_size: 32u64,
+        n_layers: 2u64,
+        n_heads: 4u64,
+        n_kv_heads: 2u64,
+        head_dim: 4u64,
+        max_seq_len: 16u64,
+        rms_norm_eps: 1e-06f64,
+        rope_theta: 1000000.0f64,
+        rope_mode: .Interleaved,
+        tie_word_embeddings: true,
+        attention_bias: true,
+    }
+    let model = bml.llm.LlamaModel.new(cfg, 202605u64)?
+    let pf_v = bml.llm.LlamaModel.forward_prefill(model, [2u64, 7u64, 15u64, 4u64, 19u64])?
+    let prefill_logits = bml.array.Array.from_vec_f64(5u64, 24u64, move pf_v)?
+    let cache = bml.llm.LlamaModel.new_kv_cache(model)?
+    let pfc_v = bml.llm.LlamaModel.forward_prefill_cached(model, [2u64, 7u64, 15u64], mut cache)?
+    let prefill_cached_logits = bml.array.Array.from_vec_f64(3u64, 24u64, move pfc_v)?
+    let st1_v = bml.llm.LlamaModel.forward_step(model, 4u64, mut cache)?
+    let st2_v = bml.llm.LlamaModel.forward_step(model, 19u64, mut cache)?
+    let step1_logits = bml.array.Vector.from_vec_f64(move st1_v)
+    let step2_logits = bml.array.Vector.from_vec_f64(move st2_v)
+    let out_json = "{"
+    out_json.push("\"prefill_logits\":")
+    out_json.push(jarray(prefill_logits))
+    out_json.push(",")
+    out_json.push("\"prefill_cached_logits\":")
+    out_json.push(jarray(prefill_cached_logits))
+    out_json.push(",")
+    out_json.push("\"step1_logits\":")
+    out_json.push(jvec_f64(step1_logits))
+    out_json.push(",")
+    out_json.push("\"step2_logits\":")
+    out_json.push(jvec_f64(step2_logits))
+    out_json.push("}")
+    case_ok("torch/llm_gqa_kv_cache_prefill_step_parity", out_json)
+}
+priv fn safe_case_76ea8ab1_torch_llm_gqa_kv_cache_prefill_step_parity() -> str {
+    try { case_76ea8ab1_torch_llm_gqa_kv_cache_prefill_step_parity()? } catch { e => case_error("torch/llm_gqa_kv_cache_prefill_step_parity", error_variant(e)) }
+}
+
+priv fn case_28fa31b2_torch_llm_lora_adapter_forward_backward_merge() -> str fails { bml.core.Error } {
+    let in_0_x = bml.array.Array.from_f64(3u64, 6u64, [0.17777777777777778f64, -0.6222222222222222f64, 0.22222222222222224f64, -0.5777777777777778f64, 0.26666666666666666f64, -0.5333333333333333f64, 0.3111111111111111f64, -0.48888888888888893f64, 0.35555555555555557f64, -0.4444444444444445f64, 0.4f64, -0.4f64, 0.4444444444444445f64, -0.35555555555555557f64, 0.48888888888888893f64, -0.3111111111111111f64, 0.5333333333333333f64, -0.26666666666666666f64])?
+    let in_1_y = bml.array.Array.from_f64(3u64, 3u64, [-0.11666666666666665f64, 0.6222222222222221f64, -0.07777777777777777f64, 0.6611111111111111f64, -0.03888888888888888f64, 0.7f64, 0.0f64, -0.7f64, 0.03888888888888888f64])?
+    let in_2_w0 = bml.array.Array.from_f64(6u64, 4u64, [0.35555555555555557f64, -0.044444444444444446f64, 0.37777777777777777f64, -0.022222222222222223f64, 0.4f64, 0.0f64, -0.4f64, 0.022222222222222223f64, -0.37777777777777777f64, 0.044444444444444446f64, -0.35555555555555557f64, 0.06666666666666667f64, -0.33333333333333337f64, 0.08888888888888889f64, -0.3111111111111111f64, 0.11111111111111112f64, -0.2888888888888889f64, 0.13333333333333333f64, -0.26666666666666666f64, 0.15555555555555556f64, -0.24444444444444446f64, 0.17777777777777778f64, -0.22222222222222224f64, 0.2f64])?
+    let in_3_b0 = bml.array.Vector.from_f64([0.075f64, -0.075f64, 0.08333333333333333f64, -0.06666666666666667f64])
+    let in_4_w1 = bml.array.Array.from_f64(4u64, 3u64, [0.2888888888888889f64, -0.11111111111111112f64, 0.3111111111111111f64, -0.08888888888888889f64, 0.33333333333333337f64, -0.06666666666666667f64, 0.35555555555555557f64, -0.044444444444444446f64, 0.37777777777777777f64, -0.022222222222222223f64, 0.4f64, 0.0f64])?
+    let (initial_out, loss_step0, loss_step1, unmerged_out, merged_out, lora_a0, lora_b0, base_frozen_ok) = run_lora_adapter_parity_case(in_0_x, in_1_y, in_2_w0, in_3_b0, in_4_w1, 2u64, 4.0f64, 0.05f64, 0.01f64, 101u64, 202u64)?
+    let out_json = "{"
+    out_json.push("\"initial_out\":")
+    out_json.push(jarray(initial_out))
+    out_json.push(",")
+    out_json.push("\"loss_step0\":")
+    out_json.push(jf64(loss_step0))
+    out_json.push(",")
+    out_json.push("\"loss_step1\":")
+    out_json.push(jf64(loss_step1))
+    out_json.push(",")
+    out_json.push("\"unmerged_out\":")
+    out_json.push(jarray(unmerged_out))
+    out_json.push(",")
+    out_json.push("\"merged_out\":")
+    out_json.push(jarray(merged_out))
+    out_json.push(",")
+    out_json.push("\"lora_a0\":")
+    out_json.push(jarray(lora_a0))
+    out_json.push(",")
+    out_json.push("\"lora_b0\":")
+    out_json.push(jarray(lora_b0))
+    out_json.push(",")
+    out_json.push("\"base_frozen_ok\":")
+    out_json.push(ju64(base_frozen_ok))
+    out_json.push("}")
+    case_ok("torch/llm_lora_adapter_forward_backward_merge", out_json)
+}
+priv fn safe_case_28fa31b2_torch_llm_lora_adapter_forward_backward_merge() -> str {
+    try { case_28fa31b2_torch_llm_lora_adapter_forward_backward_merge()? } catch { e => case_error("torch/llm_lora_adapter_forward_backward_merge", error_variant(e)) }
+}
+
+priv fn case_e1b6e65b_torch_llm_rope_interleaved_vs_neox() -> str fails { bml.core.Error } {
+    let x_raw: Vec<f64> = [-0.061111111111111116f64, 1.1f64, 0.0f64, -1.1f64, 0.061111111111111116f64, -1.038888888888889f64, 0.12222222222222223f64, -0.9777777777777779f64, 0.18333333333333335f64, -0.9166666666666667f64, 0.24444444444444446f64, -0.8555555555555556f64, 0.3055555555555556f64, -0.7944444444444445f64, 0.3666666666666667f64, -0.7333333333333334f64, 0.4277777777777778f64, -0.6722222222222223f64, 0.48888888888888893f64, -0.6111111111111112f64, 0.55f64, -0.55f64, 0.6111111111111112f64, -0.48888888888888893f64]
+    let rope_n = bml.llm.RotaryEmbedding.new(4u64, 16u64, 500000.0f64, .NeoX)?
+    let rope_i = bml.llm.RotaryEmbedding.new(4u64, 16u64, 500000.0f64, .Interleaved)?
+    let y_neox = bml.llm.RotaryEmbedding.apply(rope_n, x_raw.view_of(), 3u64, 2u64, 3u64)?
+    let y_inter = bml.llm.RotaryEmbedding.apply(rope_i, x_raw.view_of(), 3u64, 2u64, 3u64)?
+    let rope_neox = bml.array.NdArray.from_vec_f64([3u64, 2u64, 4u64], move y_neox)?
+    let rope_interleaved = bml.array.NdArray.from_vec_f64([3u64, 2u64, 4u64], move y_inter)?
+    let out_json = "{"
+    out_json.push("\"rope_neox\":")
+    out_json.push(jndarray(rope_neox))
+    out_json.push(",")
+    out_json.push("\"rope_interleaved\":")
+    out_json.push(jndarray(rope_interleaved))
+    out_json.push("}")
+    case_ok("torch/llm_rope_interleaved_vs_neox", out_json)
+}
+priv fn safe_case_e1b6e65b_torch_llm_rope_interleaved_vs_neox() -> str {
+    try { case_e1b6e65b_torch_llm_rope_interleaved_vs_neox()? } catch { e => case_error("torch/llm_rope_interleaved_vs_neox", error_variant(e)) }
+}
+
+priv fn case_7224627c_torch_llm_untied_head_and_rmsnorm() -> str fails { bml.core.Error } {
+    let in_1_x_rms = bml.array.Array.from_f64(3u64, 8u64, [1.3f64, 0.0f64, -1.3f64, 0.07222222222222222f64, -1.2277777777777779f64, 0.14444444444444443f64, -1.1555555555555554f64, 0.21666666666666667f64, -1.0833333333333335f64, 0.28888888888888886f64, -1.011111111111111f64, 0.36111111111111116f64, -0.9388888888888889f64, 0.43333333333333335f64, -0.8666666666666667f64, 0.5055555555555555f64, -0.7944444444444445f64, 0.5777777777777777f64, -0.7222222222222223f64, 0.65f64, -0.65f64, 0.7222222222222223f64, -0.5777777777777777f64, 0.7944444444444445f64])?
+    let in_2_w_rms = bml.array.Vector.from_f64([1.2722222222222221f64, 0.5722222222222222f64, 1.3111111111111111f64, 0.6111111111111112f64, 1.35f64, 0.65f64, 1.3888888888888888f64, 0.6888888888888889f64])
+    let in_3_dy_rms = bml.array.Array.from_f64(3u64, 8u64, [-0.75f64, 0.19999999999999998f64, -0.7000000000000001f64, 0.25f64, -0.65f64, 0.3f64, -0.6f64, 0.35000000000000003f64, -0.55f64, 0.39999999999999997f64, -0.5f64, 0.45f64, -0.45f64, 0.5f64, -0.39999999999999997f64, 0.55f64, -0.35000000000000003f64, 0.6f64, -0.3f64, 0.65f64, -0.25f64, 0.7000000000000001f64, -0.19999999999999998f64, 0.75f64])?
+    let cfg = bml.llm.LlamaConfig {
+        architecture: "llama",
+        vocab_size: 20u64,
+        hidden_size: 16u64,
+        intermediate_size: 24u64,
+        n_layers: 2u64,
+        n_heads: 4u64,
+        n_kv_heads: 2u64,
+        head_dim: 4u64,
+        max_seq_len: 16u64,
+        rms_norm_eps: 1e-05f64,
+        rope_theta: 500000.0f64,
+        rope_mode: .NeoX,
+        tie_word_embeddings: false,
+        attention_bias: false,
+    }
+    let model = bml.llm.LlamaModel.new(cfg, 202606u64)?
+    let pf_v = bml.llm.LlamaModel.forward_prefill(model, [1u64, 11u64, 6u64, 17u64])?
+    let prefill_logits = bml.array.Array.from_vec_f64(4u64, 20u64, move pf_v)?
+    let rms = bml.llm.RmsNorm.from_weights(in_2_w_rms.to_f64_vec(), 1e-05f64)?
+    let x_rms_v = in_1_x_rms.to_f64_vec()
+    let dy_rms_v = in_3_dy_rms.to_f64_vec()
+    let rms_y_v = bml.llm.RmsNorm.forward(rms, x_rms_v.view_of(), 3u64)?
+    let (rms_dx_v, rms_dw_v) = bml.llm.RmsNorm.backward(rms, x_rms_v.view_of(), dy_rms_v.view_of(), 3u64)?
+    let rms_y = bml.array.Array.from_vec_f64(3u64, 8u64, move rms_y_v)?
+    let rms_dx = bml.array.Array.from_vec_f64(3u64, 8u64, move rms_dx_v)?
+    let rms_dw = bml.array.Vector.from_vec_f64(move rms_dw_v)
+    let out_json = "{"
+    out_json.push("\"prefill_logits\":")
+    out_json.push(jarray(prefill_logits))
+    out_json.push(",")
+    out_json.push("\"rms_y\":")
+    out_json.push(jarray(rms_y))
+    out_json.push(",")
+    out_json.push("\"rms_dx\":")
+    out_json.push(jarray(rms_dx))
+    out_json.push(",")
+    out_json.push("\"rms_dw\":")
+    out_json.push(jvec_f64(rms_dw))
+    out_json.push("}")
+    case_ok("torch/llm_untied_head_and_rmsnorm", out_json)
+}
+priv fn safe_case_7224627c_torch_llm_untied_head_and_rmsnorm() -> str {
+    try { case_7224627c_torch_llm_untied_head_and_rmsnorm()? } catch { e => case_error("torch/llm_untied_head_and_rmsnorm", error_variant(e)) }
+}
+
 priv fn case_fbb720a3_torch_log_forward() -> str fails { bml.core.Error } {
     let in_0_a = bml.array.Array.from_f64(2u64, 3u64, [0.5f64, 1.5f64, 2.5f64, 1.0f64, 2.0f64, 0.25f64])?
     let s = bml.torch.Session.new()
@@ -8037,6 +8353,218 @@ priv fn case_6ccaf02f_torch_tensor_backend_mlp_conv_grad_scaler() -> str fails {
 }
 priv fn safe_case_6ccaf02f_torch_tensor_backend_mlp_conv_grad_scaler() -> str {
     try { case_6ccaf02f_torch_tensor_backend_mlp_conv_grad_scaler()? } catch { e => case_error("torch/tensor_backend_mlp_conv_grad_scaler", error_variant(e)) }
+}
+
+priv fn case_482664f6_torch_tokenizer_bpe_utf8_and_specials() -> str fails { bml.core.Error } {
+    let vocab: Vec<str> = []
+    for b in 0..256u64 { vocab.push(bml.tokenizer.gpt2_byte_str(b.to_u8())) }
+    vocab.push(utf8_from_hex("6865")?)
+    vocab.push(utf8_from_hex("6c6c")?)
+    vocab.push(utf8_from_hex("68656c6c")?)
+    vocab.push(utf8_from_hex("68656c6c6f")?)
+    vocab.push(utf8_from_hex("c4a077")?)
+    vocab.push(utf8_from_hex("c4a0776f")?)
+    vocab.push(utf8_from_hex("c4a0776f72")?)
+    vocab.push(utf8_from_hex("c4a0776f726c")?)
+    vocab.push(utf8_from_hex("c4a0776f726c64")?)
+    vocab.push(utf8_from_hex("c4a042")?)
+    vocab.push(utf8_from_hex("c4a0424d")?)
+    vocab.push(utf8_from_hex("c4a0424d4c")?)
+    vocab.push(utf8_from_hex("c399c4a7")?)
+    vocab.push(utf8_from_hex("c398c2b1")?)
+    vocab.push(utf8_from_hex("c399c4a7c398c2b1")?)
+    vocab.push(utf8_from_hex("3c7c626f737c3e")?)
+    vocab.push(utf8_from_hex("3c7c656f737c3e")?)
+    vocab.push(utf8_from_hex("3c7c756e6b7c3e")?)
+    vocab.push(utf8_from_hex("3c7c7365707c3e")?)
+    vocab.push(utf8_from_hex("3c7c7365705f6c6f6e677c3e")?)
+    let merges: Vec<(str, str)> = []
+    merges.push((utf8_from_hex("68")?, utf8_from_hex("65")?))
+    merges.push((utf8_from_hex("6c")?, utf8_from_hex("6c")?))
+    merges.push((utf8_from_hex("6865")?, utf8_from_hex("6c6c")?))
+    merges.push((utf8_from_hex("68656c6c")?, utf8_from_hex("6f")?))
+    merges.push((utf8_from_hex("c4a0")?, utf8_from_hex("77")?))
+    merges.push((utf8_from_hex("c4a077")?, utf8_from_hex("6f")?))
+    merges.push((utf8_from_hex("c4a0776f")?, utf8_from_hex("72")?))
+    merges.push((utf8_from_hex("c4a0776f72")?, utf8_from_hex("6c")?))
+    merges.push((utf8_from_hex("c4a0776f726c")?, utf8_from_hex("64")?))
+    merges.push((utf8_from_hex("c4a0")?, utf8_from_hex("42")?))
+    merges.push((utf8_from_hex("c4a042")?, utf8_from_hex("4d")?))
+    merges.push((utf8_from_hex("c4a0424d")?, utf8_from_hex("4c")?))
+    merges.push((utf8_from_hex("c399")?, utf8_from_hex("c4a7")?))
+    merges.push((utf8_from_hex("c398")?, utf8_from_hex("c2b1")?))
+    merges.push((utf8_from_hex("c399c4a7")?, utf8_from_hex("c398c2b1")?))
+    let specials: Vec<bml.tokenizer.SpecialToken> = []
+    specials.push(bml.tokenizer.SpecialToken { id: 274u32, content: utf8_from_hex("3c7c7365707c3e")? })
+    specials.push(bml.tokenizer.SpecialToken { id: 275u32, content: utf8_from_hex("3c7c7365705f6c6f6e677c3e")? })
+    let tok = bml.tokenizer.BpeTokenizer.new(vocab, merges, specials, .Some(271u32), .Some(272u32), .Some(273u32), .None, true, true)?
+    let ascii_text = utf8_from_hex("68656c6c6f20776f726c6420424d4c")?
+    let utf8_text = utf8_from_hex("d985d8b1d8add8a8d8a720f09f8c8d2068656c6c6f20776f726c6420f09f9a80")?
+    let special_text = utf8_from_hex("68656c6c6f3c7c7365705f6c6f6e677c3ed985d8b1d8add8a8d8a73c7c7365707c3e20776f726c64")?
+    let ascii_ids = tok.encode(ascii_text, false)?
+    let ascii_ids_special = tok.encode(ascii_text, true)?
+    let ascii_dec_skip = tok.decode(ascii_ids_special, true)?
+    let ascii_dec_keep = tok.decode(ascii_ids_special, false)?
+    let utf8_ids = tok.encode(utf8_text, false)?
+    let utf8_roundtrip = tok.decode(utf8_ids, false)?
+    let special_ids = tok.encode(special_text, true)?
+    let special_dec_skip = tok.decode(special_ids, true)?
+    let special_dec_keep = tok.decode(special_ids, false)?
+    let out_json = "{"
+    out_json.push("\"ascii_ids\":")
+    out_json.push(jvec_u32(ascii_ids))
+    out_json.push(",")
+    out_json.push("\"ascii_ids_special\":")
+    out_json.push(jvec_u32(ascii_ids_special))
+    out_json.push(",")
+    out_json.push("\"ascii_dec_skip\":")
+    out_json.push(jstr(ascii_dec_skip))
+    out_json.push(",")
+    out_json.push("\"ascii_dec_keep\":")
+    out_json.push(jstr(ascii_dec_keep))
+    out_json.push(",")
+    out_json.push("\"utf8_ids\":")
+    out_json.push(jvec_u32(utf8_ids))
+    out_json.push(",")
+    out_json.push("\"utf8_roundtrip\":")
+    out_json.push(jstr(utf8_roundtrip))
+    out_json.push(",")
+    out_json.push("\"special_ids\":")
+    out_json.push(jvec_u32(special_ids))
+    out_json.push(",")
+    out_json.push("\"special_dec_skip\":")
+    out_json.push(jstr(special_dec_skip))
+    out_json.push(",")
+    out_json.push("\"special_dec_keep\":")
+    out_json.push(jstr(special_dec_keep))
+    out_json.push("}")
+    case_ok("torch/tokenizer_bpe_utf8_and_specials", out_json)
+}
+priv fn safe_case_482664f6_torch_tokenizer_bpe_utf8_and_specials() -> str {
+    try { case_482664f6_torch_tokenizer_bpe_utf8_and_specials()? } catch { e => case_error("torch/tokenizer_bpe_utf8_and_specials", error_variant(e)) }
+}
+
+priv fn case_afc1664e_torch_tokenizer_error_malformed_hf_json() -> str fails { bml.core.Error } {
+    let bad_raw = hex_to_bytes("7b226d6f64656c223a7b2274797065223a22425045222c22766f636162223a5b")?
+    let _ = bml.tokenizer.load_hf_tokenizer_json(bad_raw.view_of())?
+    case_ok("torch/tokenizer_error_malformed_hf_json", "{}")
+}
+priv fn safe_case_afc1664e_torch_tokenizer_error_malformed_hf_json() -> str {
+    try { case_afc1664e_torch_tokenizer_error_malformed_hf_json()? } catch { e => case_error("torch/tokenizer_error_malformed_hf_json", error_variant(e)) }
+}
+
+priv fn case_74518134_torch_tokenizer_hf_json_and_gguf_vocab() -> str fails { bml.core.Error } {
+    let hf_raw = hex_to_bytes("7b2276657273696f6e223a22312e30222c2261646465645f746f6b656e73223a5b7b226964223a3236352c22636f6e74656e74223a223c7c626567696e5f6f665f746578747c3e222c227370656369616c223a747275657d2c7b226964223a3236362c22636f6e74656e74223a223c7c656e645f6f665f746578747c3e222c227370656369616c223a747275657d2c7b226964223a3236372c22636f6e74656e74223a223c7c756e6b7c3e222c227370656369616c223a66616c73657d2c7b226964223a3236382c22636f6e74656e74223a223c7c7061647c3e222c227370656369616c223a747275657d5d2c227072655f746f6b656e697a6572223a7b2274797065223a22427974654c6576656c222c226164645f7072656669785f7370616365223a66616c73657d2c226d6f64656c223a7b2274797065223a22425045222c22766f636162223a7b225c7530313030223a302c225c7530313031223a312c225c7530313032223a322c225c7530313033223a332c225c7530313034223a342c225c7530313035223a352c225c7530313036223a362c225c7530313037223a372c225c7530313038223a382c225c7530313039223a392c225c7530313061223a31302c225c7530313062223a31312c225c7530313063223a31322c225c7530313064223a31332c225c7530313065223a31342c225c7530313066223a31352c225c7530313130223a31362c225c7530313131223a31372c225c7530313132223a31382c225c7530313133223a31392c225c7530313134223a32302c225c7530313135223a32312c225c7530313136223a32322c225c7530313137223a32332c225c7530313138223a32342c225c7530313139223a32352c225c7530313161223a32362c225c7530313162223a32372c225c7530313163223a32382c225c7530313164223a32392c225c7530313165223a33302c225c7530313166223a33312c225c7530313230223a33322c2221223a33332c225c22223a33342c2223223a33352c2224223a33362c2225223a33372c2226223a33382c2227223a33392c2228223a34302c2229223a34312c222a223a34322c222b223a34332c222c223a34342c222d223a34352c222e223a34362c222f223a34372c2230223a34382c2231223a34392c2232223a35302c2233223a35312c2234223a35322c2235223a35332c2236223a35342c2237223a35352c2238223a35362c2239223a35372c223a223a35382c223b223a35392c223c223a36302c223d223a36312c223e223a36322c223f223a36332c2240223a36342c2241223a36352c2242223a36362c2243223a36372c2244223a36382c2245223a36392c2246223a37302c2247223a37312c2248223a37322c2249223a37332c224a223a37342c224b223a37352c224c223a37362c224d223a37372c224e223a37382c224f223a37392c2250223a38302c2251223a38312c2252223a38322c2253223a38332c2254223a38342c2255223a38352c2256223a38362c2257223a38372c2258223a38382c2259223a38392c225a223a39302c225b223a39312c225c5c223a39322c225d223a39332c225e223a39342c225f223a39352c2260223a39362c2261223a39372c2262223a39382c2263223a39392c2264223a3130302c2265223a3130312c2266223a3130322c2267223a3130332c2268223a3130342c2269223a3130352c226a223a3130362c226b223a3130372c226c223a3130382c226d223a3130392c226e223a3131302c226f223a3131312c2270223a3131322c2271223a3131332c2272223a3131342c2273223a3131352c2274223a3131362c2275223a3131372c2276223a3131382c2277223a3131392c2278223a3132302c2279223a3132312c227a223a3132322c227b223a3132332c227c223a3132342c227d223a3132352c227e223a3132362c225c7530313231223a3132372c225c7530313232223a3132382c225c7530313233223a3132392c225c7530313234223a3133302c225c7530313235223a3133312c225c7530313236223a3133322c225c7530313237223a3133332c225c7530313238223a3133342c225c7530313239223a3133352c225c7530313261223a3133362c225c7530313262223a3133372c225c7530313263223a3133382c225c7530313264223a3133392c225c7530313265223a3134302c225c7530313266223a3134312c225c7530313330223a3134322c225c7530313331223a3134332c225c7530313332223a3134342c225c7530313333223a3134352c225c7530313334223a3134362c225c7530313335223a3134372c225c7530313336223a3134382c225c7530313337223a3134392c225c7530313338223a3135302c225c7530313339223a3135312c225c7530313361223a3135322c225c7530313362223a3135332c225c7530313363223a3135342c225c7530313364223a3135352c225c7530313365223a3135362c225c7530313366223a3135372c225c7530313430223a3135382c225c7530313431223a3135392c225c7530313432223a3136302c225c7530306131223a3136312c225c7530306132223a3136322c225c7530306133223a3136332c225c7530306134223a3136342c225c7530306135223a3136352c225c7530306136223a3136362c225c7530306137223a3136372c225c7530306138223a3136382c225c7530306139223a3136392c225c7530306161223a3137302c225c7530306162223a3137312c225c7530306163223a3137322c225c7530313433223a3137332c225c7530306165223a3137342c225c7530306166223a3137352c225c7530306230223a3137362c225c7530306231223a3137372c225c7530306232223a3137382c225c7530306233223a3137392c225c7530306234223a3138302c225c7530306235223a3138312c225c7530306236223a3138322c225c7530306237223a3138332c225c7530306238223a3138342c225c7530306239223a3138352c225c7530306261223a3138362c225c7530306262223a3138372c225c7530306263223a3138382c225c7530306264223a3138392c225c7530306265223a3139302c225c7530306266223a3139312c225c7530306330223a3139322c225c7530306331223a3139332c225c7530306332223a3139342c225c7530306333223a3139352c225c7530306334223a3139362c225c7530306335223a3139372c225c7530306336223a3139382c225c7530306337223a3139392c225c7530306338223a3230302c225c7530306339223a3230312c225c7530306361223a3230322c225c7530306362223a3230332c225c7530306363223a3230342c225c7530306364223a3230352c225c7530306365223a3230362c225c7530306366223a3230372c225c7530306430223a3230382c225c7530306431223a3230392c225c7530306432223a3231302c225c7530306433223a3231312c225c7530306434223a3231322c225c7530306435223a3231332c225c7530306436223a3231342c225c7530306437223a3231352c225c7530306438223a3231362c225c7530306439223a3231372c225c7530306461223a3231382c225c7530306462223a3231392c225c7530306463223a3232302c225c7530306464223a3232312c225c7530306465223a3232322c225c7530306466223a3232332c225c7530306530223a3232342c225c7530306531223a3232352c225c7530306532223a3232362c225c7530306533223a3232372c225c7530306534223a3232382c225c7530306535223a3232392c225c7530306536223a3233302c225c7530306537223a3233312c225c7530306538223a3233322c225c7530306539223a3233332c225c7530306561223a3233342c225c7530306562223a3233352c225c7530306563223a3233362c225c7530306564223a3233372c225c7530306565223a3233382c225c7530306566223a3233392c225c7530306630223a3234302c225c7530306631223a3234312c225c7530306632223a3234322c225c7530306633223a3234332c225c7530306634223a3234342c225c7530306635223a3234352c225c7530306636223a3234362c225c7530306637223a3234372c225c7530306638223a3234382c225c7530306639223a3234392c225c7530306661223a3235302c225c7530306662223a3235312c225c7530306663223a3235322c225c7530306664223a3235332c225c7530306665223a3235342c225c7530306666223a3235352c226865223a3235362c226c6c223a3235372c2268656c6c223a3235382c2268656c6c6f223a3235392c225c753031323077223a3236302c225c7530313230776f223a3236312c225c7530313230776f72223a3236322c225c7530313230776f726c223a3236332c225c7530313230776f726c64223a3236342c223c7c626567696e5f6f665f746578747c3e223a3236352c223c7c656e645f6f665f746578747c3e223a3236362c223c7c756e6b7c3e223a3236372c223c7c7061647c3e223a3236387d2c226d6572676573223a5b5b2268222c2265225d2c5b226c222c226c225d2c5b226865222c226c6c225d2c5b2268656c6c222c226f225d2c5b225c7530313230222c2277225d2c5b225c753031323077222c226f225d2c5b225c7530313230776f222c2272225d2c5b225c7530313230776f72222c226c225d2c5b225c7530313230776f726c222c2264225d5d2c22756e6b5f746f6b656e223a223c7c756e6b7c3e227d7d")?
+    let gguf_raw = hex_to_bytes("4747554603000000000000000000000008000000000000001400000000000000746f6b656e697a65722e67676d6c2e6d6f64656c080000000400000000000000677074321500000000000000746f6b656e697a65722e67676d6c2e746f6b656e7309000000080000000d010000000000000200000000000000c4800200000000000000c4810200000000000000c4820200000000000000c4830200000000000000c4840200000000000000c4850200000000000000c4860200000000000000c4870200000000000000c4880200000000000000c4890200000000000000c48a0200000000000000c48b0200000000000000c48c0200000000000000c48d0200000000000000c48e0200000000000000c48f0200000000000000c4900200000000000000c4910200000000000000c4920200000000000000c4930200000000000000c4940200000000000000c4950200000000000000c4960200000000000000c4970200000000000000c4980200000000000000c4990200000000000000c49a0200000000000000c49b0200000000000000c49c0200000000000000c49d0200000000000000c49e0200000000000000c49f0200000000000000c4a001000000000000002101000000000000002201000000000000002301000000000000002401000000000000002501000000000000002601000000000000002701000000000000002801000000000000002901000000000000002a01000000000000002b01000000000000002c01000000000000002d01000000000000002e01000000000000002f01000000000000003001000000000000003101000000000000003201000000000000003301000000000000003401000000000000003501000000000000003601000000000000003701000000000000003801000000000000003901000000000000003a01000000000000003b01000000000000003c01000000000000003d01000000000000003e01000000000000003f01000000000000004001000000000000004101000000000000004201000000000000004301000000000000004401000000000000004501000000000000004601000000000000004701000000000000004801000000000000004901000000000000004a01000000000000004b01000000000000004c01000000000000004d01000000000000004e01000000000000004f01000000000000005001000000000000005101000000000000005201000000000000005301000000000000005401000000000000005501000000000000005601000000000000005701000000000000005801000000000000005901000000000000005a01000000000000005b01000000000000005c01000000000000005d01000000000000005e01000000000000005f01000000000000006001000000000000006101000000000000006201000000000000006301000000000000006401000000000000006501000000000000006601000000000000006701000000000000006801000000000000006901000000000000006a01000000000000006b01000000000000006c01000000000000006d01000000000000006e01000000000000006f01000000000000007001000000000000007101000000000000007201000000000000007301000000000000007401000000000000007501000000000000007601000000000000007701000000000000007801000000000000007901000000000000007a01000000000000007b01000000000000007c01000000000000007d01000000000000007e0200000000000000c4a10200000000000000c4a20200000000000000c4a30200000000000000c4a40200000000000000c4a50200000000000000c4a60200000000000000c4a70200000000000000c4a80200000000000000c4a90200000000000000c4aa0200000000000000c4ab0200000000000000c4ac0200000000000000c4ad0200000000000000c4ae0200000000000000c4af0200000000000000c4b00200000000000000c4b10200000000000000c4b20200000000000000c4b30200000000000000c4b40200000000000000c4b50200000000000000c4b60200000000000000c4b70200000000000000c4b80200000000000000c4b90200000000000000c4ba0200000000000000c4bb0200000000000000c4bc0200000000000000c4bd0200000000000000c4be0200000000000000c4bf0200000000000000c5800200000000000000c5810200000000000000c5820200000000000000c2a10200000000000000c2a20200000000000000c2a30200000000000000c2a40200000000000000c2a50200000000000000c2a60200000000000000c2a70200000000000000c2a80200000000000000c2a90200000000000000c2aa0200000000000000c2ab0200000000000000c2ac0200000000000000c5830200000000000000c2ae0200000000000000c2af0200000000000000c2b00200000000000000c2b10200000000000000c2b20200000000000000c2b30200000000000000c2b40200000000000000c2b50200000000000000c2b60200000000000000c2b70200000000000000c2b80200000000000000c2b90200000000000000c2ba0200000000000000c2bb0200000000000000c2bc0200000000000000c2bd0200000000000000c2be0200000000000000c2bf0200000000000000c3800200000000000000c3810200000000000000c3820200000000000000c3830200000000000000c3840200000000000000c3850200000000000000c3860200000000000000c3870200000000000000c3880200000000000000c3890200000000000000c38a0200000000000000c38b0200000000000000c38c0200000000000000c38d0200000000000000c38e0200000000000000c38f0200000000000000c3900200000000000000c3910200000000000000c3920200000000000000c3930200000000000000c3940200000000000000c3950200000000000000c3960200000000000000c3970200000000000000c3980200000000000000c3990200000000000000c39a0200000000000000c39b0200000000000000c39c0200000000000000c39d0200000000000000c39e0200000000000000c39f0200000000000000c3a00200000000000000c3a10200000000000000c3a20200000000000000c3a30200000000000000c3a40200000000000000c3a50200000000000000c3a60200000000000000c3a70200000000000000c3a80200000000000000c3a90200000000000000c3aa0200000000000000c3ab0200000000000000c3ac0200000000000000c3ad0200000000000000c3ae0200000000000000c3af0200000000000000c3b00200000000000000c3b10200000000000000c3b20200000000000000c3b30200000000000000c3b40200000000000000c3b50200000000000000c3b60200000000000000c3b70200000000000000c3b80200000000000000c3b90200000000000000c3ba0200000000000000c3bb0200000000000000c3bc0200000000000000c3bd0200000000000000c3be0200000000000000c3bf0200000000000000686502000000000000006c6c040000000000000068656c6c050000000000000068656c6c6f0300000000000000c4a0770400000000000000c4a0776f0500000000000000c4a0776f720600000000000000c4a0776f726c0700000000000000c4a0776f726c6411000000000000003c7c626567696e5f6f665f746578747c3e0f000000000000003c7c656e645f6f665f746578747c3e07000000000000003c7c756e6b7c3e07000000000000003c7c7061647c3e1500000000000000746f6b656e697a65722e67676d6c2e6d657267657309000000080000000900000000000000030000000000000068206503000000000000006c206c05000000000000006865206c6c060000000000000068656c6c206f0400000000000000c4a020770500000000000000c4a077206f0600000000000000c4a0776f20720700000000000000c4a0776f72206c0800000000000000c4a0776f726c20641900000000000000746f6b656e697a65722e67676d6c2e746f6b656e5f7479706509000000040000000d0100000000000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000030000000300000002000000030000001b00000000000000746f6b656e697a65722e67676d6c2e626f735f746f6b656e5f696404000000090100001b00000000000000746f6b656e697a65722e67676d6c2e656f735f746f6b656e5f6964040000000a0100001f00000000000000746f6b656e697a65722e67676d6c2e756e6b6e6f776e5f746f6b656e5f6964040000000b0100001f00000000000000746f6b656e697a65722e67676d6c2e70616464696e675f746f6b656e5f6964040000000c0100000000000000000000000000000000000000000000")?
+    let text = utf8_from_hex("68656c6c6f20776f726c6420f09f8c8d")?
+    let hf_tok = bml.tokenizer.load_hf_tokenizer_json(hf_raw.view_of())?
+    let gguf_tok = bml.tokenizer.load_gguf_tokenizer(gguf_raw.view_of())?
+    let hf_ids = hf_tok.encode(text, false)?
+    let gguf_ids = gguf_tok.encode(text, false)?
+    let hf_ids_special = hf_tok.encode(text, true)?
+    let gguf_ids_special = gguf_tok.encode(text, true)?
+    let hf_decoded = hf_tok.decode(hf_ids_special, true)?
+    let gguf_decoded = gguf_tok.decode(gguf_ids_special, true)?
+    let hf_decoded_keep = hf_tok.decode(hf_ids_special, false)?
+    let gguf_decoded_keep = gguf_tok.decode(gguf_ids_special, false)?
+    let parity_ok: u64 = if hf_ids == gguf_ids && hf_ids_special == gguf_ids_special && hf_tok.vocab_size() == gguf_tok.vocab_size() { 1u64 } else { 0u64 }
+    let out_json = "{"
+    out_json.push("\"hf_ids\":")
+    out_json.push(jvec_u32(hf_ids))
+    out_json.push(",")
+    out_json.push("\"gguf_ids\":")
+    out_json.push(jvec_u32(gguf_ids))
+    out_json.push(",")
+    out_json.push("\"hf_ids_special\":")
+    out_json.push(jvec_u32(hf_ids_special))
+    out_json.push(",")
+    out_json.push("\"gguf_ids_special\":")
+    out_json.push(jvec_u32(gguf_ids_special))
+    out_json.push(",")
+    out_json.push("\"hf_decoded\":")
+    out_json.push(jstr(hf_decoded))
+    out_json.push(",")
+    out_json.push("\"gguf_decoded\":")
+    out_json.push(jstr(gguf_decoded))
+    out_json.push(",")
+    out_json.push("\"hf_decoded_keep\":")
+    out_json.push(jstr(hf_decoded_keep))
+    out_json.push(",")
+    out_json.push("\"gguf_decoded_keep\":")
+    out_json.push(jstr(gguf_decoded_keep))
+    out_json.push(",")
+    out_json.push("\"parity_ok\":")
+    out_json.push(ju64(parity_ok))
+    out_json.push("}")
+    case_ok("torch/tokenizer_hf_json_and_gguf_vocab", out_json)
+}
+priv fn safe_case_74518134_torch_tokenizer_hf_json_and_gguf_vocab() -> str {
+    try { case_74518134_torch_tokenizer_hf_json_and_gguf_vocab()? } catch { e => case_error("torch/tokenizer_hf_json_and_gguf_vocab", error_variant(e)) }
+}
+
+priv fn case_bf62d94a_torch_tokenizer_unigram_viterbi_dp() -> str fails { bml.core.Error } {
+    let vocab: Vec<str> = []
+    vocab.push(utf8_from_hex("3c756e6b3e")?)
+    vocab.push(utf8_from_hex("3c733e")?)
+    vocab.push(utf8_from_hex("3c2f733e")?)
+    vocab.push(utf8_from_hex("e29681")?)
+    vocab.push(utf8_from_hex("68")?)
+    vocab.push(utf8_from_hex("65")?)
+    vocab.push(utf8_from_hex("6c")?)
+    vocab.push(utf8_from_hex("6f")?)
+    vocab.push(utf8_from_hex("77")?)
+    vocab.push(utf8_from_hex("72")?)
+    vocab.push(utf8_from_hex("64")?)
+    vocab.push(utf8_from_hex("61")?)
+    vocab.push(utf8_from_hex("62")?)
+    vocab.push(utf8_from_hex("63")?)
+    vocab.push(utf8_from_hex("6c6f")?)
+    vocab.push(utf8_from_hex("726c64")?)
+    vocab.push(utf8_from_hex("e2968168656c")?)
+    vocab.push(utf8_from_hex("e2968168656c6c6f")?)
+    vocab.push(utf8_from_hex("e29681776f")?)
+    vocab.push(utf8_from_hex("e29681776f726c64")?)
+    vocab.push(utf8_from_hex("e2968161")?)
+    vocab.push(utf8_from_hex("e296816162")?)
+    vocab.push(utf8_from_hex("6364")?)
+    vocab.push(utf8_from_hex("626364")?)
+    let scores: Vec<f64> = [0.0f64, 0.0f64, 0.0f64, -5.0f64, -6.0f64, -6.0f64, -6.0f64, -6.0f64, -6.0f64, -6.0f64, -6.0f64, -6.0f64, -6.0f64, -6.0f64, -2.5f64, -0.4f64, -2.5f64, -1.0f64, -0.4f64, -2.0f64, -1.5f64, -1.0f64, -3.0f64, -0.5f64]
+    let tok = bml.tokenizer.UnigramTokenizer.new(vocab, scores, [], .Some(1u32), .Some(2u32), .Some(0u32), .None, true)?
+    let viterbi_text = utf8_from_hex("68656c6c6f20776f726c642061626364")?
+    let unk_text = utf8_from_hex("68656c6c6f207a20776f726c64")?
+    let viterbi_ids = tok.encode(viterbi_text, false)?
+    let viterbi_ids_special = tok.encode(viterbi_text, true)?
+    let viterbi_roundtrip = tok.decode(viterbi_ids, false)?
+    let viterbi_dec_skip = tok.decode(viterbi_ids_special, true)?
+    let viterbi_dec_keep = tok.decode(viterbi_ids_special, false)?
+    let unk_ids = tok.encode(unk_text, false)?
+    let unk_decoded = tok.decode(unk_ids, false)?
+    let out_json = "{"
+    out_json.push("\"viterbi_ids\":")
+    out_json.push(jvec_u32(viterbi_ids))
+    out_json.push(",")
+    out_json.push("\"viterbi_ids_special\":")
+    out_json.push(jvec_u32(viterbi_ids_special))
+    out_json.push(",")
+    out_json.push("\"viterbi_roundtrip\":")
+    out_json.push(jstr(viterbi_roundtrip))
+    out_json.push(",")
+    out_json.push("\"viterbi_dec_skip\":")
+    out_json.push(jstr(viterbi_dec_skip))
+    out_json.push(",")
+    out_json.push("\"viterbi_dec_keep\":")
+    out_json.push(jstr(viterbi_dec_keep))
+    out_json.push(",")
+    out_json.push("\"unk_ids\":")
+    out_json.push(jvec_u32(unk_ids))
+    out_json.push(",")
+    out_json.push("\"unk_decoded\":")
+    out_json.push(jstr(unk_decoded))
+    out_json.push("}")
+    case_ok("torch/tokenizer_unigram_viterbi_dp", out_json)
+}
+priv fn safe_case_bf62d94a_torch_tokenizer_unigram_viterbi_dp() -> str {
+    try { case_bf62d94a_torch_tokenizer_unigram_viterbi_dp()? } catch { e => case_error("torch/tokenizer_unigram_viterbi_dp", error_variant(e)) }
 }
 
 priv fn case_f57bdc06_torch_transformer_encoder_layer_backward() -> str fails { bml.core.Error } {
@@ -13745,6 +14273,12 @@ pub fn all_cases_json() -> str {
     cases.push(safe_case_bc5810ea_torch_layer_norm())
     cases.push(safe_case_3cefc532_torch_layer_norm_affine())
     cases.push(safe_case_74e99e83_torch_linear_forward())
+    cases.push(safe_case_5a873850_torch_llm_error_token_out_of_vocab())
+    cases.push(safe_case_f31a910b_torch_llm_gguf_q8_0_and_q4_0_model_parity())
+    cases.push(safe_case_76ea8ab1_torch_llm_gqa_kv_cache_prefill_step_parity())
+    cases.push(safe_case_28fa31b2_torch_llm_lora_adapter_forward_backward_merge())
+    cases.push(safe_case_e1b6e65b_torch_llm_rope_interleaved_vs_neox())
+    cases.push(safe_case_7224627c_torch_llm_untied_head_and_rmsnorm())
     cases.push(safe_case_fbb720a3_torch_log_forward())
     cases.push(safe_case_2dfcf695_torch_lstm_seq_backward())
     cases.push(safe_case_47160714_torch_matmul_2x3_3x2())
@@ -13779,6 +14313,10 @@ pub fn all_cases_json() -> str {
     cases.push(safe_case_e44df754_torch_sum_axis0())
     cases.push(safe_case_0140369c_torch_tanh())
     cases.push(safe_case_6ccaf02f_torch_tensor_backend_mlp_conv_grad_scaler())
+    cases.push(safe_case_482664f6_torch_tokenizer_bpe_utf8_and_specials())
+    cases.push(safe_case_afc1664e_torch_tokenizer_error_malformed_hf_json())
+    cases.push(safe_case_74518134_torch_tokenizer_hf_json_and_gguf_vocab())
+    cases.push(safe_case_bf62d94a_torch_tokenizer_unigram_viterbi_dp())
     cases.push(safe_case_f57bdc06_torch_transformer_encoder_layer_backward())
     cases.push(safe_case_8f61b628_torch_transpose_forward())
     cases.push(safe_case_8e15d019_frame_bsqlite_sql_queries())

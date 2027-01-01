@@ -1,0 +1,30 @@
+{
+  "schema": "bml.conformance.v2",
+  "id": "torch/tokenizer_error_malformed_hf_json",
+  "module": "torch",
+  "upstream": {
+    "package": "torch",
+    "version": "2.16.0+cpu",
+    "function": "torch.tensor"
+  },
+  "operation": "tokenizer_error_malformed_hf_json",
+  "inputs": {
+    "malformed_json": "{\"model\":{\"type\":\"BPE\",\"vocab\":["
+  },
+  "options": {},
+  "expected": {
+    "status": "error",
+    "error_category": "InvalidFormat"
+  },
+  "comparators": {},
+  "tolerance": {
+    "rtol": 0.0,
+    "atol": 0.0
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_p6_llm_tok.py",
+    "recipe": "load_hf_tokenizer_json rejects truncated/malformed JSON with InvalidFormat.",
+    "notes": "Adversarial HF tokenizer.json parser check (torch 2.14.1+cu130).",
+    "generated_on": "2026-12-23"
+  }
+}

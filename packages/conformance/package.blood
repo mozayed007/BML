@@ -13,6 +13,7 @@ Package {
         Dep { name: "bml.sci" }
         Dep { name: "bml.torch" }
         Dep { name: "bml.llm" }
+        Dep { name: "bml.tokenizer" }
         Dep { name: "bml.frame" }
         Dep { name: "bml.sql", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "bml.statsmodels" }

@@ -339,6 +339,16 @@ TORCH_IDS = {
     "torch/gguf_kquants",
     "torch/safetensors_roundtrip",
     "torch/rmsnorm_rope_swiglu_gqa",
+    "torch/tokenizer_bpe_utf8_and_specials",
+    "torch/tokenizer_unigram_viterbi_dp",
+    "torch/tokenizer_hf_json_and_gguf_vocab",
+    "torch/llm_rope_interleaved_vs_neox",
+    "torch/llm_gqa_kv_cache_prefill_step_parity",
+    "torch/llm_untied_head_and_rmsnorm",
+    "torch/llm_gguf_q8_0_and_q4_0_model_parity",
+    "torch/llm_lora_adapter_forward_backward_merge",
+    "torch/llm_error_token_out_of_vocab",
+    "torch/tokenizer_error_malformed_hf_json",
 }
 NUMERIC_CORE_IDS = {
     "linalg/solve_3x3",

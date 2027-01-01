@@ -40,6 +40,7 @@ else
   "$py" reference/oracles/gen_p1_v2.py --stage1-only >/dev/null
   "$py" reference/oracles/gen_p2_v2.py --stage1-only >/dev/null
 fi
+if [ -x "$py_torch" ]; then "$py_torch" reference/oracles/gen_p6_llm_tok.py >/dev/null; else echo "  skip p6 llm/tokenizer fixtures: $py_torch not installed"; fi
 "$py" reference/check_fixtures.py --skip-venv-versions | tail -n 3
 
 echo "[2/7] Emit pure-Blood conformance cases from the fixtures"
