@@ -52,6 +52,7 @@ pub struct CompletionRequest {
     pub max_tokens: Option<u64> = .None
     pub temperature: Option<f64> = .None
     pub seed: Option<u64> = .None
+    pub stop: Option<Vec<str>> = .None
 }
 
 @derive(std.Json, Eq, Show)
@@ -83,6 +84,7 @@ pub struct ChatCompletionRequest {
     pub max_tokens: Option<u64> = .None
     pub temperature: Option<f64> = .None
     pub seed: Option<u64> = .None
+    pub stop: Option<Vec<str>> = .None
 }
 
 @derive(std.Json, Eq, Show)
@@ -98,6 +100,33 @@ pub struct ChatCompletionResponse {
     pub object: str
     pub model: str
     pub choices: Vec<ChatChoice>
+    pub usage: UsageInfo
+}
+
+@derive(std.Json, Eq, Show)
+pub struct EmbeddingRequest {
+    pub model: Option<str> = .None
+    pub input: Vec<str>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SingleEmbeddingRequest {
+    pub model: Option<str> = .None
+    pub input: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct EmbeddingObject {
+    pub object: str
+    pub index: u64
+    pub embedding: Vec<f64>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct EmbeddingResponse {
+    pub object: str
+    pub data: Vec<EmbeddingObject>
+    pub model: str
     pub usage: UsageInfo
 }
 
@@ -155,6 +184,19 @@ pub struct GenerateResult {
     pub prompt_tokens: Vec<u32>
     pub generated_tokens: Vec<u32>
     pub text: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct EmbedArgs {
+    pub texts: Vec<str>
+    pub normalize: Option<bool> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct EmbedResult {
+    pub model_id: str
+    pub dim: u64
+    pub embeddings: Vec<Vec<f64>>
 }
 
 // ============================================================================
@@ -256,6 +298,11 @@ pub fn build_demo_gguf_bytes() -> Vec<u8> {
         vocab.push(ex.clone())
         ttypes.push(1u32)
     }
+    // 264..266: ChatML control tokens
+    vocab.push("<|im_start|>")
+    ttypes.push(3u32)
+    vocab.push("<|im_end|>")
+    ttypes.push(3u32)
     let valid_merges: Vec<str> = ["h e", "l l", "l o", "Ġ w"]
 
     let hidden: u64 = 16u64
@@ -289,7 +336,7 @@ pub fn build_demo_gguf_bytes() -> Vec<u8> {
     buf.push('F')
     bml.core.push_u32_le(mut buf, 3u32)
     bml.core.push_u64_le(mut buf, tensors.len())
-    bml.core.push_u64_le(mut buf, 15u64)
+    bml.core.push_u64_le(mut buf, 16u64)
 
     push_gguf_kv_str(mut buf, "general.architecture", "llama")
     push_gguf_kv_u32(mut buf, "llama.block_count", 1u32)
@@ -307,6 +354,11 @@ pub fn build_demo_gguf_bytes() -> Vec<u8> {
     push_gguf_u32_array(mut buf, "tokenizer.ggml.token_type", ttypes.view_of())
     push_gguf_kv_u32(mut buf, "tokenizer.ggml.bos_token_id", 0u32)
     push_gguf_kv_u32(mut buf, "tokenizer.ggml.eos_token_id", 1u32)
+    push_gguf_kv_str(
+        mut buf,
+        "tokenizer.chat_template",
+        "{% for message in messages %}<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}",
+    )
 
     let offset: u64 = 0u64
     for t in tensors {
@@ -335,7 +387,7 @@ pub fn build_demo_gguf_bytes() -> Vec<u8> {
 // ============================================================================
 
 /// Build the `bml.serve` MCP `Catalog` advertising `bml_tokenize`,
-/// `bml_inspect_gguf`, and `bml_llm_generate`.
+/// `bml_inspect_gguf`, `bml_llm_generate`, and `bml_embed`.
 pub fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
     let tok_schema = mcp.Schema.parse(
         r#"{"type":"object","properties":{"text":{"type":"string"},"add_special_tokens":{"type":"boolean"}},"required":["text"]}"#,
@@ -346,28 +398,154 @@ pub fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
     let gen_schema = mcp.Schema.parse(
         r#"{"type":"object","properties":{"prompt":{"type":"string"},"max_new_tokens":{"type":"integer"},"temperature":{"type":"number"},"seed":{"type":"integer"},"greedy":{"type":"boolean"}},"required":["prompt"]}"#,
     )?
+    let embed_schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"texts":{"type":"array","items":{"type":"string"}},"normalize":{"type":"boolean"}},"required":["texts"]}"#,
+    )?
 
     let tools: Vec<mcp.Tool> = [
         mcp.Tool.new("bml_tokenize", "Tokenize text with the loaded BML GGUF tokenizer", move tok_schema),
         mcp.Tool.new("bml_inspect_gguf", "Inspect GGUF v2/v3 header metadata and Llama/Qwen2 architecture config", move gguf_schema),
         mcp.Tool.new("bml_llm_generate", "Generate text with the loaded pure-Blood BML LLM and KV-cache", move gen_schema),
+        mcp.Tool.new("bml_embed", "Compute mean-pooled text embeddings with the loaded pure-Blood BML LLM", move embed_schema),
     ]
     mcp.Catalog.new(mcp.Catalog.Spec { tools: move tools })?
+}
+
+/// Active inference backend for `State`: dense `f64` `TextGenerator` or
+/// low-RAM quantized-resident `QuantTextGenerator`.
+pub enum Backend {
+    Dense(bml.llm.TextGenerator)
+    Quant(bml.llm.QuantTextGenerator)
+}
+
+priv fn clone_llama_config(cfg: bml.llm.LlamaConfig) -> bml.llm.LlamaConfig {
+    bml.llm.LlamaConfig {
+        architecture: cfg.architecture.clone(),
+        vocab_size: cfg.vocab_size,
+        hidden_size: cfg.hidden_size,
+        intermediate_size: cfg.intermediate_size,
+        n_layers: cfg.n_layers,
+        n_heads: cfg.n_heads,
+        n_kv_heads: cfg.n_kv_heads,
+        head_dim: cfg.head_dim,
+        max_seq_len: cfg.max_seq_len,
+        rms_norm_eps: cfg.rms_norm_eps,
+        rope_theta: cfg.rope_theta,
+        rope_mode: cfg.rope_mode,
+        tie_word_embeddings: cfg.tie_word_embeddings,
+        attention_bias: cfg.attention_bias,
+    }
+}
+
+/// Return the loaded model configuration for `backend`.
+pub fn Backend.config(backend: Backend) -> bml.llm.LlamaConfig {
+    match backend {
+        .Dense(g) => clone_llama_config(g.model.config),
+        .Quant(g) => clone_llama_config(g.model.config),
+    }
+}
+
+/// Detect the GGUF chat template using `backend`'s loaded tokenizer.
+pub fn Backend.detect_chat_template(
+    backend: Backend,
+    bytes: [u8],
+) -> bml.tokenizer.ChatTemplateKind fails { bml.core.Error } {
+    match backend {
+        .Dense(g) => bml.tokenizer.load_gguf_chat_template(bytes, g.tokenizer)?,
+        .Quant(g) => bml.tokenizer.load_gguf_chat_template(bytes, g.tokenizer)?,
+    }
+}
+
+/// Encode `text` into token IDs using `backend`'s tokenizer.
+pub fn Backend.encode(
+    backend: Backend,
+    text: str,
+    add_special_tokens: bool,
+) -> Vec<u32> fails { bml.core.Error } {
+    match backend {
+        .Dense(g) => g.tokenizer.encode(text, add_special_tokens)?,
+        .Quant(g) => g.tokenizer.encode(text, add_special_tokens)?,
+    }
+}
+
+/// Decode token IDs into UTF-8 text using `backend`'s tokenizer.
+pub fn Backend.decode(
+    backend: Backend,
+    ids: [u32],
+    skip_special_tokens: bool,
+) -> str fails { bml.core.Error } {
+    match backend {
+        .Dense(g) => g.tokenizer.decode(ids, skip_special_tokens)?,
+        .Quant(g) => g.tokenizer.decode(ids, skip_special_tokens)?,
+    }
+}
+
+/// Encode `prompt`, run causal prefill, and return `(prompt_tokens, last_position_logits)`.
+pub fn Backend.prefill_last_logits(
+    backend: Backend,
+    prompt: str,
+    add_special_tokens: bool,
+) -> (Vec<u32>, Vec<f64>) fails { bml.core.Error } {
+    match backend {
+        .Dense(g) => g.prefill_last_logits(prompt, add_special_tokens)?,
+        .Quant(g) => {
+            let prompt_u32 = g.tokenizer.encode(prompt, add_special_tokens)?
+            if prompt_u32.is_empty() {
+                fail bml.core.Error.EmptyInput
+            }
+            let prompt_u64 = std.Vec.with_capacity<u64>(prompt_u32.len())
+            for id in prompt_u32 {
+                prompt_u64.push(id.to_u64())
+            }
+            let logits = bml.llm.QuantLlamaModel.forward_prefill(g.model, prompt_u64.view_of())?
+            let vocab = g.model.config.vocab_size
+            let last_off = (prompt_u64.len() - 1u64) * vocab
+            let last = logits[last_off..(last_off + vocab)].to_vec()
+            (prompt_u32, last)
+        }
+    }
+}
+
+/// Generate continuation text under `options` using `backend`.
+pub fn Backend.generate_with_options(
+    backend: Backend,
+    prompt: str,
+    options: bml.llm.GenerateOptions,
+) -> bml.llm.StoppedGeneration fails { bml.core.Error } {
+    match backend {
+        .Dense(g) => g.generate_with_options(prompt, options)?,
+        .Quant(g) => g.generate_with_options(prompt, options)?,
+    }
+}
+
+/// Encode `text` and compute its mean-pooled post-`output_norm` embedding.
+pub fn Backend.embed_text(
+    backend: Backend,
+    text: str,
+    norm: bml.llm.EmbedNorm,
+) -> (Vec<u32>, Vec<f64>) fails { bml.core.Error } {
+    match backend {
+        .Dense(g) => g.embed_text(text, norm)?,
+        .Quant(g) => g.embed_text(text, norm)?,
+    }
 }
 
 /// Shared runtime state backing both HTTP OpenAI routes and MCP tools.
 pub struct State {
     pub model_id: str
-    pub generator: bml.llm.TextGenerator
+    pub backend: Backend
+    pub chat_template: bml.tokenizer.ChatTemplateKind
     pub gguf_summary: bml.torch.GgufSummary
     pub mcp_server: mcp.http.Server
     pub request_seq: u64
 }
 
-/// Construct `State` from validated GGUF v2/v3 bytes.
-pub fn State.from_gguf(model_id: str, bytes: [u8]) -> State fails { bml.core.Error } {
-    let summary = bml.torch.inspect_gguf(bytes)?
-    let gen = bml.llm.TextGenerator.from_gguf(bytes)?
+priv fn state_from_parts(
+    model_id: str,
+    move backend: Backend,
+    chat_template: bml.tokenizer.ChatTemplateKind,
+    move summary: bml.torch.GgufSummary,
+) -> State fails { bml.core.Error } {
     let catalog = try {
         build_mcp_catalog()?
     } catch {
@@ -385,17 +563,40 @@ pub fn State.from_gguf(model_id: str, bytes: [u8]) -> State fails { bml.core.Err
     }
     State {
         model_id: model_id.clone(),
-        generator: move gen,
+        backend: move backend,
+        chat_template,
         gguf_summary: move summary,
         mcp_server: move mcp_server,
         request_seq: 0u64,
     }
 }
 
+/// Construct dense `State` from validated GGUF v2/v3 bytes.
+pub fn State.from_gguf(model_id: str, bytes: [u8]) -> State fails { bml.core.Error } {
+    let summary = bml.torch.inspect_gguf(bytes)?
+    let gen = bml.llm.TextGenerator.from_gguf(bytes)?
+    let chat_template = bml.tokenizer.load_gguf_chat_template(bytes, gen.tokenizer)?
+    state_from_parts(model_id, Backend.Dense(move gen), chat_template, move summary)?
+}
+
+/// Construct quantized-resident low-RAM `State` from validated GGUF v2/v3 bytes.
+pub fn State.from_gguf_quant(model_id: str, bytes: [u8]) -> State fails { bml.core.Error } {
+    let summary = bml.torch.inspect_gguf(bytes)?
+    let gen = bml.llm.QuantTextGenerator.from_gguf(bytes)?
+    let chat_template = bml.tokenizer.load_gguf_chat_template(bytes, gen.tokenizer)?
+    state_from_parts(model_id, Backend.Quant(move gen), chat_template, move summary)?
+}
+
 /// Construct `State` backed by the built-in deterministic demo GGUF model.
 pub fn State.demo() -> State fails { bml.core.Error } {
     let demo_bytes = build_demo_gguf_bytes()
     State.from_gguf("bml-demo-llama", demo_bytes.view_of())?
+}
+
+/// Construct quantized `State` backed by the built-in deterministic demo GGUF model.
+pub fn State.demo_quant() -> State fails { bml.core.Error } {
+    let demo_bytes = build_demo_gguf_bytes()
+    State.from_gguf_quant("bml-demo-llama", demo_bytes.view_of())?
 }
 
 priv fn make_sampling(temperature: Option<f64>, greedy_flag: Option<bool>) -> bml.llm.SamplingConfig fails { bml.core.Error } {
@@ -454,12 +655,12 @@ pub fn dispatch_mcp_tool(
         }
         let add_sp = args.add_special_tokens ?? false
         let ids = try {
-            state.generator.encode(args.text, add_sp)?
+            state.backend.encode(args.text, add_sp)?
         } catch {
             e => return mcp.Tool.Result.error("tokenization failed: ${std.text.show(e)}")
         }
         let decoded = try {
-            state.generator.decode(ids.view_of(), !add_sp)?
+            state.backend.decode(ids.view_of(), !add_sp)?
         } catch {
             e => return mcp.Tool.Result.error("token decode failed: ${std.text.show(e)}")
         }
@@ -483,7 +684,7 @@ pub fn dispatch_mcp_tool(
             }
         }
         let info = match args.path {
-            .None => inspect_gguf_result_from_parts(state.gguf_summary, state.generator.model.config)
+            .None => inspect_gguf_result_from_parts(state.gguf_summary, state.backend.config())
             .Some(path) => {
                 let raw = try {
                     std.sys.Fs.read(path)?
@@ -520,18 +721,58 @@ pub fn dispatch_mcp_tool(
             e => return mcp.Tool.Result.error("invalid sampling temperature: ${std.text.show(e)}")
         }
         let seed = args.seed ?? 0u64
+        let opts = bml.llm.GenerateOptions {
+            max_new_tokens: max_new,
+            sampling,
+            seed,
+            add_special_tokens: false,
+            skip_special_tokens: true,
+            stop_strings: [],
+        }
         let out = try {
-            state.generator.generate_detailed(args.prompt, max_new, sampling, seed, false, true)?
+            state.backend.generate_with_options(args.prompt, opts)?
         } catch {
             e => return mcp.Tool.Result.error("generation failed: ${std.text.show(e)}")
         }
         let res = GenerateResult {
             model_id: state.model_id.clone(),
-            prompt_tokens: out.prompt_tokens,
-            generated_tokens: out.generated_tokens,
-            text: out.text,
+            prompt_tokens: out.output.prompt_tokens,
+            generated_tokens: out.output.generated_tokens,
+            text: out.output.text,
         }
         let encoded = std.json.encode<GenerateResult>(res)
+        return mcp.Tool.Result.text(move encoded)
+    }
+
+    if name == "bml_embed" {
+        let args = try {
+            std.json.decode<EmbedArgs>(arguments_raw)?
+        } catch {
+            std.json.Bad { .. } => return mcp.Tool.Result.error("invalid arguments for bml_embed")
+        }
+        if args.texts.is_empty() {
+            return mcp.Tool.Result.error("texts must be non-empty")
+        }
+        let norm: bml.llm.EmbedNorm = if args.normalize ?? true {
+            .L2
+        } else {
+            .Unnormalized
+        }
+        let embeddings = std.Vec.with_capacity<Vec<f64>>(args.texts.len())
+        for txt in args.texts {
+            let (_, emb) = try {
+                state.backend.embed_text(txt, norm)?
+            } catch {
+                e => return mcp.Tool.Result.error("embedding failed: ${std.text.show(e)}")
+            }
+            embeddings.push(move emb)
+        }
+        let res = EmbedResult {
+            model_id: state.model_id.clone(),
+            dim: state.backend.config().hidden_size,
+            embeddings: move embeddings,
+        }
+        let encoded = std.json.encode<EmbedResult>(res)
         return mcp.Tool.Result.text(move encoded)
     }
 
@@ -573,18 +814,29 @@ pub fn run_stdio_mcp(state: State) -> () needs { std.sys.Stdio, std.sys.Fs } fai
 // HTTP App layer (OpenAI endpoints + Streamable HTTP MCP endpoint)
 // ============================================================================
 
-priv fn format_chat_prompt(messages: [ChatMessage]) -> str {
-    let out = ""
-    for i in 0..messages.len() {
-        let m = messages[i]
-        if i > 0u64 {
-            out.push("\n")
+priv fn merge_stop_strings(defaults: Vec<str>, extra: Option<Vec<str>>) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in defaults {
+        if !s.is_empty() {
+            out.push(s.clone())
         }
-        out.push(m.role)
-        out.push(": ")
-        out.push(m.content)
     }
-    out.push("\nassistant:")
+    if extra is .Some(xs) {
+        for s in xs {
+            if !s.is_empty() {
+                let seen = for existing in out {
+                    if existing == s {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !seen {
+                    out.push(s.clone())
+                }
+            }
+        }
+    }
     out
 }
 
@@ -595,19 +847,20 @@ priv fn next_completion_id(prefix: str, seq: u64) -> str {
 }
 
 priv fn handle_health(st: State) -> http.Response {
+    let cfg = st.backend.config()
     let resp = HealthResponse {
         status: "ok",
         service: "bml.serve",
         model_loaded: true,
         model_id: st.model_id.clone(),
-        architecture: st.generator.model.config.architecture.clone(),
-        vocab_size: st.generator.model.config.vocab_size,
+        architecture: cfg.architecture.clone(),
+        vocab_size: cfg.vocab_size,
     }
     http.Response.json<HealthResponse>(200u16, resp)
 }
 
 priv fn handle_models(st: State) -> http.Response {
-    let cfg = st.generator.model.config
+    let cfg = st.backend.config()
     let card = ModelCard {
         id: st.model_id.clone(),
         object: "model",
@@ -640,22 +893,31 @@ priv fn handle_completions(mut st: State, body: [u8]) -> http.Response {
     }
     let max_new = clamp_max_tokens(req.max_tokens)
     let seed = req.seed ?? 0u64
-    let gen = try {
-        st.generator.generate_detailed(req.prompt, max_new, sampling, seed, false, true)?
+    let stop_strings = merge_stop_strings([], req.stop)
+    let opts = bml.llm.GenerateOptions {
+        max_new_tokens: max_new,
+        sampling,
+        seed,
+        add_special_tokens: false,
+        skip_special_tokens: true,
+        stop_strings: move stop_strings,
+    }
+    let res = try {
+        st.backend.generate_with_options(req.prompt, opts)?
     } catch {
         e => return http.Response.error_json(500u16, "generation_error", std.text.show(e))
     }
     st.request_seq += 1u64
     let cid = next_completion_id("cmpl-bml-", st.request_seq)
-    let p_cnt = gen.prompt_tokens.len()
-    let c_cnt = gen.generated_tokens.len()
-    let finish = if c_cnt >= max_new { "length" } else { "stop" }
+    let p_cnt = res.output.prompt_tokens.len()
+    let c_cnt = res.output.generated_tokens.len()
+    let finish = if res.hit_stop { "stop" } else if c_cnt >= max_new { "length" } else { "stop" }
     let model_name = req.model ?? st.model_id.clone()
     let resp = CompletionResponse {
         id: cid,
         object: "text_completion",
         model: model_name,
-        choices: [CompletionChoice { index: 0u64, text: gen.text, finish_reason: finish }],
+        choices: [CompletionChoice { index: 0u64, text: res.output.text, finish_reason: finish }],
         usage: UsageInfo { prompt_tokens: p_cnt, completion_tokens: c_cnt, total_tokens: p_cnt + c_cnt },
     }
     http.Response.json<CompletionResponse>(200u16, resp)
@@ -681,17 +943,40 @@ priv fn handle_chat_completions(mut st: State, body: [u8]) -> http.Response {
     }
     let max_new = clamp_max_tokens(req.max_tokens)
     let seed = req.seed ?? 0u64
-    let prompt = format_chat_prompt(req.messages.view_of())
-    let gen = try {
-        st.generator.generate_detailed(prompt, max_new, sampling, seed, false, true)?
+    let turns = std.Vec.with_capacity<bml.tokenizer.ChatTurn>(req.messages.len())
+    for m in req.messages {
+        turns.push(bml.tokenizer.ChatTurn {
+            role: m.role.clone(),
+            content: m.content.clone(),
+        })
+    }
+    let prompt = try {
+        bml.tokenizer.apply_chat_template(st.chat_template, turns.view_of(), .WithAssistantPrefix)?
+    } catch {
+        e => return http.Response.error_json(400u16, "chat_template_error", std.text.show(e))
+    }
+    let stop_strings = merge_stop_strings(
+        bml.tokenizer.default_chat_stop_strings(st.chat_template),
+        req.stop,
+    )
+    let opts = bml.llm.GenerateOptions {
+        max_new_tokens: max_new,
+        sampling,
+        seed,
+        add_special_tokens: false,
+        skip_special_tokens: true,
+        stop_strings: move stop_strings,
+    }
+    let res = try {
+        st.backend.generate_with_options(prompt, opts)?
     } catch {
         e => return http.Response.error_json(500u16, "generation_error", std.text.show(e))
     }
     st.request_seq += 1u64
     let cid = next_completion_id("chatcmpl-bml-", st.request_seq)
-    let p_cnt = gen.prompt_tokens.len()
-    let c_cnt = gen.generated_tokens.len()
-    let finish = if c_cnt >= max_new { "length" } else { "stop" }
+    let p_cnt = res.output.prompt_tokens.len()
+    let c_cnt = res.output.generated_tokens.len()
+    let finish = if res.hit_stop { "stop" } else if c_cnt >= max_new { "length" } else { "stop" }
     let model_name = req.model ?? st.model_id.clone()
     let resp = ChatCompletionResponse {
         id: cid,
@@ -699,12 +984,67 @@ priv fn handle_chat_completions(mut st: State, body: [u8]) -> http.Response {
         model: model_name,
         choices: [ChatChoice {
             index: 0u64,
-            message: ChatMessage { role: "assistant", content: gen.text },
+            message: ChatMessage { role: "assistant", content: res.output.text },
             finish_reason: finish,
         }],
         usage: UsageInfo { prompt_tokens: p_cnt, completion_tokens: c_cnt, total_tokens: p_cnt + c_cnt },
     }
     http.Response.json<ChatCompletionResponse>(200u16, resp)
+}
+
+priv fn handle_embeddings(st: State, body: [u8]) -> http.Response {
+    let body_str = match try std.text.from_utf8_slice(body) {
+        .Ok(s) => s
+        .Err(_) => return http.Response.error_json(400u16, "invalid_utf8", "request body must be valid UTF-8")
+    }
+    let (req_model, inputs): (Option<str>, Vec<str>) = try {
+        let r = std.json.decode<EmbeddingRequest>(body_str)?
+        (r.model, r.input)
+    } catch {
+        std.json.Bad { .. } => {
+            try {
+                let sr = std.json.decode<SingleEmbeddingRequest>(body_str)?
+                (sr.model, [sr.input])
+            } catch {
+                std.json.Bad { .. } => return http.Response.error_json(400u16, "invalid_json", "invalid embeddings JSON payload")
+            }
+        }
+    }
+    if inputs.is_empty() {
+        return http.Response.error_json(400u16, "empty_input", "input must be non-empty")
+    }
+    let objects = std.Vec.with_capacity<EmbeddingObject>(inputs.len())
+    let total_tokens: u64 = 0u64
+    let idx: u64 = 0u64
+    while idx < inputs.len() {
+        if inputs[idx].is_empty() {
+            return http.Response.error_json(400u16, "empty_input", "embedding input strings must be non-empty")
+        }
+        let (ids, emb) = try {
+            st.backend.embed_text(inputs[idx], .L2)?
+        } catch {
+            e => return http.Response.error_json(500u16, "embedding_error", std.text.show(e))
+        }
+        total_tokens += ids.len()
+        objects.push(EmbeddingObject {
+            object: "embedding",
+            index: idx,
+            embedding: move emb,
+        })
+        idx += 1u64
+    }
+    let model_name = req_model ?? st.model_id.clone()
+    let resp = EmbeddingResponse {
+        object: "list",
+        data: move objects,
+        model: model_name,
+        usage: UsageInfo {
+            prompt_tokens: total_tokens,
+            completion_tokens: 0u64,
+            total_tokens,
+        },
+    }
+    http.Response.json<EmbeddingResponse>(200u16, resp)
 }
 
 priv fn handle_mcp_http(
@@ -728,8 +1068,8 @@ priv fn handle_mcp_http(
 }
 
 /// Official `pkg/http` `http.App` layer exposing OpenAI-compatible JSON endpoints
-/// (`/health`, `/v1/models`, `/v1/completions`, `/v1/chat/completions`) and
-/// Streamable HTTP MCP (`/mcp`).
+/// (`/health`, `/v1/models`, `/v1/completions`, `/v1/chat/completions`, `/v1/embeddings`)
+/// and Streamable HTTP MCP (`/mcp`).
 pub layer BmlServeApp(
     state: std.sync.Shared<std.sync.Mutex<State>>,
 ): http.App needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
@@ -738,6 +1078,7 @@ pub layer BmlServeApp(
         b.add(.Get, "/v1/models", 2)?
         b.add(.Post, "/v1/completions", 3)?
         b.add(.Post, "/v1/chat/completions", 4)?
+        b.add(.Post, "/v1/embeddings", 5)?
         mcp.http.register_routes(mut b, "/mcp", 10, 11, 12)?
     }
 
@@ -758,6 +1099,7 @@ pub layer BmlServeApp(
                 2 => handle_models(st)
                 3 => handle_completions(mut st, body.view_of())
                 4 => handle_chat_completions(mut st, body.view_of())
+                5 => handle_embeddings(st, body.view_of())
                 _ => http.Response.error_json(404u16, "not_found", "unknown route")
             }
         }

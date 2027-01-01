@@ -1,9 +1,9 @@
 namespace bml.serve
 
 // Runnable pure-Blood CLI entrypoint (`bml.serve.main`) supporting:
-// - HTTP + MCP server (`--host 127.0.0.1 --port 8080 [--gguf model.gguf] [--model-id name]`)
-// - MCP JSON-RPC over stdio (`--stdio [--gguf model.gguf]`)
-// - Direct GGUF end-to-end evaluation (`--eval-gguf model.gguf --prompt "..." [--max-tokens N] [--dump-logits path]`)
+// - HTTP + MCP server (`--host 127.0.0.1 --port 8080 [--gguf model.gguf] [--model-id name] [--quant]`)
+// - MCP JSON-RPC over stdio (`--stdio [--gguf model.gguf] [--quant]`)
+// - Direct GGUF end-to-end evaluation (`--eval-gguf model.gguf --prompt "..." [--max-tokens N] [--dump-logits path] [--quant] [--chat]`)
 
 @derive(Copy, std.Json)
 priv struct TopLogit {
@@ -72,48 +72,94 @@ priv fn top_k_logits(logits: [f64], k: u64) -> Vec<TopLogit> {
     out
 }
 
-priv fn run_eval_gguf(
-    gguf_path: str,
-    prompt: str,
-    max_tokens: u64,
-    dump_logits_path: Option<str>,
-) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let raw = match try std.sys.Fs.read(gguf_path) {
+priv struct EvalGgufOptions {
+    gguf_path: str
+    prompt: str
+    max_tokens: u64
+    dump_logits_path: Option<str>
+    quant: bool
+    chat: bool
+}
+
+priv fn run_eval_gguf(opts: EvalGgufOptions) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let raw = match try std.sys.Fs.read(opts.gguf_path) {
         .Ok(b) => b
         .Err(_) => {
-            std.sys.Stdio.eprintln("bml-serve: failed to read GGUF file: $gguf_path")
+            std.sys.Stdio.eprintln("bml-serve: failed to read GGUF file: ${opts.gguf_path}")
             return 2u8
         }
     }
-    let gen = match try bml.llm.TextGenerator.from_gguf(raw.view_of()) {
-        .Ok(g) => g
-        .Err(_) => {
-            std.sys.Stdio.eprintln("bml-serve: failed to load GGUF model: $gguf_path")
-            return 2u8
+    let backend: Backend = if opts.quant {
+        match try bml.llm.QuantTextGenerator.from_gguf(raw.view_of()) {
+            .Ok(g) => Backend.Quant(move g)
+            .Err(_) => {
+                std.sys.Stdio.eprintln("bml-serve: failed to load quantized GGUF model: ${opts.gguf_path}")
+                return 2u8
+            }
+        }
+    } else {
+        match try bml.llm.TextGenerator.from_gguf(raw.view_of()) {
+            .Ok(g) => Backend.Dense(move g)
+            .Err(_) => {
+                std.sys.Stdio.eprintln("bml-serve: failed to load GGUF model: ${opts.gguf_path}")
+                return 2u8
+            }
         }
     }
-    let (prompt_tokens, last_logits) = match try gen.prefill_last_logits(prompt, false) {
+
+    let (effective_prompt, stop_strings): (str, Vec<str>) = if opts.chat {
+        let kind = match try backend.detect_chat_template(raw.view_of()) {
+            .Ok(k) => k
+            .Err(_) => {
+                std.sys.Stdio.eprintln("bml-serve: failed to detect GGUF chat template")
+                return 2u8
+            }
+        }
+        let turns: [bml.tokenizer.ChatTurn; 1] = [
+            bml.tokenizer.ChatTurn { role: "user", content: opts.prompt.clone() },
+        ]
+        let formatted = match try bml.tokenizer.apply_chat_template(kind, turns, .WithAssistantPrefix) {
+            .Ok(s) => s
+            .Err(_) => {
+                std.sys.Stdio.eprintln("bml-serve: failed to format chat template")
+                return 2u8
+            }
+        }
+        (formatted, bml.tokenizer.default_chat_stop_strings(kind))
+    } else {
+        (opts.prompt.clone(), [])
+    }
+
+    let (prompt_tokens, last_logits) = match try backend.prefill_last_logits(effective_prompt, false) {
         .Ok(r) => r
         .Err(_) => {
             std.sys.Stdio.eprintln("bml-serve: prefill failed")
             return 2u8
         }
     }
-    if dump_logits_path is .Some(out_path) {
+    if opts.dump_logits_path is .Some(out_path) {
         let bin = std.Vec.with_capacity<u8>(last_logits.len() * 8u64)
         for v in last_logits {
             bml.core.push_u64_le(mut bin, std.f64.to_bits(v))
         }
         let _ = std.sys.Fs.write(out_path, bin) ?? ()
     }
-    let detailed = match try gen.generate_detailed(prompt, max_tokens, bml.llm.SamplingConfig.greedy(), 0u64, false, true) {
+    let gen_opts = bml.llm.GenerateOptions {
+        max_new_tokens: opts.max_tokens,
+        sampling: bml.llm.SamplingConfig.greedy(),
+        seed: 0u64,
+        add_special_tokens: false,
+        skip_special_tokens: true,
+        stop_strings: move stop_strings,
+    }
+    let detailed = match try backend.generate_with_options(effective_prompt, gen_opts) {
         .Ok(d) => d
         .Err(_) => {
             std.sys.Stdio.eprintln("bml-serve: generation failed")
             return 2u8
         }
     }
-    let cfg = gen.model.config
+    let cfg = backend.config()
     let report = EvalGgufReport {
         architecture: cfg.architecture.clone(),
         vocab_size: cfg.vocab_size,
@@ -122,10 +168,10 @@ priv fn run_eval_gguf(
         n_heads: cfg.n_heads,
         n_kv_heads: cfg.n_kv_heads,
         rope_theta: cfg.rope_theta,
-        prompt: prompt.clone(),
+        prompt: effective_prompt,
         prompt_tokens,
-        generated_tokens: detailed.generated_tokens,
-        generated_text: detailed.text,
+        generated_tokens: detailed.output.generated_tokens,
+        generated_text: detailed.output.text,
         top5_prefill: top_k_logits(last_logits.view_of(), 5u64),
     }
     let json = std.json.encode<EvalGgufReport>(report)
@@ -141,6 +187,8 @@ pub fn main() -> u8 {
         let gguf_path: Option<str> = .None
         let model_id: Option<str> = .None
         let stdio_mode = false
+        let quant_mode = false
+        let chat_mode = false
         let eval_gguf_path: Option<str> = .None
         let eval_prompt = "The capital of France is"
         let eval_max_tokens: u64 = 8u64
@@ -165,6 +213,12 @@ pub fn main() -> u8 {
             } else if arg == "--stdio" {
                 stdio_mode = true
                 i += 1u64
+            } else if arg == "--quant" {
+                quant_mode = true
+                i += 1u64
+            } else if arg == "--chat" {
+                chat_mode = true
+                i += 1u64
             } else if arg == "--eval-gguf" && i + 1u64 < args.len() {
                 eval_gguf_path = .Some(args[i + 1u64].clone())
                 i += 2u64
@@ -185,7 +239,14 @@ pub fn main() -> u8 {
         }
 
         if eval_gguf_path is .Some(path) {
-            return run_eval_gguf(path, eval_prompt, eval_max_tokens, dump_logits_path)
+            return run_eval_gguf(EvalGgufOptions {
+                gguf_path: path,
+                prompt: eval_prompt,
+                max_tokens: eval_max_tokens,
+                dump_logits_path,
+                quant: quant_mode,
+                chat: chat_mode,
+            })
         }
 
         let st = match gguf_path {
@@ -198,7 +259,12 @@ pub fn main() -> u8 {
                     }
                 }
                 let mid = model_id ?? path.clone()
-                match try State.from_gguf(mid, raw.view_of()) {
+                let loaded = if quant_mode {
+                    try State.from_gguf_quant(mid, raw.view_of())
+                } else {
+                    try State.from_gguf(mid, raw.view_of())
+                }
+                match loaded {
                     .Ok(s) => s
                     .Err(_) => {
                         std.sys.Stdio.eprintln("bml-serve: failed to load GGUF model: $path")
@@ -207,7 +273,12 @@ pub fn main() -> u8 {
                 }
             }
             .None => {
-                match try State.demo() {
+                let loaded = if quant_mode {
+                    try State.demo_quant()
+                } else {
+                    try State.demo()
+                }
+                match loaded {
                     .Ok(s) => s
                     .Err(_) => {
                         std.sys.Stdio.eprintln("bml-serve: failed to initialize demo model")

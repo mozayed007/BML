@@ -1,18 +1,34 @@
 namespace bml.serve
 
 // Deterministic in-process verification of `bml.serve`:
-// 1. Direct sans-I/O `mcp.Session` handshake + `tools/list` + `tools/call` for all 3 tools
-//    (`bml_tokenize`, `bml_inspect_gguf`, `bml_llm_generate`).
+// 1. Direct sans-I/O `mcp.Session` handshake + `tools/list` + `tools/call` for all 4 tools
+//    (`bml_tokenize`, `bml_inspect_gguf`, `bml_llm_generate`, `bml_embed`).
 // 2. Full `http.App` + `http.Call.Loopback` routing for `/health`, `/v1/models`,
-//    `/v1/completions`, `/v1/chat/completions`, `/mcp`, and error status codes.
+//    `/v1/completions` (including stop strings), `/v1/chat/completions` (ChatML
+//    formatting + stop handling), `/v1/embeddings` (array & single-string input,
+//    L2 unit norm), `/mcp`, and error status codes.
+// 3. `State.from_gguf_quant` parity against dense `State.from_gguf`.
 
 priv fn resp_body_str(r: http.Response) -> str {
     std.text.from_utf8_slice(r.body.as_bytes()) ?? ""
 }
 
-test "in-process mcp.Session lists and executes bml_tokenize, bml_inspect_gguf, and bml_llm_generate" {
+priv fn vec_l2_norm(xs: [f64]) -> f64 {
+    let sq: f64 = 0.0
+    for x in xs {
+        sq += x * x
+    }
+    sq.sqrt()
+}
+
+priv fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+test "in-process mcp.Session lists and executes all 4 tools including bml_embed" {
     provide { std.sys.MemFs } {
         let st = State.demo()?
+        assert st.chat_template == .ChatMl
         let catalog = build_mcp_catalog()?
         let session = mcp.Session.new(mcp.Session.Config.new("bml.serve", "0.1.0"), move catalog)?
 
@@ -27,7 +43,7 @@ test "in-process mcp.Session lists and executes bml_tokenize, bml_inspect_gguf, 
         let init_notif = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
         let _ = session.feed(std.bytes.of_str(init_notif))
 
-        // tools/list returns all 3 tools
+        // tools/list returns all 4 tools
         let list_req = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#
         let _ = session.feed(std.bytes.of_str(list_req))
         let out_list = session.take_outbound()
@@ -36,6 +52,7 @@ test "in-process mcp.Session lists and executes bml_tokenize, bml_inspect_gguf, 
         assert list_reply.contains("bml_tokenize")
         assert list_reply.contains("bml_inspect_gguf")
         assert list_reply.contains("bml_llm_generate")
+        assert list_reply.contains("bml_embed")
 
         // Call bml_tokenize
         let tok_req = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"bml_tokenize","arguments":{"text":"hello world"}}}"#
@@ -75,12 +92,75 @@ test "in-process mcp.Session lists and executes bml_tokenize, bml_inspect_gguf, 
         let gen_reply = std.text.from_utf8_slice(out_gen[0].bytes) ?? ""
         assert gen_reply.contains("bml-demo-llama")
         assert gen_reply.contains("generated_tokens")
+
+        // Call bml_embed via session and verify direct dispatch result decoding + L2 norm
+        let emb_req = r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"bml_embed","arguments":{"texts":["hello","hello world"],"normalize":true}}}"#
+        let ev_emb = session.feed(std.bytes.of_str(emb_req))
+        assert ev_emb is .Some(.CallTool { .. })
+        if ev_emb is .Some(e) {
+            handle_mcp_session_event(mut session, st, e)
+        }
+        let out_emb = session.take_outbound()
+        assert out_emb.len() == 1u64
+        let emb_reply = std.text.from_utf8_slice(out_emb[0].bytes) ?? ""
+        assert emb_reply.contains("bml-demo-llama")
+        assert emb_reply.contains("embeddings")
+
+        let direct_emb = dispatch_mcp_tool(
+            st,
+            "bml_embed",
+            r#"{"texts":["hello","hello world"]}"#,
+        )
+        assert direct_emb.content.len() == 1u64
+        let emb_json = match direct_emb.content[0] {
+            .Text { text } => text,
+            _ => "",
+        }
+        let emb_res = std.json.decode<EmbedResult>(emb_json)?
+        assert emb_res.model_id == "bml-demo-llama"
+        assert emb_res.dim == 16u64
+        assert emb_res.embeddings.len() == 2u64
+        assert emb_res.embeddings[0].len() == 16u64
+        assert emb_res.embeddings[1].len() == 16u64
+        assert abs_f64(vec_l2_norm(emb_res.embeddings[0].view_of()) - 1.0) < 1.0e-9
+        assert abs_f64(vec_l2_norm(emb_res.embeddings[1].view_of()) - 1.0) < 1.0e-9
+
+        // Unnormalized bml_embed path
+        let raw_emb = dispatch_mcp_tool(
+            st,
+            "bml_embed",
+            r#"{"texts":["hello"],"normalize":false}"#,
+        )
+        assert raw_emb.content.len() == 1u64
+        let raw_json = match raw_emb.content[0] {
+            .Text { text } => text,
+            _ => "",
+        }
+        let raw_res = std.json.decode<EmbedResult>(raw_json)?
+        assert raw_res.dim == 16u64
+        assert raw_res.embeddings.len() == 1u64
+        assert raw_res.embeddings[0].len() == 16u64
     }
 }
 
-test "in-process HTTP router serves /health, /v1/models, /v1/completions, /v1/chat/completions, and /mcp" {
+test "in-process HTTP router serves /health, /v1/models, /v1/completions, /v1/chat/completions, /v1/embeddings, and /mcp" {
     provide { std.sys.Host } {
         let st = State.demo()?
+        assert st.chat_template == .ChatMl
+
+        // Compute expected ChatML prompt token count for single-user turn "hello"
+        let im_start_ids = st.backend.encode("<|im_start|>", false)?
+        let im_end_ids = st.backend.encode("<|im_end|>", false)?
+        assert im_start_ids.len() == 1u64
+        assert im_end_ids.len() == 1u64
+        let expected_turns: [bml.tokenizer.ChatTurn; 1] = [
+            bml.tokenizer.ChatTurn { role: "user", content: "hello" },
+        ]
+        let expected_chatml = bml.tokenizer.apply_chat_template(.ChatMl, expected_turns, .WithAssistantPrefix)?
+        assert expected_chatml == "<|im_start|>user\nhello<|im_end|>\n<|im_start|>assistant\n"
+        let expected_chat_toks = st.backend.encode(expected_chatml, false)?
+        let expected_chat_prompt_len = expected_chat_toks.len()
+
         let shared = std.sync.Shared.new_mutex<State>(move st)
         defer std.sync.Shared.release_mutex(move shared)
         provide { BmlServeApp(shared), http.Call.Loopback } {
@@ -111,10 +191,62 @@ test "in-process HTTP router serves /health, /v1/models, /v1/completions, /v1/ch
             assert cr.usage.prompt_tokens > 0u64
             assert cr.usage.completion_tokens >= 1u64
 
+            // POST /v1/completions with stop string honors stop and reports finish_reason == "stop"
+            let full_txt = cr.choices[0].text
+            if !full_txt.is_empty() {
+                let stop_req = CompletionRequest {
+                    prompt: "hello world",
+                    max_tokens: .Some(6u64),
+                    temperature: .Some(0.0),
+                    stop: .Some([full_txt.clone()]),
+                }
+                let r_stop = http.call(
+                    .Post,
+                    "/v1/completions",
+                    "Content-Type: application/json\r\n",
+                    std.json.encode<CompletionRequest>(stop_req),
+                )
+                assert r_stop.status == 200u16
+                let cr_stop = std.json.decode<CompletionResponse>(resp_body_str(r_stop))?
+                assert cr_stop.choices[0].finish_reason == "stop"
+                assert cr_stop.choices[0].text == ""
+            }
+
             // POST /v1/completions with temperature < 1.0 (non-zero) returns 400
             let bad_temp = r#"{"prompt":"hello","max_tokens":2,"temperature":0.5}"#
             let r_bad = http.call(.Post, "/v1/completions", "Content-Type: application/json\r\n", bad_temp)
             assert r_bad.status == 400u16
+
+            // POST /v1/chat/completions (greedy ChatML prompt formatting + stop handling)
+            let chat_greedy_body = r#"{"messages":[{"role":"user","content":"hello"}],"max_tokens":4,"temperature":0.0}"#
+            let r_chat_g = http.call(.Post, "/v1/chat/completions", "Content-Type: application/json\r\n", chat_greedy_body)
+            assert r_chat_g.status == 200u16
+            let ch_g = std.json.decode<ChatCompletionResponse>(resp_body_str(r_chat_g))?
+            assert ch_g.object == "chat.completion"
+            assert ch_g.choices.len() == 1u64
+            assert ch_g.choices[0].message.role == "assistant"
+            assert ch_g.usage.prompt_tokens == expected_chat_prompt_len
+            assert ch_g.usage.total_tokens == ch_g.usage.prompt_tokens + ch_g.usage.completion_tokens
+
+            let chat_full = ch_g.choices[0].message.content
+            if !chat_full.is_empty() {
+                let chat_stop_req = ChatCompletionRequest {
+                    messages: [ChatMessage { role: "user", content: "hello" }],
+                    max_tokens: .Some(6u64),
+                    temperature: .Some(0.0),
+                    stop: .Some([chat_full.clone()]),
+                }
+                let r_chat_stop = http.call(
+                    .Post,
+                    "/v1/chat/completions",
+                    "Content-Type: application/json\r\n",
+                    std.json.encode<ChatCompletionRequest>(chat_stop_req),
+                )
+                assert r_chat_stop.status == 200u16
+                let ch_stop = std.json.decode<ChatCompletionResponse>(resp_body_str(r_chat_stop))?
+                assert ch_stop.choices[0].finish_reason == "stop"
+                assert ch_stop.choices[0].message.content == ""
+            }
 
             // POST /v1/chat/completions (stochastic temperature = 1.0)
             let chat_body = r#"{"messages":[{"role":"user","content":"hello"}],"max_tokens":4,"temperature":1.0,"seed":7}"#
@@ -124,7 +256,45 @@ test "in-process HTTP router serves /health, /v1/models, /v1/completions, /v1/ch
             assert ch.object == "chat.completion"
             assert ch.choices.len() == 1u64
             assert ch.choices[0].message.role == "assistant"
+            assert ch.usage.prompt_tokens == expected_chat_prompt_len
             assert ch.usage.total_tokens == ch.usage.prompt_tokens + ch.usage.completion_tokens
+
+            // POST /v1/embeddings (array input, L2 unit norm)
+            let emb_arr_body = r#"{"input":["hello","hello world"]}"#
+            let r_emb_arr = http.call(.Post, "/v1/embeddings", "Content-Type: application/json\r\n", emb_arr_body)
+            assert r_emb_arr.status == 200u16
+            let er_arr = std.json.decode<EmbeddingResponse>(resp_body_str(r_emb_arr))?
+            assert er_arr.object == "list"
+            assert er_arr.model == "bml-demo-llama"
+            assert er_arr.data.len() == 2u64
+            assert er_arr.data[0].object == "embedding"
+            assert er_arr.data[0].index == 0u64
+            assert er_arr.data[1].index == 1u64
+            assert er_arr.data[0].embedding.len() == 16u64
+            assert er_arr.data[1].embedding.len() == 16u64
+            assert er_arr.usage.prompt_tokens > 0u64
+            assert er_arr.usage.completion_tokens == 0u64
+            assert er_arr.usage.total_tokens == er_arr.usage.prompt_tokens
+            assert abs_f64(vec_l2_norm(er_arr.data[0].embedding.view_of()) - 1.0) < 1.0e-9
+            assert abs_f64(vec_l2_norm(er_arr.data[1].embedding.view_of()) - 1.0) < 1.0e-9
+
+            // POST /v1/embeddings (single-string input fallback)
+            let emb_one_body = r#"{"input":"hello"}"#
+            let r_emb_one = http.call(.Post, "/v1/embeddings", "Content-Type: application/json\r\n", emb_one_body)
+            assert r_emb_one.status == 200u16
+            let er_one = std.json.decode<EmbeddingResponse>(resp_body_str(r_emb_one))?
+            assert er_one.object == "list"
+            assert er_one.data.len() == 1u64
+            assert er_one.data[0].index == 0u64
+            assert er_one.data[0].embedding.len() == 16u64
+            assert abs_f64(vec_l2_norm(er_one.data[0].embedding.view_of()) - 1.0) < 1.0e-9
+            for k in 0..16u64 {
+                assert abs_f64(er_one.data[0].embedding[k] - er_arr.data[0].embedding[k]) < 1.0e-12
+            }
+
+            // POST /v1/embeddings empty array returns 400
+            let r_emb_empty = http.call(.Post, "/v1/embeddings", "Content-Type: application/json\r\n", r#"{"input":[]}"#)
+            assert r_emb_empty.status == 400u16
 
             // POST /mcp modern 2026-07-28 stateless tools/call
             let mcp_hdrs = "Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\nHost: 127.0.0.1:8080\r\nMCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/call\r\nMcp-Name: bml_tokenize\r\n"
@@ -138,6 +308,86 @@ test "in-process HTTP router serves /health, /v1/models, /v1/completions, /v1/ch
             // Unknown route returns 404
             let r_404 = http.call(.Get, "/v1/does-not-exist")
             assert r_404.status == 404u16
+        }
+    }
+}
+
+test "State.from_gguf_quant matches dense State.from_gguf on chat, completions, and embeddings" {
+    provide { std.sys.Host } {
+        let demo_bytes = build_demo_gguf_bytes()
+        let st_dense = State.from_gguf("bml-demo-llama", demo_bytes.view_of())?
+        let st_quant = State.from_gguf_quant("bml-demo-llama", demo_bytes.view_of())?
+        assert st_dense.chat_template == .ChatMl
+        assert st_quant.chat_template == .ChatMl
+
+        // Direct backend parity on greedy generation and L2 embeddings
+        let gen_opts = bml.llm.GenerateOptions {
+            max_new_tokens: 6u64,
+            sampling: bml.llm.SamplingConfig.greedy(),
+            seed: 0u64,
+            add_special_tokens: false,
+            skip_special_tokens: true,
+            stop_strings: bml.tokenizer.default_chat_stop_strings(.ChatMl),
+        }
+        let turns: [bml.tokenizer.ChatTurn; 1] = [
+            bml.tokenizer.ChatTurn { role: "user", content: "hello world" },
+        ]
+        let chat_prompt = bml.tokenizer.apply_chat_template(.ChatMl, turns, .WithAssistantPrefix)?
+        let out_dense = st_dense.backend.generate_with_options(chat_prompt, gen_opts)?
+        let out_quant = st_quant.backend.generate_with_options(chat_prompt, gen_opts)?
+        assert out_dense.output.prompt_tokens == out_quant.output.prompt_tokens
+        assert out_dense.output.generated_tokens == out_quant.output.generated_tokens
+        assert out_dense.output.text == out_quant.output.text
+        assert out_dense.hit_stop == out_quant.hit_stop
+
+        // Embeddings parity (L2 normalized, unit norm)
+        let (ids_d, emb_d) = st_dense.backend.embed_text("hello world", .L2)?
+        let (ids_q, emb_q) = st_quant.backend.embed_text("hello world", .L2)?
+        assert ids_d == ids_q
+        assert emb_d.len() == emb_q.len()
+        assert abs_f64(vec_l2_norm(emb_q.view_of()) - 1.0) < 1.0e-9
+        for k in 0..emb_d.len() {
+            assert abs_f64(emb_d[k] - emb_q[k]) < 1.0e-5
+        }
+
+        // HTTP loopback parity on quantized backend (completions, chat, embeddings)
+        let shared_q = std.sync.Shared.new_mutex<State>(move st_quant)
+        defer std.sync.Shared.release_mutex(move shared_q)
+        provide { BmlServeApp(shared_q), http.Call.Loopback } {
+            let r_chat = http.call(
+                .Post,
+                "/v1/chat/completions",
+                "Content-Type: application/json\r\n",
+                r#"{"messages":[{"role":"user","content":"hello world"}],"max_tokens":6,"temperature":0.0}"#,
+            )
+            assert r_chat.status == 200u16
+            let ch = std.json.decode<ChatCompletionResponse>(resp_body_str(r_chat))?
+            assert ch.choices[0].message.content == out_dense.output.text
+            assert ch.usage.prompt_tokens == out_dense.output.prompt_tokens.len()
+
+            // Stochastic temperature = 1.0 on quantized backend succeeds
+            let r_stoch = http.call(
+                .Post,
+                "/v1/chat/completions",
+                "Content-Type: application/json\r\n",
+                r#"{"messages":[{"role":"user","content":"hello"}],"max_tokens":4,"temperature":1.0,"seed":42}"#,
+            )
+            assert r_stoch.status == 200u16
+
+            // Embeddings endpoint on quantized backend
+            let r_emb = http.call(
+                .Post,
+                "/v1/embeddings",
+                "Content-Type: application/json\r\n",
+                r#"{"input":"hello world"}"#,
+            )
+            assert r_emb.status == 200u16
+            let er = std.json.decode<EmbeddingResponse>(resp_body_str(r_emb))?
+            assert er.data.len() == 1u64
+            assert abs_f64(vec_l2_norm(er.data[0].embedding.view_of()) - 1.0) < 1.0e-9
+            for k in 0..emb_d.len() {
+                assert abs_f64(er.data[0].embedding[k] - emb_d[k]) < 1.0e-5
+            }
         }
     }
 }
