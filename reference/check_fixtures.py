@@ -263,6 +263,7 @@ FRAME_IDS = {
     "frame/parquet_roundtrip_and_nulls",
     "frame/parquet_to_array_allow_missing_nan",
     "frame/error_parquet_corrupt_bytes",
+    "frame/bsqlite_sql_queries",
 }
 TORCH_IDS = {
     "torch/add_broadcast",
@@ -335,6 +336,9 @@ TORCH_IDS = {
     "torch/gguf_quantized_q4_0_q4_1_q8_0",
     "torch/error_gguf_truncated_quant_block",
     "torch/tensor_backend_mlp_conv_grad_scaler",
+    "torch/gguf_kquants",
+    "torch/safetensors_roundtrip",
+    "torch/rmsnorm_rope_swiglu_gqa",
 }
 NUMERIC_CORE_IDS = {
     "linalg/solve_3x3",
@@ -453,6 +457,9 @@ NUMERIC_CORE_IDS = {
     "linalg/logm_complex_schur_and_near_singular",
     "linalg/eigh_householder_vectors_10x10",
     "linalg/eig_dgebal_vectors_unbalanced_5x5",
+    "array/npy_roundtrip",
+    "sci/linprog_ipm_large",
+    "sci/linprog_ipm_eq_bounds",
 }
 PIPELINE_OUTPUT_KEYS = {
     "pipeline/scaler_logistic": {

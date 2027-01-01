@@ -1,0 +1,148 @@
+{
+  "schema": "bml.conformance.v2",
+  "id": "frame/bsqlite_sql_queries",
+  "module": "frame",
+  "upstream": {
+    "package": "python",
+    "version": "3.12",
+    "function": "sqlite3.connect"
+  },
+  "operation": "bsqlite_sql_queries",
+  "inputs": {
+    "left": "{\"columns\":[{\"name\":\"order_id\",\"dtype\":\"i64\",\"data\":[1,2,3,4,5,6]},{\"name\":\"cust_id\",\"dtype\":\"i64\",\"data\":[10,20,10,30,20,99]},{\"name\":\"region\",\"dtype\":\"str\",\"data\":[\"east\",\"west\",\"east\",\"west\",\"east\",\"north\"]},{\"name\":\"amount\",\"dtype\":\"f64\",\"data\":[120.0,80.5,45.0,0.0,210.0,50.0],\"valid\":[true,true,true,false,true,true]},{\"name\":\"paid\",\"dtype\":\"bool\",\"data\":[true,true,false,true,true,true]}]}",
+    "right": "{\"columns\":[{\"name\":\"cust_id\",\"dtype\":\"i64\",\"data\":[10,20,30]},{\"name\":\"tier\",\"dtype\":\"str\",\"data\":[\"gold\",\"silver\",\"bronze\"]}]}"
+  },
+  "options": {
+    "q1": "SELECT region, COUNT(*) AS cnt, SUM(amount) AS total_amt FROM orders WHERE amount IS NOT NULL GROUP BY region HAVING SUM(amount) >= 80.0 ORDER BY total_amt DESC",
+    "q2": "SELECT o.order_id, c.tier, o.amount FROM orders o LEFT JOIN customers c ON o.cust_id = c.cust_id ORDER BY o.order_id ASC",
+    "q3": "SELECT order_id, region, ROW_NUMBER() OVER (PARTITION BY region ORDER BY amount DESC, order_id ASC) AS rn, SUM(amount) OVER (PARTITION BY region) AS reg_sum FROM orders WHERE amount IS NOT NULL ORDER BY region ASC, rn ASC"
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "q1_regions": "east|west",
+      "q1_counts": {
+        "dtype": "i64",
+        "shape": [
+          2
+        ],
+        "data": [
+          3,
+          1
+        ]
+      },
+      "q1_totals": {
+        "dtype": "f64",
+        "shape": [
+          2
+        ],
+        "data": [
+          375.0,
+          80.5
+        ]
+      },
+      "q2_order_ids": {
+        "dtype": "i64",
+        "shape": [
+          6
+        ],
+        "data": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6
+        ]
+      },
+      "q2_tiers": "gold|silver|gold|bronze|silver|",
+      "q2_tier_valid": "1|1|1|1|1|0",
+      "q2_amount_valid": "1|1|1|0|1|1",
+      "q3_order_ids": {
+        "dtype": "i64",
+        "shape": [
+          5
+        ],
+        "data": [
+          5,
+          1,
+          3,
+          6,
+          2
+        ]
+      },
+      "q3_rn": {
+        "dtype": "i64",
+        "shape": [
+          5
+        ],
+        "data": [
+          1,
+          2,
+          3,
+          1,
+          1
+        ]
+      },
+      "q3_reg_sum": {
+        "dtype": "f64",
+        "shape": [
+          5
+        ],
+        "data": [
+          375.0,
+          375.0,
+          375.0,
+          50.0,
+          80.5
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "q1_regions": {
+      "kind": "exact"
+    },
+    "q1_counts": {
+      "kind": "int_exact"
+    },
+    "q1_totals": {
+      "kind": "close",
+      "rtol": 1e-11,
+      "atol": 1e-11
+    },
+    "q2_order_ids": {
+      "kind": "int_exact"
+    },
+    "q2_tiers": {
+      "kind": "exact"
+    },
+    "q2_tier_valid": {
+      "kind": "exact"
+    },
+    "q2_amount_valid": {
+      "kind": "exact"
+    },
+    "q3_order_ids": {
+      "kind": "int_exact"
+    },
+    "q3_rn": {
+      "kind": "int_exact"
+    },
+    "q3_reg_sum": {
+      "kind": "close",
+      "rtol": 1e-11,
+      "atol": 1e-11
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-11,
+    "atol": 1e-11
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_p5_v2.py",
+    "recipe": "bml.sql bsqlite DataFrame bridge verified against Python stdlib sqlite3 across WHERE/GROUP BY/HAVING, LEFT JOIN NULL preservation, and ROW_NUMBER/SUM OVER window queries.",
+    "notes": "Generated against Python stdlib sqlite3 3.45.1.",
+    "generated_on": "2026-12-31"
+  }
+}

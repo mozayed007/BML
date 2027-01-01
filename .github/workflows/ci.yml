@@ -93,7 +93,7 @@ jobs:
           git clone --quiet . /tmp/bml-ci-ext-src
           SHA="$(git -C /tmp/bml-ci-ext-src rev-parse HEAD)"
 
-          # 1. Verify standalone external resolution and caps: [] check for all 11 default libraries.
+          # 1. Verify standalone external resolution and caps: [] check for all 13 default pure libraries.
           for spec in \
             "bml.core:packages/core" \
             "bml.array:packages/array" \
@@ -103,6 +103,8 @@ jobs:
             "bml.statsmodels:packages/statsmodels" \
             "bml.ml:packages/ml" \
             "bml.torch:packages/torch" \
+            "bml.tokenizer:packages/tokenizer" \
+            "bml.llm:packages/llm" \
             "bml.vision:packages/vision" \
             "bml.audio:packages/audio" \
             "bml.ptx:packages/ptx"
@@ -145,6 +147,9 @@ jobs:
               assert col.len() == 3
               let gs = bml.torch.GradScaler.default_fp16()
               assert gs.is_enabled()
+              assert bml.tokenizer.gpt2_byte_to_unicode(32u8) == 288u32
+              let rn = bml.llm.RmsNorm.new(4u64, 1.0e-5)?
+              assert rn.dim == 4u64
           }
           EOF_MULTI
             for spec in \
@@ -152,7 +157,9 @@ jobs:
               "bml.ml:packages/ml" \
               "bml.sci:packages/sci" \
               "bml.frame:packages/frame" \
-              "bml.torch:packages/torch"
+              "bml.torch:packages/torch" \
+              "bml.tokenizer:packages/tokenizer" \
+              "bml.llm:packages/llm"
             do
               blood pkg add "file:///tmp/bml-ci-ext-src" --rev "$SHA" --path "${spec#*:}" --name "${spec%%:*}" >/dev/null
             done
@@ -190,12 +197,13 @@ jobs:
           blood --db /tmp/bml-ci-db build bml.examples.main -o artifacts/bml-examples
           ./artifacts/bml-examples
 
-      - name: Verify pure-Blood binary link purity (sole DT_NEEDED = [libc.so.6])
+      - name: Verify pure-Blood binary link purity (sole DT_NEEDED = [libc.so.6]; glibc-only on bml-conformance)
         run: |
           blood --db /tmp/bml-ci-db build bml.conformance.main -o artifacts/bml-conformance
           blood --db /tmp/bml-ci-db build bml.kaggle_bench.main -o artifacts/bml-kaggle-bench
           blood --db /tmp/bml-ci-db build bml.micro.main -o artifacts/bml-micro-bench
-          for bin in artifacts/bml-examples artifacts/bml-conformance artifacts/bml-kaggle-bench artifacts/bml-micro-bench; do
+          blood --db /tmp/bml-ci-db build bml.serve.main -o artifacts/bml-serve
+          for bin in artifacts/bml-examples artifacts/bml-kaggle-bench artifacts/bml-micro-bench artifacts/bml-serve; do
             needed="$(readelf -d "$bin" | grep NEEDED || true)"
             echo "=== $bin ==="
             echo "$needed"
@@ -203,6 +211,15 @@ jobs:
             test "$(printf '%s\n' "$needed" | grep -c 'Shared library:')" -eq 1
             printf '%s\n' "$needed" | grep -q "\[libc.so.6\]"
           done
+          # bml-conformance exercises pure-Blood pkg/bsqlite (via bml.sql), where LLVM lowers
+          # SQL MOD() frem double to glibc fmod (libm.so.6). Enforce strict glibc-only allowlist.
+          needed_conf="$(readelf -d artifacts/bml-conformance | grep NEEDED || true)"
+          echo "=== artifacts/bml-conformance ==="
+          echo "$needed_conf"
+          ! printf '%s\n' "$needed_conf" | grep -E "libcuda|libpython|libtorch|libopenblas"
+          ! printf '%s\n' "$needed_conf" | grep 'Shared library:' | grep -vqE "\[(libc|libm)\.so\.6\]"
+          test "$(printf '%s\n' "$needed_conf" | grep -c 'Shared library:')" -le 2
+          printf '%s\n' "$needed_conf" | grep -q "\[libc.so.6\]"
 
       - name: Verify microbenchmark 1T == 4T full-element SHA-256 invariance & Mutant 5 catch
         run: |

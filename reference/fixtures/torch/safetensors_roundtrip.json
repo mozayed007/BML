@@ -1,0 +1,154 @@
+{
+  "schema": "bml.conformance.v2",
+  "id": "torch/safetensors_roundtrip",
+  "module": "torch",
+  "upstream": {
+    "package": "safetensors",
+    "version": "0.8.0",
+    "function": "safetensors.torch.save"
+  },
+  "operation": "safetensors_roundtrip",
+  "inputs": {
+    "st_hex": "a0010000000000007b225f5f6d657461646174615f5f223a7b22666f726d6174223a227074222c22736f75726365223a22626d6c2d7035227d2c22745f693634223a7b226474797065223a22493634222c227368617065223a5b345d2c22646174615f6f666673657473223a5b302c33325d7d2c22745f663634223a7b226474797065223a22463634222c227368617065223a5b322c335d2c22646174615f6f666673657473223a5b33322c38305d7d2c22745f663332223a7b226474797065223a22463332222c227368617065223a5b322c325d2c22646174615f6f666673657473223a5b38302c39365d7d2c22745f62663136223a7b226474797065223a2242463136222c227368617065223a5b345d2c22646174615f6f666673657473223a5b39362c3130345d7d2c22745f663136223a7b226474797065223a22463136222c227368617065223a5b345d2c22646174615f6f666673657473223a5b3130342c3131325d7d2c22745f7538223a7b226474797065223a225538222c227368617065223a5b345d2c22646174615f6f666673657473223a5b3131322c3131365d7d7d20202020001889b7e8ffffff00000000000000002a00000000000000ffe7764817000000000000000000f83f00000000000002c0000000000000c03f0000000000000840000000000000e0bf00000000000013400000803e0000c0bf0000304000000000803f00c0003f8040003c00b800340043001180ff"
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "t_f64": {
+        "dtype": "f64",
+        "shape": [
+          2,
+          3
+        ],
+        "data": [
+          [
+            1.5,
+            -2.25,
+            0.125
+          ],
+          [
+            3.0,
+            -0.5,
+            4.75
+          ]
+        ]
+      },
+      "t_f32": {
+        "dtype": "f64",
+        "shape": [
+          2,
+          2
+        ],
+        "data": [
+          [
+            0.25,
+            -1.5
+          ],
+          [
+            2.75,
+            0.0
+          ]
+        ]
+      },
+      "t_f16": {
+        "dtype": "f64",
+        "shape": [
+          4
+        ],
+        "data": [
+          1.0,
+          -0.5,
+          0.25,
+          3.5
+        ]
+      },
+      "t_bf16": {
+        "dtype": "f64",
+        "shape": [
+          4
+        ],
+        "data": [
+          1.0,
+          -2.0,
+          0.5,
+          4.0
+        ]
+      },
+      "t_i64": {
+        "dtype": "i64",
+        "shape": [
+          4
+        ],
+        "data": [
+          -100000000000,
+          0,
+          42,
+          99999999999
+        ]
+      },
+      "t_u8": {
+        "dtype": "i64",
+        "shape": [
+          4
+        ],
+        "data": [
+          0,
+          17,
+          128,
+          255
+        ]
+      },
+      "meta_format": "pt",
+      "meta_source": "bml-p5",
+      "roundtrip_ok": 1
+    }
+  },
+  "comparators": {
+    "t_f64": {
+      "kind": "close",
+      "rtol": 1e-11,
+      "atol": 1e-11
+    },
+    "t_f32": {
+      "kind": "close",
+      "rtol": 1e-06,
+      "atol": 1e-06
+    },
+    "t_f16": {
+      "kind": "close",
+      "rtol": 1e-06,
+      "atol": 1e-06
+    },
+    "t_bf16": {
+      "kind": "close",
+      "rtol": 1e-06,
+      "atol": 1e-06
+    },
+    "t_i64": {
+      "kind": "int_exact"
+    },
+    "t_u8": {
+      "kind": "int_exact"
+    },
+    "meta_format": {
+      "kind": "exact"
+    },
+    "meta_source": {
+      "kind": "exact"
+    },
+    "roundtrip_ok": {
+      "kind": "int_exact"
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-11,
+    "atol": 1e-11
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_p5_v2.py",
+    "recipe": "HuggingFace safetensors v1 buffer with F64, F32, F16, BF16, I64, U8 tensors and __metadata__ decoded and re-encoded round-trip.",
+    "notes": "Generated with safetensors 0.8.0 and torch 2.14.1+cu130.",
+    "generated_on": "2026-12-31"
+  }
+}

@@ -2,8 +2,8 @@ Package {
     name: "bml.conformance"
     version: "0.1.0"
     entry: "bml.conformance.main"
-    caps: [.Env, .Fs, .Stdio, .Scheduler]
-    test_caps: [.Env, .Fs, .Stdio, .Scheduler]
+    caps: [.Clock, .Env, .Fs, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "bml.core" }
         Dep { name: "bml.array" }
@@ -12,7 +12,9 @@ Package {
         Dep { name: "bml.linalg" }
         Dep { name: "bml.sci" }
         Dep { name: "bml.torch" }
+        Dep { name: "bml.llm" }
         Dep { name: "bml.frame" }
+        Dep { name: "bml.sql", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "bml.statsmodels" }
         Dep { name: "bml.vision" }
         Dep { name: "bml.audio" }

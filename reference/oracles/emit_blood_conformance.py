@@ -431,6 +431,55 @@ def emit_case(fx: dict[str, Any]) -> str:
             rr = int(opts["row"])
             cc = int(opts["col"])
             lines.append(f"let _ = {v['a']}.get({rr}u64, {cc}u64)?")
+        elif op == "npy_npz_roundtrip":
+            lines.append(f"let b_f64 = hex_to_bytes({json.dumps(str(inputs['f64_c_hex']))})?")
+            lines.append(f"let b_f32 = hex_to_bytes({json.dumps(str(inputs['f32_f_hex']))})?")
+            lines.append(f"let b_i64 = hex_to_bytes({json.dumps(str(inputs['i64_1d_hex']))})?")
+            lines.append(f"let b_bool = hex_to_bytes({json.dumps(str(inputs['bool_1d_hex']))})?")
+            lines.append(f"let b_npz = hex_to_bytes({json.dumps(str(inputs['npz_hex']))})?")
+            lines.append("let a_f64 = bml.array.decode_npy(b_f64.view_of())?")
+            lines.append("let a_f32 = bml.array.decode_npy(b_f32.view_of())?")
+            lines.append("let a_i64 = bml.array.decode_npy(b_i64.view_of())?")
+            lines.append("let a_bool = bml.array.decode_npy(b_bool.view_of())?")
+            lines.append("let npz_e = bml.array.decode_npz(b_npz.view_of())?")
+            lines.append("let rt_ok = (bml.array.decode_npy(bml.array.encode_npy(a_f64)?.view_of())? == a_f64)")
+            lines.append("    && (bml.array.decode_npy(bml.array.encode_npy(a_f32)?.view_of())? == a_f32)")
+            lines.append("    && (bml.array.decode_npy(bml.array.encode_npy(a_i64)?.view_of())? == a_i64)")
+            lines.append("    && (bml.array.decode_npy(bml.array.encode_npy(a_bool)?.view_of())? == a_bool)")
+            lines.append("    && (bml.array.decode_npz(bml.array.encode_npz(npz_e.view_of())?.view_of())? == npz_e)")
+            lines.append("let roundtrip_ok: u64 = if rt_ok { 1u64 } else { 0u64 }")
+            lines.append("let f64_c = a_f64.to_ndarray()?")
+            lines.append("let f32_raw = a_f32.to_f32_ndarray()?")
+            lines.append("let f32_as_f64: Vec<f64> = []")
+            lines.append("for xv in f32_raw.to_f32_vec() { f32_as_f64.push(xv.to_f64()) }")
+            lines.append("let f32_f = bml.array.NdArray.from_f64(f32_raw.shape(), f32_as_f64)?")
+            lines.append("let i64_nd = a_i64.to_i64_ndarray()?")
+            lines.append("let i64_as_f64: Vec<f64> = []")
+            lines.append("for iv in i64_nd.to_vec() { i64_as_f64.push(iv.to_f64()) }")
+            lines.append("let i64_1d = bml.array.Vector.from_f64(i64_as_f64)")
+            lines.append("let bool_nd = a_bool.to_bool_ndarray()?")
+            lines.append("let bool_as_f64: Vec<f64> = []")
+            lines.append("for bv in bool_nd.to_vec() { bool_as_f64.push(if bv { 1.0f64 } else { 0.0f64 }) }")
+            lines.append("let bool_1d = bml.array.Vector.from_f64(bool_as_f64)")
+            lines.append("let npz_a_nd = bml.array.NdArray.from_f64([1u64], [0.0f64])?")
+            lines.append("let npz_b_v: Vec<f64> = []")
+            lines.append("for idx_e in 0..npz_e.len() {")
+            lines.append("    if npz_e[idx_e].name == \"alpha\" { npz_a_nd = npz_e[idx_e].array.to_ndarray()? }")
+            lines.append("    if npz_e[idx_e].name == \"beta\" {")
+            lines.append("        let bi = npz_e[idx_e].array.to_i64_ndarray()?")
+            lines.append("        for iv in bi.to_vec() { npz_b_v.push(iv.to_f64()) }")
+            lines.append("    }")
+            lines.append("}")
+            lines.append("let npz_b = bml.array.Vector.from_f64(npz_b_v)")
+            outputs += [
+                ("f64_c", "f64_c", "jndarray"),
+                ("f32_f", "f32_f", "jndarray"),
+                ("i64_1d", "i64_1d", "jvec_i64"),
+                ("bool_1d", "bool_1d", "jvec_i64"),
+                ("npz_a", "npz_a_nd", "jndarray"),
+                ("npz_b", "npz_b", "jvec_i64"),
+                ("roundtrip_ok", "roundtrip_ok", "ju64"),
+            ]
         else:
             a = v["a"]
             if op in ("add", "sub", "mul", "div"):
@@ -1783,6 +1832,44 @@ def emit_case(fx: dict[str, Any]) -> str:
             lines.append(
                 f"let _ = bml.sci.solve_ivp_rk45_try_rhs({{ t, y => rk45_failing_rhs(t, y, {tf_v}) }}, {t0_v}, {t1_v}, {v['y0']}, 1.0e-6f64, 1.0e-9f64, 2000u64)?"
             )
+        elif op == "linprog_ipm_large":
+            mi = int(opts.get("max_iter", 200))
+            lines.append(
+                f"let res = bml.sci.linprog_ipm({v['c']}, .Some({v['A_ub']}.clone()), .Some({v['b_ub']}.clone()), .None, .None, .Some({v['lb']}.clone()), .Some({v['ub']}.clone()), {mi}u64)?"
+            )
+            lines.append("let status: u64 = if res.status == .Optimal { 0u64 } else { 1u64 }")
+            lines.append(f"let ax = {v['A_ub']}.matvec(res.x)?")
+            lines.append("let max_ub_violation: f64 = 0.0f64")
+            lines.append(f"for i in 0..{v['b_ub']}.len() {{ let viol = ax.get(i)? - {v['b_ub']}.get(i)?; if viol > max_ub_violation {{ max_ub_violation = viol }} }}")
+            lines.append("let max_bound_violation: f64 = 0.0f64")
+            lines.append(f"for j in 0..res.x.len() {{ let xj = res.x.get(j)?; let vlo = {v['lb']}.get(j)? - xj; if vlo > max_bound_violation {{ max_bound_violation = vlo }}; let vhi = xj - {v['ub']}.get(j)?; if vhi > max_bound_violation {{ max_bound_violation = vhi }} }}")
+            outputs += [
+                ("fun", "res.fun", "jf64"),
+                ("status", "status", "ju64"),
+                ("max_ub_violation", "max_ub_violation", "jf64"),
+                ("max_bound_violation", "max_bound_violation", "jf64"),
+            ]
+        elif op == "linprog_ipm_eq_bounds":
+            mi = int(opts.get("max_iter", 200))
+            lines.append(
+                f"let res = bml.sci.linprog_ipm({v['c']}, .Some({v['A_ub']}.clone()), .Some({v['b_ub']}.clone()), .Some({v['A_eq']}.clone()), .Some({v['b_eq']}.clone()), .Some({v['lb']}.clone()), .Some({v['ub']}.clone()), {mi}u64)?"
+            )
+            lines.append("let status: u64 = if res.status == .Optimal { 0u64 } else { 1u64 }")
+            lines.append(f"let ax_ub = {v['A_ub']}.matvec(res.x)?")
+            lines.append("let max_ub_violation: f64 = 0.0f64")
+            lines.append(f"for i in 0..{v['b_ub']}.len() {{ let viol = ax_ub.get(i)? - {v['b_ub']}.get(i)?; if viol > max_ub_violation {{ max_ub_violation = viol }} }}")
+            lines.append(f"let ax_eq = {v['A_eq']}.matvec(res.x)?")
+            lines.append("let max_eq_violation: f64 = 0.0f64")
+            lines.append(f"for i in 0..{v['b_eq']}.len() {{ let viol = (ax_eq.get(i)? - {v['b_eq']}.get(i)?).abs(); if viol > max_eq_violation {{ max_eq_violation = viol }} }}")
+            lines.append("let max_bound_violation: f64 = 0.0f64")
+            lines.append(f"for j in 0..res.x.len() {{ let xj = res.x.get(j)?; let vlo = {v['lb']}.get(j)? - xj; if vlo > max_bound_violation {{ max_bound_violation = vlo }}; let vhi = xj - {v['ub']}.get(j)?; if vhi > max_bound_violation {{ max_bound_violation = vhi }} }}")
+            outputs += [
+                ("fun", "res.fun", "jf64"),
+                ("status", "status", "ju64"),
+                ("max_ub_violation", "max_ub_violation", "jf64"),
+                ("max_eq_violation", "max_eq_violation", "jf64"),
+                ("max_bound_violation", "max_bound_violation", "jf64"),
+            ]
         else:
             raise ValueError(f"unsupported sci operation {op}")
     elif module == "torch":
@@ -2499,6 +2586,122 @@ def emit_case(fx: dict[str, Any]) -> str:
                 ("running_var", "rv_vec", "jvec_f64"),
                 ("pci_transfers", "pci_cnt", "ju64"),
                 ("fp16_scaler_skipped_and_recovered", "scaler_ok", "ju64"),
+            ]
+        elif op == "gguf_kquants_decode":
+            gguf_hex_lit = json.dumps(str(inputs["gguf_hex"]))
+            lines.append(f"let raw = hex_to_bytes({gguf_hex_lit})?")
+            lines.append("let q4k_id = bml.torch.load_gguf_tensor(mut s, raw.view_of(), \"w_q4_k\", true)?")
+            lines.append("let q5k_id = bml.torch.load_gguf_tensor(mut s, raw.view_of(), \"w_q5_k\", false)?")
+            lines.append("let q6k_id = bml.torch.load_gguf_tensor(mut s, raw.view_of(), \"w_q6_k\", false)?")
+            lines.append("let q8k_id = bml.torch.load_gguf_tensor(mut s, raw.view_of(), \"w_q8_k\", false)?")
+            lines.append(f"let x_id = bml.torch.Session.leaf(mut s, {v['X']})?")
+            lines.append(f"let t_id = bml.torch.Session.leaf(mut s, {v['target']})?")
+            lines.append("let y4 = bml.torch.matmul(mut s, q4k_id, x_id)?")
+            lines.append("let y5 = bml.torch.matmul(mut s, q5k_id, x_id)?")
+            lines.append("let y6 = bml.torch.matmul(mut s, q6k_id, x_id)?")
+            lines.append("let y8 = bml.torch.matmul(mut s, q8k_id, x_id)?")
+            lines.append("let sum45 = bml.torch.add(mut s, y4, y5)?")
+            lines.append("let sum68 = bml.torch.add(mut s, y6, y8)?")
+            lines.append("let out_id = bml.torch.add(mut s, sum45, sum68)?")
+            lines.append("let loss_id = bml.torch.mse(mut s, out_id, t_id)?")
+            lines.append("bml.torch.Session.backward(mut s, loss_id)?")
+            lines.append("let loss = bml.torch.Session.tensor(s, loss_id)?.get(0u64, 0u64)?")
+            lines.append("let w_q4_k = bml.torch.Session.tensor(s, q4k_id)?")
+            lines.append("let w_q5_k = bml.torch.Session.tensor(s, q5k_id)?")
+            lines.append("let w_q6_k = bml.torch.Session.tensor(s, q6k_id)?")
+            lines.append("let w_q8_k = bml.torch.Session.tensor(s, q8k_id)?")
+            lines.append("let out = bml.torch.Session.tensor(s, out_id)?")
+            lines.append("let grad_q4_k = bml.torch.Session.grad(s, q4k_id)?")
+            outputs += [
+                ("w_q4_k", "w_q4_k", "jarray"),
+                ("w_q5_k", "w_q5_k", "jarray"),
+                ("w_q6_k", "w_q6_k", "jarray"),
+                ("w_q8_k", "w_q8_k", "jarray"),
+                ("out", "out", "jarray"),
+                ("loss", "loss", "jf64"),
+                ("grad_q4_k", "grad_q4_k", "jarray"),
+            ]
+        elif op == "safetensors_roundtrip":
+            st_hex_lit = json.dumps(str(inputs["st_hex"]))
+            lines.append(f"let raw = hex_to_bytes({st_hex_lit})?")
+            lines.append("let st0 = bml.torch.decode_safetensors(raw.view_of())?")
+            lines.append("let re = bml.torch.encode_safetensors(st0)?")
+            lines.append("let st = bml.torch.decode_safetensors(re.view_of())?")
+            lines.append("let roundtrip_ok: u64 = if st == st0 { 1u64 } else { 0u64 }")
+            lines.append("let meta_format = \"\"")
+            lines.append("let meta_source = \"\"")
+            lines.append("for m in st.metadata {")
+            lines.append("    if m.key == \"format\" { meta_format = m.value.clone() }")
+            lines.append("    if m.key == \"source\" { meta_source = m.value.clone() }")
+            lines.append("}")
+            lines.append("let t_f64 = bml.array.NdArray.from_f64([1u64], [0.0f64])?")
+            lines.append("let t_f32 = bml.array.NdArray.from_f64([1u64], [0.0f64])?")
+            lines.append("let t_f16 = bml.array.Vector.from_f64([])")
+            lines.append("let t_bf16 = bml.array.Vector.from_f64([])")
+            lines.append("let t_i64 = bml.array.Vector.from_f64([])")
+            lines.append("let t_u8 = bml.array.Vector.from_f64([])")
+            lines.append("for te in st.tensors {")
+            lines.append("    if te.name == \"t_f64\" { t_f64 = bml.array.NdArray.from_f64(te.shape, te.to_f64_vec()?)? }")
+            lines.append("    if te.name == \"t_f32\" { t_f32 = bml.array.NdArray.from_f64(te.shape, te.to_f64_vec()?)? }")
+            lines.append("    if te.name == \"t_f16\" { t_f16 = bml.array.Vector.from_f64(te.to_f64_vec()?) }")
+            lines.append("    if te.name == \"t_bf16\" { t_bf16 = bml.array.Vector.from_f64(te.to_f64_vec()?) }")
+            lines.append("    if te.name == \"t_i64\" { let vs: Vec<f64> = []; for iv in te.to_i64_vec()? { vs.push(iv.to_f64()) }; t_i64 = bml.array.Vector.from_f64(vs) }")
+            lines.append("    if te.name == \"t_u8\" { let vs: Vec<f64> = []; for uv in te.to_u8_vec()? { vs.push(uv.to_u64().to_f64()) }; t_u8 = bml.array.Vector.from_f64(vs) }")
+            lines.append("}")
+            outputs += [
+                ("t_f64", "t_f64", "jndarray"),
+                ("t_f32", "t_f32", "jndarray"),
+                ("t_f16", "t_f16", "jvec_f64"),
+                ("t_bf16", "t_bf16", "jvec_f64"),
+                ("t_i64", "t_i64", "jvec_i64"),
+                ("t_u8", "t_u8", "jvec_i64"),
+                ("meta_format", "meta_format", "jstr"),
+                ("meta_source", "meta_source", "jstr"),
+                ("roundtrip_ok", "roundtrip_ok", "ju64"),
+            ]
+        elif op == "rmsnorm_rope_swiglu_gqa":
+            eps_v = flit(float(opts["eps"]), "f64")
+            theta_v = flit(float(opts["rope_theta"]), "f64")
+            x_rope_flat = ", ".join(flit(val, "f64") for val in flatten_nested(inputs["x_rope"]["data"]))
+            lines.append(f"let rms = bml.llm.RmsNorm.from_weights({v['w_rms']}.to_f64_vec(), {eps_v})?")
+            lines.append(f"let x_rms_v = {v['x_rms']}.to_f64_vec()")
+            lines.append(f"let dy_rms_v = {v['dy_rms']}.to_f64_vec()")
+            lines.append("let rms_y_v = bml.llm.RmsNorm.forward(rms, x_rms_v.view_of(), 2u64)?")
+            lines.append("let (rms_dx_v, rms_dw_v) = bml.llm.RmsNorm.backward(rms, x_rms_v.view_of(), dy_rms_v.view_of(), 2u64)?")
+            lines.append("let rms_y = bml.array.Array.from_f64(2u64, 8u64, rms_y_v)?")
+            lines.append("let rms_dx = bml.array.Array.from_f64(2u64, 8u64, rms_dx_v)?")
+            lines.append("let rms_dw = bml.array.Vector.from_f64(rms_dw_v)")
+            lines.append(f"let xr_neox: Vec<f64> = [{x_rope_flat}]")
+            lines.append("let xr_inter = xr_neox.clone()")
+            lines.append(f"let rope_n = bml.llm.RotaryEmbedding.new(4u64, 8u64, {theta_v}, .NeoX)?")
+            lines.append(f"let rope_i = bml.llm.RotaryEmbedding.new(4u64, 8u64, {theta_v}, .Interleaved)?")
+            lines.append("bml.llm.RotaryEmbedding.apply_in_place(rope_n, mut xr_neox.view_of_mut(), 3u64, 2u64, 0u64)?")
+            lines.append("bml.llm.RotaryEmbedding.apply_in_place(rope_i, mut xr_inter.view_of_mut(), 3u64, 2u64, 0u64)?")
+            lines.append("let rope_neox = bml.array.NdArray.from_f64([3u64, 2u64, 4u64], xr_neox)?")
+            lines.append("let rope_interleaved = bml.array.NdArray.from_f64([3u64, 2u64, 4u64], xr_inter)?")
+            lines.append(f"let mlp = bml.llm.SwiGluMlp.from_weights(8u64, 12u64, {v['w_gate']}.to_f64_vec(), {v['w_up']}.to_f64_vec(), {v['w_down']}.to_f64_vec())?")
+            lines.append("let swiglu_v = bml.llm.SwiGluMlp.forward(mlp, x_rms_v.view_of(), 2u64)?")
+            lines.append("let swiglu_y = bml.array.Array.from_f64(2u64, 8u64, swiglu_v)?")
+            lines.append(f"let gqa = bml.llm.GroupedQueryAttention.from_weights(16u64, 4u64, 2u64, 4u64, {v['w_q']}.to_f64_vec(), {v['w_k']}.to_f64_vec(), {v['w_v']}.to_f64_vec(), {v['w_o']}.to_f64_vec(), .None, .None, .None, .None)?")
+            lines.append(f"let x_gqa_v = {v['x_gqa']}.to_f64_vec()")
+            lines.append("let gqa_pf_v = bml.llm.GroupedQueryAttention.forward_prefill(gqa, x_gqa_v.view_of(), 3u64, rope_n, 0u64, true)?")
+            lines.append("let gqa_prefill = bml.array.Array.from_f64(3u64, 16u64, gqa_pf_v)?")
+            lines.append("let kv = bml.llm.KvCache.new(8u64, 2u64, 4u64)?")
+            lines.append("let gqa_c_all: Vec<f64> = []")
+            lines.append("for t in 0..3u64 {")
+            lines.append("    let step_v = bml.llm.GroupedQueryAttention.forward_cached(gqa, x_gqa_v[(t * 16u64)..((t + 1u64) * 16u64)], 1u64, rope_n, mut kv)?")
+            lines.append("    for sv in step_v { gqa_c_all.push(sv) }")
+            lines.append("}")
+            lines.append("let gqa_cached = bml.array.Array.from_f64(3u64, 16u64, gqa_c_all)?")
+            outputs += [
+                ("rms_y", "rms_y", "jarray"),
+                ("rms_dx", "rms_dx", "jarray"),
+                ("rms_dw", "rms_dw", "jvec_f64"),
+                ("rope_neox", "rope_neox", "jndarray"),
+                ("rope_interleaved", "rope_interleaved", "jndarray"),
+                ("swiglu_y", "swiglu_y", "jarray"),
+                ("gqa_prefill", "gqa_prefill", "jarray"),
+                ("gqa_cached", "gqa_cached", "jarray"),
             ]
         else:
             raise ValueError(f"unsupported torch operation {op}")
@@ -4328,6 +4531,37 @@ def emit_case(fx: dict[str, Any]) -> str:
         elif op == "error_parquet_corrupt":
             lines.append(f"let pq_bad = hex_to_bytes({v['parquet_hex']})?")
             lines.append("let _ = bml.frame.DataFrame.from_parquet(pq_bad.view_of())?")
+        elif op == "bsqlite_sql_queries":
+            q1_lit = json.dumps(str(opts["q1"]))
+            q2_lit = json.dumps(str(opts["q2"]))
+            q3_lit = json.dumps(str(opts["q3"]))
+            lines.append(f"let df1 = bml.sql.query_dataframe_sql({v['left']}, \"orders\", {q1_lit})?")
+            lines.append(f"let df2 = bml.sql.query_dataframes_sql([(\"orders\", {v['left']}.clone()), (\"customers\", {v['right']}.clone())], {q2_lit})?")
+            lines.append(f"let df3 = bml.sql.query_dataframe_sql({v['left']}, \"orders\", {q3_lit})?")
+            lines.append("let q1_regions = col_str_join(df1.column(\"region\")?, \"|\")?")
+            lines.append("let q1_counts = col_i64_vec(df1.column(\"cnt\")?)?")
+            lines.append("let q1_totals = col_f64_vec(df1.column(\"total_amt\")?)?")
+            lines.append("let q2_order_ids = col_i64_vec(df2.column(\"order_id\")?)?")
+            lines.append("let c_tier = df2.column(\"tier\")?")
+            lines.append("let c_amt = df2.column(\"amount\")?")
+            lines.append("let q2_tiers = col_str_join(c_tier, \"|\")?")
+            lines.append("let q2_tier_valid = col_mask(c_tier)?")
+            lines.append("let q2_amount_valid = col_mask(c_amt)?")
+            lines.append("let q3_order_ids = col_i64_vec(df3.column(\"order_id\")?)?")
+            lines.append("let q3_rn = col_i64_vec(df3.column(\"rn\")?)?")
+            lines.append("let q3_reg_sum = col_f64_vec(df3.column(\"reg_sum\")?)?")
+            outputs += [
+                ("q1_regions", "q1_regions", "jstr"),
+                ("q1_counts", "q1_counts", "jvec_i64"),
+                ("q1_totals", "q1_totals", "jvec_f64"),
+                ("q2_order_ids", "q2_order_ids", "jvec_i64"),
+                ("q2_tiers", "q2_tiers", "jstr"),
+                ("q2_tier_valid", "q2_tier_valid", "jstr"),
+                ("q2_amount_valid", "q2_amount_valid", "jstr"),
+                ("q3_order_ids", "q3_order_ids", "jvec_i64"),
+                ("q3_rn", "q3_rn", "jvec_i64"),
+                ("q3_reg_sum", "q3_reg_sum", "jvec_f64"),
+            ]
         else:
             raise ValueError(f"unsupported frame operation {op}")
     else:
