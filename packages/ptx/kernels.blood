@@ -1715,6 +1715,7 @@ pub fn build_sm80_tensor_module() -> str fails { Error } {
         }, .Sm80)
     }
 
+    emit_flash_sdpa_tc_kernels(mut mb, .Sm80)
     compile_module(mb.finish())?
 }
 
@@ -1850,5 +1851,6 @@ pub fn build_sm89_tensor_module() -> str fails { Error } {
         }, .Sm89)
     }
 
+    emit_flash_sdpa_tc_kernels(mut mb, .Sm89)
     compile_module(mb.finish())?
 }

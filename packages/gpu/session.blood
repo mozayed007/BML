@@ -2564,6 +2564,32 @@ pub fn Session.destroy_tensor(mut s: Session, move t: DeviceTensor) needs { Cuda
     s.destroy(move inner)
 }
 
+/// Launch a tiled SDPA forward kernel with explicit query tile height `tile_q`
+/// (`4` for `sm_70` `sdpa_fwd_f32`, `64` for `sm_80+` `flash_sdpa_*_tc_fwd_f32`).
+priv fn session_launch_sdpa_fwd_tiled(
+    slot: KernelSlot,
+    stream: StreamHandle,
+    d_q: DeviceBuffer,
+    d_k: DeviceBuffer,
+    d_v: DeviceBuffer,
+    d_o: DeviceBuffer,
+    d_lse: DeviceBuffer,
+    bh: u64,
+    s_q: u64,
+    s_k: u64,
+    d_k_dim: u64,
+    d_v_dim: u64,
+    causal: u64,
+    scale_f32: f32,
+    tile_q: u64,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    let packed_causal = (causal & 1u64) | (tile_q << 32u64)
+    CudaDriver.launch_sdpa_fwd(
+        slot, stream, d_q, d_k, d_v, d_o, d_lse,
+        bh, s_q, s_k, d_k_dim, d_v_dim, packed_causal, scale_f32,
+    )?
+}
+
 /// Internal helper to upload raw little-endian `u32` token indices into a
 /// resident 4-byte-per-element `DeviceArray` (used by `Autograd.indices`).
 priv fn session_upload_u32_raw(

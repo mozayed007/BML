@@ -21,20 +21,20 @@ priv fn llm_contains(haystack: str, needle: str) -> bool {
     false
 }
 
-test "build_sm70_llm_module verifies cleanly, targets PTX 7.0 sm_70, and emits all 9 LLM kernels" {
+test "build_sm70_llm_module verifies cleanly, targets PTX 7.0 sm_70, and emits all 25 LLM kernels" {
     let ir = build_sm70_llm_ir()
     verify_module(ir)?
     assert ir.version == PTX_V7_0
     assert ir.arch == .Sm70
     assert ir.address_size == 64u32
-    assert ir.kernels.len() == 9u64
+    assert ir.kernels.len() == 25u64
 
     let ptx = build_sm70_llm_module()?
     assert llm_contains(ptx, ".version 7.0")
     assert llm_contains(ptx, ".target sm_70")
     assert llm_contains(ptx, ".address_size 64")
 
-    // All 9 kernels declared as visible entries
+    // Original 9 kernels declared as visible entries
     assert llm_contains(ptx, ".visible .entry rmsnorm_f32(")
     assert llm_contains(ptx, ".visible .entry rope_f32(")
     assert llm_contains(ptx, ".visible .entry swiglu_f32(")
@@ -44,6 +44,24 @@ test "build_sm70_llm_module verifies cleanly, targets PTX 7.0 sm_70, and emits a
     assert llm_contains(ptx, ".visible .entry dequant_q8_0_to_f32(")
     assert llm_contains(ptx, ".visible .entry dequant_q4_0_to_f32(")
     assert llm_contains(ptx, ".visible .entry gqa_decode_attn_f32(")
+
+    // 16 F16, Q4_1, Q5_0, Q5_1, and K-quant (Q4_K, Q5_K, Q6_K, Q8_K) kernels
+    assert llm_contains(ptx, ".visible .entry dequant_gemv_f16_f32(")
+    assert llm_contains(ptx, ".visible .entry dequant_gemv_q4_1_f32(")
+    assert llm_contains(ptx, ".visible .entry dequant_gemv_q5_0_f32(")
+    assert llm_contains(ptx, ".visible .entry dequant_gemv_q5_1_f32(")
+    assert llm_contains(ptx, ".visible .entry dequant_gemv_q4_k_f32(")
+    assert llm_contains(ptx, ".visible .entry dequant_gemv_q5_k_f32(")
+    assert llm_contains(ptx, ".visible .entry dequant_gemv_q6_k_f32(")
+    assert llm_contains(ptx, ".visible .entry dequant_gemv_q8_k_f32(")
+    assert llm_contains(ptx, ".visible .entry dequant_f16_to_f32(")
+    assert llm_contains(ptx, ".visible .entry dequant_q4_1_to_f32(")
+    assert llm_contains(ptx, ".visible .entry dequant_q5_0_to_f32(")
+    assert llm_contains(ptx, ".visible .entry dequant_q5_1_to_f32(")
+    assert llm_contains(ptx, ".visible .entry dequant_q4_k_to_f32(")
+    assert llm_contains(ptx, ".visible .entry dequant_q5_k_to_f32(")
+    assert llm_contains(ptx, ".visible .entry dequant_q6_k_to_f32(")
+    assert llm_contains(ptx, ".visible .entry dequant_q8_k_to_f32(")
 
     // Key instructions emitted cleanly without local memory or sm_80+ ops
     assert llm_contains(ptx, "shfl.sync.down.b32")
@@ -70,34 +88,88 @@ test "build_sm70_llm_module is byte-for-byte deterministic across repeated calls
     let a = build_sm70_llm_module()?
     let b = build_sm70_llm_module()?
     assert a == b
-    assert std.bytes.of_str(a).len() > 6000u64
+    assert std.bytes.of_str(a).len() > 20000u64
 }
 
 test "LLM kernel IR metadata has zero static shared allocations and valid parameter arities" {
     let ir = build_sm70_llm_ir()
-    assert ir.kernels.len() == 9u64
+    assert ir.kernels.len() == 25u64
     for k in ir.kernels {
         assert k.shared.len() == 0u64
         if k.name == KERNEL_RMSNORM_F32 {
             assert k.params.len() == 6u64
-        } else if k.name == KERNEL_ROPE_F32 {
+        } else if k.name == KERNEL_ROPE_F32 || k.name == KERNEL_ROPE_INTERLEAVED_F32 || k.name == KERNEL_GQA_DECODE_ATTN_F32 {
             assert k.params.len() == 7u64
         } else if k.name == KERNEL_SWIGLU_F32 {
             assert k.params.len() == 4u64
-        } else if k.name == KERNEL_DEQUANT_GEMV_Q4_0_F32 {
+        } else if k.name == KERNEL_DEQUANT_GEMV_Q4_0_F32
+            || k.name == KERNEL_DEQUANT_GEMV_Q8_0_F32
+            || k.name == KERNEL_DEQUANT_GEMV_F16_F32
+            || k.name == KERNEL_DEQUANT_GEMV_Q4_1_F32
+            || k.name == KERNEL_DEQUANT_GEMV_Q5_0_F32
+            || k.name == KERNEL_DEQUANT_GEMV_Q5_1_F32
+            || k.name == KERNEL_DEQUANT_GEMV_Q4_K_F32
+            || k.name == KERNEL_DEQUANT_GEMV_Q5_K_F32
+            || k.name == KERNEL_DEQUANT_GEMV_Q6_K_F32
+            || k.name == KERNEL_DEQUANT_GEMV_Q8_K_F32 {
             assert k.params.len() == 5u64
-        } else if k.name == KERNEL_ROPE_INTERLEAVED_F32 {
-            assert k.params.len() == 7u64
-        } else if k.name == KERNEL_DEQUANT_GEMV_Q8_0_F32 {
-            assert k.params.len() == 5u64
-        } else if k.name == KERNEL_DEQUANT_Q8_0_TO_F32 {
+        } else if k.name == KERNEL_DEQUANT_Q8_0_TO_F32
+            || k.name == KERNEL_DEQUANT_Q4_0_TO_F32
+            || k.name == KERNEL_DEQUANT_F16_TO_F32
+            || k.name == KERNEL_DEQUANT_Q4_1_TO_F32
+            || k.name == KERNEL_DEQUANT_Q5_0_TO_F32
+            || k.name == KERNEL_DEQUANT_Q5_1_TO_F32
+            || k.name == KERNEL_DEQUANT_Q4_K_TO_F32
+            || k.name == KERNEL_DEQUANT_Q5_K_TO_F32
+            || k.name == KERNEL_DEQUANT_Q6_K_TO_F32
+            || k.name == KERNEL_DEQUANT_Q8_K_TO_F32 {
             assert k.params.len() == 3u64
-        } else if k.name == KERNEL_DEQUANT_Q4_0_TO_F32 {
-            assert k.params.len() == 3u64
-        } else if k.name == KERNEL_GQA_DECODE_ATTN_F32 {
-            assert k.params.len() == 7u64
         } else {
             assert false
         }
     }
+}
+
+test "K-quant, Q5_0, Q5_1, and F16 dequant GEMV kernels emit zero local memory and valid sm_70 PTX" {
+    let mb = ModuleBuilder.new(PTX_V7_0, .Sm70)
+    emit_sm70_llm_kquant_kernels(mut mb)
+    let ir = mb.finish()
+    verify_module(ir)?
+    assert ir.kernels.len() == 16u64
+    let ptx = compile_module(ir)?
+    assert llm_contains(ptx, KERNEL_DEQUANT_GEMV_F16_F32)
+    assert llm_contains(ptx, KERNEL_DEQUANT_GEMV_Q4_1_F32)
+    assert llm_contains(ptx, KERNEL_DEQUANT_GEMV_Q5_0_F32)
+    assert llm_contains(ptx, KERNEL_DEQUANT_GEMV_Q5_1_F32)
+    assert llm_contains(ptx, KERNEL_DEQUANT_GEMV_Q4_K_F32)
+    assert llm_contains(ptx, KERNEL_DEQUANT_GEMV_Q5_K_F32)
+    assert llm_contains(ptx, KERNEL_DEQUANT_GEMV_Q6_K_F32)
+    assert llm_contains(ptx, KERNEL_DEQUANT_GEMV_Q8_K_F32)
+    assert llm_contains(ptx, KERNEL_DEQUANT_F16_TO_F32)
+    assert llm_contains(ptx, KERNEL_DEQUANT_Q4_1_TO_F32)
+    assert llm_contains(ptx, KERNEL_DEQUANT_Q5_0_TO_F32)
+    assert llm_contains(ptx, KERNEL_DEQUANT_Q5_1_TO_F32)
+    assert llm_contains(ptx, KERNEL_DEQUANT_Q4_K_TO_F32)
+    assert llm_contains(ptx, KERNEL_DEQUANT_Q5_K_TO_F32)
+    assert llm_contains(ptx, KERNEL_DEQUANT_Q6_K_TO_F32)
+    assert llm_contains(ptx, KERNEL_DEQUANT_Q8_K_TO_F32)
+    assert !llm_contains(ptx, ".local")
+    assert !llm_contains(ptx, "mma.sync")
+}
+
+test "Q5_0 and Q5_1 kernels avoid unaligned u32 global loads on qh" {
+    let mb = ModuleBuilder.new(PTX_V7_0, .Sm70)
+    emit_dequant_gemv_q5_f32(mut mb, KERNEL_DEQUANT_GEMV_Q5_0_F32, "param_w_q5_0", LLM_Q5_0_BLOCK_BYTES, 2i32, 6i32, false)
+    emit_dequant_gemv_q5_f32(mut mb, KERNEL_DEQUANT_GEMV_Q5_1_F32, "param_w_q5_1", LLM_Q5_1_BLOCK_BYTES, 4i32, 8i32, true)
+    emit_dequant_q5_to_f32(mut mb, KERNEL_DEQUANT_Q5_0_TO_F32, "param_w_q5_0", LLM_Q5_0_BLOCK_BYTES, 2i32, 6i32, false)
+    emit_dequant_q5_to_f32(mut mb, KERNEL_DEQUANT_Q5_1_TO_F32, "param_w_q5_1", LLM_Q5_1_BLOCK_BYTES, 4i32, 8i32, true)
+    let ir = mb.finish()
+    verify_module(ir)?
+    assert ir.kernels.len() == 4u64
+    let ptx = compile_module(ir)?
+    assert llm_contains(ptx, "ld.global.u8")
+    assert llm_contains(ptx, "ld.global.b16")
+    assert !llm_contains(ptx, "ld.global.u32")
+    assert !llm_contains(ptx, "ld.global.b32")
+    assert !llm_contains(ptx, ".local")
 }

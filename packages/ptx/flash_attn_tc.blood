@@ -1,0 +1,720 @@
+/// Pure-Blood `sm_80+` Tensor Core (`mma.sync.aligned.m16n8k16`) FlashAttention-2
+/// tiled scaled dot-product attention forward kernels (`f16` and `bf16` MMA with
+/// `.f32` online softmax and `.f32` output/LSE).
+///
+/// Launch geometry:
+/// - `reqntid = 128` (4 warps/CTA)
+/// - `Br = 64` (16 query rows per warp), `Bc = 16` (16 key/value rows per tile)
+/// - 16-wide chunks across `d_k` and `d_v`, handling arbitrary non-multiple-of-16
+///   dimensions and causal masking (`j <= q_row`).
+/// - Same 12-param ABI as `sdpa_fwd_f32`.
+///
+/// Strictly `caps: []`, `deps: []`, zero FFI, zero local memory spills (`0B`).
+namespace bml.ptx
+
+pub const KERNEL_FLASH_SDPA_F16_TC_FWD: str = "flash_sdpa_f16_tc_fwd_f32"
+pub const KERNEL_FLASH_SDPA_BF16_TC_FWD: str = "flash_sdpa_bf16_tc_fwd_f32"
+
+/// 4-thread quad shuffle clamp: `segmask = 0x1C` (bits [12:8]), `maxlane = 0x1F`.
+/// Reduces across each 4-lane group `{4g, 4g+1, 4g+2, 4g+3}` independently.
+priv const FA_QUAD_CLAMP: u32 = 0x1C1Fu32
+priv const FA_FULL_MASK: u32 = 0xFFFF_FFFFu32
+priv const FA_LOG2E_F32: f32 = 1.4426950408889634f32
+priv const FA_LN2_F32: f32 = 0.6931471805599453f32
+priv const FA_NEG_INF_F32: f32 = -1.0e38f32
+priv const FA_EXP_MIN_F32: f32 = -80.0f32
+
+priv fn fa_quad_reduce_max_f32(mut kb: KernelBuilder, val: VReg) -> VReg {
+    let cur = kb.reg(.F32)
+    let tmp = kb.reg(.F32)
+    kb.push(Inst.MovReg { dst: cur, ty: .F32, src: val })
+    kb.shfl_sync(.Down, tmp, cur, 2u32, FA_QUAD_CLAMP, FA_FULL_MASK)
+    kb.bin(.Max, .Implicit, .F32, cur, cur, tmp)
+    kb.shfl_sync(.Down, tmp, cur, 1u32, FA_QUAD_CLAMP, FA_FULL_MASK)
+    kb.bin(.Max, .Implicit, .F32, cur, cur, tmp)
+    let out = kb.reg(.F32)
+    kb.shfl_sync(.Idx, out, cur, 0u32, FA_QUAD_CLAMP, FA_FULL_MASK)
+    out
+}
+
+priv fn fa_quad_reduce_sum_f32(mut kb: KernelBuilder, val: VReg) -> VReg {
+    let cur = kb.reg(.F32)
+    let tmp = kb.reg(.F32)
+    kb.push(Inst.MovReg { dst: cur, ty: .F32, src: val })
+    kb.shfl_sync(.Down, tmp, cur, 2u32, FA_QUAD_CLAMP, FA_FULL_MASK)
+    kb.bin(.Add, .Rn, .F32, cur, cur, tmp)
+    kb.shfl_sync(.Down, tmp, cur, 1u32, FA_QUAD_CLAMP, FA_FULL_MASK)
+    kb.bin(.Add, .Rn, .F32, cur, cur, tmp)
+    let out = kb.reg(.F32)
+    kb.shfl_sync(.Idx, out, cur, 0u32, FA_QUAD_CLAMP, FA_FULL_MASK)
+    out
+}
+
+priv fn fa_clamped_exp_f32(
+    mut kb: KernelBuilder,
+    x: VReg,
+    neg80: VReg,
+    zero_f: VReg,
+    log2e: VReg,
+) -> VReg {
+    let p_under = kb.reg(.Pred)
+    kb.setp(.Lt, .F32, p_under, x, neg80)
+    let scaled = kb.reg(.F32)
+    kb.bin(.Mul, .Rn, .F32, scaled, x, log2e)
+    let ex = kb.reg(.F32)
+    kb.unary(.Ex2Approx, .F32, ex, scaled)
+    let out = kb.reg(.F32)
+    kb.selp(.F32, out, zero_f, ex, p_under)
+    out
+}
+
+/// Cooperatively load a `16 x 16` `.f32` tile from `g_src[bh_off + (j0 + r) * d_dim + (d0 + c)]`
+/// into `sKV[r * 24 + c]` (`.b16`, padded 48B row stride) across all 128 threads (2 elems/thread).
+priv fn fa_load_kv_tile_16x16(
+    mut kb: KernelBuilder,
+    g_src: VReg,
+    skv_base: VReg,
+    bh_off: VReg,
+    j0: VReg,
+    d0: VReg,
+    s_k: VReg,
+    d_dim: VReg,
+    tid: VReg,
+    zero_f: VReg,
+    elem_ty: Type,
+) {
+    let e_idx = kb.reg(.B32)
+    let r32 = kb.reg(.B32)
+    let c32 = kb.reg(.B32)
+    let s_off = kb.reg(.B32)
+    let s_addr = kb.reg(.B32)
+    let gr = kb.reg(.B64)
+    let gc = kb.reg(.B64)
+    let g_idx = kb.reg(.B64)
+    let g_boff = kb.reg(.B64)
+    let g_addr = kb.reg(.B64)
+    let p_r = kb.reg(.Pred)
+    let p_c = kb.reg(.Pred)
+    let p_ok = kb.reg(.Pred)
+    let f_val = kb.reg(.F32)
+    let h_val = kb.reg(.B16)
+
+    for step in 0u32..2u32 {
+        emit_add_u32_imm(mut kb, e_idx, tid, step * 128u32)
+        emit_shr_u32_imm(mut kb, r32, e_idx, 4u32)
+        emit_and_u32_imm(mut kb, c32, e_idx, 15u32)
+
+        let r64 = kb.cvt_u64_u32(r32)
+        let c64 = kb.cvt_u64_u32(c32)
+        kb.bin(.Add, .Implicit, .U64, gr, j0, r64)
+        kb.bin(.Add, .Implicit, .U64, gc, d0, c64)
+        kb.setp(.Lt, .U64, p_r, gr, s_k)
+        kb.setp(.Lt, .U64, p_c, gc, d_dim)
+        kb.push(Inst.AndPred { dst: p_ok, a: p_r, b: p_c })
+
+        kb.mad_lo(.U64, g_idx, gr, d_dim, gc)
+        kb.bin(.Add, .Implicit, .U64, g_idx, bh_off, g_idx)
+        emit_shl_u64_imm(mut kb, g_boff, g_idx, 2u64)
+        kb.bin(.Add, .Implicit, .U64, g_addr, g_src, g_boff)
+
+        kb.push(Inst.MovReg { dst: f_val, ty: .F32, src: zero_f })
+        kb.push(Inst.Ld { pred: .Some(p_ok), space: .Global, ty: .F32, dst: f_val, addr: g_addr, offset: 0i32 })
+        kb.push(Inst.Cvt { rm: .Rn, satfinite: false, dst_ty: elem_ty, src_ty: .F32, dst: h_val, src: f_val })
+
+        emit_mad_u32_imm(mut kb, s_off, r32, 24u32, c32)
+        emit_shl_u32_imm(mut kb, s_off, s_off, 1u32)
+        kb.bin(.Add, .Implicit, .U32, s_addr, skv_base, s_off)
+        kb.push(Inst.St { pred: .None, space: .Shared, ty: .B16, addr: s_addr, offset: 0i32, src: h_val })
+    }
+}
+
+/// Cooperatively load a `64 x 16` `.f32` query tile from `g_q[q_bh + (cta_q_base + r) * d_k + (dk0 + c)]`
+/// into `sQ[r * 24 + c]` (`.b16`, padded 48B row stride) across all 128 threads (8 elems/thread).
+priv fn fa_load_q_tile_64x16(
+    mut kb: KernelBuilder,
+    g_q: VReg,
+    sq_base: VReg,
+    q_bh: VReg,
+    cta_q_base: VReg,
+    dk0: VReg,
+    s_q: VReg,
+    d_k: VReg,
+    tid: VReg,
+    zero_f: VReg,
+    elem_ty: Type,
+) {
+    let e_idx = kb.reg(.B32)
+    let r32 = kb.reg(.B32)
+    let c32 = kb.reg(.B32)
+    let s_off = kb.reg(.B32)
+    let s_addr = kb.reg(.B32)
+    let gr = kb.reg(.B64)
+    let gc = kb.reg(.B64)
+    let g_idx = kb.reg(.B64)
+    let g_boff = kb.reg(.B64)
+    let g_addr = kb.reg(.B64)
+    let p_r = kb.reg(.Pred)
+    let p_c = kb.reg(.Pred)
+    let p_ok = kb.reg(.Pred)
+    let f_val = kb.reg(.F32)
+    let h_val = kb.reg(.B16)
+
+    for step in 0u32..8u32 {
+        emit_add_u32_imm(mut kb, e_idx, tid, step * 128u32)
+        emit_shr_u32_imm(mut kb, r32, e_idx, 4u32)
+        emit_and_u32_imm(mut kb, c32, e_idx, 15u32)
+
+        let r64 = kb.cvt_u64_u32(r32)
+        let c64 = kb.cvt_u64_u32(c32)
+        kb.bin(.Add, .Implicit, .U64, gr, cta_q_base, r64)
+        kb.bin(.Add, .Implicit, .U64, gc, dk0, c64)
+        kb.setp(.Lt, .U64, p_r, gr, s_q)
+        kb.setp(.Lt, .U64, p_c, gc, d_k)
+        kb.push(Inst.AndPred { dst: p_ok, a: p_r, b: p_c })
+
+        kb.mad_lo(.U64, g_idx, gr, d_k, gc)
+        kb.bin(.Add, .Implicit, .U64, g_idx, q_bh, g_idx)
+        emit_shl_u64_imm(mut kb, g_boff, g_idx, 2u64)
+        kb.bin(.Add, .Implicit, .U64, g_addr, g_q, g_boff)
+
+        kb.push(Inst.MovReg { dst: f_val, ty: .F32, src: zero_f })
+        kb.push(Inst.Ld { pred: .Some(p_ok), space: .Global, ty: .F32, dst: f_val, addr: g_addr, offset: 0i32 })
+        kb.push(Inst.Cvt { rm: .Rn, satfinite: false, dst_ty: elem_ty, src_ty: .F32, dst: h_val, src: f_val })
+
+        emit_mad_u32_imm(mut kb, s_off, r32, 24u32, c32)
+        emit_shl_u32_imm(mut kb, s_off, s_off, 1u32)
+        kb.bin(.Add, .Implicit, .U32, s_addr, sq_base, s_off)
+        kb.push(Inst.St { pred: .None, space: .Shared, ty: .B16, addr: s_addr, offset: 0i32, src: h_val })
+    }
+}
+
+/// Perform online softmax for one query row owned by a 4-thread MMA quad.
+/// Updates `(m_row, l_row)` in place, computes `alpha`, and overwrites `scores[0..4]`
+/// with unnormalized attention weights `p_0..p_3`.
+priv fn fa_online_softmax_row(
+    mut kb: KernelBuilder,
+    scores: [VReg; 4],
+    cols_u64: [VReg; 4],
+    q_row: VReg,
+    s_k: VReg,
+    p_not_causal: VReg,
+    scale: VReg,
+    m_row: VReg,
+    l_row: VReg,
+    alpha_out: VReg,
+    zero_f: VReg,
+    neg_inf: VReg,
+    neg80: VReg,
+    log2e: VReg,
+) {
+    let valid_preds = make_vec_regs(mut kb, .Pred, 4u64)
+    let p_sk = kb.reg(.Pred)
+    let p_le = kb.reg(.Pred)
+    let p_cm = kb.reg(.Pred)
+
+    for ci in 0u64..4u64 {
+        kb.setp(.Lt, .U64, p_sk, cols_u64[ci], s_k)
+        kb.setp(.Le, .U64, p_le, cols_u64[ci], q_row)
+        kb.push(Inst.OrPred { dst: p_cm, a: p_not_causal, b: p_le })
+        kb.push(Inst.AndPred { dst: valid_preds[ci], a: p_sk, b: p_cm })
+
+        kb.bin(.Mul, .Rn, .F32, scores[ci], scores[ci], scale)
+        kb.selp(.F32, scores[ci], scores[ci], neg_inf, valid_preds[ci])
+    }
+
+    let loc_m01 = kb.reg(.F32)
+    let loc_m23 = kb.reg(.F32)
+    let loc_max = kb.reg(.F32)
+    kb.bin(.Max, .Implicit, .F32, loc_m01, scores[0], scores[1])
+    kb.bin(.Max, .Implicit, .F32, loc_m23, scores[2], scores[3])
+    kb.bin(.Max, .Implicit, .F32, loc_max, loc_m01, loc_m23)
+    let m_tile = fa_quad_reduce_max_f32(mut kb, loc_max)
+
+    let p_gt = kb.reg(.Pred)
+    let m_new = kb.reg(.F32)
+    kb.setp(.Gt, .F32, p_gt, m_tile, m_row)
+    kb.selp(.F32, m_new, m_tile, m_row, p_gt)
+
+    let p_has_l = kb.reg(.Pred)
+    kb.setp(.Gt, .F32, p_has_l, l_row, zero_f)
+    let dm = kb.reg(.F32)
+    kb.bin(.Sub, .Rn, .F32, dm, m_row, m_new)
+    let exp_dm = fa_clamped_exp_f32(mut kb, dm, neg80, zero_f, log2e)
+    kb.selp(.F32, alpha_out, exp_dm, zero_f, p_has_l)
+
+    let loc_sum = kb.mov_f32(0.0f32)
+    let ds = kb.reg(.F32)
+    for ci in 0u64..4u64 {
+        kb.bin(.Sub, .Rn, .F32, ds, scores[ci], m_new)
+        let ep = fa_clamped_exp_f32(mut kb, ds, neg80, zero_f, log2e)
+        kb.selp(.F32, scores[ci], ep, zero_f, valid_preds[ci])
+        kb.bin(.Add, .Rn, .F32, loc_sum, loc_sum, scores[ci])
+    }
+
+    let l_tile = fa_quad_reduce_sum_f32(mut kb, loc_sum)
+    kb.fma(.F32, l_row, l_row, alpha_out, l_tile)
+    kb.push(Inst.MovReg { dst: m_row, ty: .F32, src: m_new })
+}
+
+priv fn fa_finalize_row(
+    mut kb: KernelBuilder,
+    g_o: VReg,
+    g_lse: VReg,
+    o_bh: VReg,
+    bh: VReg,
+    s_q: VReg,
+    d_v: VReg,
+    q_row: VReg,
+    p_row_ok: VReg,
+    p_tig0: VReg,
+    tig64: VReg,
+    m_row: VReg,
+    l_row: VReg,
+    zero_f: VReg,
+    one_f: VReg,
+    ln2_f: VReg,
+) {
+    let l_skip = kb.fresh_label("L_fa_fin_skip")
+    kb.bra_if_not(p_row_ok, l_skip)
+
+    let p_lpos = kb.reg(.Pred)
+    kb.setp(.Gt, .F32, p_lpos, l_row, zero_f)
+    let safe_l = kb.reg(.F32)
+    kb.selp(.F32, safe_l, l_row, one_f, p_lpos)
+    let inv_raw = kb.reg(.F32)
+    kb.bin(.Div, .Rn, .F32, inv_raw, one_f, safe_l)
+    let inv_l = kb.reg(.F32)
+    kb.selp(.F32, inv_l, inv_raw, zero_f, p_lpos)
+
+    let o_row_base = kb.reg(.B64)
+    kb.mad_lo(.U64, o_row_base, q_row, d_v, o_bh)
+
+    let d_it = kb.reg(.B64)
+    kb.push(Inst.MovReg { dst: d_it, ty: .U64, src: tig64 })
+    let l_lp = kb.fresh_label("L_fa_fin_lp")
+    let l_dn = kb.fresh_label("L_fa_fin_dn")
+    let p_d = kb.reg(.Pred)
+    let o_idx = kb.reg(.B64)
+    let o_boff = kb.reg(.B64)
+    let o_addr = kb.reg(.B64)
+    let ov = kb.reg(.F32)
+
+    kb.label(l_lp)
+    kb.setp(.Ge, .U64, p_d, d_it, d_v)
+    kb.bra_if(p_d, l_dn)
+    kb.bin(.Add, .Implicit, .U64, o_idx, o_row_base, d_it)
+    emit_shl_u64_imm(mut kb, o_boff, o_idx, 2u64)
+    kb.bin(.Add, .Implicit, .U64, o_addr, g_o, o_boff)
+    kb.push(Inst.Ld { pred: .None, space: .Global, ty: .F32, dst: ov, addr: o_addr, offset: 0i32 })
+    kb.bin(.Mul, .Rn, .F32, ov, ov, inv_l)
+    kb.push(Inst.St { pred: .None, space: .Global, ty: .F32, addr: o_addr, offset: 0i32, src: ov })
+    emit_add_u64_imm(mut kb, d_it, d_it, 4u64)
+    kb.bra(l_lp)
+    kb.label(l_dn)
+
+    let lg2_l = kb.reg(.F32)
+    kb.unary(.Lg2Approx, .F32, lg2_l, safe_l)
+    let ln_l = kb.reg(.F32)
+    kb.bin(.Mul, .Rn, .F32, ln_l, lg2_l, ln2_f)
+    let lse_v = kb.reg(.F32)
+    kb.bin(.Add, .Rn, .F32, lse_v, m_row, ln_l)
+
+    let lse_idx = kb.reg(.B64)
+    let lse_boff = kb.reg(.B64)
+    let lse_addr = kb.reg(.B64)
+    kb.mad_lo(.U64, lse_idx, bh, s_q, q_row)
+    emit_shl_u64_imm(mut kb, lse_boff, lse_idx, 2u64)
+    kb.bin(.Add, .Implicit, .U64, lse_addr, g_lse, lse_boff)
+    kb.push(Inst.St { pred: .Some(p_tig0), space: .Global, ty: .F32, addr: lse_addr, offset: 0i32, src: lse_v })
+
+    kb.label(l_skip)
+}
+
+priv fn emit_flash_sdpa_tc_fwd(mut mb: ModuleBuilder, name: str, elem_ty: Type, mma_ty: MmaDType, arch: Arch) {
+    let kb = KernelBuilder.new(name)
+    kb.set_reqntid(128u32)
+    kb.add_param("param_q", .U64)
+    kb.add_param("param_k", .U64)
+    kb.add_param("param_v", .U64)
+    kb.add_param("param_o", .U64)
+    kb.add_param("param_lse", .U64)
+    kb.add_param("param_bh", .U64)
+    kb.add_param("param_sq", .U64)
+    kb.add_param("param_sk", .U64)
+    kb.add_param("param_dk_dim", .U64)
+    kb.add_param("param_dv_dim", .U64)
+    kb.add_param("param_causal", .U64)
+    kb.add_param("param_scale", .F32)
+
+    // sQ: 64 x 24 b16 (3072B); sKV: 16 x 24 b16 (768B) reused for K then V -> 3840B total.
+    kb.add_shared("sQ", 16u32, .B16, 1536u64)
+    kb.add_shared("sKV", 16u32, .B16, 384u64)
+
+    let g_q = kb.cvta_global(kb.ld_param(.U64, "param_q"))
+    let g_k = kb.cvta_global(kb.ld_param(.U64, "param_k"))
+    let g_v = kb.cvta_global(kb.ld_param(.U64, "param_v"))
+    let g_o = kb.cvta_global(kb.ld_param(.U64, "param_o"))
+    let g_lse = kb.cvta_global(kb.ld_param(.U64, "param_lse"))
+    let bh_cnt = kb.ld_param(.U64, "param_bh")
+    let s_q = kb.ld_param(.U64, "param_sq")
+    let s_k = kb.ld_param(.U64, "param_sk")
+    let d_k = kb.ld_param(.U64, "param_dk_dim")
+    let d_v = kb.ld_param(.U64, "param_dv_dim")
+    let causal = kb.ld_param(.U64, "param_causal")
+    let scale = kb.ld_param(.F32, "param_scale")
+
+    let tid = kb.mov_sr(.TidX)
+    let bx = kb.mov_sr(.CtaidX)
+    let by = kb.mov_sr(.CtaidY)
+    let bh = kb.cvt_u64_u32(by)
+    let bx64 = kb.cvt_u64_u32(bx)
+    let cta_q_base = kb.reg(.B64)
+    emit_shl_u64_imm(mut kb, cta_q_base, bx64, 6u64)
+
+    // CTA-uniform early exit when out of batch/head or query tile range.
+    let p_bh_oob = kb.reg(.Pred)
+    let p_q_oob = kb.reg(.Pred)
+    let p_oob = kb.reg(.Pred)
+    let l_ret = kb.fresh_label("L_fa_ret")
+    kb.setp(.Ge, .U64, p_bh_oob, bh, bh_cnt)
+    kb.setp(.Ge, .U64, p_q_oob, cta_q_base, s_q)
+    kb.push(Inst.OrPred { dst: p_oob, a: p_bh_oob, b: p_q_oob })
+    kb.bra_if(p_oob, l_ret)
+
+    let cta_q_max = kb.reg(.B64)
+    emit_add_u64_imm(mut kb, cta_q_max, cta_q_base, 63u64)
+
+    let warp32 = kb.reg(.B32)
+    let lane32 = kb.reg(.B32)
+    emit_shr_u32_imm(mut kb, warp32, tid, 5u32)
+    emit_and_u32_imm(mut kb, lane32, tid, 31u32)
+
+    let gid32 = kb.reg(.B32)
+    let tig32 = kb.reg(.B32)
+    emit_shr_u32_imm(mut kb, gid32, lane32, 2u32)
+    emit_and_u32_imm(mut kb, tig32, lane32, 3u32)
+    let tig64 = kb.cvt_u64_u32(tig32)
+    let tig2_64 = kb.reg(.B64)
+    emit_shl_u64_imm(mut kb, tig2_64, tig64, 1u64)
+
+    let warp_q_off32 = kb.reg(.B32)
+    emit_shl_u32_imm(mut kb, warp_q_off32, warp32, 4u32)
+    let row0_local32 = kb.reg(.B32)
+    kb.bin(.Add, .Implicit, .U32, row0_local32, warp_q_off32, gid32)
+    let row0_local64 = kb.cvt_u64_u32(row0_local32)
+    let q_row0 = kb.reg(.B64)
+    let q_row1 = kb.reg(.B64)
+    kb.bin(.Add, .Implicit, .U64, q_row0, cta_q_base, row0_local64)
+    emit_add_u64_imm(mut kb, q_row1, q_row0, 8u64)
+
+    let p_r0_ok = kb.reg(.Pred)
+    let p_r1_ok = kb.reg(.Pred)
+    let p_tig0 = kb.reg(.Pred)
+    let p_is_causal = kb.reg(.Pred)
+    let p_not_causal = kb.reg(.Pred)
+    kb.setp(.Lt, .U64, p_r0_ok, q_row0, s_q)
+    kb.setp(.Lt, .U64, p_r1_ok, q_row1, s_q)
+    kb.setp_imm_u64(.Eq, .U64, p_tig0, tig64, 0u64)
+    kb.setp_imm_u64(.Ne, .U64, p_is_causal, causal, 0u64)
+    kb.push(Inst.NotPred { dst: p_not_causal, src: p_is_causal })
+
+    // Per-(bh) base element offsets
+    let q_bh = kb.reg(.B64)
+    let k_bh = kb.reg(.B64)
+    let v_bh = kb.reg(.B64)
+    let o_bh = kb.reg(.B64)
+    kb.bin(.MulLo, .Implicit, .U64, q_bh, bh, s_q)
+    kb.bin(.MulLo, .Implicit, .U64, q_bh, q_bh, d_k)
+    kb.bin(.MulLo, .Implicit, .U64, k_bh, bh, s_k)
+    kb.bin(.MulLo, .Implicit, .U64, k_bh, k_bh, d_k)
+    kb.bin(.MulLo, .Implicit, .U64, v_bh, bh, s_k)
+    kb.bin(.MulLo, .Implicit, .U64, v_bh, v_bh, d_v)
+    kb.bin(.MulLo, .Implicit, .U64, o_bh, bh, s_q)
+    kb.bin(.MulLo, .Implicit, .U64, o_bh, o_bh, d_v)
+
+    let o_r0_base = kb.reg(.B64)
+    let o_r1_base = kb.reg(.B64)
+    let t64_0 = kb.reg(.B64)
+    let t64_1 = kb.reg(.B64)
+    kb.mad_lo(.U64, t64_0, q_row0, d_v, o_bh)
+    emit_shl_u64_imm(mut kb, t64_0, t64_0, 2u64)
+    kb.bin(.Add, .Implicit, .U64, o_r0_base, g_o, t64_0)
+    kb.mad_lo(.U64, t64_1, q_row1, d_v, o_bh)
+    emit_shl_u64_imm(mut kb, t64_1, t64_1, 2u64)
+    kb.bin(.Add, .Implicit, .U64, o_r1_base, g_o, t64_1)
+
+    // Precompute ldmatrix shared addresses for Q (16x16 per warp), K (16x16), V (16x16)
+    let sq_base = kb.mov_shared("sQ")
+    let skv_base = kb.mov_shared("sKV")
+
+    let t32_0 = kb.reg(.B32)
+    let t32_1 = kb.reg(.B32)
+    let ld_q_addr = kb.reg(.B32)
+    emit_and_u32_imm(mut kb, t32_0, lane32, 15u32)
+    kb.bin(.Add, .Implicit, .U32, t32_0, warp_q_off32, t32_0)
+    emit_shr_u32_imm(mut kb, t32_1, lane32, 4u32)
+    emit_and_u32_imm(mut kb, t32_1, t32_1, 1u32)
+    emit_shl_u32_imm(mut kb, t32_1, t32_1, 4u32)
+    emit_mad_u32_imm(mut kb, ld_q_addr, t32_0, 48u32, t32_1)
+    kb.bin(.Add, .Implicit, .U32, ld_q_addr, sq_base, ld_q_addr)
+
+    let ld_k_addr0 = kb.reg(.B32)
+    let ld_k_addr1 = kb.reg(.B32)
+    emit_and_u32_imm(mut kb, t32_0, lane32, 7u32)
+    emit_shr_u32_imm(mut kb, t32_1, lane32, 3u32)
+    emit_and_u32_imm(mut kb, t32_1, t32_1, 1u32)
+    emit_shl_u32_imm(mut kb, t32_1, t32_1, 4u32)
+    emit_mad_u32_imm(mut kb, ld_k_addr0, t32_0, 48u32, t32_1)
+    kb.bin(.Add, .Implicit, .U32, ld_k_addr0, skv_base, ld_k_addr0)
+    emit_add_u32_imm(mut kb, ld_k_addr1, ld_k_addr0, 384u32)
+
+    let ld_v_addr0 = kb.reg(.B32)
+    let ld_v_addr1 = kb.reg(.B32)
+    emit_and_u32_imm(mut kb, t32_0, lane32, 15u32)
+    let c48 = kb.mov_u32(48u32)
+    kb.bin(.MulLo, .Implicit, .U32, ld_v_addr0, t32_0, c48)
+    kb.bin(.Add, .Implicit, .U32, ld_v_addr0, skv_base, ld_v_addr0)
+    emit_add_u32_imm(mut kb, ld_v_addr1, ld_v_addr0, 16u32)
+
+    let zero_f = kb.mov_f32(0.0f32)
+    let one_f = kb.mov_f32(1.0f32)
+    let neg_inf = kb.mov_f32(FA_NEG_INF_F32)
+    let neg80 = kb.mov_f32(FA_EXP_MIN_F32)
+    let log2e = kb.mov_f32(FA_LOG2E_F32)
+    let ln2_f = kb.mov_f32(FA_LN2_F32)
+
+    let m0 = kb.mov_f32(FA_NEG_INF_F32)
+    let l0 = kb.mov_f32(0.0f32)
+    let alpha0 = kb.mov_f32(0.0f32)
+    let m1 = kb.mov_f32(FA_NEG_INF_F32)
+    let l1 = kb.mov_f32(0.0f32)
+    let alpha1 = kb.mov_f32(0.0f32)
+
+    // Reusable MMA fragment registers (a_frags[0..4], b_frags[0..2], acc[0..8])
+    let a_frags = make_vec_regs(mut kb, .B32, 4u64)
+    let b_frags = make_vec_regs(mut kb, .B32, 2u64)
+    let acc = make_vec_regs(mut kb, .F32, 8u64)
+    let h_tmp0 = kb.reg(.B16)
+    let h_tmp1 = kb.reg(.B16)
+
+    let j0 = kb.mov_u64(0u64)
+    let dk0 = kb.reg(.B64)
+    let dv0 = kb.reg(.B64)
+    let p_loop = kb.reg(.Pred)
+    let p_c_gt = kb.reg(.Pred)
+    let p_c_brk = kb.reg(.Pred)
+    let p_j0_nz = kb.reg(.Pred)
+
+    let l_j = kb.fresh_label("L_fa_j")
+    let l_jd = kb.fresh_label("L_fa_jd")
+    let l_dk = kb.fresh_label("L_fa_dk")
+    let l_dkd = kb.fresh_label("L_fa_dkd")
+    let l_dv = kb.fresh_label("L_fa_dv")
+    let l_dvd = kb.fresh_label("L_fa_dvd")
+
+    kb.label(l_j)
+    kb.setp(.Ge, .U64, p_loop, j0, s_k)
+    kb.bra_if(p_loop, l_jd)
+    // CTA-uniform causal early break: if causal && j0 > cta_q_max, break
+    kb.setp(.Gt, .U64, p_c_gt, j0, cta_q_max)
+    kb.push(Inst.AndPred { dst: p_c_brk, a: p_is_causal, b: p_c_gt })
+    kb.bra_if(p_c_brk, l_jd)
+
+    // Step 1: S_tile (16x16 per warp) = Q_tile @ K_tile^T via mma.sync.m16n8k16
+    for i in 0u64..8u64 {
+        kb.push(Inst.MovImmF32 { dst: acc[i], val: 0.0f32 })
+    }
+    kb.push(Inst.MovImmU64 { dst: dk0, ty: .U64, val: 0u64 })
+    kb.label(l_dk)
+    kb.setp(.Ge, .U64, p_loop, dk0, d_k)
+    kb.bra_if(p_loop, l_dkd)
+
+    fa_load_q_tile_64x16(mut kb, g_q, sq_base, q_bh, cta_q_base, dk0, s_q, d_k, tid, zero_f, elem_ty)
+    fa_load_kv_tile_16x16(mut kb, g_k, skv_base, k_bh, j0, dk0, s_k, d_k, tid, zero_f, elem_ty)
+    kb.bar_sync(0u32)
+
+    let q_dst: Vec<VReg> = [a_frags[0], a_frags[1], a_frags[2], a_frags[3]]
+    kb.push(Inst.LdMatrix { trans: false, dst: q_dst, shared_addr: ld_q_addr })
+
+    // Left 16x8 tile (j0 + 0..8)
+    let k0_dst: Vec<VReg> = [b_frags[0], b_frags[1]]
+    kb.push(Inst.LdMatrix { trans: false, dst: k0_dst, shared_addr: ld_k_addr0 })
+    let qa0: Vec<VReg> = [a_frags[0], a_frags[1], a_frags[2], a_frags[3]]
+    let kb0: Vec<VReg> = [b_frags[0], b_frags[1]]
+    let s0_c: Vec<VReg> = [acc[0], acc[1], acc[2], acc[3]]
+    let s0_d: Vec<VReg> = [acc[0], acc[1], acc[2], acc[3]]
+    kb.push(Inst.MmaSync {
+        shape: .M16n8k16,
+        acc_ty: .F32,
+        a_ty: mma_ty,
+        b_ty: mma_ty,
+        d: s0_d,
+        a: qa0,
+        b: kb0,
+        c: s0_c,
+    })
+
+    // Right 16x8 tile (j0 + 8..16)
+    let k1_dst: Vec<VReg> = [b_frags[0], b_frags[1]]
+    kb.push(Inst.LdMatrix { trans: false, dst: k1_dst, shared_addr: ld_k_addr1 })
+    let qa1: Vec<VReg> = [a_frags[0], a_frags[1], a_frags[2], a_frags[3]]
+    let kb1: Vec<VReg> = [b_frags[0], b_frags[1]]
+    let s1_c: Vec<VReg> = [acc[4], acc[5], acc[6], acc[7]]
+    let s1_d: Vec<VReg> = [acc[4], acc[5], acc[6], acc[7]]
+    kb.push(Inst.MmaSync {
+        shape: .M16n8k16,
+        acc_ty: .F32,
+        a_ty: mma_ty,
+        b_ty: mma_ty,
+        d: s1_d,
+        a: qa1,
+        b: kb1,
+        c: s1_c,
+    })
+
+    kb.bar_sync(0u32)
+    emit_add_u64_imm(mut kb, dk0, dk0, 16u64)
+    kb.bra(l_dk)
+    kb.label(l_dkd)
+
+    // Step 2: Online softmax in registers for row 0 (acc[0,1,4,5]) and row 1 (acc[2,3,6,7])
+    let col0 = kb.reg(.B64)
+    let col1 = kb.reg(.B64)
+    let col2 = kb.reg(.B64)
+    let col3 = kb.reg(.B64)
+    kb.bin(.Add, .Implicit, .U64, col0, j0, tig2_64)
+    emit_add_u64_imm(mut kb, col1, col0, 1u64)
+    emit_add_u64_imm(mut kb, col2, col0, 8u64)
+    emit_add_u64_imm(mut kb, col3, col0, 9u64)
+    let cols_j: [VReg; 4] = [col0, col1, col2, col3]
+
+    let row0_scores: [VReg; 4] = [acc[0], acc[1], acc[4], acc[5]]
+    let row1_scores: [VReg; 4] = [acc[2], acc[3], acc[6], acc[7]]
+    fa_online_softmax_row(
+        mut kb, row0_scores, cols_j, q_row0, s_k, p_not_causal, scale,
+        m0, l0, alpha0, zero_f, neg_inf, neg80, log2e,
+    )
+    fa_online_softmax_row(
+        mut kb, row1_scores, cols_j, q_row1, s_k, p_not_causal, scale,
+        m1, l1, alpha1, zero_f, neg_inf, neg80, log2e,
+    )
+
+    // Pack P_tile directly into MMA A-fragment registers (exact layout match!)
+    emit_pack_f32x2_to_16x2(mut kb, arch, elem_ty, a_frags[0], acc[1], acc[0], h_tmp0, h_tmp1)
+    emit_pack_f32x2_to_16x2(mut kb, arch, elem_ty, a_frags[1], acc[3], acc[2], h_tmp0, h_tmp1)
+    emit_pack_f32x2_to_16x2(mut kb, arch, elem_ty, a_frags[2], acc[5], acc[4], h_tmp0, h_tmp1)
+    emit_pack_f32x2_to_16x2(mut kb, arch, elem_ty, a_frags[3], acc[7], acc[6], h_tmp0, h_tmp1)
+
+    // Step 3: O = O * alpha + P_tile @ V_tile over 16-wide d_v chunks
+    kb.setp_imm_u64(.Ne, .U64, p_j0_nz, j0, 0u64)
+    let p_dc = make_vec_regs(mut kb, .Pred, 4u64)
+    let p_r0c = make_vec_regs(mut kb, .Pred, 4u64)
+    let p_r1c = make_vec_regs(mut kb, .Pred, 4u64)
+    let p_ld0 = make_vec_regs(mut kb, .Pred, 4u64)
+    let p_ld1 = make_vec_regs(mut kb, .Pred, 4u64)
+    let d_c0 = kb.reg(.B64)
+    let d_ct = kb.reg(.B64)
+    let d_boff = kb.reg(.B64)
+    let o_addr0 = kb.reg(.B64)
+    let o_addr1 = kb.reg(.B64)
+
+    kb.push(Inst.MovImmU64 { dst: dv0, ty: .U64, val: 0u64 })
+    kb.label(l_dv)
+    kb.setp(.Ge, .U64, p_loop, dv0, d_v)
+    kb.bra_if(p_loop, l_dvd)
+
+    fa_load_kv_tile_16x16(mut kb, g_v, skv_base, v_bh, j0, dv0, s_k, d_v, tid, zero_f, elem_ty)
+    kb.bar_sync(0u32)
+
+    kb.bin(.Add, .Implicit, .U64, d_c0, dv0, tig2_64)
+    let dc_offs: [u64; 4] = [0u64, 1u64, 8u64, 9u64]
+    let dc_boffs: [i32; 4] = [0i32, 4i32, 32i32, 36i32]
+    let r0_acc_idx: [u64; 4] = [0u64, 1u64, 4u64, 5u64]
+    let r1_acc_idx: [u64; 4] = [2u64, 3u64, 6u64, 7u64]
+
+    emit_shl_u64_imm(mut kb, d_boff, d_c0, 2u64)
+    kb.bin(.Add, .Implicit, .U64, o_addr0, o_r0_base, d_boff)
+    kb.bin(.Add, .Implicit, .U64, o_addr1, o_r1_base, d_boff)
+
+    for ci in 0u64..4u64 {
+        emit_add_u64_imm(mut kb, d_ct, d_c0, dc_offs[ci])
+        kb.setp(.Lt, .U64, p_dc[ci], d_ct, d_v)
+        kb.push(Inst.AndPred { dst: p_r0c[ci], a: p_r0_ok, b: p_dc[ci] })
+        kb.push(Inst.AndPred { dst: p_r1c[ci], a: p_r1_ok, b: p_dc[ci] })
+        kb.push(Inst.AndPred { dst: p_ld0[ci], a: p_r0c[ci], b: p_j0_nz })
+        kb.push(Inst.AndPred { dst: p_ld1[ci], a: p_r1c[ci], b: p_j0_nz })
+
+        let a0 = acc[r0_acc_idx[ci]]
+        let a1 = acc[r1_acc_idx[ci]]
+        kb.push(Inst.MovReg { dst: a0, ty: .F32, src: zero_f })
+        kb.push(Inst.MovReg { dst: a1, ty: .F32, src: zero_f })
+        kb.push(Inst.Ld { pred: .Some(p_ld0[ci]), space: .Global, ty: .F32, dst: a0, addr: o_addr0, offset: dc_boffs[ci] })
+        kb.push(Inst.Ld { pred: .Some(p_ld1[ci]), space: .Global, ty: .F32, dst: a1, addr: o_addr1, offset: dc_boffs[ci] })
+        kb.bin(.Mul, .Rn, .F32, a0, a0, alpha0)
+        kb.bin(.Mul, .Rn, .F32, a1, a1, alpha1)
+    }
+
+    // Left 16x8 O tile (dv0 + 0..8)
+    let v0_dst: Vec<VReg> = [b_frags[0], b_frags[1]]
+    kb.push(Inst.LdMatrix { trans: true, dst: v0_dst, shared_addr: ld_v_addr0 })
+    let pa0: Vec<VReg> = [a_frags[0], a_frags[1], a_frags[2], a_frags[3]]
+    let vb0: Vec<VReg> = [b_frags[0], b_frags[1]]
+    let o0_c: Vec<VReg> = [acc[0], acc[1], acc[2], acc[3]]
+    let o0_d: Vec<VReg> = [acc[0], acc[1], acc[2], acc[3]]
+    kb.push(Inst.MmaSync {
+        shape: .M16n8k16,
+        acc_ty: .F32,
+        a_ty: mma_ty,
+        b_ty: mma_ty,
+        d: o0_d,
+        a: pa0,
+        b: vb0,
+        c: o0_c,
+    })
+
+    // Right 16x8 O tile (dv0 + 8..16)
+    let v1_dst: Vec<VReg> = [b_frags[0], b_frags[1]]
+    kb.push(Inst.LdMatrix { trans: true, dst: v1_dst, shared_addr: ld_v_addr1 })
+    let pa1: Vec<VReg> = [a_frags[0], a_frags[1], a_frags[2], a_frags[3]]
+    let vb1: Vec<VReg> = [b_frags[0], b_frags[1]]
+    let o1_c: Vec<VReg> = [acc[4], acc[5], acc[6], acc[7]]
+    let o1_d: Vec<VReg> = [acc[4], acc[5], acc[6], acc[7]]
+    kb.push(Inst.MmaSync {
+        shape: .M16n8k16,
+        acc_ty: .F32,
+        a_ty: mma_ty,
+        b_ty: mma_ty,
+        d: o1_d,
+        a: pa1,
+        b: vb1,
+        c: o1_c,
+    })
+
+    for ci in 0u64..4u64 {
+        kb.push(Inst.St { pred: .Some(p_r0c[ci]), space: .Global, ty: .F32, addr: o_addr0, offset: dc_boffs[ci], src: acc[r0_acc_idx[ci]] })
+        kb.push(Inst.St { pred: .Some(p_r1c[ci]), space: .Global, ty: .F32, addr: o_addr1, offset: dc_boffs[ci], src: acc[r1_acc_idx[ci]] })
+    }
+
+    kb.bar_sync(0u32)
+    emit_add_u64_imm(mut kb, dv0, dv0, 16u64)
+    kb.bra(l_dv)
+    kb.label(l_dvd)
+
+    emit_add_u64_imm(mut kb, j0, j0, 16u64)
+    kb.bra(l_j)
+    kb.label(l_jd)
+
+    // Step 4: Finalize O /= l_i and LSE = m_i + ln(l_i) for both warp rows
+    fa_finalize_row(mut kb, g_o, g_lse, o_bh, bh, s_q, d_v, q_row0, p_r0_ok, p_tig0, tig64, m0, l0, zero_f, one_f, ln2_f)
+    fa_finalize_row(mut kb, g_o, g_lse, o_bh, bh, s_q, d_v, q_row1, p_r1_ok, p_tig0, tig64, m1, l1, zero_f, one_f, ln2_f)
+
+    kb.label(l_ret)
+    kb.ret()
+    mb.add_kernel(move kb.finish())
+}
+
+/// Emit `flash_sdpa_f16_tc_fwd_f32` and `flash_sdpa_bf16_tc_fwd_f32` for `arch` (`sm_80+`).
+priv fn emit_flash_sdpa_tc_kernels(mut mb: ModuleBuilder, arch: Arch) {
+    emit_flash_sdpa_tc_fwd(mut mb, KERNEL_FLASH_SDPA_F16_TC_FWD, .F16, .F16, arch)
+    emit_flash_sdpa_tc_fwd(mut mb, KERNEL_FLASH_SDPA_BF16_TC_FWD, .Bf16, .Bf16, arch)
+}

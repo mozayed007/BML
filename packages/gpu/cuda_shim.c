@@ -3384,7 +3384,7 @@ int32_t bml_cuda_launch_philox_dropout(
 #endif
 }
 
-int32_t bml_cuda_launch_sdpa_fwd(
+int32_t bml_cuda_launch_sdpa_fwd_tiled(
     uint32_t slot,
     uint64_t stream,
     uint64_t d_q,
@@ -3398,14 +3398,16 @@ int32_t bml_cuda_launch_sdpa_fwd(
     uint64_t d_k_dim,
     uint64_t d_v_dim,
     uint64_t causal,
-    float scale_f32
+    float scale_f32,
+    uint64_t tile_q
 ) {
 #if BML_CUDA_POSIX
+    if (tile_q == 0ULL) return BML_CUDA_ERR_INVALID_ARGS;
     if (bh == 0ULL || s_q == 0ULL || s_k == 0ULL || d_k_dim == 0ULL || d_v_dim == 0ULL) return BML_CUDA_OK;
     if (d_q == 0ULL || d_k == 0ULL || d_v == 0ULL || d_o == 0ULL || d_lse == 0ULL) {
         return BML_CUDA_ERR_INVALID_ARGS;
     }
-    uint64_t gx = 1ULL + (s_q - 1ULL) / 4ULL;
+    uint64_t gx = 1ULL + (s_q - 1ULL) / tile_q;
     if (gx > 2147483647ULL) return BML_CUDA_ERR_INVALID_ARGS;
     CUfunction func = NULL;
     fn_cuLaunchKernel_t fn_launch = NULL;
@@ -3442,9 +3444,33 @@ int32_t bml_cuda_launch_sdpa_fwd(
     return BML_CUDA_OK;
 #else
     (void)slot; (void)stream; (void)d_q; (void)d_k; (void)d_v; (void)d_o; (void)d_lse;
-    (void)bh; (void)s_q; (void)s_k; (void)d_k_dim; (void)d_v_dim; (void)causal; (void)scale_f32;
+    (void)bh; (void)s_q; (void)s_k; (void)d_k_dim; (void)d_v_dim; (void)causal; (void)scale_f32; (void)tile_q;
     return BML_CUDA_ERR_UNAVAILABLE;
 #endif
+}
+
+int32_t bml_cuda_launch_sdpa_fwd(
+    uint32_t slot,
+    uint64_t stream,
+    uint64_t d_q,
+    uint64_t d_k,
+    uint64_t d_v,
+    uint64_t d_o,
+    uint64_t d_lse,
+    uint64_t bh,
+    uint64_t s_q,
+    uint64_t s_k,
+    uint64_t d_k_dim,
+    uint64_t d_v_dim,
+    uint64_t causal,
+    float scale_f32
+) {
+    uint64_t tile_q = (causal >> 32) != 0ULL ? (causal >> 32) : 4ULL;
+    uint64_t causal_flag = causal & 1ULL;
+    return bml_cuda_launch_sdpa_fwd_tiled(
+        slot, stream, d_q, d_k, d_v, d_o, d_lse,
+        bh, s_q, s_k, d_k_dim, d_v_dim, causal_flag, scale_f32, tile_q
+    );
 }
 
 int32_t bml_cuda_launch_sdpa_bwd(

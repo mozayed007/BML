@@ -742,6 +742,7 @@ priv fn managed_sdpa_fwd(
     causal: bool,
     out_rows: u64,
     out_cols: u64,
+    tc_mode: bml.torch.PrecisionMode,
 ) -> (ManagedId, ManagedId) needs { CudaDriver } fails { bml.core.Error } {
     let qm = managed_meta(s, q_id)?
     let km = managed_meta(s, k_id)?
@@ -757,11 +758,28 @@ priv fn managed_sdpa_fwd(
     let run_res: Result<(), bml.core.Error> = try {
         let om = managed_meta(s, out_id)?
         let lm = managed_meta(s, lse_id)?
-        let slot = ensure_sm70_training_kernel(mut s, bml.ptx.KERNEL_SDPA_FWD_F32, c"sdpa_fwd_f32")?
-        CudaDriver.launch_sdpa_fwd(
+        let (slot, tile_q): (KernelSlot, u64) = if s.compute_cap >= 80i32 && tc_mode != .Fp32 {
+            let tc_slot = match tc_mode {
+                .Fp16 => if s.compute_cap >= 89i32 {
+                    ensure_sm89_kernel(mut s, 89i32, bml.ptx.KERNEL_FLASH_SDPA_F16_TC_FWD, c"flash_sdpa_f16_tc_fwd_f32")?
+                } else {
+                    ensure_sm80_tc_kernel(mut s, bml.ptx.KERNEL_FLASH_SDPA_F16_TC_FWD, c"flash_sdpa_f16_tc_fwd_f32")?
+                },
+                .Bf16 => if s.compute_cap >= 89i32 {
+                    ensure_sm89_kernel(mut s, 89i32, bml.ptx.KERNEL_FLASH_SDPA_BF16_TC_FWD, c"flash_sdpa_bf16_tc_fwd_f32")?
+                } else {
+                    ensure_sm80_tc_kernel(mut s, bml.ptx.KERNEL_FLASH_SDPA_BF16_TC_FWD, c"flash_sdpa_bf16_tc_fwd_f32")?
+                },
+                .Fp32 => ensure_sm70_training_kernel(mut s, bml.ptx.KERNEL_SDPA_FWD_F32, c"sdpa_fwd_f32")?,
+            }
+            (tc_slot, 64u64)
+        } else {
+            (ensure_sm70_training_kernel(mut s, bml.ptx.KERNEL_SDPA_FWD_F32, c"sdpa_fwd_f32")?, 4u64)
+        }
+        session_launch_sdpa_fwd_tiled(
             slot, s.stream,
             qm.dev_buf, km.dev_buf, vm.dev_buf, om.dev_buf, lm.dev_buf,
-            bh, s_q, s_k, d_k, d_v, causal_u, scale,
+            bh, s_q, s_k, d_k, d_v, causal_u, scale, tile_q,
         )?
         record_pending_use(mut s, qm.resource)?
         record_pending_use(mut s, km.resource)?

@@ -1293,13 +1293,14 @@ pub fn Autograd.scaled_dot_product_attention(
         bh, s_q: s_q.to_u32(), s_k: s_k.to_u32(), d_k: d_k.to_u32(), d_v: d_v.to_u32(),
         causal,
     }
+    let tc_mode = ag.tc_mode
     if ag.use_cuda {
         let rq = node_dev_val(ag, q_id)?
         let rk = node_dev_val(ag, k_id)?
         let rv = node_dev_val(ag, v_id)?
         let s = take_session(mut ag)?
         let res: Result<(ManagedId, ManagedId), bml.core.Error> = try {
-            Result.Ok(managed_sdpa_fwd(mut s, rq, rk, rv, bh, s_q, s_k, d_k, d_v, causal, orows, ocols)?)
+            Result.Ok(managed_sdpa_fwd(mut s, rq, rk, rv, bh, s_q, s_k, d_k, d_v, causal, orows, ocols, tc_mode)?)
         } catch {
             e => Result.Err(e),
         }

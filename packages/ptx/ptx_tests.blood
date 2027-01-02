@@ -411,3 +411,49 @@ test "freestanding pure-Blood GPU kernels execute correctly on CPU" {
     assert (out_rms[2] - x[2] * rms_inv * w_rms[2]).abs() < 1.0e-4f32
     assert (out_rms[3] - x[3] * rms_inv * w_rms[3]).abs() < 1.0e-4f32
 }
+
+test "FlashAttention-2 TC SDPA kernels verify and emit deterministically in sm_80 and sm_89 modules" {
+    let sm80_a = build_sm80_tensor_module()?
+    let sm80_b = build_sm80_tensor_module()?
+    assert sm80_a == sm80_b
+    assert contains_sub(sm80_a, ".visible .entry flash_sdpa_f16_tc_fwd_f32(")
+    assert contains_sub(sm80_a, ".visible .entry flash_sdpa_bf16_tc_fwd_f32(")
+    assert contains_sub(sm80_a, "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32")
+    assert contains_sub(sm80_a, "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32")
+    assert contains_sub(sm80_a, "shfl.sync.down.b32")
+    assert contains_sub(sm80_a, "shfl.sync.idx.b32")
+    assert !contains_sub(sm80_a, ".local")
+
+    let sm89_a = build_sm89_tensor_module()?
+    let sm89_b = build_sm89_tensor_module()?
+    assert sm89_a == sm89_b
+    assert contains_sub(sm89_a, ".visible .entry flash_sdpa_f16_tc_fwd_f32(")
+    assert contains_sub(sm89_a, ".visible .entry flash_sdpa_bf16_tc_fwd_f32(")
+    assert !contains_sub(sm89_a, ".local")
+}
+
+test "FlashAttention-2 TC SDPA standalone IR has exact 12-param ABI, reqntid 128, and <= 4KiB shared mem" {
+    let mb = ModuleBuilder.new(PTX_V7_1, .Sm80)
+    emit_flash_sdpa_tc_kernels(mut mb, .Sm80)
+    let ir = mb.finish()
+    verify_module(ir)?
+    assert ir.kernels.len() == 2u64
+    for k in ir.kernels {
+        assert k.params.len() == 12u64
+        assert k.reqntid == .Some((128u32, 1u32, 1u32))
+        assert k.shared.len() == 2u64
+        let smem_bytes: u64 = 0u64
+        for sh in k.shared {
+            smem_bytes += sh.count * sh.elem_ty.byte_size()
+        }
+        assert smem_bytes <= 4096u64
+    }
+    let ptx = compile_module(ir)?
+    assert contains_sub(ptx, KERNEL_FLASH_SDPA_F16_TC_FWD)
+    assert contains_sub(ptx, KERNEL_FLASH_SDPA_BF16_TC_FWD)
+    assert contains_sub(ptx, "ldmatrix.sync.aligned.m8n8.x4.shared.b16")
+    assert contains_sub(ptx, "ldmatrix.sync.aligned.m8n8.x2.shared.b16")
+    assert contains_sub(ptx, "ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16")
+    assert contains_sub(ptx, "ex2.approx.f32")
+    assert contains_sub(ptx, "lg2.approx.f32")
+}

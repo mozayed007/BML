@@ -1008,7 +1008,7 @@ priv fn emit_gqa_decode_attn_f32(mut mb: ModuleBuilder) {
     mb.add_kernel(move kb.finish())
 }
 
-/// Build the typed `bml.ptx` IR module for all 9 `sm_70+` (PTX ISA 7.0) LLM kernels.
+/// Build the typed `bml.ptx` IR module for all 25 `sm_70+` (PTX ISA 7.0) LLM kernels.
 pub fn build_sm70_llm_ir() -> Module {
     let mb = ModuleBuilder.new(PTX_V7_0, .Sm70)
     emit_rmsnorm_f32(mut mb)
@@ -1020,10 +1020,11 @@ pub fn build_sm70_llm_ir() -> Module {
     emit_dequant_q8_0_to_f32(mut mb)
     emit_dequant_q4_0_to_f32(mut mb)
     emit_gqa_decode_attn_f32(mut mb)
+    emit_sm70_llm_kquant_kernels(mut mb)
     mb.finish()
 }
 
-/// Verify and emit deterministic PTX ISA 7.0 text for all 9 `sm_70+` LLM kernels
+/// Verify and emit deterministic PTX ISA 7.0 text for all 25 `sm_70+` LLM kernels
 /// (compatible with `sm_70`, `sm_75`, `sm_80`, `sm_86`, `sm_89`, and `sm_90`).
 pub fn build_sm70_llm_module() -> str fails { Error } {
     compile_module(build_sm70_llm_ir())?

@@ -121,11 +121,202 @@ priv fn llm_test_q4_0_bytes(numel: u64, seed: u64) -> Vec<u8> {
     out
 }
 
+priv fn llm_test_f16_bytes(numel: u64, seed: u64) -> Vec<u8> {
+    let out = std.Vec.with_capacity<u8>(numel * 2u64)
+    for i in 0..numel {
+        let centered = (((i * 7u64 + seed * 13u64) % 19u64).to_i32() - 9i32).to_f32() * 0.025f32
+        let bits = bml.ptx.f32_to_f16_bits(centered)
+        out.push((bits & 0xFFu16).to_u8())
+        out.push((bits >> 8u16).to_u8())
+    }
+    out
+}
+
+priv fn llm_test_q4_1_bytes(numel: u64, seed: u64) -> Vec<u8> {
+    let nblk = numel / 32u64
+    let out = std.Vec.with_capacity<u8>(nblk * 20u64)
+    for b in 0..nblk {
+        // f16 d = 0.015625 (0x2400), f16 m = -0.125 (0xB000)
+        out.push(0x00u8)
+        out.push(0x24u8)
+        out.push(0x00u8)
+        out.push(0xB0u8)
+        for j in 0..16u64 {
+            let lo = ((b * 3u64 + j + seed) % 16u64).to_u8()
+            let hi = ((b * 5u64 + j * 3u64 + seed + 2u64) % 16u64).to_u8()
+            out.push(lo | (hi << 4u8))
+        }
+    }
+    out
+}
+
+priv fn llm_test_q5_0_bytes(numel: u64, seed: u64) -> Vec<u8> {
+    let nblk = numel / 32u64
+    let out = std.Vec.with_capacity<u8>(nblk * 22u64)
+    for b in 0..nblk {
+        // f16 d = 0.015625 (0x2400)
+        out.push(0x00u8)
+        out.push(0x24u8)
+        // 4B packed high bits qh (varied across all 32 lanes)
+        for h in 0..4u64 {
+            let v = ((b * 23u64 + h * 41u64 + seed * 7u64 + 0x5Au64) & 0xFFu64).to_u8()
+            out.push(v)
+        }
+        // 16B packed low nibbles qs
+        for j in 0..16u64 {
+            let lo = ((b * 3u64 + j * 5u64 + seed) % 16u64).to_u8()
+            let hi = ((b * 7u64 + j * 3u64 + seed + 3u64) % 16u64).to_u8()
+            out.push(lo | (hi << 4u8))
+        }
+    }
+    out
+}
+
+priv fn llm_test_q5_1_bytes(numel: u64, seed: u64) -> Vec<u8> {
+    let nblk = numel / 32u64
+    let out = std.Vec.with_capacity<u8>(nblk * 24u64)
+    for b in 0..nblk {
+        // f16 d = 0.015625 (0x2400), f16 m = -0.25 (0xB400)
+        out.push(0x00u8)
+        out.push(0x24u8)
+        out.push(0x00u8)
+        out.push(0xB4u8)
+        // 4B packed high bits qh (varied across all 32 lanes)
+        for h in 0..4u64 {
+            let v = ((b * 19u64 + h * 37u64 + seed * 11u64 + 0xA3u64) & 0xFFu64).to_u8()
+            out.push(v)
+        }
+        // 16B packed low nibbles qs
+        for j in 0..16u64 {
+            let lo = ((b * 5u64 + j * 3u64 + seed + 1u64) % 16u64).to_u8()
+            let hi = ((b * 9u64 + j * 7u64 + seed + 4u64) % 16u64).to_u8()
+            out.push(lo | (hi << 4u8))
+        }
+    }
+    out
+}
+
+priv fn llm_test_q4_k_bytes(numel: u64, seed: u64) -> Vec<u8> {
+    let nblk = numel / 256u64
+    let out = std.Vec.with_capacity<u8>(nblk * 144u64)
+    for b in 0..nblk {
+        // f16 d = 0.0078125 (0x2000), f16 dmin = 0.00390625 (0x1C00)
+        out.push(0x00u8)
+        out.push(0x20u8)
+        out.push(0x00u8)
+        out.push(0x1Cu8)
+        // 12B packed 6-bit scales/mins exercising both j < 4 and j >= 4 high-bit paths
+        for s in 0..12u64 {
+            let v = ((b * 17u64 + s * 29u64 + seed * 7u64 + 0x53u64) & 0xFFu64).to_u8()
+            out.push(v)
+        }
+        // 128B packed nibbles
+        for j in 0..128u64 {
+            let lo = ((b * 7u64 + j * 3u64 + seed) & 0x0Fu64).to_u8()
+            let hi = ((b * 11u64 + j * 5u64 + seed + 3u64) & 0x0Fu64).to_u8()
+            out.push(lo | (hi << 4u8))
+        }
+    }
+    out
+}
+
+priv fn llm_test_q5_k_bytes(numel: u64, seed: u64) -> Vec<u8> {
+    let nblk = numel / 256u64
+    let out = std.Vec.with_capacity<u8>(nblk * 176u64)
+    for b in 0..nblk {
+        // f16 d = 0.00390625 (0x1C00), f16 dmin = 0.001953125 (0x1800)
+        out.push(0x00u8)
+        out.push(0x1Cu8)
+        out.push(0x00u8)
+        out.push(0x18u8)
+        // 12B packed scales/mins
+        for s in 0..12u64 {
+            let v = ((b * 19u64 + s * 31u64 + seed * 5u64 + 0x67u64) & 0xFFu64).to_u8()
+            out.push(v)
+        }
+        // 32B high bits qh
+        for h in 0..32u64 {
+            let v = ((b * 13u64 + h * 37u64 + seed * 3u64 + 0xA5u64) & 0xFFu64).to_u8()
+            out.push(v)
+        }
+        // 128B low nibbles ql
+        for j in 0..128u64 {
+            let lo = ((b * 5u64 + j * 7u64 + seed) & 0x0Fu64).to_u8()
+            let hi = ((b * 9u64 + j * 3u64 + seed + 5u64) & 0x0Fu64).to_u8()
+            out.push(lo | (hi << 4u8))
+        }
+    }
+    out
+}
+
+priv fn llm_test_q6_k_bytes(numel: u64, seed: u64) -> Vec<u8> {
+    let nblk = numel / 256u64
+    let out = std.Vec.with_capacity<u8>(nblk * 210u64)
+    for b in 0..nblk {
+        // 128B ql
+        for j in 0..128u64 {
+            let v = ((b * 13u64 + j * 7u64 + seed * 3u64) & 0xFFu64).to_u8()
+            out.push(v)
+        }
+        // 64B qh
+        for j in 0..64u64 {
+            let v = ((b * 17u64 + j * 11u64 + seed * 5u64 + 0x3Cu64) & 0xFFu64).to_u8()
+            out.push(v)
+        }
+        // 16B signed i8 scales (positive and negative)
+        for s in 0..16u64 {
+            let q = (((b * 7u64 + s * 5u64 + seed) % 15u64).to_i32() - 7i32)
+            let raw: u8 = if q < 0i32 { (q + 256i32).to_u8() } else { q.to_u8() }
+            out.push(raw)
+        }
+        // 2B f16 d = 0.001953125 (0x1800)
+        out.push(0x00u8)
+        out.push(0x18u8)
+    }
+    out
+}
+
+priv fn llm_test_q8_k_bytes(numel: u64, seed: u64) -> Vec<u8> {
+    let nblk = numel / 256u64
+    let out = std.Vec.with_capacity<u8>(nblk * 292u64)
+    for b in 0..nblk {
+        // 4B f32 d = 0.0078125f32
+        bml.core.push_u32_le(mut out, std.f32.to_bits(0.0078125f32))
+        // 256B signed i8 qs
+        for j in 0..256u64 {
+            let q = (((b * 11u64 + j * 3u64 + seed) % 31u64).to_i32() - 15i32)
+            let raw: u8 = if q < 0i32 { (q + 256i32).to_u8() } else { q.to_u8() }
+            out.push(raw)
+        }
+        // 32B i16 bsums (zero padding)
+        for _ in 0..32u64 {
+            out.push(0u8)
+        }
+    }
+    out
+}
+
 priv fn llm_test_weight_bytes(elem_type: u32, numel: u64, seed: u64) -> Vec<u8> {
-    if elem_type == bml.torch.GGUF_TYPE_Q8_0 {
+    if elem_type == bml.torch.GGUF_TYPE_F16 {
+        llm_test_f16_bytes(numel, seed)
+    } else if elem_type == bml.torch.GGUF_TYPE_Q8_0 {
         llm_test_q8_0_bytes(numel, seed)
     } else if elem_type == bml.torch.GGUF_TYPE_Q4_0 {
         llm_test_q4_0_bytes(numel, seed)
+    } else if elem_type == bml.torch.GGUF_TYPE_Q4_1 {
+        llm_test_q4_1_bytes(numel, seed)
+    } else if elem_type == bml.torch.GGUF_TYPE_Q5_0 {
+        llm_test_q5_0_bytes(numel, seed)
+    } else if elem_type == bml.torch.GGUF_TYPE_Q5_1 {
+        llm_test_q5_1_bytes(numel, seed)
+    } else if elem_type == bml.torch.GGUF_TYPE_Q4_K {
+        llm_test_q4_k_bytes(numel, seed)
+    } else if elem_type == bml.torch.GGUF_TYPE_Q5_K {
+        llm_test_q5_k_bytes(numel, seed)
+    } else if elem_type == bml.torch.GGUF_TYPE_Q6_K {
+        llm_test_q6_k_bytes(numel, seed)
+    } else if elem_type == bml.torch.GGUF_TYPE_Q8_K {
+        llm_test_q8_k_bytes(numel, seed)
     } else {
         llm_test_f32_pattern(numel, seed)
     }
@@ -524,5 +715,298 @@ test "bml.gpu.TextGenerator end-to-end prefill_last_logits and generate_detailed
         )?
         assert gpu_out.generated_tokens == cpu_out.generated_tokens
         assert gen.weight_h2d_transfers_during_gen() == 0u64
+    }
+}
+
+priv fn verify_quant_resident_parity(
+    gguf_bytes: [u8],
+    prompt: [u64],
+    expect_cuda: bool,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    let cpu_q = bml.llm.QuantLlamaModel.from_gguf(gguf_bytes)?
+    let expected_weight_bytes = cpu_q.weight_bytes()
+    let cpu_logits = bml.llm.QuantLlamaModel.forward_prefill(cpu_q, prompt)?
+    let (cpu_greedy, _) = bml.llm.QuantLlamaModel.generate_tokens_until(
+        cpu_q, prompt, 4u64, bml.llm.SamplingConfig.greedy(), 0u64, .None, [],
+    )?
+
+    let gpu_model = LlamaModel.from_gguf(gguf_bytes, 32u64)?
+    defer LlamaModel.close(move gpu_model)
+    assert gpu_model.is_cuda() == expect_cuda
+    if expect_cuda {
+        assert gpu_model.vram_weight_bytes() == expected_weight_bytes
+        assert gpu_model.live_buffer_count() > 0u64
+    } else {
+        assert gpu_model.vram_weight_bytes() == 0u64
+    }
+    let allocs_after_load = gpu_model.cuda_alloc_count()
+
+    let gpu_logits = gpu_model.forward_prefill_cached(prompt)?
+    assert gpu_logits.len() == cpu_logits.len()
+    assert llm_test_max_abs_err(gpu_logits.view_of(), cpu_logits.view_of()) < 1.0e-4
+    assert llm_test_cosine_f64(gpu_logits.view_of(), cpu_logits.view_of()) >= 0.99999
+
+    let gpu_greedy = gpu_model.generate_tokens(
+        prompt, 4u64, bml.llm.SamplingConfig.greedy(), 0u64, .None,
+    )?
+    assert gpu_greedy == cpu_greedy
+    assert gpu_model.weight_h2d_transfers_during_gen() == 0u64
+    assert gpu_model.cuda_alloc_count() == allocs_after_load
+}
+
+test "bml.gpu.LlamaModel native VRAM-resident F16 and Q4_1 parity and exact compressed footprint" {
+    let prompt: [u64; 4] = [5u64, 14u64, 6u64, 8u64]
+    let types: [u32; 2] = [bml.torch.GGUF_TYPE_F16, bml.torch.GGUF_TYPE_Q4_1]
+    for et in types {
+        let gguf_bytes = build_synth_2layer_gguf(SynthGgufSpec {
+            arch: "qwen2",
+            elem_type: et,
+            n_layers: 1u64,
+            hidden: 64u64,
+            inter: 128u64,
+            n_heads: 4u64,
+            n_kv_heads: 2u64,
+            tie_embeddings: false,
+            with_bias: true,
+        })
+        provide { LiveCuda } {
+            let expect_cuda = probe_cuda().available
+            verify_quant_resident_parity(gguf_bytes.view_of(), prompt, expect_cuda)?
+        }
+        provide { CudaDriver.Disabled } {
+            verify_quant_resident_parity(gguf_bytes.view_of(), prompt, false)?
+        }
+    }
+}
+
+test "bml.gpu.LlamaModel native VRAM-resident Q5_0 and Q5_1 parity and exact compressed footprint" {
+    let prompt: [u64; 4] = [5u64, 14u64, 6u64, 8u64]
+    let q5_0_gguf = build_synth_2layer_gguf(SynthGgufSpec {
+        arch: "llama",
+        elem_type: bml.torch.GGUF_TYPE_Q5_0,
+        n_layers: 2u64,
+        hidden: 64u64,
+        inter: 96u64,
+        n_heads: 4u64,
+        n_kv_heads: 2u64,
+        tie_embeddings: false,
+        with_bias: false,
+    })
+    provide { LiveCuda } {
+        let expect_cuda = probe_cuda().available
+        verify_quant_resident_parity(q5_0_gguf.view_of(), prompt, expect_cuda)?
+    }
+    provide { CudaDriver.Disabled } {
+        verify_quant_resident_parity(q5_0_gguf.view_of(), prompt, false)?
+    }
+
+    let q5_1_gguf = build_synth_2layer_gguf(SynthGgufSpec {
+        arch: "qwen2",
+        elem_type: bml.torch.GGUF_TYPE_Q5_1,
+        n_layers: 2u64,
+        hidden: 64u64,
+        inter: 128u64,
+        n_heads: 4u64,
+        n_kv_heads: 2u64,
+        tie_embeddings: true,
+        with_bias: true,
+    })
+    provide { LiveCuda } {
+        let expect_cuda = probe_cuda().available
+        verify_quant_resident_parity(q5_1_gguf.view_of(), prompt, expect_cuda)?
+    }
+    provide { CudaDriver.Disabled } {
+        verify_quant_resident_parity(q5_1_gguf.view_of(), prompt, false)?
+    }
+}
+
+test "bml.gpu.LlamaModel native VRAM-resident Q4_K, Q5_K, Q6_K, and Q8_K parity and compressed size" {
+    let prompt: [u64; 3] = [5u64, 15u64, 7u64]
+    let ktypes: [u32; 4] = [
+        bml.torch.GGUF_TYPE_Q4_K,
+        bml.torch.GGUF_TYPE_Q5_K,
+        bml.torch.GGUF_TYPE_Q6_K,
+        bml.torch.GGUF_TYPE_Q8_K,
+    ]
+    for et in ktypes {
+        let gguf_bytes = build_synth_2layer_gguf(SynthGgufSpec {
+            arch: "llama",
+            elem_type: et,
+            n_layers: 1u64,
+            hidden: 256u64,
+            inter: 256u64,
+            n_heads: 4u64,
+            n_kv_heads: 2u64,
+            tie_embeddings: false,
+            with_bias: false,
+        })
+        provide { LiveCuda } {
+            let expect_cuda = probe_cuda().available
+            verify_quant_resident_parity(gguf_bytes.view_of(), prompt, expect_cuda)?
+        }
+        provide { CudaDriver.Disabled } {
+            verify_quant_resident_parity(gguf_bytes.view_of(), prompt, false)?
+        }
+    }
+}
+
+test "bml.gpu.LlamaModel.embed_tokens, TextGenerator.embed_text, and generate_with_options stop strings" {
+    let gguf_bytes = build_synth_2layer_gguf(SynthGgufSpec {
+        arch: "qwen2",
+        elem_type: bml.torch.GGUF_TYPE_Q4_K,
+        n_layers: 1u64,
+        hidden: 256u64,
+        inter: 256u64,
+        n_heads: 4u64,
+        n_kv_heads: 2u64,
+        tie_embeddings: false,
+        with_bias: true,
+    })
+    let cpu_qgen = bml.llm.QuantTextGenerator.from_gguf(gguf_bytes.view_of())?
+    let (cpu_etoks, cpu_emb_raw) = cpu_qgen.embed_text("hi a!", .Unnormalized)?
+    let (_, cpu_emb_l2) = cpu_qgen.embed_text("hi a!", .L2)?
+
+    // First generate 5 tokens without stop strings to discover a guaranteed substring to stop on.
+    let base_opts = bml.llm.GenerateOptions {
+        max_new_tokens: 5u64,
+        sampling: bml.llm.SamplingConfig.greedy(),
+        seed: 0u64,
+        add_special_tokens: false,
+        skip_special_tokens: true,
+        stop_strings: [],
+    }
+    let cpu_full = cpu_qgen.generate_with_options("hi a!", base_opts)?
+    assert !cpu_full.output.generated_tokens.is_empty()
+    let stop_tok_text = cpu_qgen.tokenizer.decode([cpu_full.output.generated_tokens[0]], true)?
+    let stop_str = if !stop_tok_text.is_empty() { stop_tok_text } else { "<eos>" }
+
+    let stop_opts = bml.llm.GenerateOptions {
+        max_new_tokens: 5u64,
+        sampling: bml.llm.SamplingConfig.greedy(),
+        seed: 0u64,
+        add_special_tokens: false,
+        skip_special_tokens: true,
+        stop_strings: [stop_str.clone()],
+    }
+    let cpu_stopped = cpu_qgen.generate_with_options("hi a!", stop_opts)?
+
+    provide { LiveCuda } {
+        let gen = TextGenerator.from_gguf(gguf_bytes.view_of(), 32u64)?
+        defer TextGenerator.close(move gen)
+        let allocs = gen.model.cuda_alloc_count()
+
+        let (g_etoks, g_emb_raw) = gen.embed_text("hi a!", .Unnormalized)?
+        let (_, g_emb_l2) = gen.embed_text("hi a!", .L2)?
+        assert g_etoks == cpu_etoks
+        assert llm_test_max_abs_err(g_emb_raw.view_of(), cpu_emb_raw.view_of()) < 1.0e-4
+        assert llm_test_cosine_f64(g_emb_raw.view_of(), cpu_emb_raw.view_of()) >= 0.99999
+        let l2_norm = bml.array.dot_f64_slices(g_emb_l2.view_of(), g_emb_l2.view_of()).sqrt()
+        assert (l2_norm - 1.0).abs() < 1.0e-5
+        assert llm_test_cosine_f64(g_emb_l2.view_of(), cpu_emb_l2.view_of()) >= 0.99999
+
+        let g_opts = bml.llm.GenerateOptions {
+            max_new_tokens: 5u64,
+            sampling: bml.llm.SamplingConfig.greedy(),
+            seed: 0u64,
+            add_special_tokens: false,
+            skip_special_tokens: true,
+            stop_strings: [stop_str.clone()],
+        }
+        let gpu_stopped = gen.generate_with_options("hi a!", g_opts)?
+        assert gpu_stopped.hit_stop == cpu_stopped.hit_stop
+        assert gpu_stopped.output.prompt_tokens == cpu_stopped.output.prompt_tokens
+        assert gpu_stopped.output.generated_tokens == cpu_stopped.output.generated_tokens
+        assert gpu_stopped.output.text == cpu_stopped.output.text
+        assert gen.weight_h2d_transfers_during_gen() == 0u64
+        assert gen.model.cuda_alloc_count() == allocs
+    }
+
+    provide { CudaDriver.Disabled } {
+        let gen = TextGenerator.from_gguf(gguf_bytes.view_of(), 32u64)?
+        defer TextGenerator.close(move gen)
+        let (_, c_emb_l2) = gen.embed_text("hi a!", .L2)?
+        assert llm_test_cosine_f64(c_emb_l2.view_of(), cpu_emb_l2.view_of()) >= 0.99999
+        let c_opts = bml.llm.GenerateOptions {
+            max_new_tokens: 5u64,
+            sampling: bml.llm.SamplingConfig.greedy(),
+            seed: 0u64,
+            add_special_tokens: false,
+            skip_special_tokens: true,
+            stop_strings: [stop_str.clone()],
+        }
+        let c_stopped = gen.generate_with_options("hi a!", c_opts)?
+        assert c_stopped.hit_stop == cpu_stopped.hit_stop
+        assert c_stopped.output.text == cpu_stopped.output.text
+    }
+}
+
+test "Autograd.scaled_dot_product_attention Fp16 and Bf16 mixed-precision TC FlashAttention-2 parity" {
+    let rng = bml.core.SplitMix64.new(77123u64)
+    let b_dim: u64 = 2u64
+    let h_dim: u64 = 2u64
+    let s_q: u64 = 70u64
+    let s_k: u64 = 37u64
+    let d_k: u64 = 40u64
+    let d_v: u64 = 36u64
+
+    let q_vals = std.Vec.with_capacity<f32>(b_dim * h_dim * s_q * d_k)
+    let k_vals = std.Vec.with_capacity<f32>(b_dim * h_dim * s_k * d_k)
+    let v_vals = std.Vec.with_capacity<f32>(b_dim * h_dim * s_k * d_v)
+    for _ in 0..(b_dim * h_dim * s_q * d_k) {
+        q_vals.push((rng.next_f32() * 2.0f32 - 1.0f32) * 0.4f32)
+    }
+    for _ in 0..(b_dim * h_dim * s_k * d_k) {
+        k_vals.push((rng.next_f32() * 2.0f32 - 1.0f32) * 0.4f32)
+    }
+    for _ in 0..(b_dim * h_dim * s_k * d_v) {
+        v_vals.push((rng.next_f32() * 2.0f32 - 1.0f32) * 0.4f32)
+    }
+
+    let (ref_nc, _) = cpu_sdpa_fwd_f32(
+        q_vals.view_of(), k_vals.view_of(), v_vals.view_of(),
+        b_dim * h_dim, s_q, s_k, d_k, d_v, false,
+    )
+    let (ref_c, _) = cpu_sdpa_fwd_f32(
+        q_vals.view_of(), k_vals.view_of(), v_vals.view_of(),
+        b_dim * h_dim, s_q, s_k, d_k, d_v, true,
+    )
+    let ref_nc64 = std.Vec.with_capacity<f64>(ref_nc.len())
+    for x in ref_nc { ref_nc64.push(x.to_f64()) }
+    let ref_c64 = std.Vec.with_capacity<f64>(ref_c.len())
+    for x in ref_c { ref_c64.push(x.to_f64()) }
+
+    let modes: [bml.torch.PrecisionMode; 2] = [
+        bml.torch.MixedPrecisionConfig.fp16().mode,
+        bml.torch.MixedPrecisionConfig.bf16().mode,
+    ]
+    provide { LiveCuda } {
+        for mode in modes {
+            let ag = Autograd.new()?
+            defer Autograd.close(move ag)
+            ag.set_precision_mode(mode)
+
+            let gq = ag.param_4d(b_dim, h_dim, s_q, d_k, q_vals.view_of())?
+            let gk = ag.param_4d(b_dim, h_dim, s_k, d_k, k_vals.view_of())?
+            let gv = ag.param_4d(b_dim, h_dim, s_k, d_v, v_vals.view_of())?
+
+            let go_nc = ag.scaled_dot_product_attention(gq, gk, gv, false)?
+            let go_c = ag.scaled_dot_product_attention(gq, gk, gv, true)?
+
+            let out_nc = ag.value(go_nc)?.to_f64_vec()
+            let out_c = ag.value(go_c)?.to_f64_vec()
+            let tol = if mode == .Bf16 { 2.0e-2 } else { 5.0e-3 }
+            assert llm_test_max_abs_err(out_nc.view_of(), ref_nc64.view_of()) < tol
+            assert llm_test_max_abs_err(out_c.view_of(), ref_c64.view_of()) < tol
+            assert llm_test_cosine_f64(out_nc.view_of(), ref_nc64.view_of()) >= 0.999
+            assert llm_test_cosine_f64(out_c.view_of(), ref_c64.view_of()) >= 0.999
+
+            // Also verify backward pass executes cleanly on top of TC FlashAttention-2 LSE
+            let target = ag.input_4d(b_dim, h_dim, s_q, d_v, ref_c.view_of())?
+            let loss = ag.mse(go_c, target)?
+            ag.backward(loss)?
+            let dq_arr = ag.grad(gq)?
+            assert dq_arr.rows() == b_dim && dq_arr.cols() == h_dim * s_q * d_k
+            dq_arr.require_finite()?
+        }
     }
 }
