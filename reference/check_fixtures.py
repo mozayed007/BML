@@ -114,6 +114,9 @@ VISION_IDS = {
     "vision/resnet_basic_block_and_backbone",
     "vision/vision_transformer_vit_forward_backward",
     "vision/error_crop_out_of_bounds",
+    "vision/avi_raw_rgb24_roundtrip",
+    "vision/avi_multistream_pcm16_audio",
+    "vision/error_avi_corrupt_riff",
 }
 AUDIO_IDS = {
     "audio/stft_center_true_and_false",
@@ -130,6 +133,9 @@ AUDIO_IDS = {
     "audio/audio_classifier_mlp_forward_backward",
     "audio/cmvn_and_compute_deltas",
     "audio/error_ctc_target_exceeds_frames",
+    "audio/mu_law_and_alaw_wav_roundtrip",
+    "audio/ima_adpcm_and_ogg_flac_roundtrip",
+    "audio/error_ogg_bad_crc32",
 }
 STATSMODELS_IDS = {
     "statsmodels/ols_intercept_true",
@@ -349,6 +355,10 @@ TORCH_IDS = {
     "torch/llm_lora_adapter_forward_backward_merge",
     "torch/llm_error_token_out_of_vocab",
     "torch/tokenizer_error_malformed_hf_json",
+    "torch/llm_kquant_q4k_q6k_forward",
+    "torch/llm_lora_bmlr_merge_parity",
+    "torch/llm_stream_utf8_stop_chunks",
+    "torch/flash_sdpa_causal_and_noncausal_lse",
 }
 NUMERIC_CORE_IDS = {
     "linalg/solve_3x3",

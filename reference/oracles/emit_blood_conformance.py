@@ -3005,6 +3005,157 @@ def emit_case(fx: dict[str, Any]) -> str:
             bad_hx = str(inputs["malformed_json"]).encode("utf-8").hex()
             lines.append(f'let bad_raw = hex_to_bytes("{bad_hx}")?')
             lines.append("let _ = bml.tokenizer.load_hf_tokenizer_json(bad_raw.view_of())?")
+        elif op == "llm_kquant_q4k_q6k_forward":
+            gguf_hx = str(inputs["gguf_hex"])
+            p_toks = [int(x) for x in inputs["prompt_tokens"]["data"]]
+            st_tok = int(inputs["step_token"])
+            all_toks = p_toks + [st_tok]
+            all_lit = ", ".join(f"{t}u64" for t in all_toks)
+            p_lit = ", ".join(f"{t}u64" for t in p_toks)
+            lines.append(f'let raw = hex_to_bytes("{gguf_hx}")?')
+            lines.append("let model = bml.llm.QuantLlamaModel.from_gguf(raw.view_of())?")
+            lines.append("let vocab_sz = model.config.vocab_size")
+            lines.append(f"let pf_v = bml.llm.QuantLlamaModel.forward_prefill(model, [{all_lit}])?")
+            lines.append(f"let prefill_logits = bml.array.Array.from_vec_f64({len(all_toks)}u64, vocab_sz, move pf_v)?")
+            lines.append("let cache = bml.llm.QuantLlamaModel.new_kv_cache(model)?")
+            lines.append(f"let pfc_v = bml.llm.QuantLlamaModel.forward_prefill_cached(model, [{p_lit}], mut cache)?")
+            lines.append(f"let prefill_cached_logits = bml.array.Array.from_vec_f64({len(p_toks)}u64, vocab_sz, move pfc_v)?")
+            lines.append(f"let st_v = bml.llm.QuantLlamaModel.forward_step(model, {st_tok}u64, mut cache)?")
+            lines.append("let step_logits = bml.array.Vector.from_vec_f64(move st_v)")
+            lines.append(f"let emb_v = bml.llm.QuantLlamaModel.embed_tokens(model, [{all_lit}], .L2)?")
+            lines.append("let embed_l2 = bml.array.Vector.from_vec_f64(move emb_v)")
+            outputs += [
+                ("prefill_logits", "prefill_logits", "jarray"),
+                ("prefill_cached_logits", "prefill_cached_logits", "jarray"),
+                ("step_logits", "step_logits", "jvec_f64"),
+                ("embed_l2", "embed_l2", "jvec_f64"),
+            ]
+        elif op == "llm_lora_bmlr_merge_parity":
+            gguf_hx = str(inputs["gguf_hex"])
+            bmlr_hx = str(inputs["bmlr_hex"])
+            p_toks = [int(x) for x in inputs["prompt_tokens"]["data"]]
+            st_tok = int(inputs["step_token"])
+            all_toks = p_toks + [st_tok]
+            all_lit = ", ".join(f"{t}u64" for t in all_toks)
+            p_lit = ", ".join(f"{t}u64" for t in p_toks)
+            lines.append(f'let gguf_raw = hex_to_bytes("{gguf_hx}")?')
+            lines.append(f'let bmlr_raw = hex_to_bytes("{bmlr_hx}")?')
+            lines.append("let dmodel = bml.llm.LlamaModel.from_gguf(gguf_raw.view_of())?")
+            lines.append("let qmodel = bml.llm.QuantLlamaModel.from_gguf(gguf_raw.view_of())?")
+            lines.append("let dense_applied = bml.llm.LlamaModel.apply_lora_bytes(mut dmodel, bmlr_raw.view_of())?")
+            lines.append("let quant_applied = bml.llm.QuantLlamaModel.apply_lora_bytes(mut qmodel, bmlr_raw.view_of())?")
+            lines.append("let vocab_sz = dmodel.config.vocab_size")
+            lines.append(f"let d_pf_v = bml.llm.LlamaModel.forward_prefill(dmodel, [{all_lit}])?")
+            lines.append(f"let dense_prefill_logits = bml.array.Array.from_vec_f64({len(all_toks)}u64, vocab_sz, move d_pf_v)?")
+            lines.append(f"let q_pf_v = bml.llm.QuantLlamaModel.forward_prefill(qmodel, [{all_lit}])?")
+            lines.append(f"let quant_prefill_logits = bml.array.Array.from_vec_f64({len(all_toks)}u64, vocab_sz, move q_pf_v)?")
+            lines.append("let dcache = bml.llm.LlamaModel.new_kv_cache(dmodel)?")
+            lines.append(f"let _ = bml.llm.LlamaModel.forward_prefill_cached(dmodel, [{p_lit}], mut dcache)?")
+            lines.append(f"let d_st_v = bml.llm.LlamaModel.forward_step(dmodel, {st_tok}u64, mut dcache)?")
+            lines.append("let dense_step_logits = bml.array.Vector.from_vec_f64(move d_st_v)")
+            lines.append("let qcache = bml.llm.QuantLlamaModel.new_kv_cache(qmodel)?")
+            lines.append(f"let _ = bml.llm.QuantLlamaModel.forward_prefill_cached(qmodel, [{p_lit}], mut qcache)?")
+            lines.append(f"let q_st_v = bml.llm.QuantLlamaModel.forward_step(qmodel, {st_tok}u64, mut qcache)?")
+            lines.append("let quant_step_logits = bml.array.Vector.from_vec_f64(move q_st_v)")
+            outputs += [
+                ("dense_applied", "dense_applied", "ju64"),
+                ("quant_applied", "quant_applied", "ju64"),
+                ("dense_prefill_logits", "dense_prefill_logits", "jarray"),
+                ("quant_prefill_logits", "quant_prefill_logits", "jarray"),
+                ("dense_step_logits", "dense_step_logits", "jvec_f64"),
+                ("quant_step_logits", "quant_step_logits", "jvec_f64"),
+            ]
+        elif op == "llm_stream_utf8_stop_chunks":
+            gguf_hx = str(inputs["gguf_hex"])
+            prompt_hx = str(inputs["prompt"]).encode("utf-8").hex()
+            stop_hx = str(inputs["stop_string"]).encode("utf-8").hex()
+            max_toks = int(opts["max_new_tokens"])
+            lines.append(f'let gguf_raw = hex_to_bytes("{gguf_hx}")?')
+            lines.append(f'let prompt = utf8_from_hex("{prompt_hx}")?')
+            lines.append(f'let stop_s = utf8_from_hex("{stop_hx}")?')
+            lines.append("let dgen = bml.llm.TextGenerator.from_gguf(gguf_raw.view_of())?")
+            lines.append("let qgen = bml.llm.QuantTextGenerator.from_gguf(gguf_raw.view_of())?")
+            lines.append(
+                f"let opts_full = bml.llm.GenerateOptions {{ max_new_tokens: {max_toks}u64, sampling: bml.llm.SamplingConfig.greedy(), seed: 0u64 }}"
+            )
+            lines.append("let d_full = dgen.generate_streamed(prompt, opts_full)?")
+            lines.append("let q_full = qgen.generate_streamed(prompt, opts_full)?")
+            lines.append(
+                f"let opts_stop_d = bml.llm.GenerateOptions {{ max_new_tokens: {max_toks}u64, sampling: bml.llm.SamplingConfig.greedy(), seed: 0u64, stop_strings: [stop_s.clone()] }}"
+            )
+            lines.append(
+                f"let opts_stop_q = bml.llm.GenerateOptions {{ max_new_tokens: {max_toks}u64, sampling: bml.llm.SamplingConfig.greedy(), seed: 0u64, stop_strings: [stop_s] }}"
+            )
+            lines.append("let d_stop = dgen.generate_streamed(prompt, opts_stop_d)?")
+            lines.append("let q_stop = qgen.generate_streamed(prompt, opts_stop_q)?")
+            lines.append("let dense_full_deltas = std.text.join(d_full.deltas, \"|\")")
+            lines.append("let quant_full_deltas = std.text.join(q_full.deltas, \"|\")")
+            lines.append("let dense_stop_deltas = std.text.join(d_stop.deltas, \"|\")")
+            lines.append("let quant_stop_deltas = std.text.join(q_stop.deltas, \"|\")")
+            lines.append("let df_hit: u64 = if d_full.detail.hit_stop { 1u64 } else { 0u64 }")
+            lines.append("let qf_hit: u64 = if q_full.detail.hit_stop { 1u64 } else { 0u64 }")
+            lines.append("let ds_hit: u64 = if d_stop.detail.hit_stop { 1u64 } else { 0u64 }")
+            lines.append("let qs_hit: u64 = if q_stop.detail.hit_stop { 1u64 } else { 0u64 }")
+            lines.append(
+                "let concat_and_utf8_ok: u64 = if concat_str_vec(d_full.deltas.view_of()) == d_full.detail.output.text && concat_str_vec(q_full.deltas.view_of()) == q_full.detail.output.text && concat_str_vec(d_stop.deltas.view_of()) == d_stop.detail.output.text && concat_str_vec(q_stop.deltas.view_of()) == q_stop.detail.output.text && has_no_fffd_in_chunks(d_full.deltas.view_of()) && has_no_fffd_in_chunks(q_full.deltas.view_of()) && has_no_fffd_in_chunks(d_stop.deltas.view_of()) && has_no_fffd_in_chunks(q_stop.deltas.view_of()) { 1u64 } else { 0u64 }"
+            )
+            outputs += [
+                ("dense_full_text", "d_full.detail.output.text", "jstr"),
+                ("quant_full_text", "q_full.detail.output.text", "jstr"),
+                ("dense_full_deltas", "dense_full_deltas", "jstr"),
+                ("quant_full_deltas", "quant_full_deltas", "jstr"),
+                ("dense_full_hit_stop", "df_hit", "ju64"),
+                ("quant_full_hit_stop", "qf_hit", "ju64"),
+                ("dense_stop_text", "d_stop.detail.output.text", "jstr"),
+                ("quant_stop_text", "q_stop.detail.output.text", "jstr"),
+                ("dense_stop_deltas", "dense_stop_deltas", "jstr"),
+                ("quant_stop_deltas", "quant_stop_deltas", "jstr"),
+                ("dense_stop_hit_stop", "ds_hit", "ju64"),
+                ("quant_stop_hit_stop", "qs_hit", "ju64"),
+                ("concat_and_utf8_ok", "concat_and_utf8_ok", "ju64"),
+            ]
+        elif op == "flash_sdpa_causal_and_noncausal_lse":
+            b_sz = int(opts["B"])
+            h_sz = int(opts["H"])
+            sq = int(opts["S_q"])
+            sk = int(opts["S_k"])
+            d_sz = int(opts["D"])
+            sc_lit = flit(float(opts["scale"]), "f64")
+            sds = [int(x) for x in inputs["seeds"]["data"]]
+            numel = b_sz * h_sz * sq * d_sz
+            lines.append(f"let q_v = gen_splitmix_vec_f64({numel}u64, {sds[0]}u64, {sc_lit})")
+            lines.append(f"let k_v = gen_splitmix_vec_f64({numel}u64, {sds[1]}u64, {sc_lit})")
+            lines.append(f"let v_v = gen_splitmix_vec_f64({numel}u64, {sds[2]}u64, {sc_lit})")
+            lines.append(f"let t_v = gen_splitmix_vec_f64({numel}u64, {sds[3]}u64, {sc_lit})")
+            lines.append(f"let qc_id = bml.torch.Session.leaf_4d(mut s, {b_sz}u64, {h_sz}u64, {sq}u64, {d_sz}u64, q_v.view_of())?")
+            lines.append(f"let kc_id = bml.torch.Session.leaf_4d(mut s, {b_sz}u64, {h_sz}u64, {sk}u64, {d_sz}u64, k_v.view_of())?")
+            lines.append(f"let vc_id = bml.torch.Session.leaf_4d(mut s, {b_sz}u64, {h_sz}u64, {sk}u64, {d_sz}u64, v_v.view_of())?")
+            lines.append(f"let tc_id = bml.torch.Session.leaf_4d(mut s, {b_sz}u64, {h_sz}u64, {sq}u64, {d_sz}u64, t_v.view_of())?")
+            lines.append("let oc_id = bml.torch.scaled_dot_product_attention(mut s, qc_id, kc_id, vc_id, bml.torch.AttentionMask.Causal)?")
+            lines.append("let lc_id = bml.torch.mse(mut s, oc_id, tc_id)?")
+            lines.append("bml.torch.Session.backward(mut s, lc_id)?")
+            lines.append("let causal_loss = bml.torch.Session.tensor(s, lc_id)?.get(0u64, 0u64)?")
+            lines.append("let su = bml.torch.Session.new()")
+            lines.append(f"let qu_id = bml.torch.Session.leaf_4d(mut su, {b_sz}u64, {h_sz}u64, {sq}u64, {d_sz}u64, q_v.view_of())?")
+            lines.append(f"let ku_id = bml.torch.Session.leaf_4d(mut su, {b_sz}u64, {h_sz}u64, {sk}u64, {d_sz}u64, k_v.view_of())?")
+            lines.append(f"let vu_id = bml.torch.Session.leaf_4d(mut su, {b_sz}u64, {h_sz}u64, {sk}u64, {d_sz}u64, v_v.view_of())?")
+            lines.append(f"let tu_id = bml.torch.Session.leaf_4d(mut su, {b_sz}u64, {h_sz}u64, {sq}u64, {d_sz}u64, t_v.view_of())?")
+            lines.append("let ou_id = bml.torch.scaled_dot_product_attention(mut su, qu_id, ku_id, vu_id, bml.torch.AttentionMask.Unmasked)?")
+            lines.append("let lu_id = bml.torch.mse(mut su, ou_id, tu_id)?")
+            lines.append("bml.torch.Session.backward(mut su, lu_id)?")
+            lines.append("let noncausal_loss = bml.torch.Session.tensor(su, lu_id)?.get(0u64, 0u64)?")
+            outputs += [
+                ("causal_out", "jtensor_nd(s, oc_id)", "jraw"),
+                ("causal_loss", "causal_loss", "jf64"),
+                ("causal_dQ", "jgrad_nd(s, qc_id)", "jraw"),
+                ("causal_dK", "jgrad_nd(s, kc_id)", "jraw"),
+                ("causal_dV", "jgrad_nd(s, vc_id)", "jraw"),
+                ("noncausal_out", "jtensor_nd(su, ou_id)", "jraw"),
+                ("noncausal_loss", "noncausal_loss", "jf64"),
+                ("noncausal_dQ", "jgrad_nd(su, qu_id)", "jraw"),
+                ("noncausal_dK", "jgrad_nd(su, ku_id)", "jraw"),
+                ("noncausal_dV", "jgrad_nd(su, vu_id)", "jraw"),
+            ]
         else:
             raise ValueError(f"unsupported torch operation {op}")
     elif module == "statsmodels":
@@ -5048,6 +5199,54 @@ def emit_case(fx: dict[str, Any]) -> str:
                 cw = int(opts["crop_w"])
                 lines.append(f"let img = {image_expr(inputs['img'])}")
                 lines.append(f"let _ = bml.vision.crop(img, {tp}u64, {lf}u64, {ch}u64, {cw}u64)?")
+            elif op == "avi_raw_rgb24_roundtrip":
+                fps_n = int(opts["fps_num"])
+                fps_d = int(opts["fps_den"])
+                lines.append(f"let f0 = {image_expr(inputs['frame0'])}")
+                lines.append(f"let f1 = {image_expr(inputs['frame1'])}")
+                lines.append(f"let f2 = {image_expr(inputs['frame2'])}")
+                lines.append(f"let clip = bml.vision.VideoClip.new([f0, f1, f2], {fps_n}u64, {fps_d}u64)?")
+                lines.append("let blob = bml.vision.encode_avi(clip, bml.vision.AviVideoCodec.RawRgb24, .None)?")
+                lines.append("let dec = bml.vision.decode_avi_video(blob.view_of())?")
+                lines.append("let out0 = dec.frame(0u64)?")
+                lines.append("let out1 = dec.frame(1u64)?")
+                lines.append("let out2 = dec.frame(2u64)?")
+                lines.append(
+                    "let header_ok: u64 = if blob.len() >= 12u64 && blob[0] == 'R' && blob[1] == 'I' && blob[2] == 'F' && blob[3] == 'F' && blob[8] == 'A' && blob[9] == 'V' && blob[10] == 'I' && blob[11] == ' ' { 1u64 } else { 0u64 }"
+                )
+                outputs += [
+                    ("num_frames", "dec.num_frames()", "ju64"),
+                    ("fps_num", "dec.fps_num", "ju64"),
+                    ("fps_den", "dec.fps_den", "ju64"),
+                    ("frame0", "out0", "jimage"),
+                    ("frame1", "out1", "jimage"),
+                    ("frame2", "out2", "jimage"),
+                    ("header_ok", "header_ok", "ju64"),
+                ]
+            elif op == "avi_multistream_pcm16_audio":
+                avi_hx = str(inputs["avi_hex"])
+                lines.append(f'let raw = hex_to_bytes("{avi_hx}")?')
+                lines.append("let stream = bml.vision.decode_avi(raw.view_of())?")
+                lines.append("let out0 = stream.video.frame(0u64)?")
+                lines.append("let out1 = stream.video.frame(1u64)?")
+                lines.append("let (audio_sr, audio_ch, audio_arr) = match stream.audio {")
+                lines.append("    .Some(tr) => (tr.sample_rate, tr.channels, bml.array.Array.from_vec_f64(tr.channels, tr.num_frames(), tr.samples)?),")
+                lines.append("    .None => fail bml.core.Error.InvalidFormat,")
+                lines.append("}")
+                outputs += [
+                    ("num_frames", "stream.video.num_frames()", "ju64"),
+                    ("fps_num", "stream.video.fps_num", "ju64"),
+                    ("fps_den", "stream.video.fps_den", "ju64"),
+                    ("frame0", "out0", "jimage"),
+                    ("frame1", "out1", "jimage"),
+                    ("audio_sample_rate", "audio_sr", "ju64"),
+                    ("audio_channels", "audio_ch", "ju64"),
+                    ("audio_samples", "audio_arr", "jarray"),
+                ]
+            elif op == "error_avi_corrupt_riff":
+                avi_hx = str(inputs["avi_hex"])
+                lines.append(f'let raw = hex_to_bytes("{avi_hx}")?')
+                lines.append("let _ = bml.vision.decode_avi(raw.view_of())?")
             else:
                 raise ValueError(f"unsupported vision operation {op}")
         elif module == "audio":
@@ -5292,6 +5491,62 @@ def emit_case(fx: dict[str, Any]) -> str:
                 lines.append(
                     f"let _ = bml.audio.ctc_loss(lp_vals.view_of(), {b_sz}u64, {t_sz}u64, {v_sz}u64, [{in_lens}], {tgts}, {blk}u64, bml.audio.CtcReduction.Sum)?"
                 )
+            elif op == "mu_law_and_alaw_wav_roundtrip":
+                sr_mu = int(opts["sample_rate"])
+                q_ch = int(opts["quantization_channels"])
+                alaw_hx = str(inputs["alaw_wav_hex"])
+                ulaw_hx = str(inputs["ulaw_wav_hex"])
+                lines.append(f"let wf = {waveform_expr(inputs['waveform'], sr_mu)}")
+                lines.append(f"let mu_codes = bml.audio.mu_law_encode(wf, {q_ch}u64)?")
+                lines.append(f"let mu_dec = bml.audio.mu_law_decode(mu_codes.view_of(), {sr_mu}u64, 1u64, {q_ch}u64)?.to_array()?")
+                lines.append(f'let alaw_raw = hex_to_bytes("{alaw_hx}")?')
+                lines.append("let alaw_wf = bml.audio.decode_wav_g711(alaw_raw.view_of())?")
+                lines.append("let alaw_decoded = alaw_wf.to_array()?")
+                lines.append("let alaw_rt_bytes = bml.audio.encode_wav_g711(alaw_wf, bml.audio.G711Law.ALaw)?")
+                lines.append("let alaw_rt = bml.audio.decode_wav_g711(alaw_rt_bytes.view_of())?.to_array()?")
+                lines.append(f'let ulaw_raw = hex_to_bytes("{ulaw_hx}")?')
+                lines.append("let ulaw_wf = bml.audio.decode_wav_g711(ulaw_raw.view_of())?")
+                lines.append("let ulaw_decoded = ulaw_wf.to_array()?")
+                lines.append("let ulaw_rt_bytes = bml.audio.encode_wav_g711(ulaw_wf, bml.audio.G711Law.MuLaw)?")
+                lines.append("let ulaw_rt = bml.audio.decode_wav_g711(ulaw_rt_bytes.view_of())?.to_array()?")
+                outputs += [
+                    ("mu_law_codes", "mu_codes", "jvec_i64_raw"),
+                    ("mu_law_decoded", "mu_dec", "jarray"),
+                    ("alaw_decoded", "alaw_decoded", "jarray"),
+                    ("ulaw_decoded", "ulaw_decoded", "jarray"),
+                    ("alaw_roundtrip", "alaw_rt", "jarray"),
+                    ("ulaw_roundtrip", "ulaw_rt", "jarray"),
+                ]
+            elif op == "ima_adpcm_and_ogg_flac_roundtrip":
+                ima_hx = str(inputs["ima_wav_hex"])
+                flac_sr = int(opts["flac_sr"])
+                m0_hx = str(inputs["crc_msg0_hex"])
+                m1_hx = str(inputs["crc_msg1_hex"])
+                m2_hx = str(inputs["crc_msg2_hex"])
+                lines.append(f'let ima_raw = hex_to_bytes("{ima_hx}")?')
+                lines.append("let ima_wf = bml.audio.decode_wav_ima_adpcm(ima_raw.view_of())?")
+                lines.append("let ima_decoded = ima_wf.to_array()?")
+                lines.append(f"let flac_wf = {waveform_expr(inputs['flac_waveform'], flac_sr)}")
+                lines.append("let ogg_bytes = bml.audio.encode_ogg_flac(flac_wf)?")
+                lines.append(
+                    "let ogg_magic_ok: u64 = if ogg_bytes.len() >= 4u64 && ogg_bytes[0] == 'O' && ogg_bytes[1] == 'g' && ogg_bytes[2] == 'g' && ogg_bytes[3] == 'S' { 1u64 } else { 0u64 }"
+                )
+                lines.append("let flac_dec = bml.audio.decode_ogg_flac(ogg_bytes.view_of())?.to_array()?")
+                lines.append(f'let crc_m0 = hex_to_bytes("{m0_hx}")?')
+                lines.append(f'let crc_m1 = hex_to_bytes("{m1_hx}")?')
+                lines.append(f'let crc_m2 = hex_to_bytes("{m2_hx}")?')
+                lines.append("let crc_vec: Vec<u64> = [bml.audio.ogg_crc32(crc_m0.view_of()).to_u64(), bml.audio.ogg_crc32(crc_m1.view_of()).to_u64(), bml.audio.ogg_crc32(crc_m2.view_of()).to_u64()]")
+                outputs += [
+                    ("ima_sample_rate", "ima_wf.sample_rate", "ju64"),
+                    ("ima_decoded", "ima_decoded", "jarray"),
+                    ("ogg_magic_ok", "ogg_magic_ok", "ju64"),
+                    ("ogg_flac_decoded", "flac_dec", "jarray"),
+                    ("ogg_crc32_vectors", "crc_vec", "jvec_u64"),
+                ]
+            elif op == "error_ogg_bad_crc32":
+                ogg_hx = str(inputs["ogg_hex"])
+                lines.append(f'let raw = hex_to_bytes("{ogg_hx}")?')
+                lines.append("let _ = bml.audio.demux_ogg_packets(raw.view_of())?")
             else:
                 raise ValueError(f"unsupported audio operation {op}")
         else:
@@ -6122,6 +6377,47 @@ pub fn utf8_from_hex(h: str) -> str fails { bml.core.Error } {
     } catch {
         std.Malformed { .. } => fail bml.core.Error.InvalidFormat
     }
+}
+
+pub fn concat_str_vec(parts: [str]) -> str {
+    let out = ""
+    for p in parts {
+        out.push(p)
+    }
+    out
+}
+
+pub fn has_no_fffd_in_chunks(parts: [str]) -> bool {
+    for s in parts {
+        let b = std.bytes.of_str(s)
+        let i: u64 = 0u64
+        while i + 2u64 < b.len() {
+            if b[i] == 0xefu8 && b[i + 1u64] == 0xbfu8 && b[i + 2u64] == 0xbdu8 {
+                return false
+            }
+            i += 1u64
+        }
+    }
+    true
+}
+
+pub fn gen_splitmix_vec_f64(numel: u64, seed: u64, scale: f64) -> Vec<f64> {
+    let rng = bml.core.SplitMix64.new(seed)
+    let out = std.Vec.with_capacity<f64>(numel)
+    for _ in 0..numel {
+        out.push((2.0 * rng.next_f64() - 1.0) * scale)
+    }
+    out
+}
+
+pub fn jvec_i64_raw(v: Vec<i64>) -> str {
+    let out = "["
+    for i in 0..v.len() {
+        if i > 0 { out.push(", ") }
+        std.text.push_i64(mut out, v[i])
+    }
+    out.push("]")
+    out
 }
 
 pub fn run_lora_adapter_parity_case(
