@@ -1,6 +1,6 @@
 # Blood AI reference oracle harness (dev-only)
 
-This directory is the development-only Python oracle for parity testing of Blood ML across all 15 conformance modules (**434 fixtures**, `bml.conformance.v1` / `bml.conformance.v2`). **Blood runtime never calls Python and never reads these files at runtime.** Pinned Python virtual environments generate deterministic expected outputs (`reference/fixtures/`) and judge JSON emitted by the pure-Blood `bml.conformance` binary (`reference/judge.py`). No model weights and no pickle files are produced or stored.
+This directory is the development-only Python oracle for parity testing of Blood ML across all 15 conformance modules (**444 fixtures**, `bml.conformance.v1` / `bml.conformance.v2`). **Blood runtime never calls Python and never reads these files at runtime.** Pinned Python virtual environments generate deterministic expected outputs (`reference/fixtures/`) and judge JSON emitted by the pure-Blood `bml.conformance` binary (`reference/judge.py`). No model weights and no pickle files are produced or stored.
 
 ## Layout
 
@@ -12,13 +12,13 @@ reference/
   versions-stage1.json            recorded Python/package versions installed in .venv
   versions-external.json          recorded pins for .venv-frame, .venv-statsmodels, .venv-torch, .venv-vision-audio
   judge.py                        compares an actual bml.conformance.v1/v2 output file to fixtures
-  check_fixtures.py               validates all 434 fixtures + self-tests judge.py
-  fixtures/<module>/<case>.json   one bml.conformance.v1/v2 fixture per case (434 fixtures across 15 modules)
+  check_fixtures.py               validates all 444 fixtures + self-tests judge.py
+  fixtures/<module>/<case>.json   one bml.conformance.v1/v2 fixture per case (444 fixtures across 15 modules)
   oracles/
     common.py                     fixture builders, array descriptors, tolerances, JSON writer
     datasets.py                   fixed datasets (hard-coded or explicit numpy RandomState seeds)
     record_versions.py            writes requirements-stage1.lock + versions-stage1.json
-    emit_blood_conformance.py     emits packages/conformance/generated_cases.blood (434 cases)
+    emit_blood_conformance.py     emits packages/conformance/generated_cases.blood (444 cases)
     gen_all.py                    runs Stage 1 + gen_numeric_core.py generators
     gen_array.py                  array: elementwise, mixed dtype, matmul, matvec, transpose, reductions
     gen_numeric_core.py           extended array (NdArray), linalg, and sci generators
@@ -42,6 +42,7 @@ reference/
     gen_p2_v2.py                  Wave P2 bml.conformance.v2 fixtures
     gen_p5_v2.py                  Wave P5 bml.conformance.v2 fixtures (bml.sql, K-quants, safetensors, LLM core, .npy, IPM)
     gen_p6_llm_tok.py             Wave P6 tokenizer and LLM fixtures (10 cases in torch/, .venv-torch)
+    gen_p7_wave.py                Wave P7 fixtures (10 cases: 4 torch, 3 vision, 3 audio; .venv-vision-audio)
   .venv/                          Stage 1 virtual environment (git-ignored)
   .venv-frame/                    pandas 3.1.2 venv (git-ignored)
   .venv-statsmodels/              statsmodels 0.15.0 venv (git-ignored)
@@ -87,7 +88,7 @@ reference/.venv/bin/python reference/oracles/record_versions.py
 # Regenerate Stage 1 fixtures under reference/fixtures/ (deterministic; byte-identical reruns)
 reference/.venv/bin/python reference/oracles/gen_all.py
 
-# Validate all 434 fixtures, manifest coverage, finiteness, versions, and self-test judge.py
+# Validate all 444 fixtures, manifest coverage, finiteness, versions, and self-test judge.py
 reference/.venv/bin/python reference/check_fixtures.py
 
 # Judge an actual output file produced by the Blood bml.conformance binary
@@ -303,7 +304,7 @@ Other logistic details:
 
 `check_fixtures.py` verifies:
 
-1. Every `*.json` under `reference/fixtures/` parses, has schema `bml.conformance.v1` or `bml.conformance.v2`, unique ids, id == `<module>/<file stem>`, and matches the exact **434-case manifest** (`77` base Stage 1 + `357` extended; missing or extra ids fail).
+1. Every `*.json` under `reference/fixtures/` parses, has schema `bml.conformance.v1` or `bml.conformance.v2`, unique ids, id == `<module>/<file stem>`, and matches the exact **444-case manifest** (`77` base Stage 1 + `367` extended; missing or extra ids fail).
 2. Required fields, upstream versions vs `versions-stage1.json` and installed venv, valid descriptors (shape/data consistency, dtype-appropriate values), finite numeric inputs/outputs/options/metadata, legal comparators per output type, `f64`/`f32` only for `close`, `i64` only for `int_exact`, output-key contracts per module, provenance generator paths exist, logistic `objective_check` passes and is `< 1e-5`, pipeline save/reload metadata present, scaler zero-variance column recorded.
 3. In-process judge self-tests on a synthetic actual file built from the fixtures: clean pass; `close` tolerance accept/reject at f64 and f32 tolerances; `int_exact` label mismatch rejects, integral floats accepted, fractional rejected; missing case counted; wrong status rejects; wrong shape rejects; flat-list leniency with warning; descriptor dtype mismatch rejects; extra actual case/output tolerated with warnings; error-status fixtures; `exact` comparator type strictness.
 4. Judge CLI self-test via subprocess: clean synthetic actual exits `0` with `failed=0 missing=0`; tampered actual (value drift + dropped case) exits `1` with the two expected `FAIL` lines and `failed=2 missing=1`; wrong-schema actual exits `2`.
@@ -332,9 +333,9 @@ Active oracle environments now isolate these packages across `reference/.venv`, 
 3. Run `gen_all.py`, then `check_fixtures.py`. Both must pass before committing fixtures.
 4. Keep array data as nested lists in descriptors and keep float data finite; let `arr()` widen `f32` values exactly.
 
-## Extended oracle fixtures (434 total)
+## Extended oracle fixtures (444 total)
 
-The base 77 Stage 1 fixtures were expanded across 15 conformance modules covering every `bml.*` library package using `bml.conformance.v1` and `bml.conformance.v2`. `reference/check_fixtures.py`, `reference/judge.py`, and `reference/versions-external.json` validate all 434 fixtures.
+The base 77 Stage 1 fixtures were expanded across 15 conformance modules covering every `bml.*` library package using `bml.conformance.v1` and `bml.conformance.v2`. `reference/check_fixtures.py`, `reference/judge.py`, and `reference/versions-external.json` validate all 444 fixtures.
 
 | Module | Count | Generators | Dev environment | Upstream |
 | --- | ---: | --- | --- | --- |
@@ -350,10 +351,10 @@ The base 77 Stage 1 fixtures were expanded across 15 conformance modules coverin
 | `selection` | 2 | `gen_selection.py` | `reference/.venv` | scikit-learn 1.10.0 |
 | `pipeline` | 3 | `gen_pipeline.py`, `gen_p0_v2.py` | `reference/.venv` | scikit-learn 1.10.0 |
 | `ml` | 68 | `gen_ml_wave2.py`, `gen_ml_wave3.py`, `gen_p0_v2.py`, `gen_p1_v2.py`, `gen_p2_v2.py` | `reference/.venv` | scikit-learn 1.10.0 |
-| `torch` (+ `bml.tokenizer` + `bml.llm`) | 83 | `gen_torch.py`, `gen_p0_v2.py`, `gen_p1_v2.py`, `gen_p5_v2.py`, `gen_p6_llm_tok.py` (10 Wave P6 cases) | `reference/.venv-torch` | torch 2.16.0+cpu, NumPy 2.5.5 |
-| `vision` | 12 | `gen_vision.py`, `gen_p1_v2.py` | `reference/.venv-vision-audio` | torchvision 0.29.2+cpu, torch 2.16.0+cpu |
-| `audio` | 14 | `gen_audio.py`, `gen_p1_v2.py` | `reference/.venv-vision-audio` | torchaudio 2.11.1+cpu, torch 2.16.0+cpu |
-| **Total (15 modules)** | **434** | **All generators above** | **Pinned isolated venvs** | **Pinned oracle versions** |
+| `torch` (+ `bml.tokenizer` + `bml.llm`) | 87 | `gen_torch.py`, `gen_p0_v2.py`, `gen_p1_v2.py`, `gen_p5_v2.py`, `gen_p6_llm_tok.py` (10 Wave P6 cases), `gen_p7_wave.py` (4 Wave P7 cases) | `reference/.venv-torch` / `reference/.venv-vision-audio` | torch 2.16.0+cpu, NumPy 2.5.5 |
+| `vision` | 15 | `gen_vision.py`, `gen_p1_v2.py`, `gen_p7_wave.py` (3 Wave P7 cases) | `reference/.venv-vision-audio` | torchvision 0.29.2+cpu, torch 2.16.0+cpu |
+| `audio` | 17 | `gen_audio.py`, `gen_p1_v2.py`, `gen_p7_wave.py` (3 Wave P7 cases) | `reference/.venv-vision-audio` | torchaudio 2.11.1+cpu, torch 2.16.0+cpu |
+| **Total (15 modules)** | **444** | **All generators above** | **Pinned isolated venvs** | **Pinned oracle versions** |
 
 Commands:
 
@@ -369,8 +370,9 @@ reference/.venv-vision-audio/bin/python reference/oracles/gen_audio.py
 reference/.venv/bin/python reference/oracles/gen_p1_v2.py --stage1-only
 reference/.venv/bin/python reference/oracles/gen_p2_v2.py --stage1-only
 reference/.venv-torch/bin/python reference/oracles/gen_p6_llm_tok.py
+reference/.venv-vision-audio/bin/python reference/oracles/gen_p7_wave.py
 reference/.venv/bin/python reference/check_fixtures.py
 reference/.venv/bin/python reference/oracles/emit_blood_conformance.py
 ```
 
-`emit_blood_conformance.py` generates `packages/conformance/generated_cases.blood` (434 embedded-input Blood cases); the compiled pure-Blood binary writes `stage1-actual.json`, and `judge.py` compares all 434 cases. `tools/stage1-e2e.sh` runs the complete flow, including tests and the standalone example. Frame inputs encode DataFrames as JSON strings in `inputs`; `Statsmodels/GLM` predicted means use `results.predict()` (not discrete `fittedvalues`, which is the linear predictor). PCA components are sign-canonicalized on both sides so each largest-absolute loading is positive. PyTorch SGD/Adam fixtures use fixed starting parameters and two optimizer steps, not RNG initialization.
+`emit_blood_conformance.py` generates `packages/conformance/generated_cases.blood` (444 embedded-input Blood cases); the compiled pure-Blood binary writes `stage1-actual.json`, and `judge.py` compares all 444 cases. `tools/stage1-e2e.sh` runs the complete flow, including tests and the standalone example. Frame inputs encode DataFrames as JSON strings in `inputs`; `Statsmodels/GLM` predicted means use `results.predict()` (not discrete `fittedvalues`, which is the linear predictor). PCA components are sign-canonicalized on both sides so each largest-absolute loading is positive. PyTorch SGD/Adam fixtures use fixed starting parameters and two optimizer steps, not RNG initialization.

@@ -1,14 +1,14 @@
-# Real Open-Weights GGUF End-to-End LLM Verification
+# Real open-weights GGUF end-to-end LLM verification
 
-This document records the live end-to-end verification of BML's pure-Blood LLM inference stack (`bml.tokenizer` + `bml.llm` + `bml.torch` GGUF loader + `bml.serve`, sole `DT_NEEDED = [libc.so.6]`, zero Python/PyTorch/C++ runtime calls) against real public HuggingFace open-weights GGUF checkpoints on Google Colab (`Tesla T4`, Ubuntu 24.04.5 LTS x86_64, `blood 0.0.29`).
+This document records live end-to-end verification of BML's pure-Blood LLM inference stack (`bml.tokenizer`, `bml.llm`, `bml.torch` GGUF loader, `bml.parallel`, `bml.gpu`, and `bml.serve`, with sole `DT_NEEDED = [libc.so.6]` and zero Python, PyTorch, or C++ runtime calls) against public HuggingFace open-weights GGUF checkpoints on Google Colab (`Tesla T4` `sm_75`, Ubuntu 24.04.5 LTS x86_64). Initial single-engine parity ran under `blood 0.0.29`; Wave P6 and Wave P7 multi-engine and CUDA benchmarks ran under `blood 0.0.30 (#b47e811c, store vintage #0a10e4f8)`.
 
-## Model Provenance
+## Model provenance
 
-- **HuggingFace GGUF repo**: `bartowski/SmolLM2-135M-Instruct-GGUF`
-- **Filename**: `SmolLM2-135M-Instruct-Q8_0.gguf`
-- **File size**: `145,274,368` bytes (`139 MiB`, stored outside git at `/tmp/gguf-e2e/SmolLM2-135M-Instruct-Q8_0.gguf`)
-- **SHA-256**: `5a1395716f7913741cc51d98581b9b1228d80987a9f7d3664106742eb06bba83`
-- **Architecture metadata (parsed directly from GGUF v3 by `bml.llm.LlamaConfig.from_gguf`)**:
+- **HuggingFace GGUF repo.** `bartowski/SmolLM2-135M-Instruct-GGUF`
+- **Verified checkpoints.**
+  - `SmolLM2-135M-Instruct-Q8_0.gguf`: `145,274,368` bytes (`139 MiB`), SHA-256 `5a1395716f7913741cc51d98581b9b1228d80987a9f7d3664106742eb06bba83`, `272` tensors (`211` `Q8_0` + `61` `F32`), stored outside git at `/tmp/gguf-e2e/SmolLM2-135M-Instruct-Q8_0.gguf`.
+  - `SmolLM2-135M-Instruct-Q4_K_M.gguf`: SHA-256 `2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d`, `272` mixed-quant tensors (`16` `Q4_K`, `14` `Q6_K`, `166` `Q5_0`, `15` `Q8_0`, `61` `F32`), stored outside git at `/tmp/gguf-e2e/SmolLM2-135M-Instruct-Q4_K_M.gguf`.
+- **Architecture metadata (parsed directly from GGUF v3 by `bml.llm.LlamaConfig.from_gguf`).**
   - `general.architecture`: `llama` (GGML interleaved RoPE layout selected automatically via `default_gguf_rope_mode("llama") -> RopeMode.Interleaved`)
   - `llama.block_count`: `30`
   - `llama.embedding_length`: `576`
@@ -19,8 +19,7 @@ This document records the live end-to-end verification of BML's pure-Blood LLM i
   - `llama.context_length`: `8192`
   - `vocab_size`: `49152` (tied `lm_head` / `token_embd.weight`)
   - `tokenizer.ggml.model`: `gpt2` (Byte-Level BPE, `bos_token_id = 1`, `eos_token_id = 2`)
-  - Tensors: `272` total (`211` `Q8_0` + `61` `F32`)
-- **Reference implementations (dev-only verification on `bml-gpu`)**:
+- **Reference implementations (dev-only verification on `bml-gpu`).**
   - PyTorch `2.14.1+cu130` (`float64` exact reference over `gguf.dequantize` of the identical `SmolLM2-135M-Instruct-Q8_0.gguf` file)
   - HuggingFace `transformers 5.24.1` (`HuggingFaceTB/SmolLM2-135M-Instruct` unquantized `FP32` weights + `AutoTokenizer`)
 
@@ -197,4 +196,60 @@ Verified output:
 
 ```bash
 COLAB_GPU=1 bash tools/run-llm-gpu-verify.sh
+```
+
+## Wave P7 four-engine benchmarks (`Q8_0` and `Q4_K_M`)
+
+Verified on `2027-01-02 UTC` on Google Colab (`Tesla T4` `sm_75`, NVIDIA driver `580.82.07`, `15360 MiB` VRAM, CUDA `13.0` `ptxas V13.0.88`, Intel Xeon @ `2.00 GHz` 2 vCPU, `blood 0.0.30 (#b47e811c, store vintage #0a10e4f8)`, `--release --opt 3 --lto thin`) via `COLAB_GPU=1 BLOOD_THREADS=4 bash tools/run-llm-gpu-verify.sh`.
+
+Wave P7 optimizes 1T CPU quantized matvec with 4-row `f32x8` + `load_u64_le` (`quant_matvec_rows_f32_into`, `QuantScratch`), adds deterministic multicore `bml.parallel` `PoolTasks` execution (`bit_exact_vs_1t = true`), and expands native VRAM-resident CUDA execution to all 11 GGUF formats (`F32`, `F16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_K`) with zero `F32` host expansion.
+
+### Checkpoint A: `SmolLM2-135M-Instruct-Q8_0.gguf`
+
+- **SHA-256.** `5a1395716f7913741cc51d98581b9b1228d80987a9f7d3664106742eb06bba83` (`30` layers, `49,152` vocab, hidden `576`, GQA `9/3`).
+
+| Metric | `bml.llm.LlamaModel` (dense `f64` CPU) | `bml.llm.QuantLlamaModel` (`Q8_0` 1T CPU) | `bml.parallel` (`PoolTasks`, 2 vCPU) | `bml.gpu.LlamaModel` (CUDA `Q8_0`, Tesla T4) |
+| --- | ---: | ---: | ---: | ---: |
+| Weight memory / VRAM | `1,026.27 MiB` (`1,076,120,064` B) | `136.40 MiB` (`143,025,408` B) | `136.40 MiB` (`143,025,408` B) | `136.40 MiB` (`143,025,408` B, `vram_matches_quant_bytes = true`) |
+| Compression vs dense `f64` | `1.00x` | `7.52x` | `7.52x` | `7.52x` |
+| Prefill latency | `364.03 ms` | `535.00 ms` | `505.80 ms` | `19.98 ms` (warm) |
+| Prefill + 8-token greedy | `1,082.78 ms` | `1,377.71 ms` | - (`8/8` verified) | `53.64 ms` |
+| Autoregressive decode throughput | `9.74 tok/s` (`102.68 ms/tok`) | `8.31 tok/s` (`120.39 ms/tok`, `2.56x` vs Wave P6 `3.25 tok/s`) | `8.97 tok/s` (`111.50 ms/tok`, `1.08x` vs 1T) | `256.31 tok/s` (`3.90 ms/tok`, 32 steps in `124.85 ms`) |
+| Decode speedup | `1.00x` (baseline) | `2.56x` vs Wave P6 1T | `1.08x` vs Quant 1T CPU | `26.32x` vs dense CPU (`30.86x` vs Quant 1T, `28.58x` vs multicore) |
+| Determinism / VRAM checks | Reference | `8/8` greedy match (both prompts) | `bit_exact_vs_1t = true` (all `49,152` `std.f64.to_bits` identical) | `weight_h2d_transfers_during_gen = 0`, `cuda_allocs_during_gen = 0`, `346 -> 0` buffers |
+| Greedy match (8 tokens, both prompts) | `8/8` | `8/8` exact match | `8/8` exact match | `8/8` vs dense CPU and `8/8` vs HF FP32 |
+| Prefill logit cosine vs dense `f64` | `1.000000000000` | `0.9999999999999097` | `0.9999999999999097` | `0.9999999999998304` |
+| Prefill logit `max_abs_err` | `0.0` | `1.225e-5` | `1.225e-5` | `1.349e-5` |
+
+### Checkpoint B: `SmolLM2-135M-Instruct-Q4_K_M.gguf`
+
+- **SHA-256.** `2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d` (mixed `Q4_K`: `16`, `Q6_K`: `14`, `Q5_0`: `166`, `Q8_0`: `15`, `F32`: `61`).
+- **Greedy 8-token outputs.** Prompt 1 produces `" Paris. Paris is a city known for"` and Prompt 2 produces `"\n    fib_sequence = [0]"` across all four engines.
+
+| Metric | `bml.llm.LlamaModel` (dense `f64` CPU) | `bml.llm.QuantLlamaModel` (`Q4_K_M` 1T CPU) | `bml.parallel` (`PoolTasks`, 2 vCPU) | `bml.gpu.LlamaModel` (CUDA `Q4_K_M`, Tesla T4) |
+| --- | ---: | ---: | ---: | ---: |
+| Weight memory / VRAM | `1,026.27 MiB` (`1,076,120,064` B) | `98.87 MiB` (`103,668,480` B) | `98.87 MiB` (`103,668,480` B) | `98.87 MiB` (`103,668,480` B, `vram_matches_quant_bytes = true`, `0` `F32` expansion) |
+| Compression vs dense `f64` | `1.00x` | `10.38x` | `10.38x` | `10.38x` |
+| Prefill latency | `360.96 ms` | `568.12 ms` | `545.89 ms` | `17.93 ms` (warm) |
+| Prefill + 8-token greedy | `1,078.96 ms` | `1,421.88 ms` | - (`8/8` verified) | `47.92 ms` |
+| Autoregressive decode throughput | `9.75 tok/s` (`102.57 ms/tok`) | `8.20 tok/s` (`121.97 ms/tok`) | `8.50 tok/s` (`117.68 ms/tok`, `1.04x` vs 1T) | `271.10 tok/s` (`3.69 ms/tok`, 32 steps in `118.04 ms`) |
+| Decode speedup | `1.00x` (baseline) | `0.84x` vs dense CPU | `1.04x` vs Quant 1T CPU | `27.81x` vs dense CPU (`33.07x` vs Quant 1T, `31.90x` vs multicore) |
+| Determinism / VRAM checks | Reference | `8/8` greedy match (both prompts) | `bit_exact_vs_1t = true` | `weight_h2d_transfers_during_gen = 0`, `cuda_allocs_during_gen = 0`, `346 -> 0` buffers |
+| Greedy match (8 tokens, both prompts) | `8/8` | `8/8` exact match | `8/8` exact match | `8/8` vs dense CPU on both prompts |
+| Prefill logit cosine vs dense `f64` | `1.000000000000` | `0.999999999999217` | `0.999999999999217` | `0.9999999999998209` |
+| Prefill logit `max_abs_err` | `0.0` | `1.696e-5` | `1.696e-5` | `1.435e-5` |
+
+### Wave P7 `bml-serve` verification (`SSE`, `--lora`, `/v1/tokenize`, `Q8_0` + `Q4_K_M`)
+
+The release `artifacts/bml-serve` binary keeps sole `DT_NEEDED = [libc.so.6]` and passed `6/6` `bml.serve` unit tests plus live CLI checks on both `SmolLM2-135M-Instruct-Q8_0.gguf` and `SmolLM2-135M-Instruct-Q4_K_M.gguf`:
+
+- **Quantized CLI evaluation.** `--eval-gguf --quant` and `--eval-gguf --quant --chat` (ChatML) ran cleanly on both `Q8_0` and mixed `Q4_K_M` checkpoints.
+- **OpenAI SSE streaming (`"stream": true`).** `/v1/completions` and `/v1/chat/completions` emit Server-Sent Events via `pkg/http` `write_sse_event`, backed by UTF-8 and stop-string holdback streaming (`StreamedGeneration` / `generate_streamed` in `bml.llm`) and verified by `SseParser` tests in `bml.serve` plus conformance cassette `llm_stream_utf8_stop_chunks`.
+- **Capability-free LoRA mounting (`--lora <adapter.bmlr>`).** `--lora <adapter.bmlr>` mounts `BMLR` adapters across HTTP, stdio MCP, and `--eval-gguf` via `State.apply_lora_bytes`, `LoraWeightEntry`, and `LlamaModel`/`QuantLlamaModel.apply_lora_bytes`, verified by conformance cassette `llm_lora_bmlr_merge_parity`.
+- **Tokenization endpoint.** `POST /v1/tokenize` exposes pure-Blood GGUF tokenization over HTTP alongside the existing OpenAI and MCP routes.
+
+### One-command Wave P7 reproduction
+
+```bash
+COLAB_GPU=1 BLOOD_THREADS=4 bash tools/run-llm-gpu-verify.sh
 ```

@@ -2,7 +2,7 @@
 
 - Upstream reference: `torchvision` (`torchvision.transforms.functional`, `torchvision.ops`, `torchvision.models`).
 - Pinned oracle version: `torchvision==0.29.2+cpu` (paired with `torch==2.16.0+cpu` and `pillow==13.0.0` in `reference/.venv-vision-audio`).
-- Blood package state: built on Blood `0.0.30` with **23 passing unit tests** and **12 passing torchvision 0.29.2+cpu cassettes** (`vision/*`), pure Blood (`caps: []`, zero FFI).
+- Blood package state: built on Blood `0.0.30` with **28 passing unit tests** and **15 passing torchvision 0.29.2+cpu cassettes** (`vision/*`), pure Blood (`caps: []`, zero FFI).
 - Comparator and cassettes: [parity README](README.md).
 
 ## Comparator notes
@@ -13,7 +13,7 @@ Vision backbones in `packages/vision/backbones.blood` build directly on `bml.tor
 
 ## API families
 
-| API family | Status | Implementation | Oracle evidence (12 cassettes + 23 unit tests) |
+| API family | Status | Implementation | Oracle evidence (15 cassettes + 28 unit tests) |
 | --- | --- | --- | --- |
 | `ImageTensor` (`CHW` planar f64, `u8` HWC conversion, pure-Blood binary/ASCII `PPM` P6/P3 and `PGM` P5/P2 encode/decode, `to_nchw_leaf` `bml.torch` bridge) | adapted | built (zero Pillow/libpng runtime dependency) | `vision_tests.blood` round-trip/corruption tests + `bml.examples` exact PPM round-trip |
 | Deterministic spatial transforms (`resize_nearest`, `resize_bilinear`, `crop`, `center_crop`, `pad_constant`, `horizontal_flip`, `vertical_flip`) | parity | built (matches torchvision tensor `align_corners=False`, `antialias=False`) | 5 cassettes pass (`resize_nearest_up_and_down`, `resize_bilinear_up_and_down`, `crop_center_crop_and_pad`, `normalize_and_flips`, `error_crop_out_of_bounds`) |
@@ -25,6 +25,7 @@ Vision backbones in `packages/vision/backbones.blood` build directly on `bml.tor
 | `ResNet` backbone (`BatchNorm2d`, `ResidualBasicBlock`, `BackendResidualBlock`, `BackendResNet`, `ResNet.new_backend` with identity and 1x1 projection skips, `ResNetConfig` with `tiny`/`resnet18`/`resnet34` presets, `ResNet` with global average pooling, linear head, autograd, `TensorBackend` GPU/CPU execution, and `BMT2` save/load including BN running stats) | adapted | built (`packages/vision/backbones.blood` + `packages/vision/backbones_backend.blood`, pure Blood over `bml.torch` and `TensorBackend`, `caps: []`) | `resnet_basic_block_and_backbone` cassette + `backbones_tests.blood` FD/training/`BMT2` tests + `packages/gpu/backend_tests.blood` live Tesla T4 `pci_step_transfers() == 0` training pass |
 | `bml.vision.Transformer` backbone (`ViTConfig` with `tiny`/`vit_b_16` presets, `bml.vision.Transformer` `.new`/`.new_backend`/`.forward_backend` with `Conv2d` patch embedding, learnable `[CLS]` token and positional embeddings, stacked `TransformerEncoderLayer` blocks, final LayerNorm, linear head, autograd, `TensorBackend` GPU/CPU execution, and `BMT2` save/load) | adapted | built (`packages/vision/backbones.blood` + `packages/vision/backbones_backend.blood`, pure Blood over `bml.torch` and `TensorBackend`, `caps: []`) | `vision_transformer_vit_forward_backward` cassette + `backbones_tests.blood` FD/training/`BMT2` tests + `packages/gpu/backend_tests.blood` live Tesla T4 `pci_step_transfers() == 0` training pass |
 | Video clips, 5D `Conv3d` bridges, RFC 9043 FFV1 v3 codec, and YUV4MPEG2 (`.y4m`) container (`VideoClip` `.new`/`.num_frames`/`.channels`/`.height`/`.width`/`.frame`/`.slice_frames`/`.temporal_subsample`/`.resize_bilinear`/`.to_ncthw_leaf`/`.to_ntchw_leaf`, `Ffv1PixelFormat`, `encode_ffv1_video`, `decode_ffv1_video`, `Y4mColorSpace`, `encode_y4m`, `decode_y4m`) | adapted | built (`packages/vision/video.blood`, official `ffv1@v0.0.30` intra `gop=1` and inter `gop>1` in CRC-32 sealed `BMFV` across `Gray8`/`Rgb8`/`Rgba8`/`Yuv420p`, pure-Blood `.y4m` for `C420`/`C420jpeg`/`C444`/`Cmono`, zero FFI) | `video_tests.blood` (4 tests: `VideoClip` ops and 5D NCTHW/NTCHW bridges, FFV1 intra/inter lossless round-trips, `BMFV` CRC/corruption checks, Y4M round-trips and error rejection pass) |
+| Multi-stream RIFF `AVI ` container (`AviVideoCodec` `Mjpeg`/`RawRgb24`, `AviAudioTrack`, `AviStream`, `encode_avi`, `decode_avi`, `decode_avi_video`) | adapted | built (pure-Blood RIFF `AVI ` muxer and demuxer for `Mjpeg` and `RawRgb24` video with PCM16 audio tracks, `idx1` index tables, `JUNK`/`LIST INFO` chunk skipping, and OpenDML `AVIX` extensions, `caps: []`, zero FFI) | 3 cassettes pass (`avi_raw_rgb24_roundtrip`, `avi_multistream_pcm16_audio`, `error_avi_corrupt_riff`) + 5 pure-Blood RIFF AVI unit tests |
 
 ## Explicit exclusions
 

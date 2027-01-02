@@ -2,7 +2,7 @@
 
 - Upstream reference: `torchaudio` (`torchaudio.functional`, `torchaudio.transforms`, `torchaudio.models`, and `torch.stft`/`torch.istft`).
 - Pinned oracle version: `torchaudio==2.11.1+cpu` (paired with `torch==2.16.0+cpu` in `reference/.venv-vision-audio`).
-- Blood package state: built on Blood `0.0.30` (`caps: []`, zero FFI) with **22 passing unit tests** and **14 passing torchaudio 2.11.1+cpu cassettes** (`audio/*`).
+- Blood package state: built on Blood `0.0.30` (`caps: []`, zero FFI) with **28 passing unit tests** and **17 passing torchaudio 2.11.1+cpu cassettes** (`audio/*`).
 - Comparator and cassettes: [parity README](README.md).
 
 ## Comparator notes
@@ -13,7 +13,7 @@
 
 ## API families
 
-| API family | Status | Implementation | Oracle evidence (14 cassettes + 22 unit tests) |
+| API family | Status | Implementation | Oracle evidence (17 cassettes + 28 unit tests) |
 | --- | --- | --- | --- |
 | `Waveform` and multi-format RIFF/WAVE I/O (`encode_wav_pcm16`, `decode_wav_pcm16`, `decode_wav_any`, `encode_wav_f32`, `encode_wav_pcm24`) | adapted | built (pure-Blood PCM16 + `source: .Blood` official `audio@v0.0.30` 8/16/24/32-bit PCM, IEEE `f32`, and `WAVE_FORMAT_EXTENSIBLE`, mono/stereo, metadata chunk skipping, corruption rejection) | `audio_tests.blood` stereo/corruption tests + `codecs_ext_tests.blood` 8/16/24/32/f32 WAV round-trips + `bml.examples` WAV round-trip |
 | Windowing, STFT, ISTFT, and spectrogram (`hann_window`, `stft`, `stft_windowed`, `istft`, `istft_windowed`, `spectrogram`) | parity | built (reflect padding when `center=true`, exact overlap-add `istft`) | 2 cassettes pass (`stft_center_true_and_false`, `spectrogram_power_and_magnitude`) |
@@ -22,8 +22,10 @@
 | Audio augmentation and VAD/silence trimming (`time_masking`, `freq_masking`, `add_noise`, `trim_silence`, `time_stretch`, `pitch_shift`, `vad_segments_from_probs`, `trim_vad`) | adapted | built (`SplitMix64` seeded SpecAugment/SNR wrappers, energy-based `trim_silence`, plus official `audio@v0.0.30` phase-vocoder `time_stretch`/`pitch_shift` and Silero hysteresis `vad_probs_to_segments`/`trim_vad`) | `spec_augment_freq_and_time_masking` cassette + `audio_tests.blood` + `codecs_ext_tests.blood` (duration/pitch-octave DFT bin, VAD hysteresis, leading/trailing silence removal and all-silence `.None` checks) |
 | Local dataset batching and classifier (`bml.audio.FeatureConfig`, `extract_mfcc_summary`, `bml.audio.Dataset`, `bml.audio.Batch` + `to_backend_leaves`, `bml.audio.Classifier` `.new`/`.new_backend`/`.forward_backend` MLP with sealed `BMA1` persistence) | adapted | built (`packages/audio/models.blood` + `packages/audio/speech_models_backend.blood`, `caps: []`, zero FFI) | `audio_classifier_mlp_forward_backward` cassette + `audio_tests.blood` training and bit-exact `BMA1` reload + `packages/gpu/backend_tests.blood` live Tesla T4 `pci_step_transfers() == 0` training |
 | Official RFC 9639 FLAC codec (`probe_flac`, `encode_flac`, `decode_flac`) | adapted | built (`source: .Blood` official `flac@v0.0.30`: 16-bit encode, 16/24-bit mono/stereo decode, zero FFI) | `flac_codec_tests.blood` mono/stereo bit-exact lossless and corruption tests pass |
+| Mu-law companding and compressed RIFF/WAVE codecs (`mu_law_encode`, `mu_law_decode`, ITU-T G.711 A-law WAV `0x0006`, G.711 mu-law WAV `0x0007`, 4-bit IMA-ADPCM WAV `0x0011`) | adapted | built (`torchaudio`-parity `mu_law_encode`/`mu_law_decode` plus pure-Blood ITU-T G.711 A-law/mu-law and 4-bit IMA-ADPCM WAV encode/decode, `caps: []`, zero FFI) | `mu_law_and_alaw_wav_roundtrip` and `ima_adpcm_and_ogg_flac_roundtrip` cassettes + unit tests |
+| RFC 3533 Ogg container, RFC 9639 Ogg-FLAC, and RFC 7845 Ogg-Opus inspection (`ogg_crc32`, `mux_ogg_packets`, `demux_ogg_packets`, `encode_ogg_flac`, `decode_ogg_flac`, `inspect_ogg_opus`) | adapted | built (pure-Blood Ogg CRC-32 and multi-page lacing, lossless Ogg-FLAC container encode/decode, and Ogg-Opus `OpusHead`/`OpusTags` header inspection, `caps: []`, zero FFI) | `ima_adpcm_and_ogg_flac_roundtrip` and `error_ogg_bad_crc32` cassettes + unit tests (6 new Wave P7 codec and Ogg unit tests total) |
 | Speech architectures and sequence losses (`ConformerConvModule`, `ConformerBlock`, `ConformerEncoder` `.new_backend`/`.forward_backend`, `ConformerClassifier`, `ctc_loss`, `ctc_loss_node`, `ctc_loss_logits`, `ctc_greedy_decode`, `ctc_greedy_decode_batch`, `rnnt_loss`, `rnnt_loss_logits`, `RnntModel` with `BMT2` persistence) | adapted | built (`packages/audio/speech_models.blood` + `packages/audio/speech_models_backend.blood`, pure-Blood autograd and `TensorBackend` GPU/CPU adapters, exact log-space CTC and RNN-T DP, greedy decoders, CRC-32 `BMT2` codecs, `caps: []`) | 4 cassettes pass (`conformer_encoder_forward_backward`, `ctc_loss_unreduced_mean_sum_and_decode`, `rnnt_loss_and_model_forward`, `error_ctc_target_exceeds_frames`) + `speech_models_tests.blood` (5 tests) + `packages/gpu/backend_tests.blood` live Tesla T4 `pci_step_transfers() == 0` Conformer training |
-| MP3/Opus codecs, optional FFmpeg FFI | pending | not started | none yet |
+| MP3/Opus audio synthesis decode, optional FFmpeg FFI | pending | not started | none yet |
 
 ## Explicit exclusions
 
