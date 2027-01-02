@@ -434,7 +434,20 @@ pub fn Vector.norm(v: Vector) -> f64 {
         .F64(xs) => dot_f64_slices(xs.view_of(), xs.view_of()),
         .F32(xs) => dot_f32_as_f64(xs.view_of(), xs.view_of()),
     }
-    acc.sqrt()
+    // Preserve the SIMD path for normal magnitudes. Squaring f64 inputs
+    // can overflow or lose precision in the subnormal range.
+    if acc >= 2.2250738585072014e-308 && std.f64.is_finite(acc) { return acc.sqrt() }
+    match v.data {
+        .F32(_) => acc.sqrt(),
+        .F64(xs) => {
+            let length: f64 = 0.0
+            for i in 0..v.len {
+                if !std.f64.is_finite(xs[i]) { return acc.sqrt() }
+                length = std.f64.hypot(length, xs[i])
+            }
+            length
+        }
+    }
 }
 
 @overflow(wrap)

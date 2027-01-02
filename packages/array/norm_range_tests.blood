@@ -1,0 +1,16 @@
+namespace bml.array
+
+test "vector norm handles finite values whose squares overflow or underflow" {
+    for scale in [1e200f64, 1e-200f64, 1e-155f64, 1.0f64] {
+        let v = Vector.from_f64([3.0 * scale, -4.0 * scale])
+        assert (v.norm() / scale - 5.0).abs() < 1e-14
+    }
+    assert Vector.from_f64([]).norm() == 0.0
+    assert Vector.from_f64([0.0, -0.0]).norm() == 0.0
+    assert Vector.from_f32([3.0f32, 4.0f32]).norm() == 5.0
+    let inf = std.f64.from_bits(0x7ff0_0000_0000_0000u64)
+    let nan = std.f64.from_bits(0x7ff8_0000_0000_0000u64)
+    assert Vector.from_f64([inf]).norm() == inf
+    let x = Vector.from_f64([nan, inf]).norm()
+    assert x != x
+}
