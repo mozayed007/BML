@@ -1,0 +1,502 @@
+namespace bml.vision
+
+priv fn avi_make_smooth_rgb_frame(h: u64, w: u64, frame_idx: u64) -> ImageTensor fails { bml.core.Error } {
+    let bytes: Vec<u8> = []
+    for y in 0..h {
+        for x in 0..w {
+            let r = (32 + x * 12 + frame_idx * 15) % 240
+            let g = (40 + y * 14 + frame_idx * 11) % 240
+            let b = (60 + (x + y) * 6 + frame_idx * 9) % 240
+            bytes.push(r.to_u8())
+            bytes.push(g.to_u8())
+            bytes.push(b.to_u8())
+        }
+    }
+    ImageTensor.from_u8_hwc(h, w, 3, bytes)?
+}
+
+priv fn avi_contains_fourcc(bytes: [u8], tag: str) -> bool {
+    if bytes.len() < 4 {
+        return false
+    }
+    let last = bytes.len() - 4
+    for i in 0..(last + 1) {
+        if avi_fourcc_eq(bytes, i, tag) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn avi_push_u32_chunk_raw(mut out: Vec<u8>, tag: str, payload: [u8]) {
+    out.push_bytes(std.bytes.of_str(tag))
+    bml.core.push_u32_le(mut out, payload.len().to_u32())
+    out.push_bytes(payload)
+    if payload.len() % 2 == 1 {
+        out.push(0u8)
+    }
+}
+
+priv fn avi_push_list_raw(mut out: Vec<u8>, list_type: str, body: [u8]) {
+    let total = body.len() + 4
+    out.push_bytes(std.bytes.of_str("LIST"))
+    bml.core.push_u32_le(mut out, total.to_u32())
+    out.push_bytes(std.bytes.of_str(list_type))
+    out.push_bytes(body)
+    if total % 2 == 1 {
+        out.push(0u8)
+    }
+}
+
+test "AVI RawRgb24 multi-frame odd-width BMP stride and rational 30000/1001 FPS round-trip" {
+    let h: u64 = 4
+    let w: u64 = 7
+    let frames: Vec<ImageTensor> = []
+    for t in 0..3u64 {
+        frames.push(make_test_frame_u8(h, w, 3, t)?)
+    }
+    let clip = VideoClip.new(frames, 30000, 1001)?
+    let blob = encode_avi(clip, .RawRgb24, .None)?
+
+    assert avi_fourcc_eq(blob, 0, "RIFF")
+    assert avi_fourcc_eq(blob, 8, "AVI ")
+    assert avi_contains_fourcc(blob, "00db")
+    assert avi_contains_fourcc(blob, "idx1")
+
+    let stream = decode_avi(blob)?
+    match stream.audio {
+        .None => {}
+        .Some(_) => assert false,
+    }
+    let dec = stream.video
+    assert dec.num_frames() == 3
+    assert dec.channels() == 3
+    assert dec.height() == h
+    assert dec.width() == w
+    assert dec.fps_num == 30000 && dec.fps_den == 1001
+
+    for t in 0..3u64 {
+        let orig = clip.frame(t)?
+        let got = dec.frame(t)?
+        assert got.to_u8_hwc() == orig.to_u8_hwc()
+        for i in 0..orig.data.len() {
+            assert (orig.data[i] - got.data[i]).abs() <= 1.0 / 255.0
+        }
+    }
+
+    let dec_vid = decode_avi_video(blob)?
+    assert dec_vid.num_frames() == 3 && dec_vid.width() == w && dec_vid.height() == h
+}
+
+test "AVI Mjpeg quality 95 multi-frame round-trip and VideoClip.to_ncthw_leaf bridge" {
+    let h: u64 = 12
+    let w: u64 = 16
+    let frames: Vec<ImageTensor> = []
+    for t in 0..4u64 {
+        frames.push(avi_make_smooth_rgb_frame(h, w, t)?)
+    }
+    let clip = VideoClip.new(frames, 24, 1)?
+    let blob = encode_avi(clip, .Mjpeg { quality: 95u8 }, .None)?
+
+    assert avi_contains_fourcc(blob, "MJPG")
+    assert avi_contains_fourcc(blob, "00dc")
+    assert avi_contains_fourcc(blob, "idx1")
+
+    let dec = decode_avi_video(blob)?
+    assert dec.num_frames() == 4
+    assert dec.channels() == 3
+    assert dec.height() == h && dec.width() == w
+    assert dec.fps_num == 24 && dec.fps_den == 1
+
+    let total_abs_err: f64 = 0.0
+    let total_elems: u64 = 0
+    for t in 0..4u64 {
+        let orig = clip.frame(t)?
+        let got = dec.frame(t)?
+        for i in 0..orig.data.len() {
+            total_abs_err += (orig.data[i] - got.data[i]).abs()
+            total_elems += 1
+        }
+    }
+    let mae = total_abs_err / total_elems.to_f64()
+    assert mae < 0.025
+
+    // Verify 5D NCTHW bridge `(1, C, T, H, W)` on bml.torch.Session.
+    let s = bml.torch.Session.new()
+    let leaf_id = dec.to_ncthw_leaf(mut s)?
+    let sh = bml.torch.Session.shape_5d(s, leaf_id)?
+    assert sh.0 == 1 && sh.1 == 3 && sh.2 == 4 && sh.3 == h && sh.4 == w
+    let vals = bml.torch.Session.tensor_vec(s, leaf_id)?
+    assert vals.len() == 3 * 4 * h * w
+    for c in 0..3u64 {
+        for t in 0..4u64 {
+            let fr = dec.frame(t)?
+            for y in 0..h {
+                for x in 0..w {
+                    let idx = ((c * 4 + t) * h + y) * w + x
+                    assert (vals[idx] - fr.get(c, y, x)?).abs() <= 1e-12
+                }
+            }
+        }
+    }
+}
+
+test "AVI multi-stream Mjpeg video plus stereo 16000 Hz PCM16 audio round-trip" {
+    let h: u64 = 12
+    let w: u64 = 16
+    let frames: Vec<ImageTensor> = []
+    for t in 0..4u64 {
+        frames.push(avi_make_smooth_rgb_frame(h, w, t)?)
+    }
+    let clip = VideoClip.new(frames, 20, 1)?
+
+    let sr: u64 = 16000
+    let a_frames: u64 = 800
+    let planar = std.Vec.with_capacity<f64>(2 * a_frames)
+    let two_pi = 6.28318530717958647692
+    // Left channel: 440 Hz sine + exact boundary endpoints.
+    for i in 0..a_frames {
+        let s = if i == 0 {
+            -1.0
+        } else if i == 1 {
+            0.0
+        } else if i == 2 {
+            1.0
+        } else {
+            0.85 * (two_pi * 440.0 * i.to_f64() / sr.to_f64()).sin()
+        }
+        planar.push(s)
+    }
+    // Right channel: 880 Hz cosine.
+    for i in 0..a_frames {
+        let s = 0.75 * (two_pi * 880.0 * i.to_f64() / sr.to_f64()).cos()
+        planar.push(s)
+    }
+    let track = AviAudioTrack.new(sr, 2, planar)?
+    assert track.num_frames() == a_frames
+
+    let blob = encode_avi(clip, .Mjpeg { quality: 95u8 }, .Some(track))?
+    assert avi_contains_fourcc(blob, "00dc")
+    assert avi_contains_fourcc(blob, "01wb")
+    assert avi_contains_fourcc(blob, "idx1")
+
+    let stream = decode_avi(blob)?
+    assert stream.video.num_frames() == 4
+    assert stream.video.height() == h && stream.video.width() == w
+    let v_err: f64 = 0.0
+    for t in 0..4u64 {
+        let orig = clip.frame(t)?
+        let got = stream.video.frame(t)?
+        for i in 0..orig.data.len() {
+            v_err += (orig.data[i] - got.data[i]).abs()
+        }
+    }
+    assert v_err / (4.0 * 3.0 * h.to_f64() * w.to_f64()) < 0.025
+
+    match stream.audio {
+        .None => assert false,
+        .Some(dec_a) => {
+            assert dec_a.sample_rate == sr
+            assert dec_a.channels == 2
+            assert dec_a.num_frames() == a_frames
+            let tol = 1.0 / 32767.0
+            for i in 0..planar.len() {
+                assert (dec_a.samples[i] - planar[i]).abs() < tol
+            }
+        }
+    }
+}
+
+priv fn avi_make_top_down_bgr(img: ImageTensor) -> Vec<u8> {
+    let h = img.height
+    let w = img.width
+    let hw = h * w
+    let row_raw = w * 3
+    let stride = ((row_raw + 3) / 4) * 4
+    let pad = stride - row_raw
+    let buf: Vec<u8> = []
+    for y in 0..h {
+        for x in 0..w {
+            let k = y * w + x
+            buf.push(unit_to_u8(img.data[2 * hw + k]))
+            buf.push(unit_to_u8(img.data[hw + k]))
+            buf.push(unit_to_u8(img.data[k]))
+        }
+        for _ in 0..pad {
+            buf.push(0u8)
+        }
+    }
+    buf
+}
+
+test "AVI top-down negative biHeight BI_RGB 24-bit and 32-bit decoding with JUNK and LIST INFO skipping" {
+    // 1) Top-down 24-bit BGR (biHeight = -3, width = 5 -> stride = 16 with 1 pad byte)
+    //    plus odd-length JUNK, LIST INFO metadata, and chained RIFF AVIX second frame.
+    let w: u64 = 5
+    let h: u64 = 3
+    let frame0 = make_test_frame_u8(h, w, 3, 0)?
+    let frame1 = make_test_frame_u8(h, w, 3, 1)?
+
+    let avih: Vec<u8> = []
+    bml.core.push_u32_le(mut avih, 40000u32)
+    bml.core.push_u32_le(mut avih, 0u32)
+    bml.core.push_u32_le(mut avih, 0u32)
+    bml.core.push_u32_le(mut avih, 0u32)
+    bml.core.push_u32_le(mut avih, 2u32)
+    bml.core.push_u32_le(mut avih, 0u32)
+    bml.core.push_u32_le(mut avih, 1u32)
+    bml.core.push_u32_le(mut avih, 48u32)
+    bml.core.push_u32_le(mut avih, w.to_u32())
+    bml.core.push_u32_le(mut avih, h.to_u32())
+    for _ in 0..4u64 { bml.core.push_u32_le(mut avih, 0u32) }
+
+    let strh: Vec<u8> = []
+    strh.push_bytes(std.bytes.of_str("vids"))
+    bml.core.push_u32_le(mut strh, 0u32)
+    bml.core.push_u32_le(mut strh, 0u32)
+    bml.core.push_u32_le(mut strh, 0u32)
+    bml.core.push_u32_le(mut strh, 0u32)
+    bml.core.push_u32_le(mut strh, 1u32)
+    bml.core.push_u32_le(mut strh, 25u32)
+    bml.core.push_u32_le(mut strh, 0u32)
+    bml.core.push_u32_le(mut strh, 2u32)
+    bml.core.push_u32_le(mut strh, 48u32)
+    bml.core.push_u32_le(mut strh, 0xFFFFFFFFu32)
+    bml.core.push_u32_le(mut strh, 0u32)
+    bml.core.push_u32_le(mut strh, 0u32)
+    bml.core.push_u32_le(mut strh, 0u32)
+
+    let strf: Vec<u8> = []
+    bml.core.push_u32_le(mut strf, 40u32)
+    bml.core.push_u32_le(mut strf, w.to_u32())
+    // Negative biHeight = -3 (0xFFFFFFFD) for top-down DIB.
+    bml.core.push_u32_le(mut strf, 0xFFFFFFFDu32)
+    avi_push_u16_le(mut strf, 1u32)
+    avi_push_u16_le(mut strf, 24u32)
+    bml.core.push_u32_le(mut strf, 0u32)
+    bml.core.push_u32_le(mut strf, 48u32)
+    for _ in 0..4u64 { bml.core.push_u32_le(mut strf, 0u32) }
+
+    let strl_body: Vec<u8> = []
+    avi_push_u32_chunk_raw(mut strl_body, "strh", strh.view_of())
+    avi_push_u32_chunk_raw(mut strl_body, "strf", strf.view_of())
+    avi_push_u32_chunk_raw(mut strl_body, "JUNK", [1u8, 2u8, 3u8])
+
+    let hdrl_body: Vec<u8> = []
+    avi_push_u32_chunk_raw(mut hdrl_body, "avih", avih.view_of())
+    avi_push_list_raw(mut hdrl_body, "strl", strl_body.view_of())
+    avi_push_u32_chunk_raw(mut hdrl_body, "JUNK", [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0xEEu8])
+
+    let info_body: Vec<u8> = []
+    avi_push_u32_chunk_raw(mut info_body, "INAM", std.bytes.of_str("bml-topdown-test"))
+    avi_push_u32_chunk_raw(mut info_body, "ISFT", std.bytes.of_str("bml.vision"))
+
+    let movi0: Vec<u8> = []
+    let raw0 = avi_make_top_down_bgr(frame0)
+    avi_push_u32_chunk_raw(mut movi0, "JUNK", [7u8, 8u8, 9u8])
+    avi_push_u32_chunk_raw(mut movi0, "00db", raw0.view_of())
+
+    let riff0_body: Vec<u8> = []
+    riff0_body.push_bytes(std.bytes.of_str("AVI "))
+    avi_push_list_raw(mut riff0_body, "hdrl", hdrl_body.view_of())
+    avi_push_list_raw(mut riff0_body, "INFO", info_body.view_of())
+    avi_push_u32_chunk_raw(mut riff0_body, "JUNK", [0u8, 0u8, 0u8])
+    avi_push_list_raw(mut riff0_body, "movi", movi0.view_of())
+
+    // Second RIFF AVIX chunk with frame 1.
+    let movi1: Vec<u8> = []
+    let raw1 = avi_make_top_down_bgr(frame1)
+    avi_push_u32_chunk_raw(mut movi1, "00db", raw1.view_of())
+    let riff1_body: Vec<u8> = []
+    riff1_body.push_bytes(std.bytes.of_str("AVIX"))
+    avi_push_list_raw(mut riff1_body, "movi", movi1.view_of())
+
+    let avi_bytes: Vec<u8> = []
+    avi_bytes.push_bytes(std.bytes.of_str("RIFF"))
+    bml.core.push_u32_le(mut avi_bytes, riff0_body.len().to_u32())
+    avi_bytes.push_bytes(riff0_body.view_of())
+    avi_bytes.push_bytes(std.bytes.of_str("RIFF"))
+    bml.core.push_u32_le(mut avi_bytes, riff1_body.len().to_u32())
+    avi_bytes.push_bytes(riff1_body.view_of())
+
+    let dec = decode_avi_video(avi_bytes)?
+    assert dec.num_frames() == 2
+    assert dec.channels() == 3 && dec.width() == w && dec.height() == h
+    assert dec.fps_num == 25 && dec.fps_den == 1
+    assert dec.frame(0)?.to_u8_hwc() == frame0.to_u8_hwc()
+    assert dec.frame(1)?.to_u8_hwc() == frame1.to_u8_hwc()
+
+    // 2) Top-down 32-bit BGRA (biHeight = -2, width = 3 -> 24 bytes/frame).
+    let f32 = make_test_frame_u8(2, 3, 4, 0)?
+    let bgra_raw: Vec<u8> = []
+    let hw32: u64 = 6
+    for y in 0..2u64 {
+        for x in 0..3u64 {
+            let k = y * 3 + x
+            bgra_raw.push(unit_to_u8(f32.data[2 * hw32 + k]))
+            bgra_raw.push(unit_to_u8(f32.data[hw32 + k]))
+            bgra_raw.push(unit_to_u8(f32.data[k]))
+            bgra_raw.push(unit_to_u8(f32.data[3 * hw32 + k]))
+        }
+    }
+
+    let avih32: Vec<u8> = []
+    bml.core.push_u32_le(mut avih32, 33333u32)
+    for _ in 0..3u64 { bml.core.push_u32_le(mut avih32, 0u32) }
+    bml.core.push_u32_le(mut avih32, 1u32)
+    bml.core.push_u32_le(mut avih32, 0u32)
+    bml.core.push_u32_le(mut avih32, 1u32)
+    bml.core.push_u32_le(mut avih32, 24u32)
+    bml.core.push_u32_le(mut avih32, 3u32)
+    bml.core.push_u32_le(mut avih32, 2u32)
+    for _ in 0..4u64 { bml.core.push_u32_le(mut avih32, 0u32) }
+
+    let strf32: Vec<u8> = []
+    bml.core.push_u32_le(mut strf32, 40u32)
+    bml.core.push_u32_le(mut strf32, 3u32)
+    bml.core.push_u32_le(mut strf32, 0xFFFFFFFEu32)
+    avi_push_u16_le(mut strf32, 1u32)
+    avi_push_u16_le(mut strf32, 32u32)
+    bml.core.push_u32_le(mut strf32, 0u32)
+    bml.core.push_u32_le(mut strf32, 24u32)
+    for _ in 0..4u64 { bml.core.push_u32_le(mut strf32, 0u32) }
+
+    let strl32: Vec<u8> = []
+    avi_push_u32_chunk_raw(mut strl32, "strh", strh.view_of())
+    avi_push_u32_chunk_raw(mut strl32, "strf", strf32.view_of())
+    let hdrl32: Vec<u8> = []
+    avi_push_u32_chunk_raw(mut hdrl32, "avih", avih32.view_of())
+    avi_push_list_raw(mut hdrl32, "strl", strl32.view_of())
+    let movi32: Vec<u8> = []
+    avi_push_u32_chunk_raw(mut movi32, "00db", bgra_raw.view_of())
+    let riff32_body: Vec<u8> = []
+    riff32_body.push_bytes(std.bytes.of_str("AVI "))
+    avi_push_list_raw(mut riff32_body, "hdrl", hdrl32.view_of())
+    avi_push_list_raw(mut riff32_body, "movi", movi32.view_of())
+    let avi32: Vec<u8> = []
+    avi32.push_bytes(std.bytes.of_str("RIFF"))
+    bml.core.push_u32_le(mut avi32, riff32_body.len().to_u32())
+    avi32.push_bytes(riff32_body.view_of())
+
+    let dec32 = decode_avi_video(avi32)?
+    assert dec32.num_frames() == 1 && dec32.channels() == 4
+    assert dec32.frame(0)?.to_u8_hwc() == f32.to_u8_hwc()
+}
+
+test "AVI rejects malformed, truncated, overflowing RIFF inputs and invalid configs" {
+    // 1) Too short / bad magic.
+    let bad_short = try {
+        let _ = decode_avi([0x52u8, 0x49u8, 0x46u8, 0x46u8])?
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true
+        err => fail err
+    }
+    assert bad_short
+
+    let bad_wave: Vec<u8> = []
+    bad_wave.push_bytes(std.bytes.of_str("RIFF"))
+    bml.core.push_u32_le(mut bad_wave, 4u32)
+    bad_wave.push_bytes(std.bytes.of_str("WAVE"))
+    let bad_form = try {
+        let _ = decode_avi(bad_wave)?
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true
+        err => fail err
+    }
+    assert bad_form
+
+    // 2) Truncated valid AVI stream.
+    let clip = VideoClip.new([make_test_frame_u8(4, 4, 3, 0)?], 30, 1)?
+    let valid_avi = encode_avi(clip, .RawRgb24, .None)?
+    let truncated = valid_avi[0..(valid_avi.len() - 12)].to_vec()
+    let bad_trunc = try {
+        let _ = decode_avi(truncated)?
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true
+        err => fail err
+    }
+    assert bad_trunc
+
+    // 3) Overflowing RIFF size field (0xFFFFFFFF).
+    let overflow_riff = valid_avi.clone()
+    overflow_riff[4] = 0xFFu8
+    overflow_riff[5] = 0xFFu8
+    overflow_riff[6] = 0xFFu8
+    overflow_riff[7] = 0xFFu8
+    let bad_ovf = try {
+        let _ = decode_avi(overflow_riff)?
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true
+        err => fail err
+    }
+    assert bad_ovf
+
+    // 4) Overflowing subchunk length inside RIFF AVI.
+    let bad_sub: Vec<u8> = []
+    bad_sub.push_bytes(std.bytes.of_str("RIFF"))
+    bml.core.push_u32_le(mut bad_sub, 12u32)
+    bad_sub.push_bytes(std.bytes.of_str("AVI "))
+    bad_sub.push_bytes(std.bytes.of_str("LIST"))
+    bml.core.push_u32_le(mut bad_sub, 0xFFFFFFF0u32)
+    let got_sub_err = try {
+        let _ = decode_avi(bad_sub)?
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true
+        err => fail err
+    }
+    assert got_sub_err
+
+    // 5) Invalid encode configs: JPEG quality 0 and non-3-channel clip.
+    let bad_q = try {
+        let _ = encode_avi(clip, .Mjpeg { quality: 0u8 }, .None)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: ERR_AVI_CONFIG } => true
+        err => fail err
+    }
+    assert bad_q
+
+    let gray_clip = VideoClip.new([make_test_frame_u8(4, 4, 1, 0)?], 30, 1)?
+    let bad_ch = try {
+        let _ = encode_avi(gray_clip, .RawRgb24, .None)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: ERR_AVI_CONFIG } => true
+        err => fail err
+    }
+    assert bad_ch
+
+    // 6) Invalid AviAudioTrack construction: zero sample_rate, shape mismatch, and NaN.
+    let bad_sr = try {
+        let _ = AviAudioTrack.new(0, 1, [0.0, 0.5])?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: ERR_AVI_CONFIG } => true
+        err => fail err
+    }
+    assert bad_sr
+
+    let bad_len = try {
+        let _ = AviAudioTrack.new(16000, 2, [0.0, 0.5, 0.25])?
+        false
+    } catch {
+        bml.core.Error.ShapeMismatch { rows: 2, cols: 1, len: 3 } => true
+        err => fail err
+    }
+    assert bad_len
+
+    let nan_val = 0.0 / 0.0
+    let bad_nan = try {
+        let _ = AviAudioTrack.new(16000, 1, [0.0, nan_val])?
+        false
+    } catch {
+        bml.core.Error.NonFinite { index: 1 } => true
+        err => fail err
+    }
+    assert bad_nan
+}

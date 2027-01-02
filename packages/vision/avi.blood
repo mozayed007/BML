@@ -1,0 +1,1072 @@
+namespace bml.vision
+
+// Pure-Blood RIFF AVI container encoder/decoder supporting MJPEG and uncompressed
+// BI_RGB (24-bit BGR / 32-bit BGRA, bottom-up and top-down) video streams plus
+// interleaved PCM16 multi-channel audio, idx1 keyframe index, metadata skipping
+// (JUNK, LIST INFO, indx), and OpenDML RIFF AVIX continuations. Zero FFI, caps: [].
+
+priv const ERR_AVI_CONFIG: u64 = 704
+priv const AVI_FLAG_HASINDEX: u32 = 0x10u32
+priv const AVI_IDX_KEYFRAME: u32 = 0x10u32
+priv const AVI_BI_RGB: u32 = 0u32
+priv const AVI_FOURCC_MJPG: u32 = 0x47504A4Du32
+priv const AVI_FOURCC_MJPG_LO: u32 = 0x67706A6Du32
+priv const AVI_FOURCC_JPEG: u32 = 0x4745504Au32
+priv const AVI_FOURCC_JPEG_LO: u32 = 0x6765706Au32
+priv const AVI_WAVE_FORMAT_PCM: u32 = 1u32
+
+/// Video codec selection for RIFF AVI encoding.
+@derive(Copy, Eq, Show)
+pub enum AviVideoCodec {
+    Mjpeg { quality: u8 }
+    RawRgb24
+}
+
+/// Planar multi-channel audio track `[channels, num_frames]` normalized to `[-1.0, 1.0]`.
+pub struct AviAudioTrack {
+    pub sample_rate: u64
+    pub channels: u64
+    pub samples: Vec<f64>
+}
+
+priv fn avi_validate_audio_fields(sample_rate: u64, channels: u64, samples: [f64]) -> u64 fails { bml.core.Error } {
+    if sample_rate == 0 || channels == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AVI_CONFIG }
+    }
+    if samples.is_empty() {
+        fail bml.core.Error.EmptyInput
+    }
+    if samples.len() % channels != 0 {
+        fail bml.core.Error.ShapeMismatch {
+            rows: channels,
+            cols: samples.len() / channels,
+            len: samples.len(),
+        }
+    }
+    for i in 0..samples.len() {
+        if !samples[i].is_finite() {
+            fail bml.core.Error.NonFinite { index: i }
+        }
+    }
+    samples.len() / channels
+}
+
+/// Construct a validated planar `[channels, num_frames]` `AviAudioTrack`.
+pub fn AviAudioTrack.new(sample_rate: u64, channels: u64, samples: [f64]) -> AviAudioTrack fails { bml.core.Error } {
+    let _ = avi_validate_audio_fields(sample_rate, channels, samples)?
+    let out = std.Vec.with_capacity<f64>(samples.len())
+    for i in 0..samples.len() {
+        out.push(samples[i])
+    }
+    AviAudioTrack { sample_rate, channels, samples: move out }
+}
+
+/// Number of audio frames `T = samples.len() / channels`.
+pub fn AviAudioTrack.num_frames(track: AviAudioTrack) -> u64 {
+    if track.channels == 0 {
+        0
+    } else {
+        track.samples.len() / track.channels
+    }
+}
+
+/// Decoded RIFF AVI stream containing the primary video clip and optional PCM16 audio track.
+pub struct AviStream {
+    pub video: VideoClip
+    pub audio: Option<AviAudioTrack>
+}
+
+// ============================================================================
+// Low-level RIFF and PCM16 helpers
+// ============================================================================
+
+priv fn avi_push_u16_le(mut out: Vec<u8>, value: u32) {
+    out.push((value & 0xFF).to_u8())
+    out.push(((value >> 8) & 0xFF).to_u8())
+}
+
+priv fn avi_read_u16_le(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32() | (bytes[at + 1].to_u32() << 8)
+}
+
+priv fn avi_read_i32_le(bytes: [u8], at: u64) -> i64 {
+    let raw = bml.core.read_u32_le(bytes, at).to_u64()
+    if raw >= 0x80000000 {
+        raw.to_i64() - 0x100000000
+    } else {
+        raw.to_i64()
+    }
+}
+
+priv fn avi_fourcc_eq(bytes: [u8], at: u64, tag: str) -> bool {
+    let tb = std.bytes.of_str(tag)
+    if tb.len() != 4 || bytes.len() < at || bytes.len() - at < 4 {
+        return false
+    }
+    bytes[at] == tb[0]
+        && bytes[at + 1] == tb[1]
+        && bytes[at + 2] == tb[2]
+        && bytes[at + 3] == tb[3]
+}
+
+priv fn avi_is_mjpg_fourcc(code: u32) -> bool {
+    code == AVI_FOURCC_MJPG
+        || code == AVI_FOURCC_MJPG_LO
+        || code == AVI_FOURCC_JPEG
+        || code == AVI_FOURCC_JPEG_LO
+}
+
+priv fn avi_push_tag(mut out: Vec<u8>, tag: str) {
+    out.push_bytes(std.bytes.of_str(tag))
+}
+
+priv fn avi_push_chunk(mut out: Vec<u8>, tag: str, payload: [u8]) -> () fails { bml.core.Error } {
+    if payload.len() > 0xFFFFFFFF {
+        fail bml.core.Error.InvalidConfig { code: ERR_AVI_CONFIG }
+    }
+    avi_push_tag(mut out, tag)
+    bml.core.push_u32_le(mut out, payload.len().to_u32())
+    out.push_bytes(payload)
+    if payload.len() % 2 == 1 {
+        out.push(0u8)
+    }
+}
+
+priv fn avi_push_list(mut out: Vec<u8>, list_type: str, body: [u8]) -> () fails { bml.core.Error } {
+    let total = body.len().checked_add(4) ?? 0
+    if total < 4 || total > 0xFFFFFFFF {
+        fail bml.core.Error.InvalidConfig { code: ERR_AVI_CONFIG }
+    }
+    avi_push_tag(mut out, "LIST")
+    bml.core.push_u32_le(mut out, total.to_u32())
+    avi_push_tag(mut out, list_type)
+    out.push_bytes(body)
+    if total % 2 == 1 {
+        out.push(0u8)
+    }
+}
+
+priv fn avi_f64_to_pcm16_u16(sample: f64) -> u32 {
+    let clamped = if sample <= -1.0 {
+        -1.0
+    } else if sample >= 1.0 {
+        1.0
+    } else {
+        sample
+    }
+    let scaled = clamped * 32767.0
+    let rounded = if scaled >= 0.0 {
+        (scaled + 0.5).floor()
+    } else {
+        (scaled - 0.5).ceil()
+    }
+    let q_i64: i64 = if rounded <= -32767.0 {
+        -32767
+    } else if rounded >= 32767.0 {
+        32767
+    } else {
+        rounded.to_i64()
+    }
+    let bits_i64 = if q_i64 < 0 { q_i64 + 65536 } else { q_i64 }
+    bits_i64.to_u64().to_u32()
+}
+
+priv fn avi_pcm16_u16_to_f64(raw: u32) -> f64 {
+    let signed: i64 = if raw >= 32768u32 {
+        raw.to_u64().to_i64() - 65536
+    } else {
+        raw.to_u64().to_i64()
+    }
+    if signed <= -32768 {
+        -1.0
+    } else {
+        signed.to_f64() / 32767.0
+    }
+}
+
+priv fn avi_dib_stride(width: u64, bytes_per_pixel: u64) -> u64 fails { bml.core.Error } {
+    let row_raw = width.checked_mul(bytes_per_pixel) ?? 0
+    if row_raw == 0 || row_raw / width != bytes_per_pixel {
+        fail bml.core.Error.InvalidFormat
+    }
+    let padded = row_raw.checked_add(3) ?? 0
+    if padded < row_raw {
+        fail bml.core.Error.InvalidFormat
+    }
+    (padded / 4) * 4
+}
+
+priv fn avi_encode_rgb24_bottom_up(img: ImageTensor) -> Vec<u8> fails { bml.core.Error } {
+    let h = img.height
+    let w = img.width
+    let hw = h * w
+    let row_raw = w * 3
+    let stride = avi_dib_stride(w, 3)?
+    let total = stride.checked_mul(h) ?? 0
+    if total == 0 || total / h != stride || total > 0xFFFFFFFF {
+        fail bml.core.Error.InvalidConfig { code: ERR_AVI_CONFIG }
+    }
+    let pad_bytes = stride - row_raw
+    let out = std.Vec.with_capacity<u8>(total)
+    for row in 0..h {
+        let y = h - 1 - row
+        let y_off = y * w
+        for x in 0..w {
+            let k = y_off + x
+            let r = unit_to_u8(img.data[k])
+            let g = unit_to_u8(img.data[hw + k])
+            let b = unit_to_u8(img.data[2 * hw + k])
+            out.push(b)
+            out.push(g)
+            out.push(r)
+        }
+        for _ in 0..pad_bytes {
+            out.push(0u8)
+        }
+    }
+    out
+}
+
+priv fn avi_encode_audio_slice(
+    track: AviAudioTrack,
+    total_frames: u64,
+    start_frame: u64,
+    count: u64,
+) -> Vec<u8> {
+    let ch = track.channels
+    let out = std.Vec.with_capacity<u8>(count * ch * 2)
+    for offset in 0..count {
+        let f_idx = start_frame + offset
+        for c in 0..ch {
+            let s = track.samples[c * total_frames + f_idx]
+            avi_push_u16_le(mut out, avi_f64_to_pcm16_u16(s))
+        }
+    }
+    out
+}
+
+priv fn avi_push_idx1_entry(mut idx1: Vec<u8>, tag: str, offset: u64, len: u64) -> () fails { bml.core.Error } {
+    if offset > 0xFFFFFFFF || len > 0xFFFFFFFF {
+        fail bml.core.Error.InvalidConfig { code: ERR_AVI_CONFIG }
+    }
+    avi_push_tag(mut idx1, tag)
+    bml.core.push_u32_le(mut idx1, AVI_IDX_KEYFRAME)
+    bml.core.push_u32_le(mut idx1, offset.to_u32())
+    bml.core.push_u32_le(mut idx1, len.to_u32())
+}
+
+// ============================================================================
+// RIFF AVI Encoder
+// ============================================================================
+
+/// Encode a 3-channel RGB `VideoClip` (and optional planar PCM16 `AviAudioTrack`)
+/// into a standard RIFF `AVI ` container with `hdrl`, interleaved `movi`, and `idx1`.
+pub fn encode_avi(
+    clip: VideoClip,
+    codec: AviVideoCodec,
+    audio: Option<AviAudioTrack>,
+) -> Vec<u8> fails { bml.core.Error } {
+    let (n_frames, c, h, w) = validate_clip(clip)?
+    if c != 3 || w == 0 || h == 0 || w > 65535 || h > 65535 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AVI_CONFIG }
+    }
+    if n_frames > 0xFFFFFFFF || clip.fps_num > 0xFFFFFFFF || clip.fps_den > 0xFFFFFFFF {
+        fail bml.core.Error.InvalidConfig { code: ERR_AVI_CONFIG }
+    }
+    match codec {
+        .Mjpeg { quality } => {
+            if quality < 1u8 || quality > 100u8 {
+                fail bml.core.Error.InvalidConfig { code: ERR_AVI_CONFIG }
+            }
+        }
+        .RawRgb24 => {}
+    }
+
+    let has_audio = false
+    let a_sample_rate: u64 = 0
+    let a_channels: u64 = 0
+    let a_frames: u64 = 0
+    let a_block_align: u64 = 0
+    let a_byte_rate: u64 = 0
+    match audio {
+        .None => {}
+        .Some(tr) => {
+            let nf = avi_validate_audio_fields(tr.sample_rate, tr.channels, tr.samples)?
+            if tr.sample_rate > 0xFFFFFFFF || tr.channels > 65535 || nf > 0xFFFFFFFF {
+                fail bml.core.Error.InvalidConfig { code: ERR_AVI_CONFIG }
+            }
+            let align = tr.channels * 2
+            if align > 65535 {
+                fail bml.core.Error.InvalidConfig { code: ERR_AVI_CONFIG }
+            }
+            let br = tr.sample_rate.checked_mul(align) ?? 0
+            if br == 0 || br / tr.sample_rate != align || br > 0xFFFFFFFF {
+                fail bml.core.Error.InvalidConfig { code: ERR_AVI_CONFIG }
+            }
+            let total_ab = nf.checked_mul(align) ?? 0
+            if total_ab == 0 || total_ab / nf != align || total_ab > 0xFFFFFFFF {
+                fail bml.core.Error.InvalidConfig { code: ERR_AVI_CONFIG }
+            }
+            has_audio = true
+            a_sample_rate = tr.sample_rate
+            a_channels = tr.channels
+            a_frames = nf
+            a_block_align = align
+            a_byte_rate = br
+        }
+    }
+
+    let movi_body: Vec<u8> = []
+    let idx1_body: Vec<u8> = []
+    let max_v_chunk: u64 = 0
+    let max_a_chunk: u64 = 0
+    let a_cursor: u64 = 0
+    let a_base: u64 = if has_audio { a_frames / n_frames } else { 0 }
+    let a_rem: u64 = if has_audio { a_frames % n_frames } else { 0 }
+
+    let v_tag = match codec {
+        .Mjpeg { .. } => "00dc",
+        .RawRgb24 => "00db",
+    }
+
+    for i in 0..n_frames {
+        let v_bytes = match codec {
+            .Mjpeg { quality } => encode_jpeg(clip.frames[i], quality)?,
+            .RawRgb24 => avi_encode_rgb24_bottom_up(clip.frames[i])?,
+        }
+        if v_bytes.len() > 0xFFFFFFFF {
+            fail bml.core.Error.InvalidConfig { code: ERR_AVI_CONFIG }
+        }
+        if v_bytes.len() > max_v_chunk {
+            max_v_chunk = v_bytes.len()
+        }
+        let v_offset = movi_body.len().checked_add(4) ?? 0
+        if v_offset < 4 {
+            fail bml.core.Error.InvalidConfig { code: ERR_AVI_CONFIG }
+        }
+        avi_push_idx1_entry(mut idx1_body, v_tag, v_offset, v_bytes.len())?
+        avi_push_chunk(mut movi_body, v_tag, v_bytes.view_of())?
+
+        match audio {
+            .None => {}
+            .Some(tr) => {
+                let count = a_base + (if i < a_rem { 1 } else { 0 })
+                if count > 0 {
+                    let a_bytes = avi_encode_audio_slice(tr, a_frames, a_cursor, count)
+                    a_cursor += count
+                    if a_bytes.len() > max_a_chunk {
+                        max_a_chunk = a_bytes.len()
+                    }
+                    let a_offset = movi_body.len().checked_add(4) ?? 0
+                    if a_offset < 4 {
+                        fail bml.core.Error.InvalidConfig { code: ERR_AVI_CONFIG }
+                    }
+                    avi_push_idx1_entry(mut idx1_body, "01wb", a_offset, a_bytes.len())?
+                    avi_push_chunk(mut movi_body, "01wb", a_bytes.view_of())?
+                }
+            }
+        }
+    }
+
+    // Build avih (56-byte MainAVIHeader).
+    let us_f64 = (1000000.0 * clip.fps_den.to_f64() / clip.fps_num.to_f64() + 0.5).floor()
+    let us_per_frame: u32 = if us_f64 <= 1.0 {
+        1u32
+    } else if us_f64 >= 4294967295.0 {
+        0xFFFFFFFFu32
+    } else {
+        us_f64.to_u64().to_u32()
+    }
+    let v_bps_f64 = (max_v_chunk.to_f64() * clip.fps_num.to_f64() / clip.fps_den.to_f64()).floor()
+    let total_bps_f64 = v_bps_f64 + a_byte_rate.to_f64()
+    let max_bytes_per_sec: u32 = if total_bps_f64 <= 0.0 {
+        0u32
+    } else if total_bps_f64 >= 4294967295.0 {
+        0xFFFFFFFFu32
+    } else {
+        total_bps_f64.to_u64().to_u32()
+    }
+    let suggested_buf = if max_v_chunk >= max_a_chunk { max_v_chunk } else { max_a_chunk }
+
+    let avih_body = std.Vec.with_capacity<u8>(56)
+    bml.core.push_u32_le(mut avih_body, us_per_frame)
+    bml.core.push_u32_le(mut avih_body, max_bytes_per_sec)
+    bml.core.push_u32_le(mut avih_body, 0u32)
+    bml.core.push_u32_le(mut avih_body, AVI_FLAG_HASINDEX)
+    bml.core.push_u32_le(mut avih_body, n_frames.to_u32())
+    bml.core.push_u32_le(mut avih_body, 0u32)
+    bml.core.push_u32_le(mut avih_body, if has_audio { 2u32 } else { 1u32 })
+    bml.core.push_u32_le(mut avih_body, suggested_buf.to_u32())
+    bml.core.push_u32_le(mut avih_body, w.to_u32())
+    bml.core.push_u32_le(mut avih_body, h.to_u32())
+    for _ in 0..4u64 {
+        bml.core.push_u32_le(mut avih_body, 0u32)
+    }
+
+    // Build video LIST "strl" (strh + strf).
+    let v_strh = std.Vec.with_capacity<u8>(56)
+    avi_push_tag(mut v_strh, "vids")
+    match codec {
+        .Mjpeg { .. } => avi_push_tag(mut v_strh, "MJPG"),
+        .RawRgb24 => bml.core.push_u32_le(mut v_strh, 0u32),
+    }
+    bml.core.push_u32_le(mut v_strh, 0u32)
+    avi_push_u16_le(mut v_strh, 0u32)
+    avi_push_u16_le(mut v_strh, 0u32)
+    bml.core.push_u32_le(mut v_strh, 0u32)
+    bml.core.push_u32_le(mut v_strh, clip.fps_den.to_u32())
+    bml.core.push_u32_le(mut v_strh, clip.fps_num.to_u32())
+    bml.core.push_u32_le(mut v_strh, 0u32)
+    bml.core.push_u32_le(mut v_strh, n_frames.to_u32())
+    bml.core.push_u32_le(mut v_strh, max_v_chunk.to_u32())
+    let v_quality: u32 = match codec {
+        .Mjpeg { quality } => quality.to_u32() * 100u32,
+        .RawRgb24 => 0xFFFFFFFFu32,
+    }
+    bml.core.push_u32_le(mut v_strh, v_quality)
+    bml.core.push_u32_le(mut v_strh, 0u32)
+    let rc_w = if w > 32767 { 32767u32 } else { w.to_u32() }
+    let rc_h = if h > 32767 { 32767u32 } else { h.to_u32() }
+    avi_push_u16_le(mut v_strh, 0u32)
+    avi_push_u16_le(mut v_strh, 0u32)
+    avi_push_u16_le(mut v_strh, rc_w)
+    avi_push_u16_le(mut v_strh, rc_h)
+
+    let bi_compression: u32 = match codec {
+        .Mjpeg { .. } => AVI_FOURCC_MJPG,
+        .RawRgb24 => AVI_BI_RGB,
+    }
+    let bi_size_image: u32 = match codec {
+        .Mjpeg { .. } => max_v_chunk.to_u32(),
+        .RawRgb24 => {
+            let stride = avi_dib_stride(w, 3)?
+            (stride * h).to_u32()
+        }
+    }
+    let v_strf = std.Vec.with_capacity<u8>(40)
+    bml.core.push_u32_le(mut v_strf, 40u32)
+    bml.core.push_u32_le(mut v_strf, w.to_u32())
+    bml.core.push_u32_le(mut v_strf, h.to_u32())
+    avi_push_u16_le(mut v_strf, 1u32)
+    avi_push_u16_le(mut v_strf, 24u32)
+    bml.core.push_u32_le(mut v_strf, bi_compression)
+    bml.core.push_u32_le(mut v_strf, bi_size_image)
+    bml.core.push_u32_le(mut v_strf, 0u32)
+    bml.core.push_u32_le(mut v_strf, 0u32)
+    bml.core.push_u32_le(mut v_strf, 0u32)
+    bml.core.push_u32_le(mut v_strf, 0u32)
+
+    let v_strl_body: Vec<u8> = []
+    avi_push_chunk(mut v_strl_body, "strh", v_strh.view_of())?
+    avi_push_chunk(mut v_strl_body, "strf", v_strf.view_of())?
+
+    // Build LIST "hdrl".
+    let hdrl_body: Vec<u8> = []
+    avi_push_chunk(mut hdrl_body, "avih", avih_body.view_of())?
+    avi_push_list(mut hdrl_body, "strl", v_strl_body.view_of())?
+
+    if has_audio {
+        let a_strh = std.Vec.with_capacity<u8>(56)
+        avi_push_tag(mut a_strh, "auds")
+        bml.core.push_u32_le(mut a_strh, 0u32)
+        bml.core.push_u32_le(mut a_strh, 0u32)
+        avi_push_u16_le(mut a_strh, 0u32)
+        avi_push_u16_le(mut a_strh, 0u32)
+        bml.core.push_u32_le(mut a_strh, 0u32)
+        bml.core.push_u32_le(mut a_strh, 1u32)
+        bml.core.push_u32_le(mut a_strh, a_sample_rate.to_u32())
+        bml.core.push_u32_le(mut a_strh, 0u32)
+        bml.core.push_u32_le(mut a_strh, a_frames.to_u32())
+        bml.core.push_u32_le(mut a_strh, max_a_chunk.to_u32())
+        bml.core.push_u32_le(mut a_strh, 0xFFFFFFFFu32)
+        bml.core.push_u32_le(mut a_strh, a_block_align.to_u32())
+        bml.core.push_u32_le(mut a_strh, 0u32)
+        bml.core.push_u32_le(mut a_strh, 0u32)
+
+        let a_strf = std.Vec.with_capacity<u8>(16)
+        avi_push_u16_le(mut a_strf, AVI_WAVE_FORMAT_PCM)
+        avi_push_u16_le(mut a_strf, a_channels.to_u32())
+        bml.core.push_u32_le(mut a_strf, a_sample_rate.to_u32())
+        bml.core.push_u32_le(mut a_strf, a_byte_rate.to_u32())
+        avi_push_u16_le(mut a_strf, a_block_align.to_u32())
+        avi_push_u16_le(mut a_strf, 16u32)
+
+        let a_strl_body: Vec<u8> = []
+        avi_push_chunk(mut a_strl_body, "strh", a_strh.view_of())?
+        avi_push_chunk(mut a_strl_body, "strf", a_strf.view_of())?
+        avi_push_list(mut hdrl_body, "strl", a_strl_body.view_of())?
+    }
+
+    let riff_body: Vec<u8> = []
+    avi_push_tag(mut riff_body, "AVI ")
+    avi_push_list(mut riff_body, "hdrl", hdrl_body.view_of())?
+    avi_push_list(mut riff_body, "movi", movi_body.view_of())?
+    avi_push_chunk(mut riff_body, "idx1", idx1_body.view_of())?
+
+    if riff_body.len() > 0xFFFFFFFF {
+        fail bml.core.Error.InvalidConfig { code: ERR_AVI_CONFIG }
+    }
+    let out = std.Vec.with_capacity<u8>(riff_body.len() + 8)
+    avi_push_tag(mut out, "RIFF")
+    bml.core.push_u32_le(mut out, riff_body.len().to_u32())
+    out.push_bytes(riff_body.view_of())
+    out
+}
+
+// ============================================================================
+// RIFF AVI Decoder
+// ============================================================================
+
+@derive(Copy, Eq)
+priv enum AviDecodedCodec {
+    Unset
+    Mjpeg
+    RawRgb24
+    RawRgb32
+}
+
+@derive(Copy, Eq)
+priv enum AviDibOrder {
+    BottomUp
+    TopDown
+}
+
+@derive(Copy, Eq)
+priv enum AviStrlKind {
+    Other
+    Video
+    Audio
+}
+
+priv struct AviHeaderInfo {
+    saw_avih: bool
+    avih_us_per_frame: u64
+    avih_w: u64
+    avih_h: u64
+    stream_count: u64
+    has_video: bool
+    video_stream_idx: u64
+    video_codec: AviDecodedCodec
+    video_w: u64
+    video_h: u64
+    video_order: AviDibOrder
+    fps_num: u64
+    fps_den: u64
+    has_audio: bool
+    audio_stream_idx: u64
+    audio_sample_rate: u64
+    audio_channels: u64
+    audio_block_align: u64
+}
+
+priv fn avi_header_empty() -> AviHeaderInfo {
+    AviHeaderInfo {
+        saw_avih: false,
+        avih_us_per_frame: 0,
+        avih_w: 0,
+        avih_h: 0,
+        stream_count: 0,
+        has_video: false,
+        video_stream_idx: 0,
+        video_codec: .Unset,
+        video_w: 0,
+        video_h: 0,
+        video_order: .BottomUp,
+        fps_num: 0,
+        fps_den: 0,
+        has_audio: false,
+        audio_stream_idx: 0,
+        audio_sample_rate: 0,
+        audio_channels: 0,
+        audio_block_align: 0,
+    }
+}
+
+priv fn avi_parse_hex_digit(b: u8) -> Option<u64> {
+    if b >= '0' && b <= '9' {
+        .Some((b - '0').to_u64())
+    } else if b >= 'A' && b <= 'F' {
+        .Some((b - 'A').to_u64() + 10)
+    } else if b >= 'a' && b <= 'f' {
+        .Some((b - 'a').to_u64() + 10)
+    } else {
+        .None
+    }
+}
+
+priv fn avi_decode_raw_dib(
+    payload: [u8],
+    width: u64,
+    height: u64,
+    channels: u64,
+    order: AviDibOrder,
+) -> ImageTensor fails { bml.core.Error } {
+    let _ = checked_chw_len(channels, height, width)?
+    let stride = avi_dib_stride(width, channels)?
+    let expected = stride.checked_mul(height) ?? 0
+    if expected == 0 || expected / height != stride || payload.len() != expected {
+        fail bml.core.Error.InvalidFormat
+    }
+    let hw = height * width
+    let out = std.Vec.filled<f64>(channels * hw, 0.0)
+    let inv255 = 1.0 / 255.0
+    for row in 0..height {
+        let dst_y = match order {
+            .BottomUp => height - 1 - row,
+            .TopDown => row,
+        }
+        let row_base = row * stride
+        let dst_row = dst_y * width
+        for x in 0..width {
+            let px = row_base + x * channels
+            let b = payload[px].to_u64().to_f64() * inv255
+            let g = payload[px + 1].to_u64().to_f64() * inv255
+            let r = payload[px + 2].to_u64().to_f64() * inv255
+            let k = dst_row + x
+            out[k] = r
+            out[hw + k] = g
+            out[2 * hw + k] = b
+            if channels == 4 {
+                out[3 * hw + k] = payload[px + 3].to_u64().to_f64() * inv255
+            }
+        }
+    }
+    ImageTensor { channels, height, width, data: move out }
+}
+
+priv fn avi_parse_strl(
+    bytes: [u8],
+    start: u64,
+    end: u64,
+    mut hdr: AviHeaderInfo,
+) -> () fails { bml.core.Error } {
+    let stream_idx = hdr.stream_count
+    hdr.stream_count += 1
+
+    let saw_strh = false
+    let saw_strf = false
+    let kind = AviStrlKind.Other
+    let strh_handler: u32 = 0u32
+    let strh_scale: u64 = 0
+    let strh_rate: u64 = 0
+
+    let pos = start
+    while pos < end {
+        if end - pos < 8 {
+            fail bml.core.Error.InvalidFormat
+        }
+        let chunk_len = bml.core.read_u32_le(bytes, pos + 4).to_u64()
+        let body = pos + 8
+        if chunk_len > end - body {
+            fail bml.core.Error.InvalidFormat
+        }
+        let pad: u64 = chunk_len % 2
+        let advance = chunk_len + pad
+        if advance > end - body {
+            fail bml.core.Error.InvalidFormat
+        }
+
+        if avi_fourcc_eq(bytes, pos, "strh") {
+            if saw_strh || chunk_len < 48 {
+                fail bml.core.Error.InvalidFormat
+            }
+            if avi_fourcc_eq(bytes, body, "vids") {
+                kind = .Video
+            } else if avi_fourcc_eq(bytes, body, "auds") {
+                kind = .Audio
+            } else {
+                kind = .Other
+            }
+            strh_handler = bml.core.read_u32_le(bytes, body + 4)
+            strh_scale = bml.core.read_u32_le(bytes, body + 20).to_u64()
+            strh_rate = bml.core.read_u32_le(bytes, body + 24).to_u64()
+            saw_strh = true
+        } else if avi_fourcc_eq(bytes, pos, "strf") {
+            if !saw_strh || saw_strf {
+                fail bml.core.Error.InvalidFormat
+            }
+            saw_strf = true
+            match kind {
+                .Video => {
+                    if !hdr.has_video {
+                        if chunk_len < 40 {
+                            fail bml.core.Error.InvalidFormat
+                        }
+                        let bi_size = bml.core.read_u32_le(bytes, body).to_u64()
+                        if bi_size < 40 || bi_size > chunk_len {
+                            fail bml.core.Error.InvalidFormat
+                        }
+                        let bi_w_i = avi_read_i32_le(bytes, body + 4)
+                        let bi_h_i = avi_read_i32_le(bytes, body + 8)
+                        if bi_w_i <= 0 || bi_w_i > 65535 || bi_h_i == 0 || bi_h_i == -2147483648 {
+                            fail bml.core.Error.InvalidFormat
+                        }
+                        let order = if bi_h_i < 0 { AviDibOrder.TopDown } else { AviDibOrder.BottomUp }
+                        let abs_h_i = if bi_h_i < 0 { -bi_h_i } else { bi_h_i }
+                        if abs_h_i <= 0 || abs_h_i > 65535 {
+                            fail bml.core.Error.InvalidFormat
+                        }
+                        let bi_planes = avi_read_u16_le(bytes, body + 12)
+                        if bi_planes != 1u32 {
+                            fail bml.core.Error.InvalidFormat
+                        }
+                        let bi_bits = avi_read_u16_le(bytes, body + 14)
+                        let bi_comp = bml.core.read_u32_le(bytes, body + 16)
+                        let v_codec = if avi_is_mjpg_fourcc(bi_comp) || (bi_comp == AVI_BI_RGB && avi_is_mjpg_fourcc(strh_handler)) {
+                            AviDecodedCodec.Mjpeg
+                        } else if bi_comp == AVI_BI_RGB && bi_bits == 24u32 {
+                            AviDecodedCodec.RawRgb24
+                        } else if bi_comp == AVI_BI_RGB && bi_bits == 32u32 {
+                            AviDecodedCodec.RawRgb32
+                        } else {
+                            fail bml.core.Error.InvalidFormat
+                        }
+                        hdr.has_video = true
+                        hdr.video_stream_idx = stream_idx
+                        hdr.video_codec = v_codec
+                        hdr.video_w = bi_w_i.to_u64()
+                        hdr.video_h = abs_h_i.to_u64()
+                        hdr.video_order = order
+                        hdr.fps_num = strh_rate
+                        hdr.fps_den = strh_scale
+                    }
+                }
+                .Audio => {
+                    if !hdr.has_audio {
+                        if chunk_len < 16 {
+                            fail bml.core.Error.InvalidFormat
+                        }
+                        let fmt_tag = avi_read_u16_le(bytes, body)
+                        let ch = avi_read_u16_le(bytes, body + 2).to_u64()
+                        let sr = bml.core.read_u32_le(bytes, body + 4).to_u64()
+                        let byte_rate = bml.core.read_u32_le(bytes, body + 8).to_u64()
+                        let align = avi_read_u16_le(bytes, body + 12).to_u64()
+                        let bits = avi_read_u16_le(bytes, body + 14).to_u64()
+                        if fmt_tag != AVI_WAVE_FORMAT_PCM || ch == 0 || sr == 0 || bits != 16 {
+                            fail bml.core.Error.InvalidFormat
+                        }
+                        let expected_align = ch.checked_mul(2) ?? 0
+                        if expected_align == 0 || align != expected_align {
+                            fail bml.core.Error.InvalidFormat
+                        }
+                        let expected_br = sr.checked_mul(align) ?? 0
+                        if byte_rate != 0 && (expected_br == 0 || expected_br / sr != align || byte_rate != expected_br) {
+                            fail bml.core.Error.InvalidFormat
+                        }
+                        hdr.has_audio = true
+                        hdr.audio_stream_idx = stream_idx
+                        hdr.audio_sample_rate = sr
+                        hdr.audio_channels = ch
+                        hdr.audio_block_align = align
+                    }
+                }
+                .Other => {}
+            }
+        }
+        // Safely skip JUNK, indx, strn, strd, and unknown chunks inside strl.
+
+        pos = body + advance
+    }
+
+    match kind {
+        .Video => {
+            if !saw_strf {
+                fail bml.core.Error.InvalidFormat
+            }
+        }
+        .Audio => {
+            if !saw_strf {
+                fail bml.core.Error.InvalidFormat
+            }
+        }
+        .Other => {}
+    }
+}
+
+priv fn avi_parse_hdrl(
+    bytes: [u8],
+    start: u64,
+    end: u64,
+    mut hdr: AviHeaderInfo,
+) -> () fails { bml.core.Error } {
+    let pos = start
+    while pos < end {
+        if end - pos < 8 {
+            fail bml.core.Error.InvalidFormat
+        }
+        let chunk_len = bml.core.read_u32_le(bytes, pos + 4).to_u64()
+        let body = pos + 8
+        if chunk_len > end - body {
+            fail bml.core.Error.InvalidFormat
+        }
+        let pad: u64 = chunk_len % 2
+        let advance = chunk_len + pad
+        if advance > end - body {
+            fail bml.core.Error.InvalidFormat
+        }
+
+        if avi_fourcc_eq(bytes, pos, "avih") {
+            if hdr.saw_avih || chunk_len < 56 {
+                fail bml.core.Error.InvalidFormat
+            }
+            hdr.saw_avih = true
+            hdr.avih_us_per_frame = bml.core.read_u32_le(bytes, body).to_u64()
+            hdr.avih_w = bml.core.read_u32_le(bytes, body + 32).to_u64()
+            hdr.avih_h = bml.core.read_u32_le(bytes, body + 36).to_u64()
+        } else if avi_fourcc_eq(bytes, pos, "LIST") {
+            if chunk_len < 4 {
+                fail bml.core.Error.InvalidFormat
+            }
+            if avi_fourcc_eq(bytes, body, "strl") {
+                avi_parse_strl(bytes, body + 4, body + chunk_len, mut hdr)?
+            }
+            // Safely skip LIST "odml", LIST "INFO", and unknown lists inside hdrl.
+        }
+        // Safely skip JUNK and unknown chunks inside hdrl.
+
+        pos = body + advance
+    }
+}
+
+priv fn avi_parse_movi(
+    bytes: [u8],
+    start: u64,
+    end: u64,
+    hdr: AviHeaderInfo,
+    depth: u64,
+    mut frames: Vec<ImageTensor>,
+    mut audio_pcm: Vec<u8>,
+) -> () fails { bml.core.Error } {
+    if depth > 2 {
+        fail bml.core.Error.InvalidFormat
+    }
+    let pos = start
+    while pos < end {
+        if end - pos < 8 {
+            fail bml.core.Error.InvalidFormat
+        }
+        let chunk_len = bml.core.read_u32_le(bytes, pos + 4).to_u64()
+        let body = pos + 8
+        if chunk_len > end - body {
+            fail bml.core.Error.InvalidFormat
+        }
+        let pad: u64 = chunk_len % 2
+        let advance = chunk_len + pad
+        if advance > end - body {
+            fail bml.core.Error.InvalidFormat
+        }
+
+        if avi_fourcc_eq(bytes, pos, "LIST") {
+            if chunk_len < 4 {
+                fail bml.core.Error.InvalidFormat
+            }
+            if avi_fourcc_eq(bytes, body, "rec ") {
+                avi_parse_movi(bytes, body + 4, body + chunk_len, hdr, depth + 1, mut frames, mut audio_pcm)?
+            }
+        } else if avi_fourcc_eq(bytes, pos, "JUNK") || avi_fourcc_eq(bytes, pos, "indx") {
+            // Skip padding and OpenDML index chunks.
+        } else {
+            let d0 = avi_parse_hex_digit(bytes[pos])
+            let d1 = avi_parse_hex_digit(bytes[pos + 1])
+            match (d0, d1) {
+                (.Some(hi), .Some(lo)) => {
+                    let s_idx = hi * 16 + lo
+                    let t0 = bytes[pos + 2]
+                    let t1 = bytes[pos + 3]
+                    let is_vid_chunk = (t0 == 'd' && (t1 == 'c' || t1 == 'b'))
+                        || (t0 == 'D' && (t1 == 'C' || t1 == 'B'))
+                    let is_aud_chunk = (t0 == 'w' && t1 == 'b') || (t0 == 'W' && t1 == 'B')
+                    let payload = bytes[body..(body + chunk_len)]
+
+                    if s_idx == hdr.video_stream_idx && is_vid_chunk {
+                        if chunk_len == 0 {
+                            fail bml.core.Error.InvalidFormat
+                        }
+                        let img = match hdr.video_codec {
+                            .Mjpeg => {
+                                let dec = decode_image_rgb(payload)?
+                                if dec.height != hdr.video_h || dec.width != hdr.video_w || dec.channels != 3 {
+                                    fail bml.core.Error.InvalidFormat
+                                }
+                                dec
+                            }
+                            .RawRgb24 => avi_decode_raw_dib(payload, hdr.video_w, hdr.video_h, 3, hdr.video_order)?,
+                            .RawRgb32 => avi_decode_raw_dib(payload, hdr.video_w, hdr.video_h, 4, hdr.video_order)?,
+                            .Unset => fail bml.core.Error.InvalidFormat,
+                        }
+                        frames.push(img)
+                    } else if hdr.has_audio && s_idx == hdr.audio_stream_idx && is_aud_chunk {
+                        if chunk_len % hdr.audio_block_align != 0 {
+                            fail bml.core.Error.InvalidFormat
+                        }
+                        audio_pcm.push_bytes(payload)
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        pos = body + advance
+    }
+}
+
+priv fn avi_pcm_bytes_to_track(
+    raw: [u8],
+    sample_rate: u64,
+    channels: u64,
+    block_align: u64,
+) -> AviAudioTrack fails { bml.core.Error } {
+    if raw.is_empty() || raw.len() % block_align != 0 {
+        fail bml.core.Error.InvalidFormat
+    }
+    let num_frames = raw.len() / block_align
+    let total_samples = channels.checked_mul(num_frames) ?? 0
+    if total_samples == 0 || total_samples / channels != num_frames {
+        fail bml.core.Error.InvalidFormat
+    }
+    let planar = std.Vec.filled<f64>(total_samples, 0.0)
+    let cursor: u64 = 0
+    for f in 0..num_frames {
+        for c in 0..channels {
+            let bits = avi_read_u16_le(raw, cursor)
+            cursor += 2
+            planar[c * num_frames + f] = avi_pcm16_u16_to_f64(bits)
+        }
+    }
+    AviAudioTrack { sample_rate, channels, samples: move planar }
+}
+
+/// Decode a RIFF `AVI ` (and optional chained OpenDML `RIFF AVIX`) byte stream into
+/// an `AviStream` containing the video clip and optional planar PCM16 audio track.
+///
+/// Supports MJPEG (`MJPG`/`mjpg`/`JPEG`/`jpeg`) and uncompressed `BI_RGB` 24-bit BGR
+/// (decoded to `[3, H, W]`) and 32-bit BGRA (decoded to `[4, H, W]`) in both bottom-up
+/// (`biHeight > 0`) and top-down (`biHeight < 0`) row order.
+pub fn decode_avi(bytes: [u8]) -> AviStream fails { bml.core.Error } {
+    let n = bytes.len()
+    if n < 12 {
+        fail bml.core.Error.InvalidFormat
+    }
+
+    let hdr = avi_header_empty()
+    let saw_hdrl = false
+    let saw_movi = false
+    let frames: Vec<ImageTensor> = []
+    let audio_pcm: Vec<u8> = []
+
+    let pos: u64 = 0
+    let riff_index: u64 = 0
+    while pos < n {
+        if n - pos < 12 {
+            fail bml.core.Error.InvalidFormat
+        }
+        if !avi_fourcc_eq(bytes, pos, "RIFF") {
+            fail bml.core.Error.InvalidFormat
+        }
+        let riff_size = bml.core.read_u32_le(bytes, pos + 4).to_u64()
+        let body = pos + 8
+        if riff_size < 4 || riff_size > n - body {
+            fail bml.core.Error.InvalidFormat
+        }
+        let pad: u64 = riff_size % 2
+        let advance = riff_size + pad
+        if advance > n - body {
+            fail bml.core.Error.InvalidFormat
+        }
+
+        let is_first = riff_index == 0
+        if is_first {
+            if !avi_fourcc_eq(bytes, body, "AVI ") {
+                fail bml.core.Error.InvalidFormat
+            }
+        } else {
+            if !avi_fourcc_eq(bytes, body, "AVIX") {
+                fail bml.core.Error.InvalidFormat
+            }
+        }
+
+        let sub_pos = body + 4
+        let riff_end = body + riff_size
+        while sub_pos < riff_end {
+            if riff_end - sub_pos < 8 {
+                fail bml.core.Error.InvalidFormat
+            }
+            let chunk_len = bml.core.read_u32_le(bytes, sub_pos + 4).to_u64()
+            let sub_body = sub_pos + 8
+            if chunk_len > riff_end - sub_body {
+                fail bml.core.Error.InvalidFormat
+            }
+            let sub_pad: u64 = chunk_len % 2
+            let sub_adv = chunk_len + sub_pad
+            if sub_adv > riff_end - sub_body {
+                fail bml.core.Error.InvalidFormat
+            }
+
+            if avi_fourcc_eq(bytes, sub_pos, "LIST") {
+                if chunk_len < 4 {
+                    fail bml.core.Error.InvalidFormat
+                }
+                if avi_fourcc_eq(bytes, sub_body, "hdrl") {
+                    if !is_first || saw_hdrl {
+                        fail bml.core.Error.InvalidFormat
+                    }
+                    avi_parse_hdrl(bytes, sub_body + 4, sub_body + chunk_len, mut hdr)?
+                    saw_hdrl = true
+                } else if avi_fourcc_eq(bytes, sub_body, "movi") {
+                    if !saw_hdrl || !hdr.saw_avih || !hdr.has_video {
+                        fail bml.core.Error.InvalidFormat
+                    }
+                    if hdr.avih_w != 0 && hdr.avih_w != hdr.video_w {
+                        fail bml.core.Error.InvalidFormat
+                    }
+                    if hdr.avih_h != 0 && hdr.avih_h != hdr.video_h {
+                        fail bml.core.Error.InvalidFormat
+                    }
+                    avi_parse_movi(bytes, sub_body + 4, sub_body + chunk_len, hdr, 0, mut frames, mut audio_pcm)?
+                    saw_movi = true
+                }
+                // Safely skip LIST "INFO" and other metadata lists.
+            }
+            // Safely skip JUNK, idx1, indx, and unknown top-level chunks.
+
+            sub_pos = sub_body + sub_adv
+        }
+
+        pos = body + advance
+        riff_index += 1
+    }
+
+    if !saw_hdrl || !hdr.saw_avih || !hdr.has_video || !saw_movi || frames.is_empty() {
+        fail bml.core.Error.InvalidFormat
+    }
+
+    let (fps_num, fps_den) = if hdr.fps_num > 0 && hdr.fps_den > 0 {
+        (hdr.fps_num, hdr.fps_den)
+    } else if hdr.avih_us_per_frame > 0 {
+        let g = gcd_u64(1000000, hdr.avih_us_per_frame)
+        (1000000 / g, hdr.avih_us_per_frame / g)
+    } else {
+        fail bml.core.Error.InvalidFormat
+    }
+
+    let video = VideoClip.new(frames, fps_num, fps_den)?
+    let audio_opt: Option<AviAudioTrack> = if hdr.has_audio && !audio_pcm.is_empty() {
+        let track = avi_pcm_bytes_to_track(
+            audio_pcm.view_of(),
+            hdr.audio_sample_rate,
+            hdr.audio_channels,
+            hdr.audio_block_align,
+        )?
+        .Some(track)
+    } else {
+        .None
+    }
+
+    AviStream { video, audio: audio_opt }
+}
+
+/// Decode only the primary `VideoClip` from a RIFF AVI byte stream.
+pub fn decode_avi_video(bytes: [u8]) -> VideoClip fails { bml.core.Error } {
+    let stream = decode_avi(bytes)?
+    stream.video
+}

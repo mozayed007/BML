@@ -1,0 +1,1320 @@
+namespace bml.audio
+
+// Pure-Blood compressed audio codecs and bitstream containers:
+// - Torchaudio-compatible continuous mu-law companding
+// - ITU-T G.711 A-law (0x0006) & mu-law (0x0007) logarithmic PCM & RIFF/WAVE
+// - 4-bit Microsoft IMA-ADPCM (0x0011) RIFF/WAVE
+// - RFC 3533 Ogg bitstream container (CRC-32, multi-page lacing mux/demux)
+// - RFC 9639 Ogg-FLAC 1.0 lossless container bridge
+// - RFC 7845 Ogg-Opus stream/tag inspector
+// Pure Blood, caps: [], zero FFI.
+
+priv const WAV_FMT_ALAW: u32 = 0x0006
+priv const WAV_FMT_MULAW: u32 = 0x0007
+priv const WAV_FMT_IMA_ADPCM: u32 = 0x0011
+
+priv const OGG_FLAG_CONT: u8 = 0x01
+priv const OGG_FLAG_BOS: u8 = 0x02
+priv const OGG_FLAG_EOS: u8 = 0x04
+priv const OGG_NO_GRANULE: u64 = 0xFFFFFFFFFFFFFFFF
+
+priv const G711_ULAW_BIAS: i64 = 132
+priv const G711_ULAW_CLIP: i64 = 32635
+
+// ---------------------------------------------------------------------------
+// Internal PCM16 and UTF-8 helpers
+// ---------------------------------------------------------------------------
+
+priv fn f64_to_pcm16_i64(sample: f64) -> i64 {
+    let scaled = sample * 32768.0
+    let rounded = if scaled >= 0.0 {
+        (scaled + 0.5).floor()
+    } else {
+        (scaled - 0.5).ceil()
+    }
+    if rounded <= -32768.0 {
+        -32768i64
+    } else if rounded >= 32767.0 {
+        32767i64
+    } else {
+        rounded.to_i64()
+    }
+}
+
+priv fn pcm16_i64_to_u16_bits(v: i64) -> u32 {
+    if v < 0 {
+        (v + 65536i64).to_u64().to_u32()
+    } else {
+        v.to_u64().to_u32()
+    }
+}
+
+priv fn u16_bits_to_i64(raw: u32) -> i64 {
+    if raw >= 32768u32 {
+        raw.to_u64().to_i64() - 65536i64
+    } else {
+        raw.to_u64().to_i64()
+    }
+}
+
+priv fn decode_utf8_strict(slice: [u8]) -> str fails { bml.core.Error } {
+    try {
+        std.text.from_utf8_slice(slice)?
+    } catch {
+        std.Malformed { .. } => fail bml.core.Error.InvalidFormat
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Torchaudio-compatible continuous mu-law companding
+// ---------------------------------------------------------------------------
+
+/// Quantize a `Waveform` via continuous mu-law companding matching
+/// `torchaudio.functional.mu_law_encoding`.
+/// Returns flat channel-major `[C, T]` quantization indices in `[0, quantization_channels - 1]`.
+pub fn mu_law_encode(wf: Waveform, quantization_channels: u64) -> Vec<i64> fails { bml.core.Error } {
+    let _ = validate_waveform_fields(wf.sample_rate, wf.channels, wf.samples)?
+    if quantization_channels < 2u64 {
+        fail bml.core.Error.InvalidConfig { code: ERR_WAV_CONFIG }
+    }
+    let mu = (quantization_channels - 1u64).to_f64()
+    let max_code = (quantization_channels - 1u64).to_i64()
+    let inv_log = 1.0 / (1.0 + mu).ln()
+    let out = std.Vec.with_capacity<i64>(wf.samples.len())
+    for x in wf.samples {
+        let xc = if x < -1.0 { -1.0 } else if x > 1.0 { 1.0 } else { x }
+        let sgn = if xc > 0.0 { 1.0 } else if xc < 0.0 { -1.0 } else { 0.0 }
+        let x_mu = sgn * (1.0 + mu * xc.abs()).ln() * inv_log
+        let q = ((x_mu + 1.0) * 0.5 * mu + 0.5).floor().to_i64()
+        let clamped = if q < 0i64 { 0i64 } else if q > max_code { max_code } else { q }
+        out.push(clamped)
+    }
+    out
+}
+
+/// Reconstruct a channel-major `[C, T]` `Waveform` from mu-law quantization indices
+/// matching `torchaudio.functional.mu_law_decoding`.
+pub fn mu_law_decode(
+    codes: [i64],
+    sample_rate: u64,
+    channels: u64,
+    quantization_channels: u64,
+) -> Waveform fails { bml.core.Error } {
+    if quantization_channels < 2u64 || channels == 0u64 || sample_rate == 0u64 {
+        fail bml.core.Error.InvalidConfig { code: ERR_WAV_CONFIG }
+    }
+    if codes.is_empty() {
+        fail bml.core.Error.EmptyInput
+    }
+    if codes.len() % channels != 0u64 {
+        fail bml.core.Error.ShapeMismatch {
+            rows: channels,
+            cols: codes.len() / channels,
+            len: codes.len(),
+        }
+    }
+    let mu = (quantization_channels - 1u64).to_f64()
+    let inv_mu = 1.0 / mu
+    let base = 1.0 + mu
+    let max_code = (quantization_channels - 1u64).to_i64()
+    let samples = std.Vec.with_capacity<f64>(codes.len())
+    for c in codes {
+        if c < 0i64 || c > max_code {
+            fail bml.core.Error.InvalidConfig { code: ERR_WAV_CONFIG }
+        }
+        let x_mu = (c.to_f64() * inv_mu) * 2.0 - 1.0
+        let sgn = if x_mu > 0.0 { 1.0 } else if x_mu < 0.0 { -1.0 } else { 0.0 }
+        let x = sgn * inv_mu * (base.pow(x_mu.abs()) - 1.0)
+        samples.push(x)
+    }
+    Waveform.new(sample_rate, channels, samples)?
+}
+
+// ---------------------------------------------------------------------------
+// 2. ITU-T G.711 A-law (0x0006) & mu-law (0x0007) PCM & RIFF/WAVE codecs
+// ---------------------------------------------------------------------------
+
+/// Companding law for ITU-T G.711 8-bit logarithmic PCM WAV encoding.
+@derive(Copy, Eq, Show)
+pub enum G711Law {
+    ALaw
+    MuLaw
+}
+
+/// Encode a signed 16-bit PCM sample to an 8-bit ITU-T G.711 A-law codeword (0x55 XOR mask).
+pub fn g711_alaw_encode_i16(sample: i16) -> u8 {
+    let s = sample.to_i64()
+    let mask: u64 = if s >= 0i64 { 0xD5u64 } else { 0x55u64 }
+    let mag: i64 = if s >= 0i64 { s } else { -s - 1i64 }
+    let seg: u64 = if mag < 256i64 {
+        0u64
+    } else if mag < 512i64 {
+        1u64
+    } else if mag < 1024i64 {
+        2u64
+    } else if mag < 2048i64 {
+        3u64
+    } else if mag < 4096i64 {
+        4u64
+    } else if mag < 8192i64 {
+        5u64
+    } else if mag < 16384i64 {
+        6u64
+    } else {
+        7u64
+    }
+    let shift: u64 = if seg == 0u64 { 4u64 } else { seg + 3u64 }
+    let mant: u64 = (mag.to_u64() >> shift) & 0x0Fu64
+    let aval: u64 = (seg << 4) | mant
+    (aval ^ mask).to_u8()
+}
+
+/// Decode an 8-bit ITU-T G.711 A-law codeword to a signed 16-bit PCM sample.
+pub fn g711_alaw_decode_i16(code: u8) -> i16 {
+    let a = (code ^ 0x55u8).to_u64()
+    let seg = (a >> 4) & 0x07u64
+    let mant = a & 0x0Fu64
+    let mag: i64 = if seg == 0u64 {
+        ((mant << 4) + 8u64).to_i64()
+    } else {
+        (((mant << 4) + 0x108u64) << (seg - 1u64)).to_i64()
+    }
+    let signed: i64 = if (a & 0x80u64) != 0u64 { mag } else { -mag }
+    signed.to_i16()
+}
+
+/// Encode a signed 16-bit PCM sample to an 8-bit ITU-T G.711 mu-law codeword
+/// (bias = 132, clip = 32635, bitwise complement).
+pub fn g711_ulaw_encode_i16(sample: i16) -> u8 {
+    let s = sample.to_i64()
+    let sign: u64 = if s < 0i64 { 0x80u64 } else { 0x00u64 }
+    let mag_raw: i64 = if s < 0i64 { -s } else { s }
+    let mag_clamped: i64 = if mag_raw > G711_ULAW_CLIP { G711_ULAW_CLIP } else { mag_raw }
+    let biased: u64 = (mag_clamped + G711_ULAW_BIAS).to_u64()
+    let seg: u64 = if biased < 0x0100u64 {
+        0u64
+    } else if biased < 0x0200u64 {
+        1u64
+    } else if biased < 0x0400u64 {
+        2u64
+    } else if biased < 0x0800u64 {
+        3u64
+    } else if biased < 0x1000u64 {
+        4u64
+    } else if biased < 0x2000u64 {
+        5u64
+    } else if biased < 0x4000u64 {
+        6u64
+    } else {
+        7u64
+    }
+    let mant: u64 = (biased >> (seg + 3u64)) & 0x0Fu64
+    let uval: u64 = sign | (seg << 4) | mant
+    (uval ^ 0xFFu64).to_u8()
+}
+
+/// Decode an 8-bit ITU-T G.711 mu-law codeword to a signed 16-bit PCM sample.
+pub fn g711_ulaw_decode_i16(code: u8) -> i16 {
+    let u = (code ^ 0xFFu8).to_u64()
+    let seg = (u >> 4) & 0x07u64
+    let mant = u & 0x0Fu64
+    let mag: i64 = ((((mant << 3) + G711_ULAW_BIAS.to_u64()) << seg).to_i64()) - G711_ULAW_BIAS
+    let signed: i64 = if (u & 0x80u64) != 0u64 { -mag } else { mag }
+    signed.to_i16()
+}
+
+/// Encode a `Waveform` as a canonical RIFF/WAVE ITU-T G.711 A-law (`0x0006`) or
+/// mu-law (`0x0007`) stream with 18-byte `fmt ` chunk (`cbSize = 0`) and `fact` chunk.
+pub fn encode_wav_g711(wf: Waveform, law: G711Law) -> Vec<u8> fails { bml.core.Error } {
+    let num_frames = validate_waveform_fields(wf.sample_rate, wf.channels, wf.samples)?
+    if wf.channels > 65535u64 || wf.sample_rate > 0xFFFFFFFFu64 || num_frames > 0xFFFFFFFFu64 {
+        fail bml.core.Error.InvalidConfig { code: ERR_WAV_CONFIG }
+    }
+    let block_align = wf.channels
+    let byte_rate = wf.sample_rate.checked_mul(block_align) ?? 0u64
+    if byte_rate == 0u64 || byte_rate / wf.sample_rate != block_align || byte_rate > 0xFFFFFFFFu64 {
+        fail bml.core.Error.InvalidConfig { code: ERR_WAV_CONFIG }
+    }
+    let data_bytes = num_frames.checked_mul(block_align) ?? 0u64
+    let pad: u64 = if data_bytes % 2u64 == 1u64 { 1u64 } else { 0u64 }
+    if data_bytes == 0u64 || data_bytes / num_frames != block_align || data_bytes + pad > (0xFFFFFFFFu64 - 50u64) {
+        fail bml.core.Error.InvalidConfig { code: ERR_WAV_CONFIG }
+    }
+    let riff_size = 50u64 + data_bytes + pad
+    let fmt_tag = match law {
+        .ALaw => WAV_FMT_ALAW
+        .MuLaw => WAV_FMT_MULAW
+    }
+
+    let out = std.Vec.with_capacity<u8>(riff_size + 8u64)
+    // RIFF header
+    out.push('R'); out.push('I'); out.push('F'); out.push('F')
+    bml.core.push_u32_le(mut out, riff_size.to_u32())
+    out.push('W'); out.push('A'); out.push('V'); out.push('E')
+
+    // fmt subchunk (18 bytes, cbSize = 0)
+    out.push('f'); out.push('m'); out.push('t'); out.push(' ')
+    bml.core.push_u32_le(mut out, 18u32)
+    push_u16_le(mut out, fmt_tag)
+    push_u16_le(mut out, wf.channels.to_u32())
+    bml.core.push_u32_le(mut out, wf.sample_rate.to_u32())
+    bml.core.push_u32_le(mut out, byte_rate.to_u32())
+    push_u16_le(mut out, block_align.to_u32())
+    push_u16_le(mut out, 8u32)
+    push_u16_le(mut out, 0u32)
+
+    // fact subchunk (4 bytes, dwSampleLength = num_frames)
+    out.push('f'); out.push('a'); out.push('c'); out.push('t')
+    bml.core.push_u32_le(mut out, 4u32)
+    bml.core.push_u32_le(mut out, num_frames.to_u32())
+
+    // data subchunk (frame-interleaved [T, C] 8-bit codewords)
+    out.push('d'); out.push('a'); out.push('t'); out.push('a')
+    bml.core.push_u32_le(mut out, data_bytes.to_u32())
+
+    for t in 0..num_frames {
+        for c in 0..wf.channels {
+            let s16 = f64_to_pcm16_i64(wf.samples[c * num_frames + t]).to_i16()
+            let code = match law {
+                .ALaw => g711_alaw_encode_i16(s16)
+                .MuLaw => g711_ulaw_encode_i16(s16)
+            }
+            out.push(code)
+        }
+    }
+    if pad == 1u64 {
+        out.push(0u8)
+    }
+    out
+}
+
+/// Decode a RIFF/WAVE ITU-T G.711 A-law (`0x0006`) or mu-law (`0x0007`) stream into a
+/// channel-major `[C, T]` `Waveform`.
+pub fn decode_wav_g711(bytes: [u8]) -> Waveform fails { bml.core.Error } {
+    if bytes.len() < 44u64 {
+        fail bml.core.Error.InvalidFormat
+    }
+    if bytes[0] != 'R' || bytes[1] != 'I' || bytes[2] != 'F' || bytes[3] != 'F' {
+        fail bml.core.Error.InvalidFormat
+    }
+    let riff_size = bml.core.read_u32_le(bytes, 4u64).to_u64()
+    if riff_size != bytes.len() - 8u64 {
+        fail bml.core.Error.InvalidFormat
+    }
+    if bytes[8] != 'W' || bytes[9] != 'A' || bytes[10] != 'V' || bytes[11] != 'E' {
+        fail bml.core.Error.InvalidFormat
+    }
+
+    let pos: u64 = 12u64
+    let saw_fmt = false
+    let saw_data = false
+    let fmt_tag: u32 = 0u32
+    let channels: u64 = 0u64
+    let sample_rate: u64 = 0u64
+    let block_align: u64 = 0u64
+    let data_offset: u64 = 0u64
+    let data_size: u64 = 0u64
+
+    while pos < bytes.len() {
+        if bytes.len() - pos < 8u64 {
+            fail bml.core.Error.InvalidFormat
+        }
+        let c0 = bytes[pos]
+        let c1 = bytes[pos + 1u64]
+        let c2 = bytes[pos + 2u64]
+        let c3 = bytes[pos + 3u64]
+        let chunk_len = bml.core.read_u32_le(bytes, pos + 4u64).to_u64()
+        let body_start = pos + 8u64
+        if chunk_len > bytes.len() - body_start {
+            fail bml.core.Error.InvalidFormat
+        }
+
+        if c0 == 'f' && c1 == 'm' && c2 == 't' && c3 == ' ' {
+            if saw_fmt || saw_data || chunk_len < 16u64 {
+                fail bml.core.Error.InvalidFormat
+            }
+            let tag = read_u16_le(bytes, body_start)
+            let ch = read_u16_le(bytes, body_start + 2u64).to_u64()
+            let sr = bml.core.read_u32_le(bytes, body_start + 4u64).to_u64()
+            let br = bml.core.read_u32_le(bytes, body_start + 8u64).to_u64()
+            let align = read_u16_le(bytes, body_start + 12u64).to_u64()
+            let bits = read_u16_le(bytes, body_start + 14u64).to_u64()
+            if (tag != WAV_FMT_ALAW && tag != WAV_FMT_MULAW) || ch == 0u64 || sr == 0u64 || bits != 8u64 {
+                fail bml.core.Error.InvalidFormat
+            }
+            if align != ch || br != sr * align {
+                fail bml.core.Error.InvalidFormat
+            }
+            fmt_tag = tag
+            channels = ch
+            sample_rate = sr
+            block_align = align
+            saw_fmt = true
+        } else if c0 == 'd' && c1 == 'a' && c2 == 't' && c3 == 'a' {
+            if !saw_fmt || saw_data {
+                fail bml.core.Error.InvalidFormat
+            }
+            if chunk_len == 0u64 || chunk_len % block_align != 0u64 {
+                fail bml.core.Error.InvalidFormat
+            }
+            data_offset = body_start
+            data_size = chunk_len
+            saw_data = true
+        }
+
+        let pad: u64 = if chunk_len % 2u64 == 1u64 && body_start + chunk_len < bytes.len() { 1u64 } else { 0u64 }
+        pos = body_start + chunk_len + pad
+    }
+
+    if !saw_fmt || !saw_data {
+        fail bml.core.Error.InvalidFormat
+    }
+
+    let num_frames = data_size / block_align
+    let samples = std.Vec.filled<f64>(channels * num_frames, 0.0)
+    let inv_scale = 1.0 / 32768.0
+    let cursor = data_offset
+    for t in 0..num_frames {
+        for c in 0..channels {
+            let code = bytes[cursor]
+            cursor += 1u64
+            let pcm = if fmt_tag == WAV_FMT_ALAW {
+                g711_alaw_decode_i16(code).to_i64()
+            } else {
+                g711_ulaw_decode_i16(code).to_i64()
+            }
+            samples[c * num_frames + t] = pcm.to_f64() * inv_scale
+        }
+    }
+    Waveform { sample_rate, channels, samples }
+}
+
+// ---------------------------------------------------------------------------
+// 3. 4-bit Microsoft IMA-ADPCM (WAVE_FORMAT_DVI_ADPCM = 0x0011) RIFF/WAVE
+// ---------------------------------------------------------------------------
+
+priv fn ima_step_table() -> Vec<i64> {
+    [
+        7, 8, 9, 10, 11, 12, 13, 14, 16, 17,
+        19, 21, 23, 25, 28, 31, 34, 37, 41, 45,
+        50, 55, 60, 66, 73, 80, 88, 97, 107, 118,
+        130, 143, 157, 173, 190, 209, 230, 253, 279, 307,
+        337, 371, 408, 449, 494, 544, 598, 658, 724, 796,
+        876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066,
+        2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358,
+        5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899,
+        15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+    ]
+}
+
+priv fn ima_index_table() -> Vec<i64> {
+    [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8]
+}
+
+priv fn clamp_pcm16(v: i64) -> i64 {
+    if v < -32768i64 { -32768i64 } else if v > 32767i64 { 32767i64 } else { v }
+}
+
+priv fn clamp_ima_index(idx: i64) -> i64 {
+    if idx < 0i64 { 0i64 } else if idx > 88i64 { 88i64 } else { idx }
+}
+
+priv fn ima_encode_nibble(
+    sample: i64,
+    mut predictor: i64,
+    mut step_index: i64,
+    steps: [i64],
+    idx_adj: [i64],
+) -> u8 {
+    let step = steps[step_index.to_u64()]
+    let diff = sample - predictor
+    let nibble: u64 = 0u64
+    if diff < 0i64 {
+        nibble = 8u64
+        diff = -diff
+    }
+    let vpdiff = step >> 3
+    if diff >= step {
+        nibble |= 4u64
+        diff -= step
+        vpdiff += step
+    }
+    let half = step >> 1
+    if diff >= half {
+        nibble |= 2u64
+        diff -= half
+        vpdiff += half
+    }
+    let quarter = step >> 2
+    if diff >= quarter {
+        nibble |= 1u64
+        vpdiff += quarter
+    }
+    if (nibble & 8u64) != 0u64 {
+        predictor = clamp_pcm16(predictor - vpdiff)
+    } else {
+        predictor = clamp_pcm16(predictor + vpdiff)
+    }
+    step_index = clamp_ima_index(step_index + idx_adj[nibble])
+    nibble.to_u8()
+}
+
+priv fn ima_decode_nibble(
+    nibble: u8,
+    mut predictor: i64,
+    mut step_index: i64,
+    steps: [i64],
+    idx_adj: [i64],
+) -> i64 {
+    let nib = (nibble & 0x0Fu8).to_u64()
+    let step = steps[step_index.to_u64()]
+    let vpdiff = step >> 3
+    if (nib & 4u64) != 0u64 { vpdiff += step }
+    if (nib & 2u64) != 0u64 { vpdiff += step >> 1 }
+    if (nib & 1u64) != 0u64 { vpdiff += step >> 2 }
+    if (nib & 8u64) != 0u64 {
+        predictor = clamp_pcm16(predictor - vpdiff)
+    } else {
+        predictor = clamp_pcm16(predictor + vpdiff)
+    }
+    step_index = clamp_ima_index(step_index + idx_adj[nib])
+    predictor
+}
+
+priv fn ima_initial_step_index(delta: i64, steps: [i64]) -> i64 {
+    let abs_d = if delta < 0i64 { -delta } else { delta }
+    let best: i64 = 0i64
+    for i in 0..89u64 {
+        if steps[i] <= abs_d {
+            best = i.to_i64()
+        }
+    }
+    best
+}
+
+/// Encode a mono or stereo `Waveform` as 4-bit Microsoft IMA-ADPCM (`0x0011`) RIFF/WAVE
+/// with block headers, interleaved 32-bit nibble words, and `fact` chunk frame count.
+/// Requires `samples_per_block >= 9`, `(samples_per_block - 1) % 8 == 0`, and `channels` in `1..=2`.
+pub fn encode_wav_ima_adpcm(wf: Waveform, samples_per_block: u64) -> Vec<u8> fails { bml.core.Error } {
+    let num_frames = validate_waveform_fields(wf.sample_rate, wf.channels, wf.samples)?
+    if wf.channels == 0u64 || wf.channels > 2u64 || wf.sample_rate > 0xFFFFFFFFu64 || num_frames > 0xFFFFFFFFu64 {
+        fail bml.core.Error.InvalidConfig { code: ERR_WAV_CONFIG }
+    }
+    if samples_per_block < 9u64 || (samples_per_block - 1u64) % 8u64 != 0u64 || samples_per_block > 65535u64 {
+        fail bml.core.Error.InvalidConfig { code: ERR_WAV_CONFIG }
+    }
+    let words_per_ch = (samples_per_block - 1u64) / 8u64
+    let block_align = wf.channels * 4u64 + wf.channels * words_per_ch * 4u64
+    if block_align > 65535u64 {
+        fail bml.core.Error.InvalidConfig { code: ERR_WAV_CONFIG }
+    }
+    let num_blocks = (num_frames + samples_per_block - 1u64) / samples_per_block
+    let data_bytes = num_blocks.checked_mul(block_align) ?? 0u64
+    if data_bytes == 0u64 || data_bytes / num_blocks != block_align || data_bytes > (0xFFFFFFFFu64 - 52u64) {
+        fail bml.core.Error.InvalidConfig { code: ERR_WAV_CONFIG }
+    }
+    let byte_rate_raw = (wf.sample_rate * block_align) / samples_per_block
+    let byte_rate = if byte_rate_raw == 0u64 { 1u64 } else { byte_rate_raw }
+    if byte_rate > 0xFFFFFFFFu64 {
+        fail bml.core.Error.InvalidConfig { code: ERR_WAV_CONFIG }
+    }
+    let riff_size = 52u64 + data_bytes
+
+    let steps_vec = ima_step_table()
+    let idx_adj_vec = ima_index_table()
+    let steps = steps_vec.view_of()
+    let idx_adj = idx_adj_vec.view_of()
+
+    let out = std.Vec.with_capacity<u8>(riff_size + 8u64)
+    // RIFF header
+    out.push('R'); out.push('I'); out.push('F'); out.push('F')
+    bml.core.push_u32_le(mut out, riff_size.to_u32())
+    out.push('W'); out.push('A'); out.push('V'); out.push('E')
+
+    // fmt subchunk (20 bytes: 16 base + cbSize=2 + wSamplesPerBlock)
+    out.push('f'); out.push('m'); out.push('t'); out.push(' ')
+    bml.core.push_u32_le(mut out, 20u32)
+    push_u16_le(mut out, WAV_FMT_IMA_ADPCM)
+    push_u16_le(mut out, wf.channels.to_u32())
+    bml.core.push_u32_le(mut out, wf.sample_rate.to_u32())
+    bml.core.push_u32_le(mut out, byte_rate.to_u32())
+    push_u16_le(mut out, block_align.to_u32())
+    push_u16_le(mut out, 4u32)
+    push_u16_le(mut out, 2u32)
+    push_u16_le(mut out, samples_per_block.to_u32())
+
+    // fact subchunk
+    out.push('f'); out.push('a'); out.push('c'); out.push('t')
+    bml.core.push_u32_le(mut out, 4u32)
+    bml.core.push_u32_le(mut out, num_frames.to_u32())
+
+    // data subchunk
+    out.push('d'); out.push('a'); out.push('t'); out.push('a')
+    bml.core.push_u32_le(mut out, data_bytes.to_u32())
+
+    let pred0: i64 = 0i64
+    let pred1: i64 = 0i64
+    let idx0: i64 = 0i64
+    let idx1: i64 = 0i64
+
+    for b in 0..num_blocks {
+        let f0 = b * samples_per_block
+        // Block headers for each channel
+        let s0_0 = if f0 < num_frames { f64_to_pcm16_i64(wf.samples[f0]) } else { 0i64 }
+        pred0 = s0_0
+        if b == 0u64 && f0 + 1u64 < num_frames {
+            let s0_1 = f64_to_pcm16_i64(wf.samples[f0 + 1u64])
+            idx0 = ima_initial_step_index(s0_1 - s0_0, steps)
+        }
+        push_u16_le(mut out, pcm16_i64_to_u16_bits(pred0))
+        out.push(idx0.to_u64().to_u8())
+        out.push(0u8)
+
+        if wf.channels == 2u64 {
+            let s1_0 = if f0 < num_frames { f64_to_pcm16_i64(wf.samples[num_frames + f0]) } else { 0i64 }
+            pred1 = s1_0
+            if b == 0u64 && f0 + 1u64 < num_frames {
+                let s1_1 = f64_to_pcm16_i64(wf.samples[num_frames + f0 + 1u64])
+                idx1 = ima_initial_step_index(s1_1 - s1_0, steps)
+            }
+            push_u16_le(mut out, pcm16_i64_to_u16_bits(pred1))
+            out.push(idx1.to_u64().to_u8())
+            out.push(0u8)
+        }
+
+        // Interleaved 32-bit nibble words (8 nibbles per channel per group, low nibble first)
+        for g in 0..words_per_ch {
+            let base_f = f0 + 1u64 + g * 8u64
+            // Channel 0: 4 bytes = 8 nibbles
+            for byte_i in 0..4u64 {
+                let f_lo = base_f + byte_i * 2u64
+                let f_hi = f_lo + 1u64
+                let v_lo = if f_lo < num_frames { f64_to_pcm16_i64(wf.samples[f_lo]) } else { 0i64 }
+                let v_hi = if f_hi < num_frames { f64_to_pcm16_i64(wf.samples[f_hi]) } else { 0i64 }
+                let n_lo = ima_encode_nibble(v_lo, mut pred0, mut idx0, steps, idx_adj)
+                let n_hi = ima_encode_nibble(v_hi, mut pred0, mut idx0, steps, idx_adj)
+                out.push((n_lo & 0x0Fu8) | ((n_hi & 0x0Fu8) << 4))
+            }
+            if wf.channels == 2u64 {
+                // Channel 1: 4 bytes = 8 nibbles
+                for byte_i in 0..4u64 {
+                    let f_lo = base_f + byte_i * 2u64
+                    let f_hi = f_lo + 1u64
+                    let v_lo = if f_lo < num_frames { f64_to_pcm16_i64(wf.samples[num_frames + f_lo]) } else { 0i64 }
+                    let v_hi = if f_hi < num_frames { f64_to_pcm16_i64(wf.samples[num_frames + f_hi]) } else { 0i64 }
+                    let n_lo = ima_encode_nibble(v_lo, mut pred1, mut idx1, steps, idx_adj)
+                    let n_hi = ima_encode_nibble(v_hi, mut pred1, mut idx1, steps, idx_adj)
+                    out.push((n_lo & 0x0Fu8) | ((n_hi & 0x0Fu8) << 4))
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Decode a 4-bit Microsoft IMA-ADPCM (`0x0011`) RIFF/WAVE stream into a channel-major
+/// `[C, T]` `Waveform`, trimming trailing padded block samples when a `fact` chunk is present.
+pub fn decode_wav_ima_adpcm(bytes: [u8]) -> Waveform fails { bml.core.Error } {
+    if bytes.len() < 48u64 {
+        fail bml.core.Error.InvalidFormat
+    }
+    if bytes[0] != 'R' || bytes[1] != 'I' || bytes[2] != 'F' || bytes[3] != 'F' {
+        fail bml.core.Error.InvalidFormat
+    }
+    let riff_size = bml.core.read_u32_le(bytes, 4u64).to_u64()
+    if riff_size != bytes.len() - 8u64 {
+        fail bml.core.Error.InvalidFormat
+    }
+    if bytes[8] != 'W' || bytes[9] != 'A' || bytes[10] != 'V' || bytes[11] != 'E' {
+        fail bml.core.Error.InvalidFormat
+    }
+
+    let pos: u64 = 12u64
+    let saw_fmt = false
+    let saw_data = false
+    let has_fact = false
+    let fact_samples: u64 = 0u64
+    let channels: u64 = 0u64
+    let sample_rate: u64 = 0u64
+    let block_align: u64 = 0u64
+    let samples_per_block: u64 = 0u64
+    let words_per_ch: u64 = 0u64
+    let data_offset: u64 = 0u64
+    let data_size: u64 = 0u64
+
+    while pos < bytes.len() {
+        if bytes.len() - pos < 8u64 {
+            fail bml.core.Error.InvalidFormat
+        }
+        let c0 = bytes[pos]
+        let c1 = bytes[pos + 1u64]
+        let c2 = bytes[pos + 2u64]
+        let c3 = bytes[pos + 3u64]
+        let chunk_len = bml.core.read_u32_le(bytes, pos + 4u64).to_u64()
+        let body_start = pos + 8u64
+        if chunk_len > bytes.len() - body_start {
+            fail bml.core.Error.InvalidFormat
+        }
+
+        if c0 == 'f' && c1 == 'm' && c2 == 't' && c3 == ' ' {
+            if saw_fmt || saw_data || chunk_len < 20u64 {
+                fail bml.core.Error.InvalidFormat
+            }
+            let tag = read_u16_le(bytes, body_start)
+            let ch = read_u16_le(bytes, body_start + 2u64).to_u64()
+            let sr = bml.core.read_u32_le(bytes, body_start + 4u64).to_u64()
+            let br = bml.core.read_u32_le(bytes, body_start + 8u64).to_u64()
+            let align = read_u16_le(bytes, body_start + 12u64).to_u64()
+            let bits = read_u16_le(bytes, body_start + 14u64).to_u64()
+            let cb_size = read_u16_le(bytes, body_start + 16u64).to_u64()
+            let spb = read_u16_le(bytes, body_start + 18u64).to_u64()
+            if tag != WAV_FMT_IMA_ADPCM || (ch != 1u64 && ch != 2u64) || sr == 0u64 || br == 0u64 || bits != 4u64 || cb_size < 2u64 {
+                fail bml.core.Error.InvalidFormat
+            }
+            if spb < 9u64 || (spb - 1u64) % 8u64 != 0u64 {
+                fail bml.core.Error.InvalidFormat
+            }
+            let wpc = (spb - 1u64) / 8u64
+            let expected_align = ch * 4u64 + ch * wpc * 4u64
+            if align != expected_align {
+                fail bml.core.Error.InvalidFormat
+            }
+            channels = ch
+            sample_rate = sr
+            block_align = align
+            samples_per_block = spb
+            words_per_ch = wpc
+            saw_fmt = true
+        } else if c0 == 'f' && c1 == 'a' && c2 == 'c' && c3 == 't' {
+            if chunk_len < 4u64 {
+                fail bml.core.Error.InvalidFormat
+            }
+            fact_samples = bml.core.read_u32_le(bytes, body_start).to_u64()
+            has_fact = true
+        } else if c0 == 'd' && c1 == 'a' && c2 == 't' && c3 == 'a' {
+            if !saw_fmt || saw_data {
+                fail bml.core.Error.InvalidFormat
+            }
+            if chunk_len == 0u64 || chunk_len % block_align != 0u64 {
+                fail bml.core.Error.InvalidFormat
+            }
+            data_offset = body_start
+            data_size = chunk_len
+            saw_data = true
+        }
+
+        let pad: u64 = if chunk_len % 2u64 == 1u64 && body_start + chunk_len < bytes.len() { 1u64 } else { 0u64 }
+        pos = body_start + chunk_len + pad
+    }
+
+    if !saw_fmt || !saw_data {
+        fail bml.core.Error.InvalidFormat
+    }
+
+    let num_blocks = data_size / block_align
+    let raw_frames = num_blocks * samples_per_block
+    let out_frames = if has_fact {
+        if fact_samples == 0u64 || fact_samples > raw_frames {
+            fail bml.core.Error.InvalidFormat
+        }
+        fact_samples
+    } else {
+        raw_frames
+    }
+
+    let steps_vec = ima_step_table()
+    let idx_adj_vec = ima_index_table()
+    let steps = steps_vec.view_of()
+    let idx_adj = idx_adj_vec.view_of()
+    let samples = std.Vec.filled<f64>(channels * out_frames, 0.0)
+    let inv_scale = 1.0 / 32768.0
+    let cursor = data_offset
+
+    for b in 0..num_blocks {
+        let f0 = b * samples_per_block
+        let pred0 = u16_bits_to_i64(read_u16_le(bytes, cursor))
+        let idx0_u8 = bytes[cursor + 2u64]
+        if idx0_u8 > 88u8 {
+            fail bml.core.Error.InvalidFormat
+        }
+        let idx0 = idx0_u8.to_i64()
+        cursor += 4u64
+        if f0 < out_frames {
+            samples[f0] = pred0.to_f64() * inv_scale
+        }
+
+        let pred1: i64 = 0i64
+        let idx1: i64 = 0i64
+        if channels == 2u64 {
+            pred1 = u16_bits_to_i64(read_u16_le(bytes, cursor))
+            let idx1_u8 = bytes[cursor + 2u64]
+            if idx1_u8 > 88u8 {
+                fail bml.core.Error.InvalidFormat
+            }
+            idx1 = idx1_u8.to_i64()
+            cursor += 4u64
+            if f0 < out_frames {
+                samples[out_frames + f0] = pred1.to_f64() * inv_scale
+            }
+        }
+
+        for g in 0..words_per_ch {
+            let base_f = f0 + 1u64 + g * 8u64
+            for byte_i in 0..4u64 {
+                let packed = bytes[cursor]
+                cursor += 1u64
+                let f_lo = base_f + byte_i * 2u64
+                let f_hi = f_lo + 1u64
+                let s_lo = ima_decode_nibble(packed & 0x0Fu8, mut pred0, mut idx0, steps, idx_adj)
+                let s_hi = ima_decode_nibble((packed >> 4) & 0x0Fu8, mut pred0, mut idx0, steps, idx_adj)
+                if f_lo < out_frames {
+                    samples[f_lo] = s_lo.to_f64() * inv_scale
+                }
+                if f_hi < out_frames {
+                    samples[f_hi] = s_hi.to_f64() * inv_scale
+                }
+            }
+            if channels == 2u64 {
+                for byte_i in 0..4u64 {
+                    let packed = bytes[cursor]
+                    cursor += 1u64
+                    let f_lo = base_f + byte_i * 2u64
+                    let f_hi = f_lo + 1u64
+                    let s_lo = ima_decode_nibble(packed & 0x0Fu8, mut pred1, mut idx1, steps, idx_adj)
+                    let s_hi = ima_decode_nibble((packed >> 4) & 0x0Fu8, mut pred1, mut idx1, steps, idx_adj)
+                    if f_lo < out_frames {
+                        samples[out_frames + f_lo] = s_lo.to_f64() * inv_scale
+                    }
+                    if f_hi < out_frames {
+                        samples[out_frames + f_hi] = s_hi.to_f64() * inv_scale
+                    }
+                }
+            }
+        }
+    }
+
+    Waveform { sample_rate, channels, samples }
+}
+
+// ---------------------------------------------------------------------------
+// 4. RFC 3533 Ogg Bitstream Container + Ogg-FLAC + Ogg-Opus Inspector
+// ---------------------------------------------------------------------------
+
+priv fn ogg_crc32_update(init: u32, bytes: [u8]) -> u32 {
+    let crc = init
+    for b in bytes {
+        crc ^= b.to_u32() << 24
+        for _ in 0..8u64 {
+            if (crc & 0x80000000u32) != 0u32 {
+                crc = (crc << 1) ^ 0x04C11DB7u32
+            } else {
+                crc = crc << 1
+            }
+        }
+    }
+    crc
+}
+
+/// RFC 3533 direct MSB-first Ogg CRC-32 (polynomial `0x04C11DB7`, init `0`, xorout `0`).
+pub fn ogg_crc32(bytes: [u8]) -> u32 {
+    ogg_crc32_update(0u32, bytes)
+}
+
+/// Logical packet within an RFC 3533 Ogg bitstream.
+pub struct OggPacket {
+    pub data: Vec<u8>
+    pub granule_pos: u64
+    pub bos: bool
+    pub eos: bool
+}
+
+priv fn emit_ogg_page(
+    mut out: Vec<u8>,
+    header_type: u8,
+    granule_pos: u64,
+    serial: u32,
+    seq: u32,
+    lacing: [u8],
+    body: [u8],
+) {
+    let page_start = out.len()
+    out.push('O'); out.push('g'); out.push('g'); out.push('S')
+    out.push(0u8)
+    out.push(header_type)
+    bml.core.push_u64_le(mut out, granule_pos)
+    bml.core.push_u32_le(mut out, serial)
+    bml.core.push_u32_le(mut out, seq)
+    // Placeholder CRC-32 at [page_start + 22 .. page_start + 26)
+    let crc_pos = out.len()
+    bml.core.push_u32_le(mut out, 0u32)
+    out.push(lacing.len().to_u8())
+    for l in lacing {
+        out.push(l)
+    }
+    for b in body {
+        out.push(b)
+    }
+    let crc = ogg_crc32(out[page_start..out.len()])
+    out[crc_pos] = (crc & 0xFFu32).to_u8()
+    out[crc_pos + 1u64] = ((crc >> 8) & 0xFFu32).to_u8()
+    out[crc_pos + 2u64] = ((crc >> 16) & 0xFFu32).to_u8()
+    out[crc_pos + 3u64] = ((crc >> 24) & 0xFFu32).to_u8()
+}
+
+/// Mux a sequence of `OggPacket` values into a single logical RFC 3533 Ogg bitstream
+/// with exact 255-byte segment lacing, multi-page continuation splitting, and CRC-32.
+pub fn mux_ogg_packets(serial: u32, packets: [OggPacket]) -> Vec<u8> fails { bml.core.Error } {
+    if packets.is_empty() {
+        fail bml.core.Error.EmptyInput
+    }
+    let out: Vec<u8> = []
+    let seq: u32 = 0u32
+
+    for p_idx in 0..packets.len() {
+        let data = packets[p_idx].data.view_of()
+        let full_segs = data.len() / 255u64
+        let rem_len = data.len() % 255u64
+        let total_segs = full_segs + 1u64
+
+        let seg_offset: u64 = 0u64
+        let byte_offset: u64 = 0u64
+        let is_first_page_of_pkt = true
+
+        while seg_offset < total_segs {
+            let remaining_segs = total_segs - seg_offset
+            let page_segs = if remaining_segs > 255u64 { 255u64 } else { remaining_segs }
+            let finishes_here = (seg_offset + page_segs) == total_segs
+
+            let lacing = std.Vec.with_capacity<u8>(page_segs)
+            let page_body_len: u64 = 0u64
+            for i in 0..page_segs {
+                let global_seg = seg_offset + i
+                let seg_len: u64 = if global_seg < full_segs { 255u64 } else { rem_len }
+                lacing.push(seg_len.to_u8())
+                page_body_len += seg_len
+            }
+
+            let htype: u8 = 0u8
+            if !is_first_page_of_pkt {
+                htype |= OGG_FLAG_CONT
+            }
+            if is_first_page_of_pkt && packets[p_idx].bos {
+                htype |= OGG_FLAG_BOS
+            }
+            if finishes_here && packets[p_idx].eos {
+                htype |= OGG_FLAG_EOS
+            }
+            let gp = if finishes_here { packets[p_idx].granule_pos } else { OGG_NO_GRANULE }
+
+            emit_ogg_page(
+                mut out,
+                htype,
+                gp,
+                serial,
+                seq,
+                lacing.view_of(),
+                data[byte_offset..(byte_offset + page_body_len)],
+            )
+            seq += 1u32
+            seg_offset += page_segs
+            byte_offset += page_body_len
+            is_first_page_of_pkt = false
+        }
+    }
+    out
+}
+
+/// Demux an RFC 3533 Ogg bitstream, verifying `OggS` magic, version `0`, sequence numbers,
+/// continuation flags, and RFC 3533 CRC-32 checksums. Returns `(serial, packets)`.
+pub fn demux_ogg_packets(bytes: [u8]) -> (u32, Vec<OggPacket>) fails { bml.core.Error } {
+    if bytes.is_empty() {
+        fail bml.core.Error.InvalidFormat
+    }
+    let pos: u64 = 0u64
+    let expected_seq: u32 = 0u32
+    let stream_serial: u32 = 0u32
+    let has_serial = false
+    let saw_eos = false
+    let in_packet = false
+    let cur_data: Vec<u8> = []
+    let cur_bos = false
+    let out_packets: Vec<OggPacket> = []
+    let zero_crc: [u8] = [0u8, 0u8, 0u8, 0u8]
+
+    while pos < bytes.len() {
+        if bytes.len() - pos < 27u64 {
+            fail bml.core.Error.InvalidFormat
+        }
+        if bytes[pos] != 'O' || bytes[pos + 1u64] != 'g' || bytes[pos + 2u64] != 'g' || bytes[pos + 3u64] != 'S' {
+            fail bml.core.Error.InvalidFormat
+        }
+        if bytes[pos + 4u64] != 0u8 {
+            fail bml.core.Error.InvalidFormat
+        }
+        let htype = bytes[pos + 5u64]
+        if (htype & 0xF8u8) != 0u8 {
+            fail bml.core.Error.InvalidFormat
+        }
+        let is_cont = (htype & OGG_FLAG_CONT) != 0u8
+        let is_bos = (htype & OGG_FLAG_BOS) != 0u8
+        let is_eos = (htype & OGG_FLAG_EOS) != 0u8
+
+        let granule_pos = bml.core.read_u64_le(bytes, pos + 6u64)
+        let serial = bml.core.read_u32_le(bytes, pos + 14u64)
+        let seq = bml.core.read_u32_le(bytes, pos + 18u64)
+        let stored_crc = bml.core.read_u32_le(bytes, pos + 22u64)
+        let n_segs = bytes[pos + 26u64].to_u64()
+
+        if bytes.len() - pos < 27u64 + n_segs {
+            fail bml.core.Error.InvalidFormat
+        }
+        let body_len: u64 = 0u64
+        let finished_on_page: u64 = 0u64
+        for s_i in 0..n_segs {
+            let sl = bytes[pos + 27u64 + s_i].to_u64()
+            body_len += sl
+            if sl < 255u64 {
+                finished_on_page += 1u64
+            }
+        }
+        let page_len = 27u64 + n_segs + body_len
+        if bytes.len() - pos < page_len {
+            fail bml.core.Error.InvalidFormat
+        }
+
+        // Verify RFC 3533 CRC-32 with bytes [22..26) zeroed.
+        let crc = ogg_crc32_update(0u32, bytes[pos..(pos + 22u64)])
+        crc = ogg_crc32_update(crc, zero_crc)
+        crc = ogg_crc32_update(crc, bytes[(pos + 26u64)..(pos + page_len)])
+        if crc != stored_crc {
+            fail bml.core.Error.InvalidFormat
+        }
+
+        if !has_serial {
+            stream_serial = serial
+            has_serial = true
+            if seq != 0u32 {
+                fail bml.core.Error.InvalidFormat
+            }
+        } else {
+            if serial != stream_serial || seq != expected_seq || is_bos {
+                fail bml.core.Error.InvalidFormat
+            }
+        }
+        if saw_eos {
+            fail bml.core.Error.InvalidFormat
+        }
+        if is_cont != in_packet {
+            fail bml.core.Error.InvalidFormat
+        }
+        expected_seq += 1u32
+
+        let body_cursor = pos + 27u64 + n_segs
+        let finished_idx: u64 = 0u64
+        for s_i in 0..n_segs {
+            let sl = bytes[pos + 27u64 + s_i].to_u64()
+            if !in_packet {
+                in_packet = true
+                cur_data = []
+                cur_bos = is_bos && out_packets.is_empty()
+            }
+            for k in 0..sl {
+                cur_data.push(bytes[body_cursor + k])
+            }
+            body_cursor += sl
+            if sl < 255u64 {
+                finished_idx += 1u64
+                let is_last = finished_idx == finished_on_page
+                let pkt_gp = if is_last { granule_pos } else { OGG_NO_GRANULE }
+                let pkt_eos = is_eos && is_last
+                out_packets.push(OggPacket {
+                    data: move cur_data,
+                    granule_pos: pkt_gp,
+                    bos: cur_bos,
+                    eos: pkt_eos,
+                })
+                cur_data = []
+                cur_bos = false
+                in_packet = false
+            }
+        }
+        if is_eos {
+            if in_packet {
+                fail bml.core.Error.InvalidFormat
+            }
+            saw_eos = true
+        }
+        pos += page_len
+    }
+
+    if in_packet || out_packets.is_empty() {
+        fail bml.core.Error.InvalidFormat
+    }
+    (stream_serial, out_packets)
+}
+
+/// Encode a mono or stereo `Waveform` as an RFC 9639 Ogg-FLAC 1.0 lossless bitstream.
+pub fn encode_ogg_flac(wf: Waveform) -> Vec<u8> fails { bml.core.Error } {
+    let frames = wf.num_frames()
+    let native_flac = encode_flac(wf)?
+    if native_flac.len() < 42u64 {
+        fail bml.core.Error.InvalidFormat
+    }
+    if native_flac[0] != 'f' || native_flac[1] != 'L' || native_flac[2] != 'a' || native_flac[3] != 'C' {
+        fail bml.core.Error.InvalidFormat
+    }
+    let si_hdr = native_flac[4]
+    let si_type = si_hdr & 0x7Fu8
+    let si_len = (native_flac[5].to_u64() << 16)
+        | (native_flac[6].to_u64() << 8)
+        | native_flac[7].to_u64()
+    if si_type != 0u8 || si_len != 34u64 {
+        fail bml.core.Error.InvalidFormat
+    }
+
+    // Walk any additional metadata blocks to find the first audio frame byte offset.
+    let meta_pos: u64 = 4u64
+    let is_last = false
+    while !is_last {
+        if meta_pos + 4u64 > native_flac.len() {
+            fail bml.core.Error.InvalidFormat
+        }
+        let b0 = native_flac[meta_pos]
+        is_last = (b0 & 0x80u8) != 0u8
+        let blen = (native_flac[meta_pos + 1u64].to_u64() << 16)
+            | (native_flac[meta_pos + 2u64].to_u64() << 8)
+            | native_flac[meta_pos + 3u64].to_u64()
+        meta_pos += 4u64 + blen
+        if meta_pos > native_flac.len() {
+            fail bml.core.Error.InvalidFormat
+        }
+    }
+    if meta_pos >= native_flac.len() {
+        fail bml.core.Error.InvalidFormat
+    }
+
+    // RFC 9639 Ogg FLAC 1.0 BOS packet:
+    // [0x7F, 'F','L','A','C', 1, 0, 0, 0, 'f','L','a','C', <38-byte STREAMINFO with last-flag set>]
+    let bos_data = std.Vec.with_capacity<u8>(51u64)
+    bos_data.push(0x7Fu8)
+    bos_data.push('F'); bos_data.push('L'); bos_data.push('A'); bos_data.push('C')
+    bos_data.push(1u8)
+    bos_data.push(0u8)
+    bos_data.push(0u8)
+    bos_data.push(0u8)
+    bos_data.push('f'); bos_data.push('L'); bos_data.push('a'); bos_data.push('C')
+    bos_data.push((si_hdr & 0x7Fu8) | 0x80u8)
+    for i in 5..42u64 {
+        bos_data.push(native_flac[i])
+    }
+
+    let frame_data = native_flac[meta_pos..native_flac.len()].to_vec()
+    let packets: Vec<OggPacket> = []
+    packets.push(OggPacket {
+        data: move bos_data,
+        granule_pos: 0u64,
+        bos: true,
+        eos: false,
+    })
+    packets.push(OggPacket {
+        data: move frame_data,
+        granule_pos: frames,
+        bos: false,
+        eos: true,
+    })
+    mux_ogg_packets(0x464C4143u32, packets.view_of())?
+}
+
+/// Decode an RFC 9639 Ogg-FLAC 1.0 bitstream losslessly into a channel-major `[C, T]` `Waveform`.
+pub fn decode_ogg_flac(bytes: [u8]) -> Waveform fails { bml.core.Error } {
+    let (_serial, packets) = demux_ogg_packets(bytes)?
+    if packets.len() < 2u64 || !packets[0].bos {
+        fail bml.core.Error.InvalidFormat
+    }
+    let p0 = packets[0].data.view_of()
+    if p0.len() != 51u64 {
+        fail bml.core.Error.InvalidFormat
+    }
+    if p0[0] != 0x7Fu8 || p0[1] != 'F' || p0[2] != 'L' || p0[3] != 'A' || p0[4] != 'C' {
+        fail bml.core.Error.InvalidFormat
+    }
+    if p0[5] != 1u8 || p0[6] != 0u8 {
+        fail bml.core.Error.InvalidFormat
+    }
+    if p0[9] != 'f' || p0[10] != 'L' || p0[11] != 'a' || p0[12] != 'C' {
+        fail bml.core.Error.InvalidFormat
+    }
+    let si_type = p0[13] & 0x7Fu8
+    let si_len = (p0[14].to_u64() << 16)
+        | (p0[15].to_u64() << 8)
+        | p0[16].to_u64()
+    if si_type != 0u8 || si_len != 34u64 {
+        fail bml.core.Error.InvalidFormat
+    }
+
+    let native_flac: Vec<u8> = []
+    native_flac.push('f'); native_flac.push('L'); native_flac.push('a'); native_flac.push('C')
+    for i in 13..51u64 {
+        native_flac.push(p0[i])
+    }
+
+    let pkt_cursor: u64 = 1u64
+    let is_last = (p0[13] & 0x80u8) != 0u8
+    while !is_last {
+        if pkt_cursor >= packets.len() {
+            fail bml.core.Error.InvalidFormat
+        }
+        let mp = packets[pkt_cursor].data.view_of()
+        if mp.len() < 4u64 {
+            fail bml.core.Error.InvalidFormat
+        }
+        is_last = (mp[0] & 0x80u8) != 0u8
+        for b in mp {
+            native_flac.push(b)
+        }
+        pkt_cursor += 1u64
+    }
+    if pkt_cursor >= packets.len() {
+        fail bml.core.Error.InvalidFormat
+    }
+    for i in pkt_cursor..packets.len() {
+        for b in packets[i].data {
+            native_flac.push(b)
+        }
+    }
+
+    // Extract STREAMINFO channel count and total_samples to size byte_limit generously.
+    // STREAMINFO payload begins at p0[17]; bytes 12..17 of payload hold SR(20), ch-1(3), bps-1(5), total_samples(36).
+    let ch = ((p0[17u64 + 12u64].to_u64() >> 1) & 0x07u64) + 1u64
+    let total_samples = ((p0[17u64 + 13u64].to_u64() & 0x0Fu64) << 32)
+        | (p0[17u64 + 14u64].to_u64() << 24)
+        | (p0[17u64 + 15u64].to_u64() << 16)
+        | (p0[17u64 + 16u64].to_u64() << 8)
+        | p0[17u64 + 17u64].to_u64()
+    let est_bytes = total_samples.checked_mul(ch * 4u64) ?? 0u64
+    let min_limit: u64 = 64u64 * 1024u64 * 1024u64
+    let byte_limit = if est_bytes > min_limit { est_bytes } else { min_limit }
+    decode_flac(native_flac.view_of(), byte_limit)?
+}
+
+/// Metadata extracted from an RFC 7845 Ogg-Opus stream (`OpusHead`, `OpusTags`, and audio packets).
+pub struct OpusStreamInfo {
+    pub version: u8
+    pub channels: u64
+    pub pre_skip: u64
+    pub input_sample_rate: u64
+    pub output_gain_q8: i64
+    pub mapping_family: u8
+    pub vendor: str
+    pub comments: Vec<str>
+    pub audio_packet_count: u64
+    pub total_granule_pos: u64
+    pub duration_samples_48k: u64
+}
+
+/// Inspect an RFC 7845 Ogg-Opus bitstream, validating `OpusHead` and `OpusTags`,
+/// parsing vendor/comment metadata, and computing 48 kHz duration after pre-skip.
+pub fn inspect_ogg_opus(bytes: [u8]) -> OpusStreamInfo fails { bml.core.Error } {
+    let (_serial, packets) = demux_ogg_packets(bytes)?
+    if packets.len() < 2u64 || !packets[0].bos {
+        fail bml.core.Error.InvalidFormat
+    }
+
+    // Validate packet 0: "OpusHead"
+    let head = packets[0].data.view_of()
+    if head.len() < 19u64 {
+        fail bml.core.Error.InvalidFormat
+    }
+    if head[0] != 'O' || head[1] != 'p' || head[2] != 'u' || head[3] != 's'
+        || head[4] != 'H' || head[5] != 'e' || head[6] != 'a' || head[7] != 'd'
+    {
+        fail bml.core.Error.InvalidFormat
+    }
+    let version = head[8]
+    if version != 1u8 {
+        fail bml.core.Error.InvalidFormat
+    }
+    let channels = head[9].to_u64()
+    if channels == 0u64 {
+        fail bml.core.Error.InvalidFormat
+    }
+    let pre_skip = read_u16_le(head, 10u64).to_u64()
+    let input_sample_rate = bml.core.read_u32_le(head, 12u64).to_u64()
+    let output_gain_q8 = u16_bits_to_i64(read_u16_le(head, 16u64))
+    let mapping_family = head[18]
+    if mapping_family > 0u8 {
+        if head.len() < 21u64 + channels {
+            fail bml.core.Error.InvalidFormat
+        }
+        let stream_count = head[19]
+        let coupled_count = head[20]
+        if stream_count == 0u8 || coupled_count > stream_count {
+            fail bml.core.Error.InvalidFormat
+        }
+    }
+
+    // Validate and parse packet 1: "OpusTags"
+    let tags = packets[1].data.view_of()
+    if tags.len() < 16u64 {
+        fail bml.core.Error.InvalidFormat
+    }
+    if tags[0] != 'O' || tags[1] != 'p' || tags[2] != 'u' || tags[3] != 's'
+        || tags[4] != 'T' || tags[5] != 'a' || tags[6] != 'g' || tags[7] != 's'
+    {
+        fail bml.core.Error.InvalidFormat
+    }
+    let vendor_len = bml.core.read_u32_le(tags, 8u64).to_u64()
+    if vendor_len > tags.len() - 12u64 {
+        fail bml.core.Error.InvalidFormat
+    }
+    let vendor = decode_utf8_strict(tags[12u64..(12u64 + vendor_len)])?
+    let cursor = 12u64 + vendor_len
+    if cursor + 4u64 > tags.len() {
+        fail bml.core.Error.InvalidFormat
+    }
+    let comment_count = bml.core.read_u32_le(tags, cursor).to_u64()
+    cursor += 4u64
+
+    let comments: Vec<str> = []
+    for _ in 0..comment_count {
+        if cursor + 4u64 > tags.len() {
+            fail bml.core.Error.InvalidFormat
+        }
+        let clen = bml.core.read_u32_le(tags, cursor).to_u64()
+        cursor += 4u64
+        if clen > tags.len() - cursor {
+            fail bml.core.Error.InvalidFormat
+        }
+        let comment = decode_utf8_strict(tags[cursor..(cursor + clen)])?
+        comments.push(comment)
+        cursor += clen
+    }
+
+    let audio_packet_count = packets.len() - 2u64
+    let total_granule_pos: u64 = 0u64
+    for i in 2..packets.len() {
+        let gp = packets[i].granule_pos
+        if gp != OGG_NO_GRANULE && gp > total_granule_pos {
+            total_granule_pos = gp
+        }
+    }
+    let duration_samples_48k = if total_granule_pos > pre_skip {
+        total_granule_pos - pre_skip
+    } else {
+        0u64
+    }
+
+    OpusStreamInfo {
+        version,
+        channels,
+        pre_skip,
+        input_sample_rate,
+        output_gain_q8,
+        mapping_family,
+        vendor,
+        comments,
+        audio_packet_count,
+        total_granule_pos,
+        duration_samples_48k,
+    }
+}

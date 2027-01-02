@@ -1,0 +1,384 @@
+namespace bml.audio
+
+priv fn cc_approx_eq(a: f64, b: f64, tol: f64) -> bool {
+    (a - b).abs() <= tol
+}
+
+priv fn make_cc_sine(sr: u64, ch: u64, frames: u64, amp: f64) -> Waveform fails { bml.core.Error } {
+    let samples = std.Vec.with_capacity<f64>(ch * frames)
+    for c in 0..ch {
+        let freq = if c == 0u64 { 440.0 } else { 660.0 }
+        for t in 0..frames {
+            let phase = 6.28318530717958647692 * freq * t.to_f64() / sr.to_f64()
+            samples.push(amp * phase.sin())
+        }
+    }
+    Waveform.new(sr, ch, samples)?
+}
+
+priv fn snr_db(reference: [f64], reconstructed: [f64]) -> f64 {
+    let sig_pow: f64 = 0.0
+    let err_pow: f64 = 0.0
+    for i in 0..reference.len() {
+        let r = reference[i]
+        let d = r - reconstructed[i]
+        sig_pow += r * r
+        err_pow += d * d
+    }
+    if err_pow <= 0.0 {
+        120.0
+    } else {
+        10.0 * (sig_pow / err_pow).ln() / 2.30258509299404568402
+    }
+}
+
+priv fn build_opus_head(
+    version: u8,
+    channels: u8,
+    pre_skip: u32,
+    input_sr: u32,
+    gain_q8: i64,
+    mapping_family: u8,
+) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str("OpusHead") { out.push(b) }
+    out.push(version)
+    out.push(channels)
+    push_u16_le(mut out, pre_skip)
+    bml.core.push_u32_le(mut out, input_sr)
+    push_u16_le(mut out, pcm16_i64_to_u16_bits(gain_q8))
+    out.push(mapping_family)
+    if mapping_family > 0u8 {
+        out.push(channels)
+        out.push(0u8)
+        for c in 0..channels.to_u64() {
+            out.push(c.to_u8())
+        }
+    }
+    out
+}
+
+priv fn build_opus_tags(vendor: str, comments: [str]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str("OpusTags") { out.push(b) }
+    let vb = std.bytes.of_str(vendor)
+    bml.core.push_u32_le(mut out, vb.len().to_u32())
+    for b in vb { out.push(b) }
+    bml.core.push_u32_le(mut out, comments.len().to_u32())
+    for c in comments {
+        let cb = std.bytes.of_str(c)
+        bml.core.push_u32_le(mut out, cb.len().to_u32())
+        for b in cb { out.push(b) }
+    }
+    out
+}
+
+test "mu_law_encode and mu_law_decode analytical values and round-trip accuracy" {
+    let anchors: Vec<f64> = [-1.0, 0.0, 1.0, -0.5, 0.25, 0.75]
+    let wf = Waveform.new(16000u64, 1u64, anchors)?
+    let codes = mu_law_encode(wf, 256u64)?
+    assert codes.len() == 6u64
+    assert codes[0] == 0i64
+    assert codes[1] == 128i64
+    assert codes[2] == 255i64
+    assert codes[3] == 16i64
+    assert codes[4] == 223i64
+    assert codes[5] == 248i64
+
+    let dec = mu_law_decode(codes.view_of(), 16000u64, 1u64, 256u64)?
+    assert dec.sample_rate == 16000u64 && dec.channels == 1u64 && dec.num_frames() == 6u64
+    assert cc_approx_eq(dec.samples[0], -1.0, 1e-12)
+    assert cc_approx_eq(dec.samples[1], 0.00008621, 1e-6)
+    assert cc_approx_eq(dec.samples[2], 1.0, 1e-12)
+    assert cc_approx_eq(dec.samples[3], -0.49667663, 1e-6)
+    assert cc_approx_eq(dec.samples[4], 0.24569809, 1e-6)
+    assert cc_approx_eq(dec.samples[5], 0.73650634, 1e-6)
+    for i in 0..anchors.len() {
+        assert cc_approx_eq(dec.samples[i], anchors[i], 0.02)
+    }
+
+    // Continuous ramp across [-0.95, 0.95] round-trips within < 0.02 everywhere.
+    let ramp = std.Vec.with_capacity<f64>(191u64)
+    for k in 0..191u64 {
+        ramp.push(-0.95 + 0.01 * k.to_f64())
+    }
+    let ramp_wf = Waveform.new(8000u64, 1u64, ramp)?
+    let ramp_codes = mu_law_encode(ramp_wf, 256u64)?
+    let ramp_dec = mu_law_decode(ramp_codes.view_of(), 8000u64, 1u64, 256u64)?
+    for k in 0..ramp.len() {
+        assert (ramp_dec.samples[k] - ramp[k]).abs() < 0.02
+    }
+
+    // Rejects invalid quantization_channels < 2 and out-of-range codes.
+    let bad_q = try {
+        let _ = mu_law_encode(wf, 1u64)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: ERR_WAV_CONFIG } => true
+        err => fail err
+    }
+    assert bad_q
+
+    let bad_code = try {
+        let _ = mu_law_decode([0i64, 256i64], 8000u64, 1u64, 256u64)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: ERR_WAV_CONFIG } => true
+        err => fail err
+    }
+    assert bad_code
+}
+
+test "ITU-T G.711 A-law and mu-law 256-codeword bijection, monotonicity, and WAV round-trips" {
+    // Known ITU-T G.711 anchor values: A-law 0 -> 0xD5 -> +8; mu-law 0 -> 0xFF -> 0.
+    assert g711_alaw_encode_i16(0i16) == 0xD5u8
+    assert g711_alaw_decode_i16(0xD5u8) == 8i16
+    assert g711_ulaw_encode_i16(0i16) == 0xFFu8
+    assert g711_ulaw_decode_i16(0xFFu8) == 0i16
+
+    // A-law: exact bijection across all 256 codewords and strict monotonicity on signed linear values.
+    let prev_neg_a: i64 = -40000i64
+    for raw in 0..128u64 {
+        let code = ((127u64 - raw) ^ 0x55u64).to_u8()
+        let decoded = g711_alaw_decode_i16(code)
+        assert g711_alaw_encode_i16(decoded) == code
+        let val = decoded.to_i64()
+        assert val < 0i64 && val > prev_neg_a
+        prev_neg_a = val
+    }
+    let prev_pos_a: i64 = 0i64
+    for raw in 0..128u64 {
+        let code = ((128u64 + raw) ^ 0x55u64).to_u8()
+        let decoded = g711_alaw_decode_i16(code)
+        assert g711_alaw_encode_i16(decoded) == code
+        let val = decoded.to_i64()
+        assert val > prev_pos_a
+        prev_pos_a = val
+    }
+
+    // mu-law: 255-codeword exact bijection (0x7F and 0xFF both decode to 0) and strict monotonicity.
+    let prev_neg_u: i64 = -40000i64
+    for c in 0..128u64 {
+        let code = c.to_u8()
+        let decoded = g711_ulaw_decode_i16(code)
+        let re_enc = g711_ulaw_encode_i16(decoded)
+        if code == 0x7Fu8 {
+            assert decoded.to_i64() == 0i64
+            assert re_enc == 0xFFu8
+        } else {
+            assert re_enc == code
+        }
+        let val = decoded.to_i64()
+        assert val > prev_neg_u
+        prev_neg_u = val
+    }
+    let prev_pos_u: i64 = -1i64
+    for k in 0..128u64 {
+        let code = (255u64 - k).to_u8()
+        let decoded = g711_ulaw_decode_i16(code)
+        assert g711_ulaw_encode_i16(decoded) == code
+        let val = decoded.to_i64()
+        assert val > prev_pos_u
+        prev_pos_u = val
+    }
+
+    // Mono (odd frame count tests RIFF pad byte) and stereo WAV round-trips for A-law (0x0006) & mu-law (0x0007).
+    let mono = make_cc_sine(8000u64, 1u64, 513u64, 0.7)?
+    let stereo = make_cc_sine(16000u64, 2u64, 512u64, 0.7)?
+
+    let alaw_m = encode_wav_g711(mono, .ALaw)?
+    assert read_u16_le(alaw_m.view_of(), 20u64) == 0x0006u32
+    let dec_alaw_m = decode_wav_g711(alaw_m.view_of())?
+    assert dec_alaw_m.sample_rate == 8000u64 && dec_alaw_m.channels == 1u64 && dec_alaw_m.num_frames() == 513u64
+    assert snr_db(mono.samples.view_of(), dec_alaw_m.samples.view_of()) > 35.0
+
+    let ulaw_m = encode_wav_g711(mono, .MuLaw)?
+    assert read_u16_le(ulaw_m.view_of(), 20u64) == 0x0007u32
+    let dec_ulaw_m = decode_wav_g711(ulaw_m.view_of())?
+    assert dec_ulaw_m.sample_rate == 8000u64 && dec_ulaw_m.channels == 1u64 && dec_ulaw_m.num_frames() == 513u64
+    assert snr_db(mono.samples.view_of(), dec_ulaw_m.samples.view_of()) > 35.0
+
+    let alaw_s = encode_wav_g711(stereo, .ALaw)?
+    let dec_alaw_s = decode_wav_g711(alaw_s.view_of())?
+    assert dec_alaw_s.sample_rate == 16000u64 && dec_alaw_s.channels == 2u64 && dec_alaw_s.num_frames() == 512u64
+    assert snr_db(stereo.samples.view_of(), dec_alaw_s.samples.view_of()) > 35.0
+
+    let ulaw_s = encode_wav_g711(stereo, .MuLaw)?
+    let dec_ulaw_s = decode_wav_g711(ulaw_s.view_of())?
+    assert dec_ulaw_s.sample_rate == 16000u64 && dec_ulaw_s.channels == 2u64 && dec_ulaw_s.num_frames() == 512u64
+    assert snr_db(stereo.samples.view_of(), dec_ulaw_s.samples.view_of()) > 35.0
+}
+
+test "4-bit IMA-ADPCM mono and stereo WAV 4:1 compression round-trip and fact trimming" {
+    // Non-multiple of samples_per_block (1500 frames with spb = 505) exercises fact-chunk trimming.
+    let mono = make_cc_sine(16000u64, 1u64, 1500u64, 0.7)?
+    let pcm_m = encode_wav_pcm16(mono)?
+    let ima_m = encode_wav_ima_adpcm(mono, 505u64)?
+    assert read_u16_le(ima_m.view_of(), 20u64) == 0x0011u32
+    assert ima_m.len() * 3u64 < pcm_m.len()
+
+    let dec_m = decode_wav_ima_adpcm(ima_m.view_of())?
+    assert dec_m.sample_rate == 16000u64 && dec_m.channels == 1u64 && dec_m.num_frames() == 1500u64
+    assert snr_db(mono.samples.view_of(), dec_m.samples.view_of()) > 30.0
+
+    let stereo = make_cc_sine(16000u64, 2u64, 1500u64, 0.7)?
+    let pcm_s = encode_wav_pcm16(stereo)?
+    let ima_s = encode_wav_ima_adpcm(stereo, 505u64)?
+    assert ima_s.len() * 3u64 < pcm_s.len()
+
+    let dec_s = decode_wav_ima_adpcm(ima_s.view_of())?
+    assert dec_s.sample_rate == 16000u64 && dec_s.channels == 2u64 && dec_s.num_frames() == 1500u64
+    assert snr_db(stereo.samples.view_of(), dec_s.samples.view_of()) > 30.0
+
+    // Rejects invalid samples_per_block (not 1 mod 8).
+    let bad_spb = try {
+        let _ = encode_wav_ima_adpcm(mono, 500u64)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: ERR_WAV_CONFIG } => true
+        err => fail err
+    }
+    assert bad_spb
+}
+
+test "RFC 3533 OggS multi-page continued, 255-byte boundary, 0-byte mux/demux and CRC tamper check" {
+    // RFC 3533 Ogg CRC-32 differs from reflected IEEE CRC-32 (bml.core.crc32).
+    let probe_bytes = std.bytes.of_str("123456789")
+    assert ogg_crc32(probe_bytes.view_of()) == 0x89A1897Fu32
+    assert ogg_crc32(probe_bytes.view_of()) != bml.core.crc32(probe_bytes.view_of())
+
+    let big_len: u64 = 70000u64
+    let big = std.Vec.with_capacity<u8>(big_len)
+    for i in 0..big_len {
+        big.push(((i * 31u64 + 7u64) & 0xFFu64).to_u8())
+    }
+    let exact255 = std.Vec.with_capacity<u8>(255u64)
+    for i in 0..255u64 {
+        exact255.push((i ^ 0xA5u64).to_u8())
+    }
+    let empty_pkt: Vec<u8> = []
+
+    let packets: Vec<OggPacket> = []
+    packets.push(OggPacket { data: big.clone(), granule_pos: 48000u64, bos: true, eos: false })
+    packets.push(OggPacket { data: exact255.clone(), granule_pos: 96000u64, bos: false, eos: false })
+    packets.push(OggPacket { data: move empty_pkt, granule_pos: 96000u64, bos: false, eos: true })
+
+    let ogg = mux_ogg_packets(0x12345678u32, packets.view_of())?
+    assert ogg[0] == 'O' && ogg[1] == 'g' && ogg[2] == 'g' && ogg[3] == 'S'
+
+    let (serial, decoded) = demux_ogg_packets(ogg.view_of())?
+    assert serial == 0x12345678u32
+    assert decoded.len() == 3u64
+    assert decoded[0].bos && !decoded[0].eos && decoded[0].granule_pos == 48000u64
+    assert decoded[0].data.len() == big_len
+    for i in 0..big_len {
+        assert decoded[0].data[i] == big[i]
+    }
+    assert !decoded[1].bos && !decoded[1].eos && decoded[1].granule_pos == 96000u64
+    assert decoded[1].data.len() == 255u64
+    for i in 0..255u64 {
+        assert decoded[1].data[i] == exact255[i]
+    }
+    assert !decoded[2].bos && decoded[2].eos && decoded[2].granule_pos == 96000u64
+    assert decoded[2].data.is_empty()
+
+    // Single-bit CRC-32 tamper in payload must be rejected with InvalidFormat.
+    let tampered = ogg.clone()
+    tampered[500u64] ^= 0x01u8
+    let rejected = try {
+        let _ = demux_ogg_packets(tampered.view_of())?
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true
+        err => fail err
+    }
+    assert rejected
+}
+
+test "RFC 9639 Ogg-FLAC mono and stereo lossless round-trip" {
+    let tol = 1.0 / 32767.0
+
+    let mono = make_cc_sine(16000u64, 1u64, 2048u64, 0.6)?
+    let ogg_m = encode_ogg_flac(mono)?
+    assert ogg_m[0] == 'O' && ogg_m[1] == 'g' && ogg_m[2] == 'g' && ogg_m[3] == 'S'
+    let dec_m = decode_ogg_flac(ogg_m.view_of())?
+    assert dec_m.sample_rate == 16000u64 && dec_m.channels == 1u64 && dec_m.num_frames() == 2048u64
+    let max_err_m: f64 = 0.0
+    for i in 0..mono.samples.len() {
+        let err = (dec_m.samples[i] - mono.samples[i]).abs()
+        if err > max_err_m { max_err_m = err }
+    }
+    assert max_err_m < tol
+
+    let stereo = make_cc_sine(16000u64, 2u64, 1024u64, 0.6)?
+    let ogg_s = encode_ogg_flac(stereo)?
+    let dec_s = decode_ogg_flac(ogg_s.view_of())?
+    assert dec_s.sample_rate == 16000u64 && dec_s.channels == 2u64 && dec_s.num_frames() == 1024u64
+    let max_err_s: f64 = 0.0
+    for i in 0..stereo.samples.len() {
+        let err = (dec_s.samples[i] - stereo.samples[i]).abs()
+        if err > max_err_s { max_err_s = err }
+    }
+    assert max_err_s < tol
+}
+
+test "RFC 7845 Ogg-Opus inspection, comments, pre-skip duration, and invalid header rejection" {
+    let head = build_opus_head(1u8, 2u8, 312u32, 48000u32, -256i64, 0u8)
+    let tags = build_opus_tags("libopus 1.5", ["TITLE=Test Tone", "ARTIST=BML"])
+    let audio0: Vec<u8> = [0xFCu8, 0xFFu8, 0xFEu8]
+    let audio1: Vec<u8> = [0xFCu8, 0x01u8, 0x02u8, 0x03u8]
+
+    let pkts: Vec<OggPacket> = []
+    pkts.push(OggPacket { data: move head, granule_pos: 0u64, bos: true, eos: false })
+    pkts.push(OggPacket { data: move tags, granule_pos: 0u64, bos: false, eos: false })
+    pkts.push(OggPacket { data: move audio0, granule_pos: 960u64, bos: false, eos: false })
+    pkts.push(OggPacket { data: move audio1, granule_pos: 1920u64, bos: false, eos: true })
+
+    let stream = mux_ogg_packets(0x0B050001u32, pkts.view_of())?
+    let info = inspect_ogg_opus(stream.view_of())?
+    assert info.version == 1u8
+    assert info.channels == 2u64
+    assert info.pre_skip == 312u64
+    assert info.input_sample_rate == 48000u64
+    assert info.output_gain_q8 == -256i64
+    assert info.mapping_family == 0u8
+    assert info.vendor == "libopus 1.5"
+    assert info.comments.len() == 2u64
+    assert info.comments[0] == "TITLE=Test Tone"
+    assert info.comments[1] == "ARTIST=BML"
+    assert info.audio_packet_count == 2u64
+    assert info.total_granule_pos == 1920u64
+    assert info.duration_samples_48k == 1608u64
+
+    // Rejects invalid OpusHead version (version = 2).
+    let bad_ver_head = build_opus_head(2u8, 1u8, 0u32, 48000u32, 0i64, 0u8)
+    let bad_ver_tags = build_opus_tags("libopus", [])
+    let bad_ver_pkts: Vec<OggPacket> = []
+    bad_ver_pkts.push(OggPacket { data: move bad_ver_head, granule_pos: 0u64, bos: true, eos: false })
+    bad_ver_pkts.push(OggPacket { data: move bad_ver_tags, granule_pos: 0u64, bos: false, eos: true })
+    let bad_ver_ogg = mux_ogg_packets(1u32, bad_ver_pkts.view_of())?
+    let ver_rejected = try {
+        let _ = inspect_ogg_opus(bad_ver_ogg.view_of())?
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true
+        err => fail err
+    }
+    assert ver_rejected
+
+    // Rejects invalid magic ("NotOpus!").
+    let bad_magic: Vec<u8> = std.bytes.of_str("NotOpus!01234567890")
+    let bad_magic_tags = build_opus_tags("libopus", [])
+    let bad_magic_pkts: Vec<OggPacket> = []
+    bad_magic_pkts.push(OggPacket { data: move bad_magic, granule_pos: 0u64, bos: true, eos: false })
+    bad_magic_pkts.push(OggPacket { data: move bad_magic_tags, granule_pos: 0u64, bos: false, eos: true })
+    let bad_magic_ogg = mux_ogg_packets(2u32, bad_magic_pkts.view_of())?
+    let magic_rejected = try {
+        let _ = inspect_ogg_opus(bad_magic_ogg.view_of())?
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true
+        err => fail err
+    }
+    assert magic_rejected
+}
