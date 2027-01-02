@@ -8,9 +8,69 @@ namespace bml.serve
 //    formatting + stop handling), `/v1/embeddings` (array & single-string input,
 //    L2 unit norm), `/mcp`, and error status codes.
 // 3. `State.from_gguf_quant` parity against dense `State.from_gguf`.
+// 4. OpenAI SSE streaming (`"stream": true`) on `/v1/chat/completions` and `/v1/completions`
+//    parsed with `http.SseParser`, matching non-streaming output bit-for-bit including stop
+//    string holdback and `temperature = 1.0`.
+// 5. `State.apply_lora_bytes` (and `State.from_gguf_with_lora` / `State.from_gguf_quant_with_lora`)
+//    shifting logits identically across dense and quantized backends and rejecting corrupted `BMLR`.
+// 6. `POST /v1/tokenize` round-trip and `400` invalid JSON handling.
 
 priv fn resp_body_str(r: http.Response) -> str {
     std.text.from_utf8_slice(r.body.as_bytes()) ?? ""
+}
+
+priv fn parse_sse_events(raw: [u8]) -> Vec<http.SseEvent> fails { http.BadReply } {
+    let parser = http.SseParser.new()
+    let events: Vec<http.SseEvent> = []
+    let at: u64 = 0u64
+    loop {
+        let .Some(ev) = parser.step(raw, mut at)? else { break }
+        events.push(ev)
+    }
+    assert at == raw.len()
+    events
+}
+
+priv fn max_abs_diff_f64(a: [f64], b: [f64]) -> f64 {
+    assert a.len() == b.len()
+    let best: f64 = 0.0
+    for i in 0..a.len() {
+        let d = abs_f64(a[i] - b[i])
+        if d > best {
+            best = d
+        }
+    }
+    best
+}
+
+priv fn make_demo_lora_entry(
+    name: str,
+    in_features: u64,
+    out_features: u64,
+    rank: u64,
+    alpha: f64,
+    seed: u64,
+) -> bml.llm.LoraWeightEntry {
+    let rng = bml.core.SplitMix64.new(seed)
+    let lora_a = std.Vec.with_capacity<f64>(in_features * rank)
+    for _ in 0..(in_features * rank) {
+        lora_a.push((2.0 * rng.next_f64() - 1.0) * 0.4)
+    }
+    let lora_b = std.Vec.with_capacity<f64>(rank * out_features)
+    for _ in 0..(rank * out_features) {
+        lora_b.push((2.0 * rng.next_f64() - 1.0) * 0.4)
+    }
+    bml.llm.LoraWeightEntry {
+        name: name.clone(),
+        in_features,
+        out_features,
+        rank,
+        alpha,
+        scale: alpha / rank.to_f64(),
+        dropout_p: 0.0,
+        lora_a: move lora_a,
+        lora_b: move lora_b,
+    }
 }
 
 priv fn vec_l2_norm(xs: [f64]) -> f64 {
@@ -388,6 +448,333 @@ test "State.from_gguf_quant matches dense State.from_gguf on chat, completions, 
             for k in 0..emb_d.len() {
                 assert abs_f64(er.data[0].embedding[k] - emb_d[k]) < 1.0e-5
             }
+        }
+    }
+}
+
+test "OpenAI SSE streaming on /v1/chat/completions and /v1/completions parses via http.SseParser and matches non-streaming" {
+    provide { std.sys.Host } {
+        let st = State.demo()?
+        let shared = std.sync.Shared.new_mutex<State>(move st)
+        defer std.sync.Shared.release_mutex(move shared)
+        provide { BmlServeApp(shared), http.Call.Loopback } {
+            // 1. Non-streaming vs streaming greedy on /v1/completions
+            let r_comp_plain = http.call(
+                .Post,
+                "/v1/completions",
+                "Content-Type: application/json\r\n",
+                r#"{"prompt":"hello world","max_tokens":6,"temperature":0.0}"#,
+            )
+            assert r_comp_plain.status == 200u16
+            let cr_plain = std.json.decode<CompletionResponse>(resp_body_str(r_comp_plain))?
+
+            let r_comp_sse = http.call(
+                .Post,
+                "/v1/completions",
+                "Content-Type: application/json\r\n",
+                r#"{"prompt":"hello world","max_tokens":6,"temperature":0.0,"stream":true}"#,
+            )
+            assert r_comp_sse.status == 200u16
+            assert r_comp_sse.header("Content-Type") == .Some("text/event-stream; charset=utf-8")
+            assert r_comp_sse.header("Cache-Control") == .Some("no-cache")
+            let comp_events = parse_sse_events(r_comp_sse.body.as_bytes())?
+            assert comp_events.len() >= 2u64
+            assert comp_events[comp_events.len() - 1u64].data == "[DONE]"
+            let comp_concat = ""
+            let comp_finish: Option<str> = .None
+            let n_comp_chunks = comp_events.len() - 1u64
+            for i in 0..n_comp_chunks {
+                let chunk = std.json.decode<CompletionStreamChunk>(comp_events[i].data)?
+                assert chunk.object == "text_completion"
+                assert chunk.model == "bml-demo-llama"
+                assert chunk.choices.len() == 1u64
+                assert chunk.choices[0].index == 0u64
+                if i + 1u64 < n_comp_chunks {
+                    assert chunk.choices[0].finish_reason is .None
+                    assert !chunk.choices[0].text.is_empty()
+                    comp_concat.push(chunk.choices[0].text)
+                } else {
+                    assert chunk.choices[0].text == ""
+                    comp_finish = match chunk.choices[0].finish_reason {
+                        .Some(s) => .Some(s.clone()),
+                        .None => .None,
+                    }
+                }
+            }
+            assert comp_concat == cr_plain.choices[0].text
+            assert comp_finish == .Some(cr_plain.choices[0].finish_reason.clone())
+
+            // 2. Non-streaming vs streaming greedy on /v1/chat/completions
+            let r_chat_plain = http.call(
+                .Post,
+                "/v1/chat/completions",
+                "Content-Type: application/json\r\n",
+                r#"{"messages":[{"role":"user","content":"hello"}],"max_tokens":6,"temperature":0.0}"#,
+            )
+            assert r_chat_plain.status == 200u16
+            let ch_plain = std.json.decode<ChatCompletionResponse>(resp_body_str(r_chat_plain))?
+
+            let r_chat_sse = http.call(
+                .Post,
+                "/v1/chat/completions",
+                "Content-Type: application/json\r\n",
+                r#"{"messages":[{"role":"user","content":"hello"}],"max_tokens":6,"temperature":0.0,"stream":true}"#,
+            )
+            assert r_chat_sse.status == 200u16
+            assert r_chat_sse.header("Content-Type") == .Some("text/event-stream; charset=utf-8")
+            assert r_chat_sse.header("Cache-Control") == .Some("no-cache")
+            let chat_events = parse_sse_events(r_chat_sse.body.as_bytes())?
+            assert chat_events.len() >= 3u64
+            assert chat_events[chat_events.len() - 1u64].data == "[DONE]"
+            let n_chat_chunks = chat_events.len() - 1u64
+            let init_chunk = std.json.decode<ChatCompletionStreamChunk>(chat_events[0].data)?
+            assert init_chunk.object == "chat.completion.chunk"
+            assert init_chunk.model == "bml-demo-llama"
+            assert init_chunk.choices.len() == 1u64
+            assert init_chunk.choices[0].delta.role == .Some("assistant")
+            assert init_chunk.choices[0].delta.content == .Some("")
+            assert init_chunk.choices[0].finish_reason is .None
+
+            let chat_concat = ""
+            for i in 1..(n_chat_chunks - 1u64) {
+                let chunk = std.json.decode<ChatCompletionStreamChunk>(chat_events[i].data)?
+                assert chunk.object == "chat.completion.chunk"
+                assert chunk.choices.len() == 1u64
+                assert chunk.choices[0].delta.role is .None
+                assert chunk.choices[0].finish_reason is .None
+                if chunk.choices[0].delta.content is .Some(part) {
+                    assert !part.is_empty()
+                    chat_concat.push(part)
+                } else {
+                    assert false
+                }
+            }
+            let end_chunk = std.json.decode<ChatCompletionStreamChunk>(chat_events[n_chat_chunks - 1u64].data)?
+            assert end_chunk.object == "chat.completion.chunk"
+            assert end_chunk.choices.len() == 1u64
+            assert end_chunk.choices[0].delta.role is .None
+            assert end_chunk.choices[0].delta.content is .None
+            assert end_chunk.choices[0].finish_reason == .Some(ch_plain.choices[0].finish_reason.clone())
+            assert chat_concat == ch_plain.choices[0].message.content
+
+            // 3. Stop-string holdback on SSE streaming never leaks stop string and sets finish_reason == "stop"
+            let full_txt = cr_plain.choices[0].text
+            let fb = std.bytes.of_str(full_txt)
+            if fb.len() >= 2u64 {
+                let cut = fb.len() / 2u64
+                while cut < fb.len() && (fb[cut] & 0xc0u8) == 0x80u8 {
+                    cut += 1u64
+                }
+                let stop_piece = if cut < fb.len() {
+                    std.text.from_utf8_slice(fb[cut..fb.len()]) ?? full_txt.clone()
+                } else {
+                    full_txt.clone()
+                }
+                let stop_plain_req = CompletionRequest {
+                    prompt: "hello world",
+                    max_tokens: .Some(6u64),
+                    temperature: .Some(0.0),
+                    stop: .Some([stop_piece.clone()]),
+                    stream: .Some(false),
+                }
+                let r_sp = http.call(
+                    .Post,
+                    "/v1/completions",
+                    "Content-Type: application/json\r\n",
+                    std.json.encode<CompletionRequest>(stop_plain_req),
+                )
+                assert r_sp.status == 200u16
+                let cr_sp = std.json.decode<CompletionResponse>(resp_body_str(r_sp))?
+                assert cr_sp.choices[0].finish_reason == "stop"
+
+                let stop_sse_req = CompletionRequest {
+                    prompt: "hello world",
+                    max_tokens: .Some(6u64),
+                    temperature: .Some(0.0),
+                    stop: .Some([stop_piece.clone()]),
+                    stream: .Some(true),
+                }
+                let r_ss = http.call(
+                    .Post,
+                    "/v1/completions",
+                    "Content-Type: application/json\r\n",
+                    std.json.encode<CompletionRequest>(stop_sse_req),
+                )
+                assert r_ss.status == 200u16
+                let sp_events = parse_sse_events(r_ss.body.as_bytes())?
+                assert sp_events[sp_events.len() - 1u64].data == "[DONE]"
+                let sp_concat = ""
+                let sp_finish: Option<str> = .None
+                let n_sp = sp_events.len() - 1u64
+                for i in 0..n_sp {
+                    let c = std.json.decode<CompletionStreamChunk>(sp_events[i].data)?
+                    if i + 1u64 < n_sp {
+                        sp_concat.push(c.choices[0].text)
+                    } else {
+                        sp_finish = match c.choices[0].finish_reason {
+                            .Some(s) => .Some(s.clone()),
+                            .None => .None,
+                        }
+                    }
+                }
+                assert sp_finish == .Some("stop")
+                assert sp_concat == cr_sp.choices[0].text
+                assert !sp_concat.contains(stop_piece)
+            }
+
+            // 4. Stochastic temperature = 1.0 SSE streaming on /v1/chat/completions matches non-streaming with same seed
+            let r_stoch_plain = http.call(
+                .Post,
+                "/v1/chat/completions",
+                "Content-Type: application/json\r\n",
+                r#"{"messages":[{"role":"user","content":"hello"}],"max_tokens":5,"temperature":1.0,"seed":19}"#,
+            )
+            assert r_stoch_plain.status == 200u16
+            let ch_stoch = std.json.decode<ChatCompletionResponse>(resp_body_str(r_stoch_plain))?
+
+            let r_stoch_sse = http.call(
+                .Post,
+                "/v1/chat/completions",
+                "Content-Type: application/json\r\n",
+                r#"{"messages":[{"role":"user","content":"hello"}],"max_tokens":5,"temperature":1.0,"seed":19,"stream":true}"#,
+            )
+            assert r_stoch_sse.status == 200u16
+            let st_events = parse_sse_events(r_stoch_sse.body.as_bytes())?
+            assert st_events[st_events.len() - 1u64].data == "[DONE]"
+            let st_concat = ""
+            let n_st = st_events.len() - 1u64
+            for i in 1..(n_st - 1u64) {
+                let c = std.json.decode<ChatCompletionStreamChunk>(st_events[i].data)?
+                if c.choices[0].delta.content is .Some(part) {
+                    st_concat.push(part)
+                }
+            }
+            assert st_concat == ch_stoch.choices[0].message.content
+        }
+    }
+}
+
+test "State.apply_lora_bytes shifts dense and quantized demo logits identically and rejects corrupted BMLR" {
+    let demo_bytes = build_demo_gguf_bytes()
+    let base_dense = State.from_gguf("bml-demo-llama", demo_bytes.view_of())?
+    let adapted_dense = State.from_gguf("bml-demo-llama", demo_bytes.view_of())?
+    let adapted_quant = State.from_gguf_quant("bml-demo-llama", demo_bytes.view_of())?
+
+    let (base_toks, base_logits) = base_dense.backend.prefill_last_logits("hello world", false)?
+
+    let lora_cfg = bml.llm.LoraConfig.new(4u64, 8.0)?
+    let e_q = make_demo_lora_entry("blk.0.attn_q.weight", 16u64, 16u64, 4u64, 8.0, 701u64)
+    let e_down = make_demo_lora_entry("blk.0.ffn_down.weight", 32u64, 16u64, 4u64, 8.0, 702u64)
+    let bmlr = bml.llm.encode_lora_entries(lora_cfg, [e_q, e_down])?
+
+    let n_d = State.apply_lora_bytes(mut adapted_dense, bmlr.view_of())?
+    let n_q = State.apply_lora_bytes(mut adapted_quant, bmlr.view_of())?
+    assert n_d == 2u64
+    assert n_q == 2u64
+
+    // Convenience constructors State.from_gguf_with_lora and State.from_gguf_quant_with_lora match
+    let from_dense = State.from_gguf_with_lora("bml-demo-llama", demo_bytes.view_of(), bmlr.view_of())?
+    let from_quant = State.from_gguf_quant_with_lora("bml-demo-llama", demo_bytes.view_of(), bmlr.view_of())?
+
+    let (d_toks, d_logits) = adapted_dense.backend.prefill_last_logits("hello world", false)?
+    let (q_toks, q_logits) = adapted_quant.backend.prefill_last_logits("hello world", false)?
+    let (_, fd_logits) = from_dense.backend.prefill_last_logits("hello world", false)?
+    let (_, fq_logits) = from_quant.backend.prefill_last_logits("hello world", false)?
+    assert d_toks == base_toks && q_toks == base_toks
+    assert max_abs_diff_f64(base_logits.view_of(), d_logits.view_of()) > 1.0e-3
+    assert max_abs_diff_f64(d_logits.view_of(), q_logits.view_of()) < 1.0e-4
+    assert max_abs_diff_f64(d_logits.view_of(), fd_logits.view_of()) < 1.0e-12
+    assert max_abs_diff_f64(q_logits.view_of(), fq_logits.view_of()) < 1.0e-12
+
+    // Greedy generated outputs match between adapted dense and adapted quantized states
+    let opts = bml.llm.GenerateOptions {
+        max_new_tokens: 6u64,
+        sampling: bml.llm.SamplingConfig.greedy(),
+        seed: 0u64,
+        add_special_tokens: false,
+        skip_special_tokens: true,
+        stop_strings: [],
+    }
+    let out_d = adapted_dense.backend.generate_with_options("hello world", opts)?
+    let out_q = adapted_quant.backend.generate_with_options("hello world", opts)?
+    assert out_d.output.generated_tokens == out_q.output.generated_tokens
+    assert out_d.output.text == out_q.output.text
+
+    // Corrupted BMLR bytes (flipped CRC-protected payload bit) must be rejected without modifying state
+    let tampered = bmlr.clone()
+    tampered[tampered.len() / 2u64] ^= 0x01u8
+    let err_d = try {
+        let _ = State.apply_lora_bytes(mut adapted_dense, tampered.view_of())?
+        false
+    } catch {
+        bml.core.Error.ChecksumMismatch => true
+        _ => ?
+    }
+    assert err_d
+
+    let err_q = try {
+        let _ = State.apply_lora_bytes(mut adapted_quant, tampered.view_of())?
+        false
+    } catch {
+        bml.core.Error.ChecksumMismatch => true
+        _ => ?
+    }
+    assert err_q
+
+    // State logits remain unchanged after failed LoRA application
+    let (_, d_after) = adapted_dense.backend.prefill_last_logits("hello world", false)?
+    let (_, q_after) = adapted_quant.backend.prefill_last_logits("hello world", false)?
+    assert max_abs_diff_f64(d_logits.view_of(), d_after.view_of()) < 1.0e-12
+    assert max_abs_diff_f64(q_logits.view_of(), q_after.view_of()) < 1.0e-12
+}
+
+test "POST /v1/tokenize round-trips text and returns 400 on invalid JSON" {
+    provide { std.sys.Host } {
+        let st = State.demo()?
+        let expected_ids = st.backend.encode("hello world", false)?
+        let expected_sp = st.backend.encode("hello", true)?
+
+        let shared = std.sync.Shared.new_mutex<State>(move st)
+        defer std.sync.Shared.release_mutex(move shared)
+        provide { BmlServeApp(shared), http.Call.Loopback } {
+            let r_ok = http.call(
+                .Post,
+                "/v1/tokenize",
+                "Content-Type: application/json\r\n",
+                r#"{"text":"hello world"}"#,
+            )
+            assert r_ok.status == 200u16
+            let tok_res = std.json.decode<TokenizeResult>(resp_body_str(r_ok))?
+            assert tok_res.token_ids == expected_ids
+            assert tok_res.token_count == expected_ids.len()
+            assert tok_res.decoded == "hello world"
+
+            let r_sp = http.call(
+                .Post,
+                "/v1/tokenize",
+                "Content-Type: application/json\r\n",
+                r#"{"text":"hello","add_special_tokens":true}"#,
+            )
+            assert r_sp.status == 200u16
+            let sp_res = std.json.decode<TokenizeResult>(resp_body_str(r_sp))?
+            assert sp_res.token_ids == expected_sp
+            assert sp_res.token_count == expected_sp.len()
+
+            let r_bad_json = http.call(
+                .Post,
+                "/v1/tokenize",
+                "Content-Type: application/json\r\n",
+                "{not valid json",
+            )
+            assert r_bad_json.status == 400u16
+
+            let r_missing = http.call(
+                .Post,
+                "/v1/tokenize",
+                "Content-Type: application/json\r\n",
+                "{}",
+            )
+            assert r_missing.status == 400u16
         }
     }
 }

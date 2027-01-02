@@ -1,9 +1,9 @@
 namespace bml.serve
 
 // Runnable pure-Blood CLI entrypoint (`bml.serve.main`) supporting:
-// - HTTP + MCP server (`--host 127.0.0.1 --port 8080 [--gguf model.gguf] [--model-id name] [--quant]`)
-// - MCP JSON-RPC over stdio (`--stdio [--gguf model.gguf] [--quant]`)
-// - Direct GGUF end-to-end evaluation (`--eval-gguf model.gguf --prompt "..." [--max-tokens N] [--dump-logits path] [--quant] [--chat]`)
+// - HTTP + MCP server (`--host 127.0.0.1 --port 8080 [--gguf model.gguf] [--model-id name] [--quant] [--lora adapter.bmlr]`)
+// - MCP JSON-RPC over stdio (`--stdio [--gguf model.gguf] [--quant] [--lora adapter.bmlr]`)
+// - Direct GGUF end-to-end evaluation (`--eval-gguf model.gguf --prompt "..." [--max-tokens N] [--dump-logits path] [--quant] [--chat] [--lora adapter.bmlr]`)
 
 @derive(Copy, std.Json)
 priv struct TopLogit {
@@ -79,6 +79,7 @@ priv struct EvalGgufOptions {
     dump_logits_path: Option<str>
     quant: bool
     chat: bool
+    lora_path: Option<str>
 }
 
 priv fn run_eval_gguf(opts: EvalGgufOptions) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
@@ -102,6 +103,23 @@ priv fn run_eval_gguf(opts: EvalGgufOptions) -> u8 needs { std.sys.Fs, std.sys.S
             .Ok(g) => Backend.Dense(move g)
             .Err(_) => {
                 std.sys.Stdio.eprintln("bml-serve: failed to load GGUF model: ${opts.gguf_path}")
+                return 2u8
+            }
+        }
+    }
+
+    if opts.lora_path is .Some(lp) {
+        let lora_raw = match try std.sys.Fs.read(lp) {
+            .Ok(b) => b
+            .Err(_) => {
+                std.sys.Stdio.eprintln("bml-serve: failed to read LoRA file: $lp")
+                return 2u8
+            }
+        }
+        match try Backend.apply_lora_bytes(mut backend, lora_raw.view_of()) {
+            .Ok(_) => {}
+            .Err(_) => {
+                std.sys.Stdio.eprintln("bml-serve: failed to apply LoRA adapter: $lp")
                 return 2u8
             }
         }
@@ -193,6 +211,7 @@ pub fn main() -> u8 {
         let eval_prompt = "The capital of France is"
         let eval_max_tokens: u64 = 8u64
         let dump_logits_path: Option<str> = .None
+        let lora_path: Option<str> = .None
 
         let i: u64 = 0u64
         while i < args.len() {
@@ -209,6 +228,9 @@ pub fn main() -> u8 {
                 i += 2u64
             } else if arg == "--model-id" && i + 1u64 < args.len() {
                 model_id = .Some(args[i + 1u64].clone())
+                i += 2u64
+            } else if arg == "--lora" && i + 1u64 < args.len() {
+                lora_path = .Some(args[i + 1u64].clone())
                 i += 2u64
             } else if arg == "--stdio" {
                 stdio_mode = true
@@ -246,6 +268,7 @@ pub fn main() -> u8 {
                 dump_logits_path,
                 quant: quant_mode,
                 chat: chat_mode,
+                lora_path,
             })
         }
 
@@ -259,16 +282,41 @@ pub fn main() -> u8 {
                     }
                 }
                 let mid = model_id ?? path.clone()
-                let loaded = if quant_mode {
-                    try State.from_gguf_quant(mid, raw.view_of())
-                } else {
-                    try State.from_gguf(mid, raw.view_of())
-                }
-                match loaded {
-                    .Ok(s) => s
-                    .Err(_) => {
-                        std.sys.Stdio.eprintln("bml-serve: failed to load GGUF model: $path")
-                        return 2u8
+                match lora_path {
+                    .Some(lp) => {
+                        let lora_raw = match try std.sys.Fs.read(lp) {
+                            .Ok(b) => b
+                            .Err(_) => {
+                                std.sys.Stdio.eprintln("bml-serve: failed to read LoRA file: $lp")
+                                return 2u8
+                            }
+                        }
+                        let loaded = if quant_mode {
+                            try State.from_gguf_quant_with_lora(mid, raw.view_of(), lora_raw.view_of())
+                        } else {
+                            try State.from_gguf_with_lora(mid, raw.view_of(), lora_raw.view_of())
+                        }
+                        match loaded {
+                            .Ok(s) => s
+                            .Err(_) => {
+                                std.sys.Stdio.eprintln("bml-serve: failed to load GGUF model with LoRA: $path")
+                                return 2u8
+                            }
+                        }
+                    }
+                    .None => {
+                        let loaded = if quant_mode {
+                            try State.from_gguf_quant(mid, raw.view_of())
+                        } else {
+                            try State.from_gguf(mid, raw.view_of())
+                        }
+                        match loaded {
+                            .Ok(s) => s
+                            .Err(_) => {
+                                std.sys.Stdio.eprintln("bml-serve: failed to load GGUF model: $path")
+                                return 2u8
+                            }
+                        }
                     }
                 }
             }
@@ -278,13 +326,30 @@ pub fn main() -> u8 {
                 } else {
                     try State.demo()
                 }
-                match loaded {
+                let demo_st = match loaded {
                     .Ok(s) => s
                     .Err(_) => {
                         std.sys.Stdio.eprintln("bml-serve: failed to initialize demo model")
                         return 2u8
                     }
                 }
+                if lora_path is .Some(lp) {
+                    let lora_raw = match try std.sys.Fs.read(lp) {
+                        .Ok(b) => b
+                        .Err(_) => {
+                            std.sys.Stdio.eprintln("bml-serve: failed to read LoRA file: $lp")
+                            return 2u8
+                        }
+                    }
+                    match try State.apply_lora_bytes(mut demo_st, lora_raw.view_of()) {
+                        .Ok(_) => {}
+                        .Err(_) => {
+                            std.sys.Stdio.eprintln("bml-serve: failed to apply LoRA adapter: $lp")
+                            return 2u8
+                        }
+                    }
+                }
+                demo_st
             }
         }
 

@@ -53,6 +53,7 @@ pub struct CompletionRequest {
     pub temperature: Option<f64> = .None
     pub seed: Option<u64> = .None
     pub stop: Option<Vec<str>> = .None
+    pub stream: Option<bool> = .None
 }
 
 @derive(std.Json, Eq, Show)
@@ -72,6 +73,21 @@ pub struct CompletionResponse {
 }
 
 @derive(std.Json, Eq, Show)
+pub struct CompletionStreamChoice {
+    pub index: u64
+    pub text: str
+    pub finish_reason: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CompletionStreamChunk {
+    pub id: str
+    pub object: str
+    pub model: str
+    pub choices: Vec<CompletionStreamChoice>
+}
+
+@derive(std.Json, Eq, Show)
 pub struct ChatMessage {
     pub role: str
     pub content: str
@@ -85,6 +101,7 @@ pub struct ChatCompletionRequest {
     pub temperature: Option<f64> = .None
     pub seed: Option<u64> = .None
     pub stop: Option<Vec<str>> = .None
+    pub stream: Option<bool> = .None
 }
 
 @derive(std.Json, Eq, Show)
@@ -101,6 +118,27 @@ pub struct ChatCompletionResponse {
     pub model: str
     pub choices: Vec<ChatChoice>
     pub usage: UsageInfo
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ChatDelta {
+    pub role: Option<str> = .None
+    pub content: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ChatStreamChoice {
+    pub index: u64
+    pub delta: ChatDelta
+    pub finish_reason: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ChatCompletionStreamChunk {
+    pub id: str
+    pub object: str
+    pub model: str
+    pub choices: Vec<ChatStreamChoice>
 }
 
 @derive(std.Json, Eq, Show)
@@ -518,6 +556,39 @@ pub fn Backend.generate_with_options(
     }
 }
 
+/// Stream continuation text under `options` using `backend`, yielding confirmed
+/// valid UTF-8 incremental deltas matching `detail.output.text` bit-for-bit.
+pub fn Backend.generate_streamed(
+    backend: Backend,
+    prompt: str,
+    options: bml.llm.GenerateOptions,
+) -> bml.llm.StreamedGeneration fails { bml.core.Error } {
+    match backend {
+        .Dense(g) => g.generate_streamed(prompt, options)?,
+        .Quant(g) => g.generate_streamed(prompt, options)?,
+    }
+}
+
+/// Merge a CRC-32 sealed `"BMLR"` LoRA adapter into `backend`'s weights.
+/// Returns the number of applied adapter entries.
+pub fn Backend.apply_lora_bytes(
+    mut backend: Backend,
+    bmlr_bytes: [u8],
+) -> u64 fails { bml.core.Error } {
+    match move backend {
+        .Dense(g) => {
+            let res = try bml.llm.TextGenerator.apply_lora_bytes(mut g, bmlr_bytes)
+            backend = Backend.Dense(move g)
+            res?
+        }
+        .Quant(g) => {
+            let res = try bml.llm.QuantTextGenerator.apply_lora_bytes(mut g, bmlr_bytes)
+            backend = Backend.Quant(move g)
+            res?
+        }
+    }
+}
+
 /// Encode `text` and compute its mean-pooled post-`output_norm` embedding.
 pub fn Backend.embed_text(
     backend: Backend,
@@ -585,6 +656,39 @@ pub fn State.from_gguf_quant(model_id: str, bytes: [u8]) -> State fails { bml.co
     let gen = bml.llm.QuantTextGenerator.from_gguf(bytes)?
     let chat_template = bml.tokenizer.load_gguf_chat_template(bytes, gen.tokenizer)?
     state_from_parts(model_id, Backend.Quant(move gen), chat_template, move summary)?
+}
+
+/// Merge a CRC-32 sealed `"BMLR"` LoRA adapter into `st`'s active backend.
+/// Returns the number of applied adapter entries.
+pub fn State.apply_lora_bytes(
+    mut st: State,
+    bmlr_bytes: [u8],
+) -> u64 fails { bml.core.Error } {
+    Backend.apply_lora_bytes(mut st.backend, bmlr_bytes)?
+}
+
+/// Construct dense `State` from GGUF v2/v3 bytes and merge a CRC-32 sealed
+/// `"BMLR"` LoRA adapter.
+pub fn State.from_gguf_with_lora(
+    model_id: str,
+    bytes: [u8],
+    bmlr_bytes: [u8],
+) -> State fails { bml.core.Error } {
+    let st = State.from_gguf(model_id, bytes)?
+    let _ = State.apply_lora_bytes(mut st, bmlr_bytes)?
+    st
+}
+
+/// Construct quantized-resident low-RAM `State` from GGUF v2/v3 bytes and merge
+/// a CRC-32 sealed `"BMLR"` LoRA adapter.
+pub fn State.from_gguf_quant_with_lora(
+    model_id: str,
+    bytes: [u8],
+    bmlr_bytes: [u8],
+) -> State fails { bml.core.Error } {
+    let st = State.from_gguf_quant(model_id, bytes)?
+    let _ = State.apply_lora_bytes(mut st, bmlr_bytes)?
+    st
 }
 
 /// Construct `State` backed by the built-in deterministic demo GGUF model.
@@ -873,6 +977,15 @@ priv fn handle_models(st: State) -> http.Response {
     http.Response.json<ModelListResponse>(200u16, ModelListResponse { object: "list", data: [card] })
 }
 
+priv fn sse_response(move sse_buf: std.bytes.Bytes) -> http.Response {
+    http.Response {
+        status: 200u16,
+        content_type: "text/event-stream; charset=utf-8",
+        headers: "Cache-Control: no-cache\r\n",
+        body: http.Body.Text(sse_buf.into_str_lossy()),
+    }
+}
+
 priv fn handle_completions(mut st: State, body: [u8]) -> http.Response {
     let body_str = match try std.text.from_utf8_slice(body) {
         .Ok(s) => s
@@ -901,6 +1014,41 @@ priv fn handle_completions(mut st: State, body: [u8]) -> http.Response {
         add_special_tokens: false,
         skip_special_tokens: true,
         stop_strings: move stop_strings,
+    }
+    if req.stream ?? false {
+        let streamed = try {
+            st.backend.generate_streamed(req.prompt, opts)?
+        } catch {
+            e => return http.Response.error_json(500u16, "generation_error", std.text.show(e))
+        }
+        st.request_seq += 1u64
+        let cid = next_completion_id("cmpl-bml-", st.request_seq)
+        let c_cnt = streamed.detail.output.generated_tokens.len()
+        let finish = if streamed.detail.hit_stop { "stop" } else if c_cnt >= max_new { "length" } else { "stop" }
+        let model_name = req.model ?? st.model_id.clone()
+        let sse_buf = std.bytes.Bytes.new()
+        for delta in streamed.deltas {
+            if !delta.is_empty() {
+                let chunk = CompletionStreamChunk {
+                    id: cid.clone(),
+                    object: "text_completion",
+                    model: model_name.clone(),
+                    choices: [CompletionStreamChoice { index: 0u64, text: delta.clone(), finish_reason: .None }],
+                }
+                let chunk_json = std.json.encode<CompletionStreamChunk>(chunk)
+                http.write_sse_event(mut sse_buf, .None, .None, chunk_json, .None)
+            }
+        }
+        let final_chunk = CompletionStreamChunk {
+            id: cid,
+            object: "text_completion",
+            model: model_name,
+            choices: [CompletionStreamChoice { index: 0u64, text: "", finish_reason: .Some(finish) }],
+        }
+        let final_json = std.json.encode<CompletionStreamChunk>(final_chunk)
+        http.write_sse_event(mut sse_buf, .None, .None, final_json, .None)
+        http.write_sse_event(mut sse_buf, .None, .None, "[DONE]", .None)
+        return sse_response(move sse_buf)
     }
     let res = try {
         st.backend.generate_with_options(req.prompt, opts)?
@@ -966,6 +1114,76 @@ priv fn handle_chat_completions(mut st: State, body: [u8]) -> http.Response {
         add_special_tokens: false,
         skip_special_tokens: true,
         stop_strings: move stop_strings,
+    }
+    if req.stream ?? false {
+        let streamed = try {
+            st.backend.generate_streamed(prompt, opts)?
+        } catch {
+            e => return http.Response.error_json(500u16, "generation_error", std.text.show(e))
+        }
+        st.request_seq += 1u64
+        let cid = next_completion_id("chatcmpl-bml-", st.request_seq)
+        let c_cnt = streamed.detail.output.generated_tokens.len()
+        let finish = if streamed.detail.hit_stop { "stop" } else if c_cnt >= max_new { "length" } else { "stop" }
+        let model_name = req.model ?? st.model_id.clone()
+        let sse_buf = std.bytes.Bytes.new()
+        let role_chunk = ChatCompletionStreamChunk {
+            id: cid.clone(),
+            object: "chat.completion.chunk",
+            model: model_name.clone(),
+            choices: [ChatStreamChoice {
+                index: 0u64,
+                delta: ChatDelta { role: .Some("assistant"), content: .Some("") },
+                finish_reason: .None,
+            }],
+        }
+        http.write_sse_event(
+            mut sse_buf,
+            .None,
+            .None,
+            std.json.encode<ChatCompletionStreamChunk>(role_chunk),
+            .None,
+        )
+        for delta in streamed.deltas {
+            if !delta.is_empty() {
+                let chunk = ChatCompletionStreamChunk {
+                    id: cid.clone(),
+                    object: "chat.completion.chunk",
+                    model: model_name.clone(),
+                    choices: [ChatStreamChoice {
+                        index: 0u64,
+                        delta: ChatDelta { role: .None, content: .Some(delta.clone()) },
+                        finish_reason: .None,
+                    }],
+                }
+                http.write_sse_event(
+                    mut sse_buf,
+                    .None,
+                    .None,
+                    std.json.encode<ChatCompletionStreamChunk>(chunk),
+                    .None,
+                )
+            }
+        }
+        let final_chunk = ChatCompletionStreamChunk {
+            id: cid,
+            object: "chat.completion.chunk",
+            model: model_name,
+            choices: [ChatStreamChoice {
+                index: 0u64,
+                delta: ChatDelta {},
+                finish_reason: .Some(finish),
+            }],
+        }
+        http.write_sse_event(
+            mut sse_buf,
+            .None,
+            .None,
+            std.json.encode<ChatCompletionStreamChunk>(final_chunk),
+            .None,
+        )
+        http.write_sse_event(mut sse_buf, .None, .None, "[DONE]", .None)
+        return sse_response(move sse_buf)
     }
     let res = try {
         st.backend.generate_with_options(prompt, opts)?
@@ -1047,6 +1265,35 @@ priv fn handle_embeddings(st: State, body: [u8]) -> http.Response {
     http.Response.json<EmbeddingResponse>(200u16, resp)
 }
 
+priv fn handle_tokenize(st: State, body: [u8]) -> http.Response {
+    let body_str = match try std.text.from_utf8_slice(body) {
+        .Ok(s) => s
+        .Err(_) => return http.Response.error_json(400u16, "invalid_utf8", "request body must be valid UTF-8")
+    }
+    let args = try {
+        std.json.decode<TokenizeArgs>(body_str)?
+    } catch {
+        std.json.Bad { .. } => return http.Response.error_json(400u16, "invalid_json", "invalid tokenize JSON payload")
+    }
+    let add_sp = args.add_special_tokens ?? false
+    let ids = try {
+        st.backend.encode(args.text, add_sp)?
+    } catch {
+        e => return http.Response.error_json(500u16, "tokenize_error", std.text.show(e))
+    }
+    let decoded = try {
+        st.backend.decode(ids.view_of(), !add_sp)?
+    } catch {
+        e => return http.Response.error_json(500u16, "tokenize_error", std.text.show(e))
+    }
+    let res = TokenizeResult {
+        token_count: ids.len(),
+        token_ids: move ids,
+        decoded,
+    }
+    http.Response.json<TokenizeResult>(200u16, res)
+}
+
 priv fn handle_mcp_http(
     mut st: State,
     req: http.Request,
@@ -1067,9 +1314,9 @@ priv fn handle_mcp_http(
     }
 }
 
-/// Official `pkg/http` `http.App` layer exposing OpenAI-compatible JSON endpoints
-/// (`/health`, `/v1/models`, `/v1/completions`, `/v1/chat/completions`, `/v1/embeddings`)
-/// and Streamable HTTP MCP (`/mcp`).
+/// Official `pkg/http` `http.App` layer exposing OpenAI-compatible JSON/SSE endpoints
+/// (`/health`, `/v1/models`, `/v1/completions`, `/v1/chat/completions`, `/v1/embeddings`,
+/// `/v1/tokenize`) and Streamable HTTP MCP (`/mcp`).
 pub layer BmlServeApp(
     state: std.sync.Shared<std.sync.Mutex<State>>,
 ): http.App needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
@@ -1079,6 +1326,7 @@ pub layer BmlServeApp(
         b.add(.Post, "/v1/completions", 3)?
         b.add(.Post, "/v1/chat/completions", 4)?
         b.add(.Post, "/v1/embeddings", 5)?
+        b.add(.Post, "/v1/tokenize", 6)?
         mcp.http.register_routes(mut b, "/mcp", 10, 11, 12)?
     }
 
@@ -1100,6 +1348,7 @@ pub layer BmlServeApp(
                 3 => handle_completions(mut st, body.view_of())
                 4 => handle_chat_completions(mut st, body.view_of())
                 5 => handle_embeddings(st, body.view_of())
+                6 => handle_tokenize(st, body.view_of())
                 _ => http.Response.error_json(404u16, "not_found", "unknown route")
             }
         }
