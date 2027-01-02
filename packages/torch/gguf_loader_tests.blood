@@ -163,3 +163,183 @@ test "GGUF loader rejects bad magic, truncation, and missing tensors" {
     }
     assert e3
 }
+
+test "dequantize_q5_0, dequantize_q5_1, decode_gguf_tensor, and invalid Q5 block rejection" {
+    // 1. Hand-computed 2-block (64-element = 44-byte) Q5_0 test:
+    // Block 0: d = -0.25 (f16 0xb400), qh = 0xa5a5_5a5a (alternating high bits in both halves)
+    //   qs[j]: lo = j, hi = 15 - j
+    // Block 1: d = subnormal 0x0200 (2^-15 = 0.000030517578125), qh = 0xffff_0000
+    //   qs[j]: lo = 0 (-> q=-16), hi = 15 (-> with high bit 1 -> q=31-16=+15)
+    let q50: Vec<u8> = []
+    push_u16_le_gguf(mut q50, 0xb400u16)
+    bml.core.push_u32_le(mut q50, 0xa5a5_5a5au32)
+    for j in 0..16u8 {
+        q50.push((j & 0x0fu8) | (((15u8 - j) & 0x0fu8) << 4u8))
+    }
+    push_u16_le_gguf(mut q50, 0x0200u16)
+    bml.core.push_u32_le(mut q50, 0xffff_0000u32)
+    for _ in 0..16u8 {
+        q50.push(0xf0u8)
+    }
+    assert q50.len() == 2u64 * GGML_Q5_0_BLOCK_BYTES
+
+    let dec50 = dequantize_q5_0(q50.view_of(), 64u64)?
+    assert dec50.len() == 64u64
+    let qh0: u32 = 0xa5a5_5a5au32
+    for j in 0..16u64 {
+        let j32 = j.to_u32()
+        let lo_q = (j32 | (((qh0 >> j32) & 1u32) << 4u32)).to_i32() - 16i32
+        let hi_q = ((15u32 - j32) | (((qh0 >> (16u32 + j32)) & 1u32) << 4u32)).to_i32() - 16i32
+        assert dec50[j] == -0.25f32 * lo_q.to_f32()
+        assert dec50[16u64 + j] == -0.25f32 * hi_q.to_f32()
+    }
+    let sub_d = 0.000030517578125f32
+    for j in 0..16u64 {
+        assert dec50[32u64 + j] == sub_d * (-16.0f32)
+        assert dec50[48u64 + j] == sub_d * 15.0f32
+    }
+
+    // 2. Hand-computed 2-block (64-element = 48-byte) Q5_1 test:
+    // Block 0: d = 0.125 (0x3000), m = -1.5 (0xbe00), qh = 0x3c3c_c3c3
+    //   qs[j]: lo = j, hi = (j * 5 + 3) & 0x0f
+    // Block 1: d = 0.5 (0x3800), m = 0.25 (0x3400), qh = 0x0000_ffff
+    //   qs[j]: lo = 15 (-> u=31), hi = 0 (-> u=0)
+    let q51: Vec<u8> = []
+    push_u16_le_gguf(mut q51, 0x3000u16)
+    push_u16_le_gguf(mut q51, 0xbe00u16)
+    bml.core.push_u32_le(mut q51, 0x3c3c_c3c3u32)
+    for j in 0..16u8 {
+        let lo = j & 0x0fu8
+        let hi = (j * 5u8 + 3u8) & 0x0fu8
+        q51.push(lo | (hi << 4u8))
+    }
+    push_u16_le_gguf(mut q51, 0x3800u16)
+    push_u16_le_gguf(mut q51, 0x3400u16)
+    bml.core.push_u32_le(mut q51, 0x0000_ffffu32)
+    for _ in 0..16u8 {
+        q51.push(0x0fu8)
+    }
+    assert q51.len() == 2u64 * GGML_Q5_1_BLOCK_BYTES
+
+    let dec51 = dequantize_q5_1(q51.view_of(), 64u64)?
+    assert dec51.len() == 64u64
+    let qh1: u32 = 0x3c3c_c3c3u32
+    for j in 0..16u64 {
+        let j32 = j.to_u32()
+        let lo_u = j32 | (((qh1 >> j32) & 1u32) << 4u32)
+        let hi_u = (((j * 5u64 + 3u64) & 0x0fu64).to_u32()) | (((qh1 >> (16u32 + j32)) & 1u32) << 4u32)
+        assert dec51[j] == 0.125f32 * lo_u.to_f32() - 1.5f32
+        assert dec51[16u64 + j] == 0.125f32 * hi_u.to_f32() - 1.5f32
+    }
+    for j in 0..16u64 {
+        assert dec51[32u64 + j] == 0.5f32 * 31.0f32 + 0.25f32
+        assert dec51[48u64 + j] == 0.25f32
+    }
+
+    // 3. Wire into GGUF v3 buffer and verify decode_gguf_tensor for Q5_0 and Q5_1
+    let buf: Vec<u8> = []
+    buf.push('G')
+    buf.push('G')
+    buf.push('U')
+    buf.push('F')
+    bml.core.push_u32_le(mut buf, 3u32)
+    bml.core.push_u64_le(mut buf, 2u64)
+    bml.core.push_u64_le(mut buf, 1u64)
+    push_gguf_str(mut buf, "general.architecture")
+    bml.core.push_u32_le(mut buf, 8u32)
+    push_gguf_str(mut buf, "bml-q5")
+
+    // Tensor 0: w_q5_0 [32, 2] -> row-major [2, 32], 44 bytes @ offset 0
+    push_gguf_str(mut buf, "w_q5_0")
+    bml.core.push_u32_le(mut buf, 2u32)
+    bml.core.push_u64_le(mut buf, 32u64)
+    bml.core.push_u64_le(mut buf, 2u64)
+    bml.core.push_u32_le(mut buf, GGUF_TYPE_Q5_0)
+    bml.core.push_u64_le(mut buf, 0u64)
+
+    // Tensor 1: w_q5_1 [64], 48 bytes @ offset 64 (44 aligned to 32)
+    push_gguf_str(mut buf, "w_q5_1")
+    bml.core.push_u32_le(mut buf, 1u32)
+    bml.core.push_u64_le(mut buf, 64u64)
+    bml.core.push_u32_le(mut buf, GGUF_TYPE_Q5_1)
+    bml.core.push_u64_le(mut buf, 64u64)
+
+    align_up(mut buf, 32u64)
+    buf.push_bytes(q50.view_of())
+    align_up(mut buf, 32u64)
+    buf.push_bytes(q51.view_of())
+
+    let (sh50, v50) = decode_gguf_tensor(buf.view_of(), "w_q5_0")?
+    let (sh51, v51) = decode_gguf_tensor(buf.view_of(), "w_q5_1")?
+    assert sh50 == TensorShape.d2(2, 32)?
+    assert sh51 == TensorShape.d1(64)?
+    assert v50.len() == 64u64 && v51.len() == 64u64
+    for i in 0..64u64 {
+        assert v50[i] == dec50[i].to_f64()
+        assert v51[i] == dec51[i].to_f64()
+    }
+
+    // 4. Reject invalid block lengths, non-multiple-of-32 numel, and non-finite scale/min
+    let bad_len50 = try {
+        let _ = dequantize_q5_0(q50[0..43], 64u64)?
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true
+        _ => ?
+    }
+    assert bad_len50
+
+    let bad_len51 = try {
+        let _ = dequantize_q5_1(q51[0..47], 64u64)?
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true
+        _ => ?
+    }
+    assert bad_len51
+
+    let bad_numel50 = try {
+        let _ = dequantize_q5_0(q50.view_of(), 30u64)?
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true
+        _ => ?
+    }
+    assert bad_numel50
+
+    let nan_q50 = q50.clone()
+    nan_q50[0] = 0x00u8
+    nan_q50[1] = 0x7eu8 // f16 NaN scale d
+    let bad_nan50 = try {
+        let _ = dequantize_q5_0(nan_q50.view_of(), 64u64)?
+        false
+    } catch {
+        bml.core.Error.NonFinite { index: 0 } => true
+        _ => ?
+    }
+    assert bad_nan50
+
+    let inf_q51_d = q51.clone()
+    inf_q51_d[0] = 0x00u8
+    inf_q51_d[1] = 0x7cu8 // f16 +Inf scale d
+    let bad_inf51_d = try {
+        let _ = dequantize_q5_1(inf_q51_d.view_of(), 64u64)?
+        false
+    } catch {
+        bml.core.Error.NonFinite { index: 0 } => true
+        _ => ?
+    }
+    assert bad_inf51_d
+
+    let inf_q51_m = q51.clone()
+    inf_q51_m[26] = 0x00u8
+    inf_q51_m[27] = 0xfcu8 // f16 -Inf min m in block 1 (index 32)
+    let bad_inf51_m = try {
+        let _ = dequantize_q5_1(inf_q51_m.view_of(), 64u64)?
+        false
+    } catch {
+        bml.core.Error.NonFinite { index: 32 } => true
+        _ => ?
+    }
+    assert bad_inf51_m
+}

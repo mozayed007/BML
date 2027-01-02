@@ -828,3 +828,58 @@ pub fn LlamaModel.generate_tokens(
     }
     generated
 }
+
+/// Merge a CRC-32 sealed `"BMLR"` LoRA adapter directly into `model`'s row-major
+/// `[out_features, in_features]` weights using the transposed orientation
+/// `W[o, i] += scale * (lora_a @ lora_b)[i, o]`. Validates all target names and
+/// shapes atomically before mutating any tensor. Returns the number of applied entries.
+pub fn LlamaModel.apply_lora_bytes(
+    mut model: LlamaModel,
+    bmlr_bytes: [u8],
+) -> u64 fails { bml.core.Error } {
+    let (_, entries) = decode_lora_entries(bmlr_bytes)?
+    let targets = resolve_lora_entries_for_config(
+        model.config,
+        model.lm_head.is_some(),
+        entries.view_of(),
+    )?
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let e = entries[i]
+        match targets[i] {
+            .TokenEmbd => {
+                apply_lora_delta_f64_into(mut model.token_embeddings.view_of_mut(), e)?
+            }
+            .OutputHead => {
+                if model.lm_head is .Some(head) {
+                    let merged = head.clone()
+                    apply_lora_delta_f64_into(mut merged.view_of_mut(), e)?
+                    model.lm_head = .Some(move merged)
+                }
+            }
+            .BlkAttnQ(idx) => {
+                apply_lora_delta_f64_into(mut model.layers[idx].attn.w_q.view_of_mut(), e)?
+            }
+            .BlkAttnK(idx) => {
+                apply_lora_delta_f64_into(mut model.layers[idx].attn.w_k.view_of_mut(), e)?
+            }
+            .BlkAttnV(idx) => {
+                apply_lora_delta_f64_into(mut model.layers[idx].attn.w_v.view_of_mut(), e)?
+            }
+            .BlkAttnOutput(idx) => {
+                apply_lora_delta_f64_into(mut model.layers[idx].attn.w_o.view_of_mut(), e)?
+            }
+            .BlkFfnGate(idx) => {
+                apply_lora_delta_f64_into(mut model.layers[idx].mlp.w_gate.view_of_mut(), e)?
+            }
+            .BlkFfnUp(idx) => {
+                apply_lora_delta_f64_into(mut model.layers[idx].mlp.w_up.view_of_mut(), e)?
+            }
+            .BlkFfnDown(idx) => {
+                apply_lora_delta_f64_into(mut model.layers[idx].mlp.w_down.view_of_mut(), e)?
+            }
+        }
+        i += 1u64
+    }
+    entries.len()
+}

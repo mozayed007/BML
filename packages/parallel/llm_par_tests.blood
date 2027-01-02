@@ -1,0 +1,549 @@
+namespace bml.parallel
+
+// Bit-exact determinism tests for parallel quantized LLM inference (`llm_par.blood`):
+// 1. All 11 QuantStorage formats (F32, F16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q4_K, Q5_K, Q6_K, Q8_K)
+//    including non-multiple-of-32 row counts (37, 68).
+// 2. Bit-identical quant_forward_prefill_par & quant_forward_step_par vs single-thread.
+// 3. Bit-identical quant_generate_tokens_par under greedy() and stochastic(1.0).
+// 4. pkg/verify seeded fiber-schedule permutation determinism proof on Q8_0 and Q4_K.
+
+@overflow(wrap)
+priv fn make_test_f32_weights(numel: u64, seed: u64) -> Vec<f32> {
+    let out = std.Vec.with_capacity<f32>(numel)
+    for i in 0..numel {
+        let v = (((i * 7u64 + seed * 13u64) % 19u64).to_i32() - 9i32).to_f32() * 0.025f32
+        out.push(v)
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn make_test_f16_bytes(numel: u64, seed: u64) -> Vec<u8> {
+    let table: [u16; 4] = [0x3000u16, 0xb000u16, 0x2c00u16, 0xac00u16]
+    let out = std.Vec.with_capacity<u8>(numel * 2u64)
+    for i in 0..numel {
+        let bits = table[(i + seed) % 4u64]
+        out.push((bits & 0xffu16).to_u8())
+        out.push((bits >> 8).to_u8())
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn make_test_q8_0_bytes(numel: u64, seed: u64) -> Vec<u8> {
+    let nblk = numel / 32u64
+    let out = std.Vec.with_capacity<u8>(nblk * 34u64)
+    for b in 0..nblk {
+        out.push(0x00u8)
+        out.push(0x24u8)
+        for j in 0..32u64 {
+            let q = ((b * 11u64 + j * 3u64 + seed) % 15u64).to_i32() - 7i32
+            let raw: u8 = if q < 0i32 { (q + 256i32).to_u8() } else { q.to_u8() }
+            out.push(raw)
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn make_test_q4_0_bytes(numel: u64, seed: u64) -> Vec<u8> {
+    let nblk = numel / 32u64
+    let out = std.Vec.with_capacity<u8>(nblk * 18u64)
+    for b in 0..nblk {
+        out.push(0x00u8)
+        out.push(0x28u8)
+        for j in 0..16u64 {
+            let lo = ((b * 3u64 + j + seed) % 16u64).to_u8()
+            let hi = ((b * 5u64 + j * 3u64 + seed + 1u64) % 16u64).to_u8()
+            out.push(lo | (hi << 4))
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn make_test_q4_1_bytes(numel: u64, seed: u64) -> Vec<u8> {
+    let nblk = numel / 32u64
+    let out = std.Vec.with_capacity<u8>(nblk * 20u64)
+    for b in 0..nblk {
+        out.push(0x00u8)
+        out.push(0x28u8)
+        out.push(0x00u8)
+        out.push(0xb0u8)
+        for j in 0..16u64 {
+            let lo = ((b * 7u64 + j + seed) % 16u64).to_u8()
+            let hi = ((b * 2u64 + j * 5u64 + seed) % 16u64).to_u8()
+            out.push(lo | (hi << 4))
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn make_test_q5_0_bytes(numel: u64, seed: u64) -> Vec<u8> {
+    let nblk = numel / 32u64
+    let out = std.Vec.with_capacity<u8>(nblk * 22u64)
+    for b in 0..nblk {
+        out.push(0x00u8)
+        out.push(0x24u8)
+        let qh: u32 = (((b * 0x9e37u64 + seed * 0x45d9u64) ^ (b << 11)) & 0xffff_ffffu64).to_u32()
+        bml.core.push_u32_le(mut out, qh)
+        for j in 0..16u64 {
+            let lo = ((b * 3u64 + j + seed) % 16u64).to_u8()
+            let hi = ((b * 5u64 + j * 3u64 + seed + 1u64) % 16u64).to_u8()
+            out.push(lo | (hi << 4))
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn make_test_q5_1_bytes(numel: u64, seed: u64) -> Vec<u8> {
+    let nblk = numel / 32u64
+    let out = std.Vec.with_capacity<u8>(nblk * 24u64)
+    for b in 0..nblk {
+        out.push(0x00u8)
+        out.push(0x24u8)
+        out.push(0x00u8)
+        out.push(0xb0u8)
+        let qh: u32 = (((b * 0x7f4au64 + seed * 0x2c1bu64) ^ (b << 13)) & 0xffff_ffffu64).to_u32()
+        bml.core.push_u32_le(mut out, qh)
+        for j in 0..16u64 {
+            let lo = ((b * 7u64 + j + seed) % 16u64).to_u8()
+            let hi = ((b * 2u64 + j * 5u64 + seed) % 16u64).to_u8()
+            out.push(lo | (hi << 4))
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn make_test_q4_k_bytes(numel: u64, seed: u64) -> Vec<u8> {
+    let nblk = numel / 256u64
+    let out = std.Vec.with_capacity<u8>(nblk * 144u64)
+    for b in 0..nblk {
+        out.push(0x00u8)
+        out.push(0x24u8)
+        out.push(0x00u8)
+        out.push(0x20u8)
+        for s in 0..12u64 {
+            out.push((((b + s + seed) % 7u64) + 1u64).to_u8())
+        }
+        for q in 0..128u64 {
+            let lo = ((b * 5u64 + q + seed) % 16u64).to_u8()
+            let hi = ((b * 3u64 + q * 7u64 + seed) % 16u64).to_u8()
+            out.push(lo | (hi << 4))
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn make_test_q5_k_bytes(numel: u64, seed: u64) -> Vec<u8> {
+    let nblk = numel / 256u64
+    let out = std.Vec.with_capacity<u8>(nblk * 176u64)
+    for b in 0..nblk {
+        out.push(0x00u8)
+        out.push(0x24u8)
+        out.push(0x00u8)
+        out.push(0x20u8)
+        for s in 0..12u64 {
+            out.push((((b + s * 3u64 + seed) % 5u64) + 1u64).to_u8())
+        }
+        for h in 0..32u64 {
+            out.push(((b + h * 13u64 + seed) & 0xffu64).to_u8())
+        }
+        for q in 0..128u64 {
+            let lo = ((b + q * 3u64 + seed) % 16u64).to_u8()
+            let hi = ((b * 7u64 + q + seed) % 16u64).to_u8()
+            out.push(lo | (hi << 4))
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn make_test_q6_k_bytes(numel: u64, seed: u64) -> Vec<u8> {
+    let nblk = numel / 256u64
+    let out = std.Vec.with_capacity<u8>(nblk * 210u64)
+    for b in 0..nblk {
+        for i in 0..128u64 {
+            out.push(((b * 7u64 + i * 5u64 + seed) & 0xffu64).to_u8())
+        }
+        for i in 0..64u64 {
+            out.push(((b * 11u64 + i * 3u64 + seed) & 0xffu64).to_u8())
+        }
+        for s in 0..16u64 {
+            let sc = ((b + s + seed) % 5u64).to_i32() - 2i32
+            let raw: u8 = if sc < 0i32 { (sc + 256i32).to_u8() } else { sc.to_u8() }
+            out.push(raw)
+        }
+        out.push(0x00u8)
+        out.push(0x20u8)
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn make_test_q8_k_bytes(numel: u64, seed: u64) -> Vec<u8> {
+    let nblk = numel / 256u64
+    let out = std.Vec.with_capacity<u8>(nblk * 292u64)
+    for b in 0..nblk {
+        bml.core.push_u32_le(mut out, std.f32.to_bits(0.005f32))
+        for j in 0..256u64 {
+            let q = ((b * 13u64 + j * 5u64 + seed) % 15u64).to_i32() - 7i32
+            let raw: u8 = if q < 0i32 { (q + 256i32).to_u8() } else { q.to_u8() }
+            out.push(raw)
+        }
+        for _ in 0..32u64 {
+            out.push(0u8)
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn make_test_quant_linear(
+    fmt_idx: u64,
+    rows: u64,
+    cols: u64,
+    seed: u64,
+    with_bias: bool,
+) -> bml.llm.QuantLinear {
+    let numel = rows * cols
+    let storage: bml.llm.QuantStorage = if fmt_idx == 0u64 {
+        .F32(make_test_f32_weights(numel, seed))
+    } else if fmt_idx == 1u64 {
+        .F16(make_test_f16_bytes(numel, seed))
+    } else if fmt_idx == 2u64 {
+        .Q8_0(make_test_q8_0_bytes(numel, seed))
+    } else if fmt_idx == 3u64 {
+        .Q4_0(make_test_q4_0_bytes(numel, seed))
+    } else if fmt_idx == 4u64 {
+        .Q4_1(make_test_q4_1_bytes(numel, seed))
+    } else if fmt_idx == 5u64 {
+        .Q4_K(make_test_q4_k_bytes(numel, seed))
+    } else if fmt_idx == 6u64 {
+        .Q5_K(make_test_q5_k_bytes(numel, seed))
+    } else if fmt_idx == 7u64 {
+        .Q6_K(make_test_q6_k_bytes(numel, seed))
+    } else if fmt_idx == 8u64 {
+        .Q8_K(make_test_q8_k_bytes(numel, seed))
+    } else if fmt_idx == 9u64 {
+        .Q5_0(make_test_q5_0_bytes(numel, seed))
+    } else {
+        .Q5_1(make_test_q5_1_bytes(numel, seed))
+    }
+    let bias: Option<Vec<f32>> = if with_bias {
+        .Some(make_test_f32_weights(rows, seed + 97u64))
+    } else {
+        .None
+    }
+    bml.llm.QuantLinear {
+        rows,
+        cols,
+        storage: move storage,
+        bias: move bias,
+    }
+}
+
+priv fn make_test_input_f32(len: u64, seed: u64) -> Vec<f32> {
+    let rng = bml.core.SplitMix64.new(seed)
+    let x = std.Vec.with_capacity<f32>(len)
+    for _ in 0..len {
+        x.push((rng.next_f64() * 2.0 - 1.0).to_f32())
+    }
+    x
+}
+
+priv fn build_mixed_quant_model(
+    vocab_size: u64,
+    tied_head: bool,
+) -> bml.llm.QuantLlamaModel fails { bml.core.Error } {
+    let hidden: u64 = 256u64
+    let inter: u64 = 256u64
+    let n_heads: u64 = 4u64
+    let n_kv_heads: u64 = 2u64
+    let head_dim: u64 = 64u64
+    let kv_dim = n_kv_heads * head_dim
+    let max_seq: u64 = 32u64
+
+    let cfg = bml.llm.LlamaConfig {
+        architecture: "qwen2",
+        vocab_size,
+        hidden_size: hidden,
+        intermediate_size: inter,
+        n_layers: 2u64,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        max_seq_len: max_seq,
+        rms_norm_eps: 1.0e-5,
+        rope_theta: 10000.0,
+        rope_mode: .NeoX,
+        tie_word_embeddings: tied_head,
+        attention_bias: true,
+    }
+    bml.llm.LlamaConfig.validate(cfg)?
+
+    let token_embeddings = if tied_head {
+        make_test_quant_linear(9u64, vocab_size, hidden, 11u64, false)
+    } else {
+        make_test_quant_linear(10u64, vocab_size, hidden, 11u64, false)
+    }
+    let output_norm = std.Vec.filled<f32>(hidden, 1.0f32)
+    let lm_head: Option<bml.llm.QuantLinear> = if tied_head {
+        .None
+    } else {
+        .Some(make_test_quant_linear(2u64, vocab_size, hidden, 19u64, false))
+    }
+
+    let layer0 = bml.llm.QuantDecoderLayer {
+        hidden_size: hidden,
+        intermediate_size: inter,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        rms_norm_eps: 1.0e-5,
+        attn_norm: std.Vec.filled<f32>(hidden, 1.0f32),
+        w_q: make_test_quant_linear(5u64, hidden, hidden, 31u64, true),
+        w_k: make_test_quant_linear(3u64, kv_dim, hidden, 37u64, true),
+        w_v: make_test_quant_linear(4u64, kv_dim, hidden, 41u64, true),
+        w_o: make_test_quant_linear(6u64, hidden, hidden, 43u64, false),
+        ffn_norm: std.Vec.filled<f32>(hidden, 1.0f32),
+        w_gate: make_test_quant_linear(7u64, inter, hidden, 47u64, false),
+        w_up: make_test_quant_linear(8u64, inter, hidden, 53u64, false),
+        w_down: make_test_quant_linear(0u64, hidden, inter, 59u64, false),
+    }
+    let layer1 = bml.llm.QuantDecoderLayer {
+        hidden_size: hidden,
+        intermediate_size: inter,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        rms_norm_eps: 1.0e-5,
+        attn_norm: std.Vec.filled<f32>(hidden, 1.0f32),
+        w_q: make_test_quant_linear(9u64, hidden, hidden, 61u64, true),
+        w_k: make_test_quant_linear(1u64, kv_dim, hidden, 67u64, false),
+        w_v: make_test_quant_linear(10u64, kv_dim, hidden, 71u64, true),
+        w_o: make_test_quant_linear(5u64, hidden, hidden, 73u64, false),
+        ffn_norm: std.Vec.filled<f32>(hidden, 1.0f32),
+        w_gate: make_test_quant_linear(3u64, inter, hidden, 79u64, false),
+        w_up: make_test_quant_linear(4u64, inter, hidden, 83u64, false),
+        w_down: make_test_quant_linear(6u64, hidden, inter, 89u64, false),
+    }
+    let layers: Vec<bml.llm.QuantDecoderLayer> = [move layer0, move layer1]
+    let rope = bml.llm.RotaryEmbedding.new(head_dim, max_seq, 10000.0, .NeoX)?
+    bml.llm.QuantLlamaModel {
+        config: cfg,
+        token_embeddings: move token_embeddings,
+        layers: move layers,
+        output_norm: move output_norm,
+        lm_head: move lm_head,
+        rope,
+    }
+}
+
+test "quant_matvec_par_into is bit-identical across Deterministic, PoolTasks, and single-thread for all 11 QuantStorage formats" {
+    let cols: u64 = 256u64
+    let row_counts: [u64; 2] = [37u64, 68u64]
+    let x = make_test_input_f32(cols, 0x51A1_0001u64)
+    let x_batch = make_test_input_f32(3u64 * cols, 0x51A1_0002u64)
+
+    for fmt_idx in 0..11u64 {
+        for nrows in row_counts {
+            let with_bias = (fmt_idx & 1u64) == 1u64
+            let w = make_test_quant_linear(fmt_idx, nrows, cols, 100u64 + fmt_idx * 17u64 + nrows, with_bias)
+
+            let out_seq = std.Vec.filled<f32>(nrows, 0.0f32)
+            bml.llm.quant_matvec_f32_into(w, x.view_of(), mut out_seq.view_of_mut())
+
+            let out_det = std.Vec.filled<f32>(nrows, 0.0f32)
+            provide { std.tasks.Tasks.Deterministic } {
+                quant_matvec_par_into(w, x.view_of(), mut out_det.view_of_mut())
+            }
+
+            let out_pool = std.Vec.filled<f32>(nrows, 0.0f32)
+            provide { std.tasks.PoolTasks } {
+                quant_matvec_par_into(w, x.view_of(), mut out_pool.view_of_mut())
+            }
+
+            for r in 0..nrows {
+                let bs = std.f32.to_bits(out_seq[r])
+                assert bs == std.f32.to_bits(out_det[r])
+                assert bs == std.f32.to_bits(out_pool[r])
+            }
+
+            // Also verify batched quant_matmul_nt_par_into (seq_len = 3) bit-exactness
+            let b_seq = std.Vec.filled<f32>(3u64 * nrows, 0.0f32)
+            bml.llm.quant_matmul_nt_f32_into(x_batch.view_of(), w, mut b_seq.view_of_mut(), 3u64)
+
+            let b_det = std.Vec.filled<f32>(3u64 * nrows, 0.0f32)
+            provide { std.tasks.Tasks.Deterministic } {
+                quant_matmul_nt_par_into(x_batch.view_of(), w, mut b_det.view_of_mut(), 3u64)
+            }
+
+            let b_pool = std.Vec.filled<f32>(3u64 * nrows, 0.0f32)
+            provide { std.tasks.PoolTasks } {
+                quant_matmul_nt_par_into(x_batch.view_of(), w, mut b_pool.view_of_mut(), 3u64)
+            }
+
+            for idx in 0..(3u64 * nrows) {
+                let bs = std.f32.to_bits(b_seq[idx])
+                assert bs == std.f32.to_bits(b_det[idx])
+                assert bs == std.f32.to_bits(b_pool[idx])
+            }
+        }
+    }
+}
+
+test "quant_forward_prefill_par and quant_forward_step_par are bit-identical to single-thread QuantLlamaModel" {
+    let model = build_mixed_quant_model(68u64, false)?
+    let prompt: [u64; 4] = [3u64, 17u64, 42u64, 65u64]
+    let decode_toks: [u64; 3] = [12u64, 51u64, 7u64]
+
+    let cache_seq = bml.llm.QuantLlamaModel.new_kv_cache_with_len(model, 16u64)?
+    let cache_det = bml.llm.QuantLlamaModel.new_kv_cache_with_len(model, 16u64)?
+    let cache_pool = bml.llm.QuantLlamaModel.new_kv_cache_with_len(model, 16u64)?
+
+    let pre_seq = bml.llm.QuantLlamaModel.forward_prefill_cached(model, prompt, mut cache_seq)?
+    let pre_det = provide { std.tasks.Tasks.Deterministic } {
+        quant_forward_prefill_par(model, prompt, mut cache_det)?
+    }
+    let pre_pool = provide { std.tasks.PoolTasks } {
+        quant_forward_prefill_par(model, prompt, mut cache_pool)?
+    }
+
+    assert pre_seq.len() == prompt.len() * 68u64
+    assert pre_det.len() == pre_seq.len()
+    assert pre_pool.len() == pre_seq.len()
+    assert cache_seq.pos() == 4u64 && cache_det.pos() == 4u64 && cache_pool.pos() == 4u64
+    for i in 0..pre_seq.len() {
+        let bs = std.f64.to_bits(pre_seq[i])
+        assert bs == std.f64.to_bits(pre_det[i])
+        assert bs == std.f64.to_bits(pre_pool[i])
+    }
+
+    for tok in decode_toks {
+        let st_seq = bml.llm.QuantLlamaModel.forward_step(model, tok, mut cache_seq)?
+        let st_det = provide { std.tasks.Tasks.Deterministic } {
+            quant_forward_step_par(model, tok, mut cache_det)?
+        }
+        let st_pool = provide { std.tasks.PoolTasks } {
+            quant_forward_step_par(model, tok, mut cache_pool)?
+        }
+        assert st_seq.len() == 68u64
+        for i in 0..st_seq.len() {
+            let bs = std.f64.to_bits(st_seq[i])
+            assert bs == std.f64.to_bits(st_det[i])
+            assert bs == std.f64.to_bits(st_pool[i])
+        }
+    }
+    assert cache_seq.pos() == 7u64 && cache_det.pos() == 7u64 && cache_pool.pos() == 7u64
+
+    // Also verify tied-embedding (lm_head == .None) parity
+    let tied_model = build_mixed_quant_model(37u64, true)?
+    let tc_seq = bml.llm.QuantLlamaModel.new_kv_cache_with_len(tied_model, 8u64)?
+    let tc_pool = bml.llm.QuantLlamaModel.new_kv_cache_with_len(tied_model, 8u64)?
+    let tp_seq = bml.llm.QuantLlamaModel.forward_prefill_cached(tied_model, [1u64, 9u64], mut tc_seq)?
+    let tp_pool = provide { std.tasks.PoolTasks } {
+        quant_forward_prefill_par(tied_model, [1u64, 9u64], mut tc_pool)?
+    }
+    for i in 0..tp_seq.len() {
+        assert std.f64.to_bits(tp_seq[i]) == std.f64.to_bits(tp_pool[i])
+    }
+}
+
+test "quant_generate_tokens_par matches single-thread under greedy and stochastic(1.0)" {
+    let model = build_mixed_quant_model(68u64, false)?
+    let prompt: [u64; 3] = [2u64, 15u64, 33u64]
+    let max_new: u64 = 6u64
+
+    // 1. Greedy decoding
+    let greedy_cfg = bml.llm.SamplingConfig.greedy()
+    let (seq_greedy, _) = bml.llm.QuantLlamaModel.generate_tokens_until(
+        model, prompt, max_new, greedy_cfg, 42u64, .None, [],
+    )?
+    let det_greedy = provide { std.tasks.Tasks.Deterministic } {
+        quant_generate_tokens_par(model, prompt, max_new, greedy_cfg, 42u64, .None)?
+    }
+    let pool_greedy = provide { std.tasks.PoolTasks } {
+        quant_generate_tokens_par(model, prompt, max_new, greedy_cfg, 42u64, .None)?
+    }
+    assert seq_greedy.len() == max_new
+    assert det_greedy == seq_greedy
+    assert pool_greedy == seq_greedy
+
+    // 2. Stochastic decoding at temperature = 1.0, seed = 42
+    let stoch_cfg = bml.llm.SamplingConfig.stochastic(1.0)?
+    let (seq_stoch, _) = bml.llm.QuantLlamaModel.generate_tokens_until(
+        model, prompt, max_new, stoch_cfg, 42u64, .None, [],
+    )?
+    let det_stoch = provide { std.tasks.Tasks.Deterministic } {
+        quant_generate_tokens_par(model, prompt, max_new, stoch_cfg, 42u64, .None)?
+    }
+    let pool_stoch = provide { std.tasks.PoolTasks } {
+        quant_generate_tokens_par(model, prompt, max_new, stoch_cfg, 42u64, .None)?
+    }
+    assert seq_stoch.len() == max_new
+    assert det_stoch == seq_stoch
+    assert pool_stoch == seq_stoch
+
+    // 3. Early EOS stop matches single-thread truncation
+    let eos_tok = seq_stoch[3]
+    let (seq_eos, hit_eos) = bml.llm.QuantLlamaModel.generate_tokens_until(
+        model, prompt, max_new, stoch_cfg, 42u64, .Some(eos_tok), [],
+    )?
+    let pool_eos = provide { std.tasks.PoolTasks } {
+        quant_generate_tokens_par(model, prompt, max_new, stoch_cfg, 42u64, .Some(eos_tok))?
+    }
+    assert hit_eos
+    assert pool_eos == seq_eos
+    assert pool_eos.len() <= 3u64
+}
+
+test "pkg/verify proves bit-exact SHA-256 invariance of quant_matvec_par_into (Q8_0 and Q4_K) across fiber seeds" {
+    verify.property(
+        .{ name: "parallel_quant_matvec_sha256_det", seed: 0x5155_414E_5450_0003u64, trials: 24u64, shrink_replays: 64u64 },
+        |mut t| {
+            let nrows = t.uint_span(1u64, 100u64)
+            let cols: u64 = if t.bool() { 256u64 } else { 512u64 }
+            let use_q4_k = t.bool()
+            let with_bias = t.bool()
+            let data_seed = t.pick_any() | 1u64
+            let sched_seed_a = t.pick_any() | 1u64
+            let sched_seed_b = t.pick_any() | 1u64
+
+            let fmt_idx: u64 = if use_q4_k { 5u64 } else { 2u64 }
+            let w = make_test_quant_linear(fmt_idx, nrows, cols, data_seed, with_bias)
+            let x = make_test_input_f32(cols, data_seed ^ 0x9E37_79B9u64)
+
+            let out_seq = std.Vec.filled<f32>(nrows, 0.0f32)
+            bml.llm.quant_matvec_f32_into(w, x.view_of(), mut out_seq.view_of_mut())
+            let seq_sha = digest_f32_bits(out_seq.view_of())
+
+            let out_det = std.Vec.filled<f32>(nrows, 0.0f32)
+            provide { std.tasks.Tasks.Deterministic } {
+                quant_matvec_par_into(w, x.view_of(), mut out_det.view_of_mut())
+            }
+            if !digests_equal(seq_sha, digest_f32_bits(out_det.view_of())) { return false }
+            if !f32_slices_bit_exact(out_seq.view_of(), out_det.view_of()) { return false }
+
+            std.tasks.fiber_seed(sched_seed_a)
+            let out_p1 = std.Vec.filled<f32>(nrows, 0.0f32)
+            provide { std.tasks.PoolTasks } {
+                quant_matvec_par_into(w, x.view_of(), mut out_p1.view_of_mut())
+            }
+            if !digests_equal(seq_sha, digest_f32_bits(out_p1.view_of())) { return false }
+            if !f32_slices_bit_exact(out_seq.view_of(), out_p1.view_of()) { return false }
+
+            std.tasks.fiber_seed(sched_seed_b)
+            let out_p2 = std.Vec.filled<f32>(nrows, 0.0f32)
+            provide { std.tasks.PoolTasks } {
+                quant_matvec_par_into(w, x.view_of(), mut out_p2.view_of_mut())
+            }
+            digests_equal(seq_sha, digest_f32_bits(out_p2.view_of()))
+                && f32_slices_bit_exact(out_seq.view_of(), out_p2.view_of())
+        },
+    )
+}

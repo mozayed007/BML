@@ -3,8 +3,8 @@ namespace bml.llm
 // Comprehensive tests for weight-only quantized GGUF inference (`QuantStorage`,
 // `QuantLinear`, `quant_matvec_f32_into`, `quant_matmul_nt_f32_into`,
 // `QuantLlamaModel`, and `QuantTextGenerator`) covering F32, F16, Q8_0, Q4_0,
-// Q4_1, Q4_K, Q5_K, Q6_K, Q8_K, memory savings, prefill == KV-cache parity,
-// cosine >= 0.999999 vs dense `LlamaModel`, L2 unit-norm embeddings, and
+// Q4_1, Q5_0, Q5_1, Q4_K, Q5_K, Q6_K, Q8_K, memory savings, prefill == KV-cache
+// parity, cosine >= 0.999999 vs dense `LlamaModel`, L2 unit-norm embeddings, and
 // stop-token / stop-string truncation.
 
 priv fn cosine_similarity_f64(a: [f64], b: [f64]) -> f64 {
@@ -31,6 +31,44 @@ priv fn make_f32_pattern_bytes(numel: u64, seed: u64) -> Vec<u8> {
     out
 }
 
+priv fn make_q5_0_bytes(numel: u64, seed: u64) -> Vec<u8> {
+    let nblk = numel / 32u64
+    let out = std.Vec.with_capacity<u8>(nblk * bml.torch.GGML_Q5_0_BLOCK_BYTES)
+    for b in 0..nblk {
+        // f16 d = 0.015625 (0x2400)
+        out.push(0x00u8)
+        out.push(0x24u8)
+        let qh: u32 = (((b * 0x9e37u64 + seed * 0x45d9u64) ^ (b << 11)) & 0xffff_ffffu64).to_u32()
+        bml.core.push_u32_le(mut out, qh)
+        for j in 0..16u64 {
+            let lo = ((b * 3u64 + j + seed) % 16u64).to_u8()
+            let hi = ((b * 5u64 + j * 3u64 + seed + 1u64) % 16u64).to_u8()
+            out.push(lo | (hi << 4u8))
+        }
+    }
+    out
+}
+
+priv fn make_q5_1_bytes(numel: u64, seed: u64) -> Vec<u8> {
+    let nblk = numel / 32u64
+    let out = std.Vec.with_capacity<u8>(nblk * bml.torch.GGML_Q5_1_BLOCK_BYTES)
+    for b in 0..nblk {
+        // f16 d = 0.015625 (0x2400), m = -0.125 (0xb000)
+        out.push(0x00u8)
+        out.push(0x24u8)
+        out.push(0x00u8)
+        out.push(0xb0u8)
+        let qh: u32 = (((b * 0x7f4au64 + seed * 0x2c1bu64) ^ (b << 13)) & 0xffff_ffffu64).to_u32()
+        bml.core.push_u32_le(mut out, qh)
+        for j in 0..16u64 {
+            let lo = ((b * 7u64 + j + seed) % 16u64).to_u8()
+            let hi = ((b * 2u64 + j * 5u64 + seed) % 16u64).to_u8()
+            out.push(lo | (hi << 4u8))
+        }
+    }
+    out
+}
+
 priv fn make_quant_tensor_bytes(elem_type: u32, numel: u64, seed: u64) -> Vec<u8> {
     if elem_type == bml.torch.GGUF_TYPE_F32 {
         make_f32_pattern_bytes(numel, seed)
@@ -42,6 +80,10 @@ priv fn make_quant_tensor_bytes(elem_type: u32, numel: u64, seed: u64) -> Vec<u8
         make_q4_0_bytes(numel, seed)
     } else if elem_type == bml.torch.GGUF_TYPE_Q4_1 {
         make_q4_1_bytes(numel, seed)
+    } else if elem_type == bml.torch.GGUF_TYPE_Q5_0 {
+        make_q5_0_bytes(numel, seed)
+    } else if elem_type == bml.torch.GGUF_TYPE_Q5_1 {
+        make_q5_1_bytes(numel, seed)
     } else if elem_type == bml.torch.GGUF_TYPE_Q4_K {
         make_q4_k_bytes(numel, seed)
     } else if elem_type == bml.torch.GGUF_TYPE_Q5_K {
@@ -491,4 +533,208 @@ test "QuantLinear direct matvec/matmul bias parity and GGUF dim validation" {
         _ => ?
     }
     assert bad_dims
+}
+
+priv fn make_quant_linear_for_format(
+    elem_type: u32,
+    rows: u64,
+    cols: u64,
+    seed: u64,
+) -> (QuantLinear, Vec<f64>) {
+    let raw = make_quant_tensor_bytes(elem_type, rows * cols, seed)
+    let storage: QuantStorage = if elem_type == bml.torch.GGUF_TYPE_F32 {
+        let vals = std.Vec.with_capacity<f32>(rows * cols)
+        for i in 0..(rows * cols) {
+            vals.push(std.f32.from_bits(std.bytes.load_u32_le(raw.view_of(), i * 4u64)))
+        }
+        .F32(move vals)
+    } else if elem_type == bml.torch.GGUF_TYPE_F16 {
+        .F16(raw.clone())
+    } else if elem_type == bml.torch.GGUF_TYPE_Q8_0 {
+        .Q8_0(raw.clone())
+    } else if elem_type == bml.torch.GGUF_TYPE_Q4_0 {
+        .Q4_0(raw.clone())
+    } else if elem_type == bml.torch.GGUF_TYPE_Q4_1 {
+        .Q4_1(raw.clone())
+    } else if elem_type == bml.torch.GGUF_TYPE_Q5_0 {
+        .Q5_0(raw.clone())
+    } else if elem_type == bml.torch.GGUF_TYPE_Q5_1 {
+        .Q5_1(raw.clone())
+    } else if elem_type == bml.torch.GGUF_TYPE_Q4_K {
+        .Q4_K(raw.clone())
+    } else if elem_type == bml.torch.GGUF_TYPE_Q5_K {
+        .Q5_K(raw.clone())
+    } else if elem_type == bml.torch.GGUF_TYPE_Q6_K {
+        .Q6_K(raw.clone())
+    } else {
+        .Q8_K(raw.clone())
+    }
+    let ql = QuantLinear {
+        rows,
+        cols,
+        storage: move storage,
+        bias: .None,
+    }
+    let dense_f32 = dequantize_quant_linear_f32(ql)
+    let dense_f64 = f32_vec_to_f64(dense_f32.view_of())
+    (ql, dense_f64)
+}
+
+test "quant_matvec_rows_f32_into 4-row blocking and tail parity across all 9 formats (rows 1, 3, 4, 7, 13)" {
+    // Verify fast_f16_to_f32 is bit-exact against bml.torch.f16_bits_to_f32 across special + normal values
+    let f16_cases: [u16; 10] = [
+        0x0000u16, 0x8000u16, 0x0001u16, 0x03ffu16, 0x0400u16,
+        0x3c00u16, 0xbc00u16, 0x7bffu16, 0x7c00u16, 0xfc00u16,
+    ]
+    for bits in f16_cases {
+        let a = fast_f16_to_f32(bits)
+        let b = bml.torch.f16_bits_to_f32(bits)
+        assert std.f32.to_bits(a) == std.f32.to_bits(b)
+    }
+    assert fast_f16_to_f32(0x7e00u16).is_nan()
+
+    let formats: [u32; 9] = [
+        bml.torch.GGUF_TYPE_F32,
+        bml.torch.GGUF_TYPE_F16,
+        bml.torch.GGUF_TYPE_Q8_0,
+        bml.torch.GGUF_TYPE_Q4_0,
+        bml.torch.GGUF_TYPE_Q4_1,
+        bml.torch.GGUF_TYPE_Q4_K,
+        bml.torch.GGUF_TYPE_Q5_K,
+        bml.torch.GGUF_TYPE_Q6_K,
+        bml.torch.GGUF_TYPE_Q8_K,
+    ]
+    let row_counts: [u64; 5] = [1u64, 3u64, 4u64, 7u64, 13u64]
+    let cols: u64 = 256u64
+
+    let x = std.Vec.with_capacity<f32>(cols)
+    for c in 0..cols {
+        x.push((((c * 11u64 + 3u64) % 17u64).to_i32() - 8i32).to_f32() * 0.05f32)
+    }
+    let x64 = f32_vec_to_f64(x.view_of())
+
+    let f_idx: u64 = 0u64
+    while f_idx < formats.len() {
+        let fmt = formats[f_idx]
+        for nrows in row_counts {
+            let (ql, dense_w) = make_quant_linear_for_format(fmt, nrows, cols, 100u64 + f_idx * 17u64 + nrows)
+            let expected = std.Vec.filled<f64>(nrows, 0.0)
+            linear_nt_into(x64.view_of(), dense_w.view_of(), .None, mut expected.view_of_mut(), 1u64, cols, nrows)
+
+            // Full stripe [0..nrows]
+            let out_full = std.Vec.filled<f32>(nrows, 0.0f32)
+            quant_matvec_rows_f32_into(ql, 0u64, nrows, x.view_of(), mut out_full.view_of_mut())
+            let full64 = f32_vec_to_f64(out_full.view_of())
+            assert max_abs_diff(full64.view_of(), expected.view_of()) < 1.0e-5
+
+            // Split sub-stripes (non-zero row_start) must match exact slice of expected
+            if nrows >= 4u64 {
+                let mid = nrows / 2u64
+                let out_lo = std.Vec.filled<f32>(mid, 0.0f32)
+                let out_hi = std.Vec.filled<f32>(nrows - mid, 0.0f32)
+                quant_matvec_rows_f32_into(ql, 0u64, mid, x.view_of(), mut out_lo.view_of_mut())
+                quant_matvec_rows_f32_into(ql, mid, nrows - mid, x.view_of(), mut out_hi.view_of_mut())
+                let lo64 = f32_vec_to_f64(out_lo.view_of())
+                let hi64 = f32_vec_to_f64(out_hi.view_of())
+                assert max_abs_diff(lo64.view_of(), expected[0..mid]) < 1.0e-5
+                assert max_abs_diff(hi64.view_of(), expected[mid..nrows]) < 1.0e-5
+            }
+
+            // Bias is added by quant_matvec_f32_into but NOT by quant_matvec_rows_f32_into
+            let bias = std.Vec.filled<f32>(nrows, 0.375f32)
+            let ql_b = QuantLinear {
+                rows: ql.rows,
+                cols: ql.cols,
+                storage: ql.storage,
+                bias: .Some(bias.clone()),
+            }
+            let out_no_bias = std.Vec.filled<f32>(nrows, 0.0f32)
+            let out_with_bias = std.Vec.filled<f32>(nrows, 0.0f32)
+            quant_matvec_rows_f32_into(ql_b, 0u64, nrows, x.view_of(), mut out_no_bias.view_of_mut())
+            quant_matvec_f32_into(ql_b, x.view_of(), mut out_with_bias.view_of_mut())
+            for r in 0..nrows {
+                assert (out_no_bias[r].to_f64() - expected[r]).abs() < 1.0e-5
+                assert (out_with_bias[r].to_f64() - (expected[r] + 0.375)).abs() < 1.0e-5
+            }
+        }
+        f_idx += 1u64
+    }
+}
+
+test "QuantLinear Q5_0 and Q5_1 matvec (4-row + tail) and QuantLlamaModel forward/decode parity vs dense" {
+    // 1. Direct QuantLinear 4-row + tail matvec & split sub-stripe parity for Q5_0 and Q5_1
+    let q5_formats: [u32; 2] = [bml.torch.GGUF_TYPE_Q5_0, bml.torch.GGUF_TYPE_Q5_1]
+    let row_counts: [u64; 5] = [1u64, 3u64, 4u64, 7u64, 13u64]
+    let cols: u64 = 128u64
+    let x = std.Vec.with_capacity<f32>(cols)
+    for c in 0..cols {
+        x.push((((c * 13u64 + 5u64) % 19u64).to_i32() - 9i32).to_f32() * 0.05f32)
+    }
+    let x64 = f32_vec_to_f64(x.view_of())
+
+    let fi: u64 = 0u64
+    while fi < q5_formats.len() {
+        let fmt = q5_formats[fi]
+        for nrows in row_counts {
+            let (ql, dense_w) = make_quant_linear_for_format(fmt, nrows, cols, 300u64 + fi * 23u64 + nrows)
+            let expected = std.Vec.filled<f64>(nrows, 0.0)
+            linear_nt_into(x64.view_of(), dense_w.view_of(), .None, mut expected.view_of_mut(), 1u64, cols, nrows)
+
+            let out_full = std.Vec.filled<f32>(nrows, 0.0f32)
+            quant_matvec_rows_f32_into(ql, 0u64, nrows, x.view_of(), mut out_full.view_of_mut())
+            let full64 = f32_vec_to_f64(out_full.view_of())
+            assert max_abs_diff(full64.view_of(), expected.view_of()) < 1.0e-5
+
+            if nrows >= 4u64 {
+                let mid = nrows / 2u64
+                let out_lo = std.Vec.filled<f32>(mid, 0.0f32)
+                let out_hi = std.Vec.filled<f32>(nrows - mid, 0.0f32)
+                quant_matvec_rows_f32_into(ql, 0u64, mid, x.view_of(), mut out_lo.view_of_mut())
+                quant_matvec_rows_f32_into(ql, mid, nrows - mid, x.view_of(), mut out_hi.view_of_mut())
+                let lo64 = f32_vec_to_f64(out_lo.view_of())
+                let hi64 = f32_vec_to_f64(out_hi.view_of())
+                assert max_abs_diff(lo64.view_of(), expected[0..mid]) < 1.0e-5
+                assert max_abs_diff(hi64.view_of(), expected[mid..nrows]) < 1.0e-5
+            }
+
+            let bias = std.Vec.filled<f32>(nrows, -0.125f32)
+            let ql_b = QuantLinear {
+                rows: ql.rows,
+                cols: ql.cols,
+                storage: ql.storage,
+                bias: .Some(bias.clone()),
+            }
+            let out_b = std.Vec.filled<f32>(nrows, 0.0f32)
+            quant_matvec_f32_into(ql_b, x.view_of(), mut out_b.view_of_mut())
+            for r in 0..nrows {
+                assert (out_b[r].to_f64() - (expected[r] - 0.125)).abs() < 1.0e-5
+            }
+        }
+        fi += 1u64
+    }
+
+    // 2. Full QuantLlamaModel forward + incremental decode parity (< 1e-5) vs dense LlamaModel
+    let tokens: [u64; 4] = [5u64, 15u64, 6u64, 7u64]
+
+    let q50_gguf = build_uniform_quant_gguf(
+        "llama", bml.torch.GGUF_TYPE_Q5_0, 64u64, 128u64, 4u64, 2u64, false,
+    )
+    let q50_dense = LlamaModel.from_gguf(q50_gguf.view_of())?
+    let q50_quant = QuantLlamaModel.from_gguf(q50_gguf.view_of())?
+    assert q50_quant.weight_bytes() * 10u64 < q50_quant.dense_f64_bytes()
+    let q50_d_logits = LlamaModel.forward_prefill(q50_dense, tokens)?
+    let q50_q_logits = QuantLlamaModel.forward_prefill(q50_quant, tokens)?
+    assert max_abs_diff(q50_d_logits.view_of(), q50_q_logits.view_of()) < 1.0e-5
+    assert_quant_dense_parity(q50_gguf.view_of(), tokens)?
+
+    let q51_gguf = build_uniform_quant_gguf(
+        "qwen2", bml.torch.GGUF_TYPE_Q5_1, 64u64, 128u64, 4u64, 2u64, true,
+    )
+    let q51_dense = LlamaModel.from_gguf(q51_gguf.view_of())?
+    let q51_quant = QuantLlamaModel.from_gguf(q51_gguf.view_of())?
+    assert q51_quant.weight_bytes() * 9u64 < q51_quant.dense_f64_bytes()
+    let q51_d_logits = LlamaModel.forward_prefill(q51_dense, tokens)?
+    let q51_q_logits = QuantLlamaModel.forward_prefill(q51_quant, tokens)?
+    assert max_abs_diff(q51_d_logits.view_of(), q51_q_logits.view_of()) < 1.0e-5
+    assert_quant_dense_parity(q51_gguf.view_of(), tokens)?
 }

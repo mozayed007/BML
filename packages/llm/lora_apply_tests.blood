@@ -1,0 +1,369 @@
+namespace bml.llm
+
+// Tests for standalone capability-free `BMLR` LoRA codec (`LoraWeightEntry`,
+// `encode_lora_entries`, `decode_lora_entries`) and GGUF model LoRA merging
+// (`LlamaModel.apply_lora_bytes`, `QuantLlamaModel.apply_lora_bytes`,
+// `TextGenerator.apply_lora_bytes`, `QuantTextGenerator.apply_lora_bytes`).
+
+priv fn make_det_lora_entry(
+    name: str,
+    in_features: u64,
+    out_features: u64,
+    rank: u64,
+    alpha: f64,
+    seed: u64,
+) -> LoraWeightEntry {
+    let rng = bml.core.SplitMix64.new(seed)
+    let lora_a = std.Vec.with_capacity<f64>(in_features * rank)
+    for _ in 0..(in_features * rank) {
+        lora_a.push((2.0 * rng.next_f64() - 1.0) * 0.25)
+    }
+    let lora_b = std.Vec.with_capacity<f64>(rank * out_features)
+    for _ in 0..(rank * out_features) {
+        lora_b.push((2.0 * rng.next_f64() - 1.0) * 0.25)
+    }
+    LoraWeightEntry {
+        name: name.clone(),
+        in_features,
+        out_features,
+        rank,
+        alpha,
+        scale: alpha / rank.to_f64(),
+        dropout_p: 0.0,
+        lora_a: move lora_a,
+        lora_b: move lora_b,
+    }
+}
+
+priv fn quant_storage_is_f32(w: QuantLinear) -> bool {
+    match w.storage {
+        .F32(_) => true,
+        _ => false,
+    }
+}
+
+test "Standalone encode_lora_entries / decode_lora_entries wire parity with LoraAdapter.save_bytes and CRC rejection" {
+    let saved_from_backend: Vec<u8> = provide {
+        bml.torch.CpuTensorBackend(bml.torch.MixedPrecisionConfig.fp32())
+    } {
+        let cfg = LoraConfig.with_dropout(LoraConfig.new(2u64, 6.0)?, 0.1)?
+        let adapter = LoraAdapter.new(cfg)?
+        let w0 = std.Vec.filled<f64>(8u64 * 4u64, 0.1)
+        let w1 = std.Vec.filled<f64>(4u64 * 6u64, -0.05)
+        let _ = LoraAdapter.add_linear(mut adapter, "blk.0.attn_q.weight", w0.view_of(), .None, 8u64, 4u64, 11u64)?
+        let _ = LoraAdapter.add_linear(mut adapter, "blk.0.ffn_down.weight", w1.view_of(), .None, 4u64, 6u64, 22u64)?
+        // Set non-zero lora_b values so both A and B payloads are non-trivial
+        let b0 = std.Vec.with_capacity<f64>(2u64 * 4u64)
+        for i in 0..8u64 {
+            b0.push((i.to_f64() - 3.5) * 0.1)
+        }
+        let b1 = std.Vec.with_capacity<f64>(2u64 * 6u64)
+        for i in 0..12u64 {
+            b1.push((i.to_f64() - 5.5) * 0.05)
+        }
+        bml.torch.TensorBackend.set_param_nd(
+            adapter.layers[0].lora_b, bml.torch.TensorShape.d2(2u64, 4u64)?, b0.view_of(),
+        )?
+        bml.torch.TensorBackend.set_param_nd(
+            adapter.layers[1].lora_b, bml.torch.TensorShape.d2(2u64, 6u64)?, b1.view_of(),
+        )?
+        LoraAdapter.save_bytes(adapter)?
+    }
+
+    // Capability-free decode outside TensorBackend
+    let (cfg_dec, entries) = decode_lora_entries(saved_from_backend.view_of())?
+    assert cfg_dec.rank == 2u64
+    assert (cfg_dec.alpha - 6.0).abs() < 1.0e-12
+    assert (cfg_dec.dropout_p - 0.1).abs() < 1.0e-12
+    assert entries.len() == 2u64
+    assert entries[0].name == "blk.0.attn_q.weight"
+    assert entries[0].in_features == 8u64 && entries[0].out_features == 4u64
+    assert (entries[0].scale - 3.0).abs() < 1.0e-12
+    assert (entries[0].dropout_p - 0.1).abs() < 1.0e-12
+    assert entries[1].name == "blk.0.ffn_down.weight"
+
+    // Standalone re-encode must match LoraAdapter.save_bytes byte-for-byte
+    let reencoded = encode_lora_entries(cfg_dec, entries.view_of())?
+    assert reencoded == saved_from_backend
+
+    // Tampered payload byte must fail CRC-32 with ChecksumMismatch
+    let tampered = reencoded.clone()
+    tampered[tampered.len() / 2u64] ^= 0x01u8
+    let got_crc = try {
+        let _ = decode_lora_entries(tampered.view_of())?
+        false
+    } catch {
+        bml.core.Error.ChecksumMismatch => true
+        _ => ?
+    }
+    assert got_crc
+
+    // Duplicate entry names must be rejected by encode_lora_entries
+    let dup = [
+        make_det_lora_entry("blk.0.attn_q.weight", 8u64, 4u64, 2u64, 6.0, 91u64),
+        make_det_lora_entry("blk.0.attn_q.weight", 8u64, 4u64, 2u64, 6.0, 92u64),
+    ]
+    let got_dup = try {
+        let _ = encode_lora_entries(cfg_dec, dup)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { .. } => true
+        _ => ?
+    }
+    assert got_dup
+}
+
+test "LlamaModel.apply_lora_bytes exact < 1e-5 forward equivalence vs unmerged LoraLinear and error rejection" {
+    let cfg = LlamaConfig {
+        architecture: "llama",
+        vocab_size: 16u64,
+        hidden_size: 8u64,
+        intermediate_size: 12u64,
+        n_layers: 2u64,
+        n_heads: 4u64,
+        n_kv_heads: 2u64,
+        head_dim: 2u64,
+        max_seq_len: 16u64,
+        rms_norm_eps: 1.0e-5,
+        rope_theta: 10000.0,
+        rope_mode: .NeoX,
+        tie_word_embeddings: false,
+        attention_bias: false,
+    }
+    let base_model = LlamaModel.new(cfg, 101u64)?
+    let merged_model = LlamaModel.new(cfg, 101u64)?
+    let tokens: [u64; 4] = [3u64, 1u64, 11u64, 6u64]
+    let base_logits = LlamaModel.forward_prefill(base_model, tokens)?
+
+    // Direct transpose-orientation verification against unmerged LoraLinear on TensorBackend:
+    // LlamaModel stores w_q as [out_features = 8, in_features = 8] (y = x @ W^T),
+    // while LoraLinear stores base_weight as [in_features, out_features] (y = x @ W_base + scale * (x @ A) @ B).
+    let entry_q = make_det_lora_entry("blk.0.attn_q.weight", 8u64, 8u64, 2u64, 4.0, 201u64)
+    let entry_k = make_det_lora_entry("blk.0.attn_k.weight", 8u64, 4u64, 2u64, 4.0, 202u64)
+    let entry_k_a = entry_k.lora_a.clone()
+    let entry_k_b = entry_k.lora_b.clone()
+    let entry_v = make_det_lora_entry("blk.0.attn_v.weight", 8u64, 4u64, 2u64, 4.0, 203u64)
+    let entry_o = make_det_lora_entry("blk.0.attn_output.weight", 8u64, 8u64, 2u64, 4.0, 204u64)
+    let entry_gate = make_det_lora_entry("blk.1.ffn_gate.weight", 8u64, 12u64, 2u64, 4.0, 205u64)
+    let entry_up = make_det_lora_entry("blk.1.ffn_up.weight", 8u64, 12u64, 2u64, 4.0, 206u64)
+    let entry_down = make_det_lora_entry("blk.1.ffn_down.weight", 12u64, 8u64, 2u64, 4.0, 207u64)
+    let entry_emb = make_det_lora_entry("token_embd.weight", 8u64, 16u64, 2u64, 4.0, 208u64)
+    let entry_out = make_det_lora_entry("output.weight", 8u64, 16u64, 2u64, 4.0, 209u64)
+
+    let lora_cfg = LoraConfig.new(2u64, 4.0)?
+    let entries: Vec<LoraWeightEntry> = [
+        entry_q, entry_k, entry_v, entry_o,
+        entry_gate, entry_up, entry_down,
+        entry_emb, entry_out,
+    ]
+    let bmlr = encode_lora_entries(lora_cfg, entries.view_of())?
+
+    let applied = LlamaModel.apply_lora_bytes(mut merged_model, bmlr.view_of())?
+    assert applied == 9u64
+
+    // Compare merged blk.0.attn.w_q projection directly against unmerged LoraLinear forward
+    // on non-square blk.0.attn_k.weight ([out=4, in=8]) AND square blk.0.attn_q.weight ([out=8, in=8])!
+    let x_vec: [f64; 16] = [
+        0.3, -0.7, 0.5, 1.1, -0.2, 0.4, -0.9, 0.8,
+        -0.6, 0.2, 0.9, -0.4, 0.7, -0.1, 0.3, -0.5,
+    ]
+    let k_out_merged = std.Vec.filled<f64>(2u64 * 4u64, 0.0)
+    linear_nt_into(
+        x_vec,
+        merged_model.layers[0].attn.w_k.view_of(),
+        .None,
+        mut k_out_merged.view_of_mut(),
+        2u64,
+        8u64,
+        4u64,
+    )
+    let k_out_unmerged: Vec<f64> = provide {
+        bml.torch.CpuTensorBackend(bml.torch.MixedPrecisionConfig.fp32())
+    } {
+        // Transpose GGUF [out=4, in=8] -> LoraLinear [in=8, out=4]
+        let w_base_t = std.Vec.filled<f64>(8u64 * 4u64, 0.0)
+        for o in 0..4u64 {
+            for i in 0..8u64 {
+                w_base_t[i * 4u64 + o] = base_model.layers[0].attn.w_k[o * 8u64 + i]
+            }
+        }
+        let ll = LoraLinear.new("blk.0.attn_k.weight", w_base_t.view_of(), .None, 8u64, 4u64, lora_cfg, 1u64)?
+        bml.torch.TensorBackend.set_param_nd(
+            ll.lora_a, bml.torch.TensorShape.d2(8u64, 2u64)?, entry_k_a.view_of(),
+        )?
+        bml.torch.TensorBackend.set_param_nd(
+            ll.lora_b, bml.torch.TensorShape.d2(2u64, 4u64)?, entry_k_b.view_of(),
+        )?
+        let x_id = bml.torch.TensorBackend.input_nd(bml.torch.TensorShape.d2(2u64, 8u64)?, x_vec)?
+        let y_id = LoraLinear.forward(ll, x_id, .Eval, 0u64)?
+        bml.torch.TensorBackend.read_f64_vec(y_id)?
+    }
+    assert max_abs_diff(k_out_merged.view_of(), k_out_unmerged.view_of()) < 1.0e-12
+
+    // Full model forward changed significantly vs base and preserves prefill == KV-cache parity
+    let merged_logits = LlamaModel.forward_prefill(merged_model, tokens)?
+    assert max_abs_diff(base_logits.view_of(), merged_logits.view_of()) > 1.0e-2
+    let cache = LlamaModel.new_kv_cache_with_len(merged_model, tokens.len())?
+    let prefix = LlamaModel.forward_prefill_cached(merged_model, tokens[0..3], mut cache)?
+    let step = LlamaModel.forward_step(merged_model, tokens[3], mut cache)?
+    assert max_abs_diff(merged_logits[0..48], prefix.view_of()) < 1.0e-12
+    assert max_abs_diff(merged_logits[48..64], step.view_of()) < 1.0e-12
+
+    // Error rejection: empty entries, unknown name, out-of-range block, wrong shape
+    let empty_bmlr = encode_lora_entries(lora_cfg, [])?
+    let err_empty = try {
+        let _ = LlamaModel.apply_lora_bytes(mut merged_model, empty_bmlr.view_of())?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { .. } => true
+        _ => ?
+    }
+    assert err_empty
+
+    let bad_name_bmlr = encode_lora_entries(
+        lora_cfg,
+        [make_det_lora_entry("blk.0.unknown_proj.weight", 8u64, 8u64, 2u64, 4.0, 301u64)],
+    )?
+    let err_name = try {
+        let _ = LlamaModel.apply_lora_bytes(mut merged_model, bad_name_bmlr.view_of())?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { .. } => true
+        _ => ?
+    }
+    assert err_name
+
+    let bad_blk_bmlr = encode_lora_entries(
+        lora_cfg,
+        [make_det_lora_entry("blk.5.attn_q.weight", 8u64, 8u64, 2u64, 4.0, 302u64)],
+    )?
+    let err_blk = try {
+        let _ = LlamaModel.apply_lora_bytes(mut merged_model, bad_blk_bmlr.view_of())?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { .. } => true
+        _ => ?
+    }
+    assert err_blk
+
+    let bad_shape_bmlr = encode_lora_entries(
+        lora_cfg,
+        [make_det_lora_entry("blk.0.attn_k.weight", 8u64, 8u64, 2u64, 4.0, 303u64)],
+    )?
+    let err_shape = try {
+        let _ = LlamaModel.apply_lora_bytes(mut merged_model, bad_shape_bmlr.view_of())?
+        false
+    } catch {
+        bml.core.Error.DimensionMismatch { .. } => true
+        _ => ?
+    }
+    assert err_shape
+
+    // Tied model must reject output.weight
+    let tied_cfg = LlamaConfig {
+        architecture: "qwen2",
+        vocab_size: 16u64,
+        hidden_size: 8u64,
+        intermediate_size: 12u64,
+        n_layers: 1u64,
+        n_heads: 4u64,
+        n_kv_heads: 2u64,
+        head_dim: 2u64,
+        max_seq_len: 16u64,
+        rms_norm_eps: 1.0e-5,
+        rope_theta: 10000.0,
+        rope_mode: .NeoX,
+        tie_word_embeddings: true,
+        attention_bias: false,
+    }
+    let tied_model = LlamaModel.new(tied_cfg, 55u64)?
+    let out_bmlr = encode_lora_entries(
+        lora_cfg,
+        [make_det_lora_entry("output.weight", 8u64, 16u64, 2u64, 4.0, 209u64)],
+    )?
+    let err_tied = try {
+        let _ = LlamaModel.apply_lora_bytes(mut tied_model, out_bmlr.view_of())?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { .. } => true
+        _ => ?
+    }
+    assert err_tied
+}
+
+test "QuantLlamaModel.apply_lora_bytes < 1e-5 parity vs LlamaModel, selective dequantization, and error rejection" {
+    let gguf_bytes = build_uniform_quant_gguf(
+        "llama", bml.torch.GGUF_TYPE_Q8_0, 64u64, 128u64, 4u64, 2u64, false,
+    )
+    let dgen = TextGenerator.from_gguf(gguf_bytes.view_of())?
+    let qgen = QuantTextGenerator.from_gguf(gguf_bytes.view_of())?
+    let qgen_base = QuantTextGenerator.from_gguf(gguf_bytes.view_of())?
+
+    let lora_cfg = LoraConfig.new(4u64, 8.0)?
+    let e_q = make_det_lora_entry("blk.0.attn_q.weight", 64u64, 64u64, 4u64, 8.0, 401u64)
+    let e_down = make_det_lora_entry("blk.0.ffn_down.weight", 128u64, 64u64, 4u64, 8.0, 402u64)
+    let bmlr = encode_lora_entries(lora_cfg, [e_q, e_down])?
+
+    // Apply via TextGenerator and QuantTextGenerator forwarders
+    let n_d = TextGenerator.apply_lora_bytes(mut dgen, bmlr.view_of())?
+    let n_q = QuantTextGenerator.apply_lora_bytes(mut qgen, bmlr.view_of())?
+    assert n_d == 2u64 && n_q == 2u64
+
+    // Selective dequantization: ONLY blk.0.w_q and blk.0.w_down became F32; all others remain Q8_0
+    assert quant_storage_is_f32(qgen.model.layers[0].w_q)
+    assert quant_storage_is_f32(qgen.model.layers[0].w_down)
+    assert !quant_storage_is_f32(qgen.model.layers[0].w_k)
+    assert !quant_storage_is_f32(qgen.model.layers[0].w_v)
+    assert !quant_storage_is_f32(qgen.model.layers[0].w_o)
+    assert !quant_storage_is_f32(qgen.model.layers[0].w_gate)
+    assert !quant_storage_is_f32(qgen.model.layers[0].w_up)
+    assert !quant_storage_is_f32(qgen.model.token_embeddings)
+
+    // Adapted QuantLlamaModel must match adapted dense LlamaModel to < 1e-5 (and differ from unadapted)
+    let tokens: [u64; 3] = [5u64, 15u64, 6u64]
+    let d_logits = LlamaModel.forward_prefill(dgen.model, tokens)?
+    let q_logits = QuantLlamaModel.forward_prefill(qgen.model, tokens)?
+    let base_q_logits = QuantLlamaModel.forward_prefill(qgen_base.model, tokens)?
+    assert max_abs_diff(q_logits.view_of(), base_q_logits.view_of()) > 1.0e-2
+    assert max_abs_diff(d_logits.view_of(), q_logits.view_of()) < 1.0e-5
+
+    // KV-cached step decode parity on adapted QuantLlamaModel
+    let cache = QuantLlamaModel.new_kv_cache_with_len(qgen.model, tokens.len())?
+    let _ = QuantLlamaModel.forward_prefill_cached(qgen.model, tokens[0..2], mut cache)?
+    let step_q = QuantLlamaModel.forward_step(qgen.model, tokens[2], mut cache)?
+    let vocab = qgen.model.config.vocab_size
+    let last_off = 2u64 * vocab
+    assert max_abs_diff(d_logits[last_off..(last_off + vocab)], step_q.view_of()) < 1.0e-5
+
+    // Error rejection leaves QuantLlamaModel unmodified (atomic validation)
+    let bad_bmlr = encode_lora_entries(
+        lora_cfg,
+        [
+            make_det_lora_entry("blk.0.attn_k.weight", 64u64, 32u64, 4u64, 8.0, 403u64),
+            make_det_lora_entry("blk.0.bogus.weight", 64u64, 64u64, 4u64, 8.0, 404u64),
+        ],
+    )?
+    let err_bad = try {
+        let _ = QuantLlamaModel.apply_lora_bytes(mut qgen.model, bad_bmlr.view_of())?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { .. } => true
+        _ => ?
+    }
+    assert err_bad
+    // blk.0.w_k must still be quantized (atomic failure did not partially apply entry 0)
+    assert !quant_storage_is_f32(qgen.model.layers[0].w_k)
+
+    let wrong_shape = encode_lora_entries(
+        lora_cfg,
+        [make_det_lora_entry("blk.0.attn_v.weight", 64u64, 64u64, 4u64, 8.0, 405u64)],
+    )?
+    let err_dim = try {
+        let _ = QuantLlamaModel.apply_lora_bytes(mut qgen.model, wrong_shape.view_of())?
+        false
+    } catch {
+        bml.core.Error.DimensionMismatch { .. } => true
+        _ => ?
+    }
+    assert err_dim
+}

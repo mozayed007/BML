@@ -29,6 +29,14 @@ pub struct StoppedGeneration {
     pub hit_stop: bool
 }
 
+/// Result returned by `generate_streamed`, carrying both the final `StoppedGeneration`
+/// and the sequence of confirmed valid UTF-8 incremental `deltas` whose concatenation
+/// equals `detail.output.text` bit-for-bit.
+pub struct StreamedGeneration {
+    pub detail: StoppedGeneration
+    pub deltas: Vec<str>
+}
+
 priv fn is_special_token_id(tok: bml.tokenizer.Tokenizer, id: u32) -> bool {
     match tok {
         .Bpe(t) => {
@@ -116,6 +124,98 @@ priv fn utf8_prefix_bytes(text: str, byte_end: u64) -> str {
         return text.clone()
     }
     std.text.from_utf8_slice(tb[0..byte_end]) ?? ""
+}
+
+@overflow(wrap)
+priv fn trim_trailing_fffd_bytes(tb: [u8]) -> u64 {
+    let end = tb.len()
+    while end >= 3u64
+        && tb[end - 3u64] == 0xefu8
+        && tb[end - 2u64] == 0xbfu8
+        && tb[end - 1u64] == 0xbdu8
+    {
+        end -= 3u64
+    }
+    end
+}
+
+@overflow(wrap)
+priv fn stop_prefix_holdback_bytes(tb: [u8], end: u64, stop_strings: [str]) -> u64 {
+    let holdback: u64 = 0u64
+    for s in stop_strings {
+        let sb = std.bytes.of_str(s)
+        let m = sb.len()
+        if m <= 1u64 {
+            continue
+        }
+        let max_k = if m - 1u64 < end { m - 1u64 } else { end }
+        let k = max_k
+        while k > holdback {
+            let start = end - k
+            let matched = true
+            let j: u64 = 0u64
+            while j < k {
+                if tb[start + j] != sb[j] {
+                    matched = false
+                    break
+                }
+                j += 1u64
+            }
+            if matched {
+                holdback = k
+                break
+            }
+            k -= 1u64
+        }
+    }
+    holdback
+}
+
+@overflow(wrap)
+priv fn floor_utf8_boundary(tb: [u8], pos: u64, min_pos: u64) -> u64 {
+    let p = if pos > tb.len() { tb.len() } else { pos }
+    while p > min_pos && p < tb.len() && (tb[p] & 0xc0u8) == 0x80u8 {
+        p -= 1u64
+    }
+    p
+}
+
+priv fn stream_emit_confirmed(
+    cur_text: str,
+    text_stops: [str],
+    emitted_bytes: u64,
+    mut deltas: Vec<str>,
+) -> u64 {
+    let tb = std.bytes.of_str(cur_text)
+    let valid_end = trim_trailing_fffd_bytes(tb)
+    if valid_end <= emitted_bytes {
+        return emitted_bytes
+    }
+    let hold = stop_prefix_holdback_bytes(tb, valid_end, text_stops)
+    let candidate = valid_end - hold
+    if candidate <= emitted_bytes {
+        return emitted_bytes
+    }
+    let safe_end = floor_utf8_boundary(tb, candidate, emitted_bytes)
+    if safe_end > emitted_bytes {
+        let chunk = std.text.from_utf8_slice(tb[emitted_bytes..safe_end]) ?? ""
+        if !chunk.is_empty() {
+            deltas.push(chunk)
+        }
+        safe_end
+    } else {
+        emitted_bytes
+    }
+}
+
+priv fn stream_flush_tail(final_text: str, emitted_bytes: u64, mut deltas: Vec<str>) {
+    let fb = std.bytes.of_str(final_text)
+    if emitted_bytes < fb.len() {
+        let tail = std.text.from_utf8_slice(fb[emitted_bytes..fb.len()]) ?? ""
+        if !tail.is_empty() {
+            deltas.push(tail)
+        }
+    }
 }
 
 /// Pure-Blood end-to-end causal text generator (`encode -> prefill -> KV-cached decode -> decode`).
@@ -374,4 +474,129 @@ pub fn TextGenerator.embed_text(
     }
     let emb = LlamaModel.embed_tokens(gen.model, ids_u64.view_of(), norm)?
     (ids_u32, emb)
+}
+
+/// Merge a CRC-32 sealed `"BMLR"` LoRA adapter directly into `gen.model`'s weights.
+/// Returns the number of applied adapter entries.
+pub fn TextGenerator.apply_lora_bytes(
+    mut gen: TextGenerator,
+    bmlr_bytes: [u8],
+) -> u64 fails { bml.core.Error } {
+    LlamaModel.apply_lora_bytes(mut gen.model, bmlr_bytes)?
+}
+
+/// Stream continuation text under `options`, holding back incomplete multi-byte UTF-8
+/// sequences and up to `max_stop_len - 1` trailing bytes that could prefix any stop
+/// string so confirmed `deltas` never emit U+FFFD for split codepoints or leak stop
+/// suffixes, and `concat(deltas) == detail.output.text` bit-for-bit.
+pub fn TextGenerator.generate_streamed(
+    gen: TextGenerator,
+    prompt: str,
+    options: GenerateOptions,
+) -> StreamedGeneration fails { bml.core.Error } {
+    let prompt_u32 = gen.tokenizer.encode(prompt, options.add_special_tokens)?
+    if prompt_u32.is_empty() {
+        fail bml.core.Error.EmptyInput
+    }
+    if options.max_new_tokens == 0u64 {
+        return StreamedGeneration {
+            detail: StoppedGeneration {
+                output: GenerationOutput {
+                    prompt_tokens: move prompt_u32,
+                    generated_tokens: [],
+                    text: "",
+                },
+                hit_stop: false,
+            },
+            deltas: [],
+        }
+    }
+    let prompt_u64 = std.Vec.with_capacity<u64>(prompt_u32.len())
+    for id in prompt_u32 {
+        prompt_u64.push(id.to_u64())
+    }
+    let total_needed = prompt_u64.len() + options.max_new_tokens
+    if total_needed > gen.model.config.max_seq_len {
+        fail bml.core.Error.InvalidConfig { code: ERR_LLAMA_TOKEN }
+    }
+    let eos_u64: Option<u64> = match gen.tokenizer.eos_id() {
+        .Some(eid) => .Some(eid.to_u64())
+        .None => .None
+    }
+    let special_stops = collect_special_stop_ids(gen.tokenizer, options.stop_strings.view_of())
+    let text_stops = collect_non_empty_stops(options.stop_strings.view_of())
+
+    let cache = LlamaModel.new_kv_cache_with_len(gen.model, total_needed)?
+    let rng = bml.core.SplitMix64.new(options.seed)
+    let gen_u32 = std.Vec.with_capacity<u32>(options.max_new_tokens)
+    let deltas = std.Vec.with_capacity<str>(options.max_new_tokens)
+    let vocab = gen.model.config.vocab_size
+
+    let hit_stop = false
+    let trimmed_text: Option<str> = .None
+    let last_decoded = ""
+    let emitted_bytes: u64 = 0u64
+    let prev_tok: u64 = 0u64
+
+    let step: u64 = 0u64
+    while step < options.max_new_tokens {
+        let next_tok: u64 = if step == 0u64 {
+            let prefill_logits = LlamaModel.forward_prefill_cached(
+                gen.model,
+                prompt_u64.view_of(),
+                mut cache,
+            )?
+            let last_off = (prompt_u64.len() - 1u64) * vocab
+            sample_token(prefill_logits[last_off..(last_off + vocab)], options.sampling, mut rng)?
+        } else {
+            let step_logits = LlamaModel.forward_step(gen.model, prev_tok, mut cache)?
+            sample_token(step_logits.view_of(), options.sampling, mut rng)?
+        }
+
+        let is_eos = match eos_u64 {
+            .Some(eos) => next_tok == eos,
+            .None => false,
+        }
+        if is_eos || token_in_slice(next_tok, special_stops.view_of()) {
+            hit_stop = true
+            break
+        }
+
+        gen_u32.push(next_tok.to_u32())
+        prev_tok = next_tok
+
+        let cur_text = gen.tokenizer.decode(gen_u32.view_of(), options.skip_special_tokens)?
+        if !text_stops.is_empty() {
+            if find_earliest_stop_byte(cur_text, text_stops.view_of()) is .Some(cut) {
+                trimmed_text = .Some(utf8_prefix_bytes(cur_text, cut))
+                hit_stop = true
+                break
+            }
+        }
+        emitted_bytes = stream_emit_confirmed(
+            cur_text,
+            text_stops.view_of(),
+            emitted_bytes,
+            mut deltas,
+        )
+        last_decoded = cur_text
+        step += 1u64
+    }
+
+    let final_text = match trimmed_text {
+        .Some(t) => t,
+        .None => last_decoded,
+    }
+    stream_flush_tail(final_text, emitted_bytes, mut deltas)
+    StreamedGeneration {
+        detail: StoppedGeneration {
+            output: GenerationOutput {
+                prompt_tokens: move prompt_u32,
+                generated_tokens: move gen_u32,
+                text: final_text,
+            },
+            hit_stop,
+        },
+        deltas: move deltas,
+    }
 }

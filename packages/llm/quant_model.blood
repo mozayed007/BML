@@ -2,9 +2,9 @@ namespace bml.llm
 
 // Weight-only quantized GGUF inference engine in pure Blood (`caps: []`, zero FFI).
 // Keeps 2D projection and embedding matrices in raw GGUF block bytes (`F32`, `F16`,
-// `Q8_0`, `Q4_0`, `Q4_1`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_K`) without 16x `f64`
-// expansion, streaming dequantized blocks directly into `std.simd.f32x8` FMA
-// accumulators with zero per-row heap allocation.
+// `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_K`) without
+// 16x `f64` expansion, streaming dequantized blocks directly into `std.simd.f32x8`
+// FMA accumulators with zero per-row heap allocation.
 
 priv const ERR_QUANT_CONFIG: u64 = 7601
 
@@ -15,6 +15,8 @@ pub enum QuantStorage {
     Q8_0(Vec<u8>)
     Q4_0(Vec<u8>)
     Q4_1(Vec<u8>)
+    Q5_0(Vec<u8>)
+    Q5_1(Vec<u8>)
     Q4_K(Vec<u8>)
     Q5_K(Vec<u8>)
     Q6_K(Vec<u8>)
@@ -44,6 +46,8 @@ pub fn QuantLinear.byte_size(w: QuantLinear) -> u64 {
         .Q8_0(b) => b.len(),
         .Q4_0(b) => b.len(),
         .Q4_1(b) => b.len(),
+        .Q5_0(b) => b.len(),
+        .Q5_1(b) => b.len(),
         .Q4_K(b) => b.len(),
         .Q5_K(b) => b.len(),
         .Q6_K(b) => b.len(),
@@ -236,6 +240,31 @@ pub fn QuantLinear.from_gguf_tensor(
             bml.torch.GGML_QUANT_BLOCK_ELEMS,
         )?
         .Q4_1(data.to_vec())
+    } else if t.elem_type == bml.torch.GGUF_TYPE_Q5_0 {
+        let nblk = validate_block_storage(
+            data, expected_cols, numel,
+            bml.torch.GGML_QUANT_BLOCK_ELEMS,
+            bml.torch.GGML_Q5_0_BLOCK_BYTES,
+        )?
+        validate_f16_scales_one(
+            data, nblk,
+            bml.torch.GGML_Q5_0_BLOCK_BYTES,
+            0u64,
+            bml.torch.GGML_QUANT_BLOCK_ELEMS,
+        )?
+        .Q5_0(data.to_vec())
+    } else if t.elem_type == bml.torch.GGUF_TYPE_Q5_1 {
+        let nblk = validate_block_storage(
+            data, expected_cols, numel,
+            bml.torch.GGML_QUANT_BLOCK_ELEMS,
+            bml.torch.GGML_Q5_1_BLOCK_BYTES,
+        )?
+        validate_f16_scales_two(
+            data, nblk,
+            bml.torch.GGML_Q5_1_BLOCK_BYTES,
+            bml.torch.GGML_QUANT_BLOCK_ELEMS,
+        )?
+        .Q5_1(data.to_vec())
     } else if t.elem_type == bml.torch.GGUF_TYPE_Q4_K {
         let nblk = validate_block_storage(
             data, expected_cols, numel,
@@ -312,8 +341,24 @@ pub fn QuantLinear.from_gguf_tensor(
 }
 
 // ============================================================================
-// Stack-only GGML super-block decoders and SIMD quantized matvec/matmul
+// Fast f16 decode, branchless SIMD unpackers, and 4-row blocked quantized matvec
 // ============================================================================
+
+/// Fast branchless normal-range IEEE-754 binary16 -> binary32 decoder.
+/// Normal `f16` (`exp != 0 && exp != 31`) decodes in 3 integer ops; zero,
+/// subnormal, Inf, and NaN delegate to `bml.torch.f16_bits_to_f32`.
+@inline(always)
+@overflow(wrap)
+priv fn fast_f16_to_f32(bits: u16) -> f32 {
+    let exp = (bits >> 10) & 0x1fu16
+    if exp != 0u16 && exp != 31u16 {
+        let sign = (bits & 0x8000u16).to_u32() << 16
+        let mant_exp = ((bits & 0x7fffu16).to_u32() + (112u32 << 10)) << 13
+        std.f32.from_bits(sign | mant_exp)
+    } else {
+        bml.torch.f16_bits_to_f32(bits)
+    }
+}
 
 @inline(always)
 priv fn q_u8_to_i32_signed(raw: u8) -> i32 {
@@ -322,6 +367,102 @@ priv fn q_u8_to_i32_signed(raw: u8) -> i32 {
     } else {
         raw.to_i32()
     }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn unpack_i8x8_f32x8(word: u64) -> simd<f32, 8> {
+    let w = word ^ 0x8080_8080_8080_8080u64
+    let v = std.simd.f32x8.from_array([
+        (w & 0xffu64).to_u32().to_f32(),
+        ((w >> 8) & 0xffu64).to_u32().to_f32(),
+        ((w >> 16) & 0xffu64).to_u32().to_f32(),
+        ((w >> 24) & 0xffu64).to_u32().to_f32(),
+        ((w >> 32) & 0xffu64).to_u32().to_f32(),
+        ((w >> 40) & 0xffu64).to_u32().to_f32(),
+        ((w >> 48) & 0xffu64).to_u32().to_f32(),
+        ((w >> 56) & 0xffu64).to_u32().to_f32(),
+    ])
+    std.simd.f32x8.sub(v, std.simd.f32x8.splat(128.0f32))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn unpack_u4_f32x8(word: u64) -> simd<f32, 8> {
+    std.simd.f32x8.from_array([
+        (word & 0x0fu64).to_u32().to_f32(),
+        ((word >> 8) & 0x0fu64).to_u32().to_f32(),
+        ((word >> 16) & 0x0fu64).to_u32().to_f32(),
+        ((word >> 24) & 0x0fu64).to_u32().to_f32(),
+        ((word >> 32) & 0x0fu64).to_u32().to_f32(),
+        ((word >> 40) & 0x0fu64).to_u32().to_f32(),
+        ((word >> 48) & 0x0fu64).to_u32().to_f32(),
+        ((word >> 56) & 0x0fu64).to_u32().to_f32(),
+    ])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn unpack_u5_bits_f32x8(word: u64, qh_bits: u32) -> simd<f32, 8> {
+    let hb = qh_bits.to_u64()
+    std.simd.f32x8.from_array([
+        ((word & 0x0fu64) | ((hb & 1u64) << 4)).to_u32().to_f32(),
+        (((word >> 8) & 0x0fu64) | (((hb >> 1) & 1u64) << 4)).to_u32().to_f32(),
+        (((word >> 16) & 0x0fu64) | (((hb >> 2) & 1u64) << 4)).to_u32().to_f32(),
+        (((word >> 24) & 0x0fu64) | (((hb >> 3) & 1u64) << 4)).to_u32().to_f32(),
+        (((word >> 32) & 0x0fu64) | (((hb >> 4) & 1u64) << 4)).to_u32().to_f32(),
+        (((word >> 40) & 0x0fu64) | (((hb >> 5) & 1u64) << 4)).to_u32().to_f32(),
+        (((word >> 48) & 0x0fu64) | (((hb >> 6) & 1u64) << 4)).to_u32().to_f32(),
+        (((word >> 56) & 0x0fu64) | (((hb >> 7) & 1u64) << 4)).to_u32().to_f32(),
+    ])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn unpack_f16x8_f32x8(ds: [u8], off: u64) -> simd<f32, 8> {
+    let w0 = std.bytes.load_u64_le(ds, off)
+    let w1 = std.bytes.load_u64_le(ds, off + 8u64)
+    std.simd.f32x8.from_array([
+        fast_f16_to_f32((w0 & 0xffffu64).to_u16()),
+        fast_f16_to_f32(((w0 >> 16) & 0xffffu64).to_u16()),
+        fast_f16_to_f32(((w0 >> 32) & 0xffffu64).to_u16()),
+        fast_f16_to_f32(((w0 >> 48) & 0xffffu64).to_u16()),
+        fast_f16_to_f32((w1 & 0xffffu64).to_u16()),
+        fast_f16_to_f32(((w1 >> 16) & 0xffffu64).to_u16()),
+        fast_f16_to_f32(((w1 >> 32) & 0xffffu64).to_u16()),
+        fast_f16_to_f32(((w1 >> 48) & 0xffffu64).to_u16()),
+    ])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn unpack_q5_f32x8(ql_s: u64, qh_s: u64) -> simd<f32, 8> {
+    std.simd.f32x8.from_array([
+        ((ql_s & 0x0fu64) | ((qh_s & 1u64) << 4)).to_u32().to_f32(),
+        (((ql_s >> 8) & 0x0fu64) | (((qh_s >> 8) & 1u64) << 4)).to_u32().to_f32(),
+        (((ql_s >> 16) & 0x0fu64) | (((qh_s >> 16) & 1u64) << 4)).to_u32().to_f32(),
+        (((ql_s >> 24) & 0x0fu64) | (((qh_s >> 24) & 1u64) << 4)).to_u32().to_f32(),
+        (((ql_s >> 32) & 0x0fu64) | (((qh_s >> 32) & 1u64) << 4)).to_u32().to_f32(),
+        (((ql_s >> 40) & 0x0fu64) | (((qh_s >> 40) & 1u64) << 4)).to_u32().to_f32(),
+        (((ql_s >> 48) & 0x0fu64) | (((qh_s >> 48) & 1u64) << 4)).to_u32().to_f32(),
+        (((ql_s >> 56) & 0x0fu64) | (((qh_s >> 56) & 1u64) << 4)).to_u32().to_f32(),
+    ])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn unpack_q6_f32x8(ql_s: u64, qh_s: u64) -> simd<f32, 8> {
+    let v = std.simd.f32x8.from_array([
+        ((ql_s & 0x0fu64) | ((qh_s & 3u64) << 4)).to_u32().to_f32(),
+        (((ql_s >> 8) & 0x0fu64) | (((qh_s >> 8) & 3u64) << 4)).to_u32().to_f32(),
+        (((ql_s >> 16) & 0x0fu64) | (((qh_s >> 16) & 3u64) << 4)).to_u32().to_f32(),
+        (((ql_s >> 24) & 0x0fu64) | (((qh_s >> 24) & 3u64) << 4)).to_u32().to_f32(),
+        (((ql_s >> 32) & 0x0fu64) | (((qh_s >> 32) & 3u64) << 4)).to_u32().to_f32(),
+        (((ql_s >> 40) & 0x0fu64) | (((qh_s >> 40) & 3u64) << 4)).to_u32().to_f32(),
+        (((ql_s >> 48) & 0x0fu64) | (((qh_s >> 48) & 3u64) << 4)).to_u32().to_f32(),
+        (((ql_s >> 56) & 0x0fu64) | (((qh_s >> 56) & 3u64) << 4)).to_u32().to_f32(),
+    ])
+    std.simd.f32x8.sub(v, std.simd.f32x8.splat(32.0f32))
 }
 
 @inline(always)
@@ -340,8 +481,8 @@ priv fn q_scale_min_k4(j: u64, data: [u8], base: u64) -> (u8, u8) {
 
 @overflow(wrap)
 priv fn decode_q4_k_sb(data: [u8], base: u64, mut dst: [f32]) {
-    let d = bml.torch.f16_bits_to_f32(std.bytes.load_u16_le(data, base))
-    let dmin = bml.torch.f16_bits_to_f32(std.bytes.load_u16_le(data, base + 2u64))
+    let d = fast_f16_to_f32(std.bytes.load_u16_le(data, base))
+    let dmin = fast_f16_to_f32(std.bytes.load_u16_le(data, base + 2u64))
     let scales_off = base + 4u64
     let chunk: u64 = 0u64
     while chunk < 4u64 {
@@ -367,8 +508,8 @@ priv fn decode_q4_k_sb(data: [u8], base: u64, mut dst: [f32]) {
 
 @overflow(wrap)
 priv fn decode_q5_k_sb(data: [u8], base: u64, mut dst: [f32]) {
-    let d = bml.torch.f16_bits_to_f32(std.bytes.load_u16_le(data, base))
-    let dmin = bml.torch.f16_bits_to_f32(std.bytes.load_u16_le(data, base + 2u64))
+    let d = fast_f16_to_f32(std.bytes.load_u16_le(data, base))
+    let dmin = fast_f16_to_f32(std.bytes.load_u16_le(data, base + 2u64))
     let scales_off = base + 4u64
     let qh_off = base + 16u64
     let u1: u8 = 1u8
@@ -404,7 +545,7 @@ priv fn decode_q5_k_sb(data: [u8], base: u64, mut dst: [f32]) {
 
 @overflow(wrap)
 priv fn decode_q6_k_sb(data: [u8], base: u64, mut dst: [f32]) {
-    let d = bml.torch.f16_bits_to_f32(std.bytes.load_u16_le(data, base + 208u64))
+    let d = fast_f16_to_f32(std.bytes.load_u16_le(data, base + 208u64))
     let half: u64 = 0u64
     while half < 2u64 {
         let ql_off = base + half * 64u64
@@ -446,25 +587,117 @@ priv fn decode_q8_k_sb(data: [u8], base: u64, mut dst: [f32]) {
     }
 }
 
+@inline(always)
 @overflow(wrap)
-priv fn dot_256_f32x8(sb: [f32], x: [f32], x_off: u64) -> f64 {
-    let acc0 = std.simd.f32x8.splat(0.0f32)
-    let acc1 = std.simd.f32x8.splat(0.0f32)
-    let k: u64 = 0u64
-    while k < 256u64 {
-        acc0 = std.simd.f32x8.fma(
-            std.simd.f32x8.load_slice(sb, k),
-            std.simd.f32x8.load_slice(x, x_off + k),
-            acc0,
-        )
-        acc1 = std.simd.f32x8.fma(
-            std.simd.f32x8.load_slice(sb, k + 8u64),
-            std.simd.f32x8.load_slice(x, x_off + k + 8u64),
-            acc1,
-        )
-        k += 16u64
-    }
-    std.simd.f32x8.reduce_add(std.simd.f32x8.add(acc0, acc1)).to_f64()
+priv fn accum_q8_0_block(
+    ds: [u8],
+    blk_off: u64,
+    vx0: simd<f32, 8>,
+    vx1: simd<f32, 8>,
+    vx2: simd<f32, 8>,
+    vx3: simd<f32, 8>,
+    acc: simd<f32, 8>,
+) -> simd<f32, 8> {
+    let d = fast_f16_to_f32(std.bytes.load_u16_le(ds, blk_off))
+    let s = std.simd.f32x8.mul(unpack_i8x8_f32x8(std.bytes.load_u64_le(ds, blk_off + 2u64)), vx0)
+    s = std.simd.f32x8.fma(unpack_i8x8_f32x8(std.bytes.load_u64_le(ds, blk_off + 10u64)), vx1, s)
+    s = std.simd.f32x8.fma(unpack_i8x8_f32x8(std.bytes.load_u64_le(ds, blk_off + 18u64)), vx2, s)
+    s = std.simd.f32x8.fma(unpack_i8x8_f32x8(std.bytes.load_u64_le(ds, blk_off + 26u64)), vx3, s)
+    std.simd.f32x8.fma(std.simd.f32x8.splat(d), s, acc)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn accum_q4_0_block(
+    ds: [u8],
+    blk_off: u64,
+    vx0: simd<f32, 8>,
+    vx1: simd<f32, 8>,
+    vx2: simd<f32, 8>,
+    vx3: simd<f32, 8>,
+    vx_sum_neg8: simd<f32, 8>,
+    acc: simd<f32, 8>,
+) -> simd<f32, 8> {
+    let d = fast_f16_to_f32(std.bytes.load_u16_le(ds, blk_off))
+    let w0 = std.bytes.load_u64_le(ds, blk_off + 2u64)
+    let w1 = std.bytes.load_u64_le(ds, blk_off + 10u64)
+    let s = std.simd.f32x8.fma(unpack_u4_f32x8(w0), vx0, vx_sum_neg8)
+    s = std.simd.f32x8.fma(unpack_u4_f32x8(w1), vx1, s)
+    s = std.simd.f32x8.fma(unpack_u4_f32x8(w0 >> 4), vx2, s)
+    s = std.simd.f32x8.fma(unpack_u4_f32x8(w1 >> 4), vx3, s)
+    std.simd.f32x8.fma(std.simd.f32x8.splat(d), s, acc)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn accum_q4_1_block(
+    ds: [u8],
+    blk_off: u64,
+    vx0: simd<f32, 8>,
+    vx1: simd<f32, 8>,
+    vx2: simd<f32, 8>,
+    vx3: simd<f32, 8>,
+    vx_sum: simd<f32, 8>,
+    acc: simd<f32, 8>,
+) -> simd<f32, 8> {
+    let d = fast_f16_to_f32(std.bytes.load_u16_le(ds, blk_off))
+    let m = fast_f16_to_f32(std.bytes.load_u16_le(ds, blk_off + 2u64))
+    let w0 = std.bytes.load_u64_le(ds, blk_off + 4u64)
+    let w1 = std.bytes.load_u64_le(ds, blk_off + 12u64)
+    let s = std.simd.f32x8.mul(unpack_u4_f32x8(w0), vx0)
+    s = std.simd.f32x8.fma(unpack_u4_f32x8(w1), vx1, s)
+    s = std.simd.f32x8.fma(unpack_u4_f32x8(w0 >> 4), vx2, s)
+    s = std.simd.f32x8.fma(unpack_u4_f32x8(w1 >> 4), vx3, s)
+    let a1 = std.simd.f32x8.fma(std.simd.f32x8.splat(d), s, acc)
+    std.simd.f32x8.fma(std.simd.f32x8.splat(m), vx_sum, a1)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn accum_q5_0_block(
+    ds: [u8],
+    blk_off: u64,
+    vx0: simd<f32, 8>,
+    vx1: simd<f32, 8>,
+    vx2: simd<f32, 8>,
+    vx3: simd<f32, 8>,
+    vx_sum_neg16: simd<f32, 8>,
+    acc: simd<f32, 8>,
+) -> simd<f32, 8> {
+    let d = fast_f16_to_f32(std.bytes.load_u16_le(ds, blk_off))
+    let qh = std.bytes.load_u32_le(ds, blk_off + 2u64)
+    let w0 = std.bytes.load_u64_le(ds, blk_off + 6u64)
+    let w1 = std.bytes.load_u64_le(ds, blk_off + 14u64)
+    let s = std.simd.f32x8.fma(unpack_u5_bits_f32x8(w0, qh), vx0, vx_sum_neg16)
+    s = std.simd.f32x8.fma(unpack_u5_bits_f32x8(w1, qh >> 8u32), vx1, s)
+    s = std.simd.f32x8.fma(unpack_u5_bits_f32x8(w0 >> 4, qh >> 16u32), vx2, s)
+    s = std.simd.f32x8.fma(unpack_u5_bits_f32x8(w1 >> 4, qh >> 24u32), vx3, s)
+    std.simd.f32x8.fma(std.simd.f32x8.splat(d), s, acc)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn accum_q5_1_block(
+    ds: [u8],
+    blk_off: u64,
+    vx0: simd<f32, 8>,
+    vx1: simd<f32, 8>,
+    vx2: simd<f32, 8>,
+    vx3: simd<f32, 8>,
+    vx_sum: simd<f32, 8>,
+    acc: simd<f32, 8>,
+) -> simd<f32, 8> {
+    let d = fast_f16_to_f32(std.bytes.load_u16_le(ds, blk_off))
+    let m = fast_f16_to_f32(std.bytes.load_u16_le(ds, blk_off + 2u64))
+    let qh = std.bytes.load_u32_le(ds, blk_off + 4u64)
+    let w0 = std.bytes.load_u64_le(ds, blk_off + 8u64)
+    let w1 = std.bytes.load_u64_le(ds, blk_off + 16u64)
+    let s = std.simd.f32x8.mul(unpack_u5_bits_f32x8(w0, qh), vx0)
+    s = std.simd.f32x8.fma(unpack_u5_bits_f32x8(w1, qh >> 8u32), vx1, s)
+    s = std.simd.f32x8.fma(unpack_u5_bits_f32x8(w0 >> 4, qh >> 16u32), vx2, s)
+    s = std.simd.f32x8.fma(unpack_u5_bits_f32x8(w1 >> 4, qh >> 24u32), vx3, s)
+    let a1 = std.simd.f32x8.fma(std.simd.f32x8.splat(d), s, acc)
+    std.simd.f32x8.fma(std.simd.f32x8.splat(m), vx_sum, a1)
 }
 
 @overflow(wrap)
@@ -482,253 +715,672 @@ priv fn add_bias_f32_row(mut out: [f32], off: u64, bias: [f32], rows: u64) {
     }
 }
 
-/// Zero-allocation quantized matrix-vector multiply `out = w @ x (+ bias)`,
-/// where `w` is `[rows, cols]`, `x` has length `>= cols`, and `out` has length `>= rows`.
-/// Uses `std.simd.f32x8` FMA over 32-element blocks (`Q8_0`/`Q4_0`/`Q4_1`) and
-/// stack `[f32; 256]` super-block buffers for `Q4_K`/`Q5_K`/`Q6_K`/`Q8_K`.
+/// Zero-allocation quantized matrix-vector multiply over a contiguous row stripe
+/// `row_start..(row_start + row_count)` writing `out[0..row_count]` WITHOUT adding bias.
+/// Uses 4-row register blocking + 1-row tail for `Q8_0`/`Q4_0`/`Q4_1`/`F16`, direct
+/// `f32x8` FMA streaming (no `[f32; 256]` stack bounce) for `Q4_K`/`Q5_K`/`Q6_K`/`Q8_K`,
+/// and `bml.array.matvec_f32_into` for `F32`.
 @overflow(wrap)
-pub fn quant_matvec_f32_into(w: QuantLinear, x: [f32], mut out: [f32]) {
-    let rows = w.rows
+pub fn quant_matvec_rows_f32_into(
+    w: QuantLinear,
+    row_start: u64,
+    row_count: u64,
+    x: [f32],
+    mut out: [f32],
+) {
+    if row_count == 0u64 {
+        return
+    }
     let cols = w.cols
-    assert x.len() >= cols && out.len() >= rows
+    let row_end = row_start + row_count
+    assert row_end <= w.rows && x.len() >= cols && out.len() >= row_count
     match w.storage {
         .F32(ws) => {
-            bml.array.matvec_f32_into(ws.view_of(), x, mut out, rows, cols)
+            let base = row_start * cols
+            bml.array.matvec_f32_into(ws[base..(base + row_count * cols)], x, mut out, row_count, cols)
         }
         .F16(data) => {
             let ds = data.view_of()
             let row_bytes = cols * 2u64
-            let w8: [f32; 8] = [0.0f32; 8]
-            let r: u64 = 0u64
-            while r < rows {
+            let r = row_start
+            while r + 4u64 <= row_end {
+                let row0 = r * row_bytes
+                let row1 = row0 + row_bytes
+                let row2 = row1 + row_bytes
+                let row3 = row2 + row_bytes
+                let acc0 = std.simd.f32x8.splat(0.0f32)
+                let acc1 = std.simd.f32x8.splat(0.0f32)
+                let acc2 = std.simd.f32x8.splat(0.0f32)
+                let acc3 = std.simd.f32x8.splat(0.0f32)
+                let c: u64 = 0u64
+                while c + 8u64 <= cols {
+                    let vx = std.simd.f32x8.load_slice(x, c)
+                    let co = c * 2u64
+                    acc0 = std.simd.f32x8.fma(unpack_f16x8_f32x8(ds, row0 + co), vx, acc0)
+                    acc1 = std.simd.f32x8.fma(unpack_f16x8_f32x8(ds, row1 + co), vx, acc1)
+                    acc2 = std.simd.f32x8.fma(unpack_f16x8_f32x8(ds, row2 + co), vx, acc2)
+                    acc3 = std.simd.f32x8.fma(unpack_f16x8_f32x8(ds, row3 + co), vx, acc3)
+                    c += 8u64
+                }
+                let t0 = std.simd.f32x8.reduce_add(acc0)
+                let t1 = std.simd.f32x8.reduce_add(acc1)
+                let t2 = std.simd.f32x8.reduce_add(acc2)
+                let t3 = std.simd.f32x8.reduce_add(acc3)
+                while c < cols {
+                    let xv = x[c]
+                    let co = c * 2u64
+                    t0 += fast_f16_to_f32(std.bytes.load_u16_le(ds, row0 + co)) * xv
+                    t1 += fast_f16_to_f32(std.bytes.load_u16_le(ds, row1 + co)) * xv
+                    t2 += fast_f16_to_f32(std.bytes.load_u16_le(ds, row2 + co)) * xv
+                    t3 += fast_f16_to_f32(std.bytes.load_u16_le(ds, row3 + co)) * xv
+                    c += 1u64
+                }
+                let o = r - row_start
+                out[o] = t0
+                out[o + 1u64] = t1
+                out[o + 2u64] = t2
+                out[o + 3u64] = t3
+                r += 4u64
+            }
+            while r < row_end {
                 let row_off = r * row_bytes
                 let acc = std.simd.f32x8.splat(0.0f32)
                 let c: u64 = 0u64
                 while c + 8u64 <= cols {
-                    let lane: u64 = 0u64
-                    while lane < 8u64 {
-                        w8[lane] = bml.torch.f16_bits_to_f32(
-                            std.bytes.load_u16_le(ds, row_off + (c + lane) * 2u64),
-                        )
-                        lane += 1u64
-                    }
-                    acc = std.simd.f32x8.fma(
-                        std.simd.f32x8.from_array(w8),
-                        std.simd.f32x8.load_slice(x, c),
-                        acc,
-                    )
+                    let vx = std.simd.f32x8.load_slice(x, c)
+                    acc = std.simd.f32x8.fma(unpack_f16x8_f32x8(ds, row_off + c * 2u64), vx, acc)
                     c += 8u64
                 }
-                let total = std.simd.f32x8.reduce_add(acc).to_f64()
+                let total = std.simd.f32x8.reduce_add(acc)
                 while c < cols {
-                    let wv = bml.torch.f16_bits_to_f32(std.bytes.load_u16_le(ds, row_off + c * 2u64))
-                    total += wv.to_f64() * x[c].to_f64()
+                    total += fast_f16_to_f32(std.bytes.load_u16_le(ds, row_off + c * 2u64)) * x[c]
                     c += 1u64
                 }
-                out[r] = total.to_f32()
+                out[r - row_start] = total
                 r += 1u64
             }
         }
         .Q8_0(data) => {
             let ds = data.view_of()
             let blocks_per_row = cols / 32u64
-            let row_bytes = blocks_per_row * bml.torch.GGML_Q8_0_BLOCK_BYTES
-            let q8: [f32; 8] = [0.0f32; 8]
-            let r: u64 = 0u64
-            while r < rows {
-                let row_off = r * row_bytes
-                let row_sum: f64 = 0.0
+            let blk_sz = bml.torch.GGML_Q8_0_BLOCK_BYTES
+            let row_bytes = blocks_per_row * blk_sz
+            let r = row_start
+            while r + 4u64 <= row_end {
+                let row0 = r * row_bytes
+                let row1 = row0 + row_bytes
+                let row2 = row1 + row_bytes
+                let row3 = row2 + row_bytes
+                let acc0 = std.simd.f32x8.splat(0.0f32)
+                let acc1 = std.simd.f32x8.splat(0.0f32)
+                let acc2 = std.simd.f32x8.splat(0.0f32)
+                let acc3 = std.simd.f32x8.splat(0.0f32)
                 let blk: u64 = 0u64
                 while blk < blocks_per_row {
-                    let blk_off = row_off + blk * bml.torch.GGML_Q8_0_BLOCK_BYTES
-                    let x_off = blk * 32u64
-                    let d = bml.torch.f16_bits_to_f32(std.bytes.load_u16_le(ds, blk_off))
-                    let blk_acc = std.simd.f32x8.splat(0.0f32)
-                    let g: u64 = 0u64
-                    while g < 32u64 {
-                        let lane: u64 = 0u64
-                        while lane < 8u64 {
-                            q8[lane] = q_u8_to_i32_signed(ds[blk_off + 2u64 + g + lane]).to_f32()
-                            lane += 1u64
-                        }
-                        blk_acc = std.simd.f32x8.fma(
-                            std.simd.f32x8.from_array(q8),
-                            std.simd.f32x8.load_slice(x, x_off + g),
-                            blk_acc,
-                        )
-                        g += 8u64
-                    }
-                    row_sum += (d * std.simd.f32x8.reduce_add(blk_acc)).to_f64()
+                    let bo = blk * blk_sz
+                    let xo = blk * 32u64
+                    let vx0 = std.simd.f32x8.load_slice(x, xo)
+                    let vx1 = std.simd.f32x8.load_slice(x, xo + 8u64)
+                    let vx2 = std.simd.f32x8.load_slice(x, xo + 16u64)
+                    let vx3 = std.simd.f32x8.load_slice(x, xo + 24u64)
+                    acc0 = accum_q8_0_block(ds, row0 + bo, vx0, vx1, vx2, vx3, acc0)
+                    acc1 = accum_q8_0_block(ds, row1 + bo, vx0, vx1, vx2, vx3, acc1)
+                    acc2 = accum_q8_0_block(ds, row2 + bo, vx0, vx1, vx2, vx3, acc2)
+                    acc3 = accum_q8_0_block(ds, row3 + bo, vx0, vx1, vx2, vx3, acc3)
                     blk += 1u64
                 }
-                out[r] = row_sum.to_f32()
+                let o = r - row_start
+                out[o] = std.simd.f32x8.reduce_add(acc0)
+                out[o + 1u64] = std.simd.f32x8.reduce_add(acc1)
+                out[o + 2u64] = std.simd.f32x8.reduce_add(acc2)
+                out[o + 3u64] = std.simd.f32x8.reduce_add(acc3)
+                r += 4u64
+            }
+            while r < row_end {
+                let row_off = r * row_bytes
+                let acc = std.simd.f32x8.splat(0.0f32)
+                let blk: u64 = 0u64
+                while blk < blocks_per_row {
+                    let xo = blk * 32u64
+                    let vx0 = std.simd.f32x8.load_slice(x, xo)
+                    let vx1 = std.simd.f32x8.load_slice(x, xo + 8u64)
+                    let vx2 = std.simd.f32x8.load_slice(x, xo + 16u64)
+                    let vx3 = std.simd.f32x8.load_slice(x, xo + 24u64)
+                    acc = accum_q8_0_block(ds, row_off + blk * blk_sz, vx0, vx1, vx2, vx3, acc)
+                    blk += 1u64
+                }
+                out[r - row_start] = std.simd.f32x8.reduce_add(acc)
                 r += 1u64
             }
         }
         .Q4_0(data) => {
             let ds = data.view_of()
             let blocks_per_row = cols / 32u64
-            let row_bytes = blocks_per_row * bml.torch.GGML_Q4_0_BLOCK_BYTES
-            let lo8: [f32; 8] = [0.0f32; 8]
-            let hi8: [f32; 8] = [0.0f32; 8]
-            let r: u64 = 0u64
-            while r < rows {
-                let row_off = r * row_bytes
-                let row_sum: f64 = 0.0
+            let blk_sz = bml.torch.GGML_Q4_0_BLOCK_BYTES
+            let row_bytes = blocks_per_row * blk_sz
+            let neg8 = std.simd.f32x8.splat(-8.0f32)
+            let r = row_start
+            while r + 4u64 <= row_end {
+                let row0 = r * row_bytes
+                let row1 = row0 + row_bytes
+                let row2 = row1 + row_bytes
+                let row3 = row2 + row_bytes
+                let acc0 = std.simd.f32x8.splat(0.0f32)
+                let acc1 = std.simd.f32x8.splat(0.0f32)
+                let acc2 = std.simd.f32x8.splat(0.0f32)
+                let acc3 = std.simd.f32x8.splat(0.0f32)
                 let blk: u64 = 0u64
                 while blk < blocks_per_row {
-                    let blk_off = row_off + blk * bml.torch.GGML_Q4_0_BLOCK_BYTES
-                    let x_off = blk * 32u64
-                    let d = bml.torch.f16_bits_to_f32(std.bytes.load_u16_le(ds, blk_off))
-                    let blk_acc = std.simd.f32x8.splat(0.0f32)
-                    let g: u64 = 0u64
-                    while g < 16u64 {
-                        let lane: u64 = 0u64
-                        while lane < 8u64 {
-                            let packed = ds[blk_off + 2u64 + g + lane]
-                            lo8[lane] = ((packed & 0x0fu8).to_i32() - 8i32).to_f32()
-                            hi8[lane] = (((packed >> 4) & 0x0fu8).to_i32() - 8i32).to_f32()
-                            lane += 1u64
-                        }
-                        blk_acc = std.simd.f32x8.fma(
-                            std.simd.f32x8.from_array(lo8),
-                            std.simd.f32x8.load_slice(x, x_off + g),
-                            blk_acc,
-                        )
-                        blk_acc = std.simd.f32x8.fma(
-                            std.simd.f32x8.from_array(hi8),
-                            std.simd.f32x8.load_slice(x, x_off + 16u64 + g),
-                            blk_acc,
-                        )
-                        g += 8u64
-                    }
-                    row_sum += (d * std.simd.f32x8.reduce_add(blk_acc)).to_f64()
+                    let bo = blk * blk_sz
+                    let xo = blk * 32u64
+                    let vx0 = std.simd.f32x8.load_slice(x, xo)
+                    let vx1 = std.simd.f32x8.load_slice(x, xo + 8u64)
+                    let vx2 = std.simd.f32x8.load_slice(x, xo + 16u64)
+                    let vx3 = std.simd.f32x8.load_slice(x, xo + 24u64)
+                    let vx_sum_neg8 = std.simd.f32x8.mul(
+                        std.simd.f32x8.add(std.simd.f32x8.add(vx0, vx1), std.simd.f32x8.add(vx2, vx3)),
+                        neg8,
+                    )
+                    acc0 = accum_q4_0_block(ds, row0 + bo, vx0, vx1, vx2, vx3, vx_sum_neg8, acc0)
+                    acc1 = accum_q4_0_block(ds, row1 + bo, vx0, vx1, vx2, vx3, vx_sum_neg8, acc1)
+                    acc2 = accum_q4_0_block(ds, row2 + bo, vx0, vx1, vx2, vx3, vx_sum_neg8, acc2)
+                    acc3 = accum_q4_0_block(ds, row3 + bo, vx0, vx1, vx2, vx3, vx_sum_neg8, acc3)
                     blk += 1u64
                 }
-                out[r] = row_sum.to_f32()
+                let o = r - row_start
+                out[o] = std.simd.f32x8.reduce_add(acc0)
+                out[o + 1u64] = std.simd.f32x8.reduce_add(acc1)
+                out[o + 2u64] = std.simd.f32x8.reduce_add(acc2)
+                out[o + 3u64] = std.simd.f32x8.reduce_add(acc3)
+                r += 4u64
+            }
+            while r < row_end {
+                let row_off = r * row_bytes
+                let acc = std.simd.f32x8.splat(0.0f32)
+                let blk: u64 = 0u64
+                while blk < blocks_per_row {
+                    let xo = blk * 32u64
+                    let vx0 = std.simd.f32x8.load_slice(x, xo)
+                    let vx1 = std.simd.f32x8.load_slice(x, xo + 8u64)
+                    let vx2 = std.simd.f32x8.load_slice(x, xo + 16u64)
+                    let vx3 = std.simd.f32x8.load_slice(x, xo + 24u64)
+                    let vx_sum_neg8 = std.simd.f32x8.mul(
+                        std.simd.f32x8.add(std.simd.f32x8.add(vx0, vx1), std.simd.f32x8.add(vx2, vx3)),
+                        neg8,
+                    )
+                    acc = accum_q4_0_block(ds, row_off + blk * blk_sz, vx0, vx1, vx2, vx3, vx_sum_neg8, acc)
+                    blk += 1u64
+                }
+                out[r - row_start] = std.simd.f32x8.reduce_add(acc)
                 r += 1u64
             }
         }
         .Q4_1(data) => {
             let ds = data.view_of()
             let blocks_per_row = cols / 32u64
-            let row_bytes = blocks_per_row * bml.torch.GGML_Q4_1_BLOCK_BYTES
-            let lo8: [f32; 8] = [0.0f32; 8]
-            let hi8: [f32; 8] = [0.0f32; 8]
-            let r: u64 = 0u64
-            while r < rows {
-                let row_off = r * row_bytes
-                let row_sum: f64 = 0.0
+            let blk_sz = bml.torch.GGML_Q4_1_BLOCK_BYTES
+            let row_bytes = blocks_per_row * blk_sz
+            let r = row_start
+            while r + 4u64 <= row_end {
+                let row0 = r * row_bytes
+                let row1 = row0 + row_bytes
+                let row2 = row1 + row_bytes
+                let row3 = row2 + row_bytes
+                let acc0 = std.simd.f32x8.splat(0.0f32)
+                let acc1 = std.simd.f32x8.splat(0.0f32)
+                let acc2 = std.simd.f32x8.splat(0.0f32)
+                let acc3 = std.simd.f32x8.splat(0.0f32)
                 let blk: u64 = 0u64
                 while blk < blocks_per_row {
-                    let blk_off = row_off + blk * bml.torch.GGML_Q4_1_BLOCK_BYTES
-                    let x_off = blk * 32u64
-                    let d = bml.torch.f16_bits_to_f32(std.bytes.load_u16_le(ds, blk_off))
-                    let m = bml.torch.f16_bits_to_f32(std.bytes.load_u16_le(ds, blk_off + 2u64))
-                    let q_acc = std.simd.f32x8.splat(0.0f32)
-                    let x_acc = std.simd.f32x8.splat(0.0f32)
-                    let g: u64 = 0u64
-                    while g < 16u64 {
-                        let lane: u64 = 0u64
-                        while lane < 8u64 {
-                            let packed = ds[blk_off + 4u64 + g + lane]
-                            lo8[lane] = (packed & 0x0fu8).to_u32().to_f32()
-                            hi8[lane] = ((packed >> 4) & 0x0fu8).to_u32().to_f32()
-                            lane += 1u64
-                        }
-                        let vx_lo = std.simd.f32x8.load_slice(x, x_off + g)
-                        let vx_hi = std.simd.f32x8.load_slice(x, x_off + 16u64 + g)
-                        q_acc = std.simd.f32x8.fma(std.simd.f32x8.from_array(lo8), vx_lo, q_acc)
-                        q_acc = std.simd.f32x8.fma(std.simd.f32x8.from_array(hi8), vx_hi, q_acc)
-                        x_acc = std.simd.f32x8.add(x_acc, std.simd.f32x8.add(vx_lo, vx_hi))
-                        g += 8u64
-                    }
-                    row_sum += (d * std.simd.f32x8.reduce_add(q_acc) + m * std.simd.f32x8.reduce_add(x_acc)).to_f64()
+                    let bo = blk * blk_sz
+                    let xo = blk * 32u64
+                    let vx0 = std.simd.f32x8.load_slice(x, xo)
+                    let vx1 = std.simd.f32x8.load_slice(x, xo + 8u64)
+                    let vx2 = std.simd.f32x8.load_slice(x, xo + 16u64)
+                    let vx3 = std.simd.f32x8.load_slice(x, xo + 24u64)
+                    let vx_sum = std.simd.f32x8.add(
+                        std.simd.f32x8.add(vx0, vx1),
+                        std.simd.f32x8.add(vx2, vx3),
+                    )
+                    acc0 = accum_q4_1_block(ds, row0 + bo, vx0, vx1, vx2, vx3, vx_sum, acc0)
+                    acc1 = accum_q4_1_block(ds, row1 + bo, vx0, vx1, vx2, vx3, vx_sum, acc1)
+                    acc2 = accum_q4_1_block(ds, row2 + bo, vx0, vx1, vx2, vx3, vx_sum, acc2)
+                    acc3 = accum_q4_1_block(ds, row3 + bo, vx0, vx1, vx2, vx3, vx_sum, acc3)
                     blk += 1u64
                 }
-                out[r] = row_sum.to_f32()
+                let o = r - row_start
+                out[o] = std.simd.f32x8.reduce_add(acc0)
+                out[o + 1u64] = std.simd.f32x8.reduce_add(acc1)
+                out[o + 2u64] = std.simd.f32x8.reduce_add(acc2)
+                out[o + 3u64] = std.simd.f32x8.reduce_add(acc3)
+                r += 4u64
+            }
+            while r < row_end {
+                let row_off = r * row_bytes
+                let acc = std.simd.f32x8.splat(0.0f32)
+                let blk: u64 = 0u64
+                while blk < blocks_per_row {
+                    let xo = blk * 32u64
+                    let vx0 = std.simd.f32x8.load_slice(x, xo)
+                    let vx1 = std.simd.f32x8.load_slice(x, xo + 8u64)
+                    let vx2 = std.simd.f32x8.load_slice(x, xo + 16u64)
+                    let vx3 = std.simd.f32x8.load_slice(x, xo + 24u64)
+                    let vx_sum = std.simd.f32x8.add(
+                        std.simd.f32x8.add(vx0, vx1),
+                        std.simd.f32x8.add(vx2, vx3),
+                    )
+                    acc = accum_q4_1_block(ds, row_off + blk * blk_sz, vx0, vx1, vx2, vx3, vx_sum, acc)
+                    blk += 1u64
+                }
+                out[r - row_start] = std.simd.f32x8.reduce_add(acc)
+                r += 1u64
+            }
+        }
+        .Q5_0(data) => {
+            let ds = data.view_of()
+            let blocks_per_row = cols / 32u64
+            let blk_sz = bml.torch.GGML_Q5_0_BLOCK_BYTES
+            let row_bytes = blocks_per_row * blk_sz
+            let neg16 = std.simd.f32x8.splat(-16.0f32)
+            let r = row_start
+            while r + 4u64 <= row_end {
+                let row0 = r * row_bytes
+                let row1 = row0 + row_bytes
+                let row2 = row1 + row_bytes
+                let row3 = row2 + row_bytes
+                let acc0 = std.simd.f32x8.splat(0.0f32)
+                let acc1 = std.simd.f32x8.splat(0.0f32)
+                let acc2 = std.simd.f32x8.splat(0.0f32)
+                let acc3 = std.simd.f32x8.splat(0.0f32)
+                let blk: u64 = 0u64
+                while blk < blocks_per_row {
+                    let bo = blk * blk_sz
+                    let xo = blk * 32u64
+                    let vx0 = std.simd.f32x8.load_slice(x, xo)
+                    let vx1 = std.simd.f32x8.load_slice(x, xo + 8u64)
+                    let vx2 = std.simd.f32x8.load_slice(x, xo + 16u64)
+                    let vx3 = std.simd.f32x8.load_slice(x, xo + 24u64)
+                    let vx_sum_neg16 = std.simd.f32x8.mul(
+                        std.simd.f32x8.add(std.simd.f32x8.add(vx0, vx1), std.simd.f32x8.add(vx2, vx3)),
+                        neg16,
+                    )
+                    acc0 = accum_q5_0_block(ds, row0 + bo, vx0, vx1, vx2, vx3, vx_sum_neg16, acc0)
+                    acc1 = accum_q5_0_block(ds, row1 + bo, vx0, vx1, vx2, vx3, vx_sum_neg16, acc1)
+                    acc2 = accum_q5_0_block(ds, row2 + bo, vx0, vx1, vx2, vx3, vx_sum_neg16, acc2)
+                    acc3 = accum_q5_0_block(ds, row3 + bo, vx0, vx1, vx2, vx3, vx_sum_neg16, acc3)
+                    blk += 1u64
+                }
+                let o = r - row_start
+                out[o] = std.simd.f32x8.reduce_add(acc0)
+                out[o + 1u64] = std.simd.f32x8.reduce_add(acc1)
+                out[o + 2u64] = std.simd.f32x8.reduce_add(acc2)
+                out[o + 3u64] = std.simd.f32x8.reduce_add(acc3)
+                r += 4u64
+            }
+            while r < row_end {
+                let row_off = r * row_bytes
+                let acc = std.simd.f32x8.splat(0.0f32)
+                let blk: u64 = 0u64
+                while blk < blocks_per_row {
+                    let xo = blk * 32u64
+                    let vx0 = std.simd.f32x8.load_slice(x, xo)
+                    let vx1 = std.simd.f32x8.load_slice(x, xo + 8u64)
+                    let vx2 = std.simd.f32x8.load_slice(x, xo + 16u64)
+                    let vx3 = std.simd.f32x8.load_slice(x, xo + 24u64)
+                    let vx_sum_neg16 = std.simd.f32x8.mul(
+                        std.simd.f32x8.add(std.simd.f32x8.add(vx0, vx1), std.simd.f32x8.add(vx2, vx3)),
+                        neg16,
+                    )
+                    acc = accum_q5_0_block(ds, row_off + blk * blk_sz, vx0, vx1, vx2, vx3, vx_sum_neg16, acc)
+                    blk += 1u64
+                }
+                out[r - row_start] = std.simd.f32x8.reduce_add(acc)
+                r += 1u64
+            }
+        }
+        .Q5_1(data) => {
+            let ds = data.view_of()
+            let blocks_per_row = cols / 32u64
+            let blk_sz = bml.torch.GGML_Q5_1_BLOCK_BYTES
+            let row_bytes = blocks_per_row * blk_sz
+            let r = row_start
+            while r + 4u64 <= row_end {
+                let row0 = r * row_bytes
+                let row1 = row0 + row_bytes
+                let row2 = row1 + row_bytes
+                let row3 = row2 + row_bytes
+                let acc0 = std.simd.f32x8.splat(0.0f32)
+                let acc1 = std.simd.f32x8.splat(0.0f32)
+                let acc2 = std.simd.f32x8.splat(0.0f32)
+                let acc3 = std.simd.f32x8.splat(0.0f32)
+                let blk: u64 = 0u64
+                while blk < blocks_per_row {
+                    let bo = blk * blk_sz
+                    let xo = blk * 32u64
+                    let vx0 = std.simd.f32x8.load_slice(x, xo)
+                    let vx1 = std.simd.f32x8.load_slice(x, xo + 8u64)
+                    let vx2 = std.simd.f32x8.load_slice(x, xo + 16u64)
+                    let vx3 = std.simd.f32x8.load_slice(x, xo + 24u64)
+                    let vx_sum = std.simd.f32x8.add(
+                        std.simd.f32x8.add(vx0, vx1),
+                        std.simd.f32x8.add(vx2, vx3),
+                    )
+                    acc0 = accum_q5_1_block(ds, row0 + bo, vx0, vx1, vx2, vx3, vx_sum, acc0)
+                    acc1 = accum_q5_1_block(ds, row1 + bo, vx0, vx1, vx2, vx3, vx_sum, acc1)
+                    acc2 = accum_q5_1_block(ds, row2 + bo, vx0, vx1, vx2, vx3, vx_sum, acc2)
+                    acc3 = accum_q5_1_block(ds, row3 + bo, vx0, vx1, vx2, vx3, vx_sum, acc3)
+                    blk += 1u64
+                }
+                let o = r - row_start
+                out[o] = std.simd.f32x8.reduce_add(acc0)
+                out[o + 1u64] = std.simd.f32x8.reduce_add(acc1)
+                out[o + 2u64] = std.simd.f32x8.reduce_add(acc2)
+                out[o + 3u64] = std.simd.f32x8.reduce_add(acc3)
+                r += 4u64
+            }
+            while r < row_end {
+                let row_off = r * row_bytes
+                let acc = std.simd.f32x8.splat(0.0f32)
+                let blk: u64 = 0u64
+                while blk < blocks_per_row {
+                    let xo = blk * 32u64
+                    let vx0 = std.simd.f32x8.load_slice(x, xo)
+                    let vx1 = std.simd.f32x8.load_slice(x, xo + 8u64)
+                    let vx2 = std.simd.f32x8.load_slice(x, xo + 16u64)
+                    let vx3 = std.simd.f32x8.load_slice(x, xo + 24u64)
+                    let vx_sum = std.simd.f32x8.add(
+                        std.simd.f32x8.add(vx0, vx1),
+                        std.simd.f32x8.add(vx2, vx3),
+                    )
+                    acc = accum_q5_1_block(ds, row_off + blk * blk_sz, vx0, vx1, vx2, vx3, vx_sum, acc)
+                    blk += 1u64
+                }
+                out[r - row_start] = std.simd.f32x8.reduce_add(acc)
                 r += 1u64
             }
         }
         .Q4_K(data) => {
             let ds = data.view_of()
             let blocks_per_row = cols / bml.torch.GGML_QK_K
-            let row_bytes = blocks_per_row * bml.torch.GGML_Q4_K_BLOCK_BYTES
-            let sb: [f32; 256] = [0.0f32; 256]
-            let r: u64 = 0u64
-            while r < rows {
+            let blk_sz = bml.torch.GGML_Q4_K_BLOCK_BYTES
+            let row_bytes = blocks_per_row * blk_sz
+            let r = row_start
+            while r < row_end {
                 let row_off = r * row_bytes
-                let row_sum: f64 = 0.0
+                let acc = std.simd.f32x8.splat(0.0f32)
                 let blk: u64 = 0u64
                 while blk < blocks_per_row {
-                    decode_q4_k_sb(ds, row_off + blk * bml.torch.GGML_Q4_K_BLOCK_BYTES, mut sb)
-                    row_sum += dot_256_f32x8(sb, x, blk * bml.torch.GGML_QK_K)
+                    let base = row_off + blk * blk_sz
+                    let x_base = blk * bml.torch.GGML_QK_K
+                    let d = fast_f16_to_f32(std.bytes.load_u16_le(ds, base))
+                    let dmin = fast_f16_to_f32(std.bytes.load_u16_le(ds, base + 2u64))
+                    let scales_off = base + 4u64
+                    let chunk: u64 = 0u64
+                    while chunk < 4u64 {
+                        let is = chunk * 2u64
+                        let (sc1, m1) = q_scale_min_k4(is, ds, scales_off)
+                        let d1 = d * sc1.to_u32().to_f32()
+                        let min1 = dmin * m1.to_u32().to_f32()
+                        let (sc2, m2) = q_scale_min_k4(is + 1u64, ds, scales_off)
+                        let d2 = d * sc2.to_u32().to_f32()
+                        let min2 = dmin * m2.to_u32().to_f32()
+                        let q_off = base + 16u64 + chunk * 32u64
+                        let x_ch = x_base + chunk * 64u64
+                        let w0 = std.bytes.load_u64_le(ds, q_off)
+                        let w1 = std.bytes.load_u64_le(ds, q_off + 8u64)
+                        let w2 = std.bytes.load_u64_le(ds, q_off + 16u64)
+                        let w3 = std.bytes.load_u64_le(ds, q_off + 24u64)
+                        let xl0 = std.simd.f32x8.load_slice(x, x_ch)
+                        let xl1 = std.simd.f32x8.load_slice(x, x_ch + 8u64)
+                        let xl2 = std.simd.f32x8.load_slice(x, x_ch + 16u64)
+                        let xl3 = std.simd.f32x8.load_slice(x, x_ch + 24u64)
+                        let sl = std.simd.f32x8.mul(unpack_u4_f32x8(w0), xl0)
+                        sl = std.simd.f32x8.fma(unpack_u4_f32x8(w1), xl1, sl)
+                        sl = std.simd.f32x8.fma(unpack_u4_f32x8(w2), xl2, sl)
+                        sl = std.simd.f32x8.fma(unpack_u4_f32x8(w3), xl3, sl)
+                        let xl_sum = std.simd.f32x8.add(
+                            std.simd.f32x8.add(xl0, xl1),
+                            std.simd.f32x8.add(xl2, xl3),
+                        )
+                        acc = std.simd.f32x8.fma(std.simd.f32x8.splat(d1), sl, acc)
+                        acc = std.simd.f32x8.fma(std.simd.f32x8.splat(-min1), xl_sum, acc)
+
+                        let xh0 = std.simd.f32x8.load_slice(x, x_ch + 32u64)
+                        let xh1 = std.simd.f32x8.load_slice(x, x_ch + 40u64)
+                        let xh2 = std.simd.f32x8.load_slice(x, x_ch + 48u64)
+                        let xh3 = std.simd.f32x8.load_slice(x, x_ch + 56u64)
+                        let sh = std.simd.f32x8.mul(unpack_u4_f32x8(w0 >> 4), xh0)
+                        sh = std.simd.f32x8.fma(unpack_u4_f32x8(w1 >> 4), xh1, sh)
+                        sh = std.simd.f32x8.fma(unpack_u4_f32x8(w2 >> 4), xh2, sh)
+                        sh = std.simd.f32x8.fma(unpack_u4_f32x8(w3 >> 4), xh3, sh)
+                        let xh_sum = std.simd.f32x8.add(
+                            std.simd.f32x8.add(xh0, xh1),
+                            std.simd.f32x8.add(xh2, xh3),
+                        )
+                        acc = std.simd.f32x8.fma(std.simd.f32x8.splat(d2), sh, acc)
+                        acc = std.simd.f32x8.fma(std.simd.f32x8.splat(-min2), xh_sum, acc)
+                        chunk += 1u64
+                    }
                     blk += 1u64
                 }
-                out[r] = row_sum.to_f32()
+                out[r - row_start] = std.simd.f32x8.reduce_add(acc)
                 r += 1u64
             }
         }
         .Q5_K(data) => {
             let ds = data.view_of()
             let blocks_per_row = cols / bml.torch.GGML_QK_K
-            let row_bytes = blocks_per_row * bml.torch.GGML_Q5_K_BLOCK_BYTES
-            let sb: [f32; 256] = [0.0f32; 256]
-            let r: u64 = 0u64
-            while r < rows {
+            let blk_sz = bml.torch.GGML_Q5_K_BLOCK_BYTES
+            let row_bytes = blocks_per_row * blk_sz
+            let r = row_start
+            while r < row_end {
                 let row_off = r * row_bytes
-                let row_sum: f64 = 0.0
+                let acc = std.simd.f32x8.splat(0.0f32)
                 let blk: u64 = 0u64
                 while blk < blocks_per_row {
-                    decode_q5_k_sb(ds, row_off + blk * bml.torch.GGML_Q5_K_BLOCK_BYTES, mut sb)
-                    row_sum += dot_256_f32x8(sb, x, blk * bml.torch.GGML_QK_K)
+                    let base = row_off + blk * blk_sz
+                    let x_base = blk * bml.torch.GGML_QK_K
+                    let d = fast_f16_to_f32(std.bytes.load_u16_le(ds, base))
+                    let dmin = fast_f16_to_f32(std.bytes.load_u16_le(ds, base + 2u64))
+                    let scales_off = base + 4u64
+                    let qh0 = std.bytes.load_u64_le(ds, base + 16u64)
+                    let qh1 = std.bytes.load_u64_le(ds, base + 24u64)
+                    let qh2 = std.bytes.load_u64_le(ds, base + 32u64)
+                    let qh3 = std.bytes.load_u64_le(ds, base + 40u64)
+                    let chunk: u64 = 0u64
+                    while chunk < 4u64 {
+                        let is = chunk * 2u64
+                        let bit1 = chunk * 2u64
+                        let bit2 = bit1 + 1u64
+                        let (sc1, m1) = q_scale_min_k4(is, ds, scales_off)
+                        let d1 = d * sc1.to_u32().to_f32()
+                        let min1 = dmin * m1.to_u32().to_f32()
+                        let (sc2, m2) = q_scale_min_k4(is + 1u64, ds, scales_off)
+                        let d2 = d * sc2.to_u32().to_f32()
+                        let min2 = dmin * m2.to_u32().to_f32()
+                        let ql_off = base + 48u64 + chunk * 32u64
+                        let x_ch = x_base + chunk * 64u64
+                        let ql0 = std.bytes.load_u64_le(ds, ql_off)
+                        let ql1 = std.bytes.load_u64_le(ds, ql_off + 8u64)
+                        let ql2 = std.bytes.load_u64_le(ds, ql_off + 16u64)
+                        let ql3 = std.bytes.load_u64_le(ds, ql_off + 24u64)
+
+                        let xl0 = std.simd.f32x8.load_slice(x, x_ch)
+                        let xl1 = std.simd.f32x8.load_slice(x, x_ch + 8u64)
+                        let xl2 = std.simd.f32x8.load_slice(x, x_ch + 16u64)
+                        let xl3 = std.simd.f32x8.load_slice(x, x_ch + 24u64)
+                        let sl = std.simd.f32x8.mul(unpack_q5_f32x8(ql0, qh0 >> bit1), xl0)
+                        sl = std.simd.f32x8.fma(unpack_q5_f32x8(ql1, qh1 >> bit1), xl1, sl)
+                        sl = std.simd.f32x8.fma(unpack_q5_f32x8(ql2, qh2 >> bit1), xl2, sl)
+                        sl = std.simd.f32x8.fma(unpack_q5_f32x8(ql3, qh3 >> bit1), xl3, sl)
+                        let xl_sum = std.simd.f32x8.add(
+                            std.simd.f32x8.add(xl0, xl1),
+                            std.simd.f32x8.add(xl2, xl3),
+                        )
+                        acc = std.simd.f32x8.fma(std.simd.f32x8.splat(d1), sl, acc)
+                        acc = std.simd.f32x8.fma(std.simd.f32x8.splat(-min1), xl_sum, acc)
+
+                        let xh0 = std.simd.f32x8.load_slice(x, x_ch + 32u64)
+                        let xh1 = std.simd.f32x8.load_slice(x, x_ch + 40u64)
+                        let xh2 = std.simd.f32x8.load_slice(x, x_ch + 48u64)
+                        let xh3 = std.simd.f32x8.load_slice(x, x_ch + 56u64)
+                        let sh = std.simd.f32x8.mul(unpack_q5_f32x8(ql0 >> 4, qh0 >> bit2), xh0)
+                        sh = std.simd.f32x8.fma(unpack_q5_f32x8(ql1 >> 4, qh1 >> bit2), xh1, sh)
+                        sh = std.simd.f32x8.fma(unpack_q5_f32x8(ql2 >> 4, qh2 >> bit2), xh2, sh)
+                        sh = std.simd.f32x8.fma(unpack_q5_f32x8(ql3 >> 4, qh3 >> bit2), xh3, sh)
+                        let xh_sum = std.simd.f32x8.add(
+                            std.simd.f32x8.add(xh0, xh1),
+                            std.simd.f32x8.add(xh2, xh3),
+                        )
+                        acc = std.simd.f32x8.fma(std.simd.f32x8.splat(d2), sh, acc)
+                        acc = std.simd.f32x8.fma(std.simd.f32x8.splat(-min2), xh_sum, acc)
+                        chunk += 1u64
+                    }
                     blk += 1u64
                 }
-                out[r] = row_sum.to_f32()
+                out[r - row_start] = std.simd.f32x8.reduce_add(acc)
                 r += 1u64
             }
         }
         .Q6_K(data) => {
             let ds = data.view_of()
             let blocks_per_row = cols / bml.torch.GGML_QK_K
-            let row_bytes = blocks_per_row * bml.torch.GGML_Q6_K_BLOCK_BYTES
-            let sb: [f32; 256] = [0.0f32; 256]
-            let r: u64 = 0u64
-            while r < rows {
+            let blk_sz = bml.torch.GGML_Q6_K_BLOCK_BYTES
+            let row_bytes = blocks_per_row * blk_sz
+            let r = row_start
+            while r < row_end {
                 let row_off = r * row_bytes
-                let row_sum: f64 = 0.0
+                let acc = std.simd.f32x8.splat(0.0f32)
                 let blk: u64 = 0u64
                 while blk < blocks_per_row {
-                    decode_q6_k_sb(ds, row_off + blk * bml.torch.GGML_Q6_K_BLOCK_BYTES, mut sb)
-                    row_sum += dot_256_f32x8(sb, x, blk * bml.torch.GGML_QK_K)
+                    let base = row_off + blk * blk_sz
+                    let x_base = blk * bml.torch.GGML_QK_K
+                    let d = fast_f16_to_f32(std.bytes.load_u16_le(ds, base + 208u64))
+                    let half: u64 = 0u64
+                    while half < 2u64 {
+                        let ql_off = base + half * 64u64
+                        let qh_off = base + 128u64 + half * 32u64
+                        let sc_off = base + 192u64 + half * 8u64
+                        let x_half = x_base + half * 128u64
+                        let sub: u64 = 0u64
+                        while sub < 2u64 {
+                            let l_base = sub * 16u64
+                            let ds0 = d * q_u8_to_i32_signed(ds[sc_off + sub]).to_f32()
+                            let ds2 = d * q_u8_to_i32_signed(ds[sc_off + sub + 2u64]).to_f32()
+                            let ds4 = d * q_u8_to_i32_signed(ds[sc_off + sub + 4u64]).to_f32()
+                            let ds6 = d * q_u8_to_i32_signed(ds[sc_off + sub + 6u64]).to_f32()
+
+                            let ql0_a = std.bytes.load_u64_le(ds, ql_off + l_base)
+                            let ql0_b = std.bytes.load_u64_le(ds, ql_off + l_base + 8u64)
+                            let ql1_a = std.bytes.load_u64_le(ds, ql_off + 32u64 + l_base)
+                            let ql1_b = std.bytes.load_u64_le(ds, ql_off + 32u64 + l_base + 8u64)
+                            let qh_a = std.bytes.load_u64_le(ds, qh_off + l_base)
+                            let qh_b = std.bytes.load_u64_le(ds, qh_off + l_base + 8u64)
+
+                            let s0 = std.simd.f32x8.fma(
+                                unpack_q6_f32x8(ql0_b, qh_b),
+                                std.simd.f32x8.load_slice(x, x_half + l_base + 8u64),
+                                std.simd.f32x8.mul(
+                                    unpack_q6_f32x8(ql0_a, qh_a),
+                                    std.simd.f32x8.load_slice(x, x_half + l_base),
+                                ),
+                            )
+                            acc = std.simd.f32x8.fma(std.simd.f32x8.splat(ds0), s0, acc)
+
+                            let s2 = std.simd.f32x8.fma(
+                                unpack_q6_f32x8(ql1_b, qh_b >> 2),
+                                std.simd.f32x8.load_slice(x, x_half + 32u64 + l_base + 8u64),
+                                std.simd.f32x8.mul(
+                                    unpack_q6_f32x8(ql1_a, qh_a >> 2),
+                                    std.simd.f32x8.load_slice(x, x_half + 32u64 + l_base),
+                                ),
+                            )
+                            acc = std.simd.f32x8.fma(std.simd.f32x8.splat(ds2), s2, acc)
+
+                            let s4 = std.simd.f32x8.fma(
+                                unpack_q6_f32x8(ql0_b >> 4, qh_b >> 4),
+                                std.simd.f32x8.load_slice(x, x_half + 64u64 + l_base + 8u64),
+                                std.simd.f32x8.mul(
+                                    unpack_q6_f32x8(ql0_a >> 4, qh_a >> 4),
+                                    std.simd.f32x8.load_slice(x, x_half + 64u64 + l_base),
+                                ),
+                            )
+                            acc = std.simd.f32x8.fma(std.simd.f32x8.splat(ds4), s4, acc)
+
+                            let s6 = std.simd.f32x8.fma(
+                                unpack_q6_f32x8(ql1_b >> 4, qh_b >> 6),
+                                std.simd.f32x8.load_slice(x, x_half + 96u64 + l_base + 8u64),
+                                std.simd.f32x8.mul(
+                                    unpack_q6_f32x8(ql1_a >> 4, qh_a >> 6),
+                                    std.simd.f32x8.load_slice(x, x_half + 96u64 + l_base),
+                                ),
+                            )
+                            acc = std.simd.f32x8.fma(std.simd.f32x8.splat(ds6), s6, acc)
+                            sub += 1u64
+                        }
+                        half += 1u64
+                    }
                     blk += 1u64
                 }
-                out[r] = row_sum.to_f32()
+                out[r - row_start] = std.simd.f32x8.reduce_add(acc)
                 r += 1u64
             }
         }
         .Q8_K(data) => {
             let ds = data.view_of()
             let blocks_per_row = cols / bml.torch.GGML_QK_K
-            let row_bytes = blocks_per_row * bml.torch.GGML_Q8_K_BLOCK_BYTES
-            let sb: [f32; 256] = [0.0f32; 256]
-            let r: u64 = 0u64
-            while r < rows {
+            let blk_sz = bml.torch.GGML_Q8_K_BLOCK_BYTES
+            let row_bytes = blocks_per_row * blk_sz
+            let r = row_start
+            while r < row_end {
                 let row_off = r * row_bytes
-                let row_sum: f64 = 0.0
+                let acc = std.simd.f32x8.splat(0.0f32)
                 let blk: u64 = 0u64
                 while blk < blocks_per_row {
-                    decode_q8_k_sb(ds, row_off + blk * bml.torch.GGML_Q8_K_BLOCK_BYTES, mut sb)
-                    row_sum += dot_256_f32x8(sb, x, blk * bml.torch.GGML_QK_K)
+                    let base = row_off + blk * blk_sz
+                    let x_base = blk * bml.torch.GGML_QK_K
+                    let d = std.f32.from_bits(std.bytes.load_u32_le(ds, base))
+                    let blk_acc = std.simd.f32x8.splat(0.0f32)
+                    let g: u64 = 0u64
+                    while g < 256u64 {
+                        blk_acc = std.simd.f32x8.fma(
+                            unpack_i8x8_f32x8(std.bytes.load_u64_le(ds, base + 4u64 + g)),
+                            std.simd.f32x8.load_slice(x, x_base + g),
+                            blk_acc,
+                        )
+                        blk_acc = std.simd.f32x8.fma(
+                            unpack_i8x8_f32x8(std.bytes.load_u64_le(ds, base + 12u64 + g)),
+                            std.simd.f32x8.load_slice(x, x_base + g + 8u64),
+                            blk_acc,
+                        )
+                        blk_acc = std.simd.f32x8.fma(
+                            unpack_i8x8_f32x8(std.bytes.load_u64_le(ds, base + 20u64 + g)),
+                            std.simd.f32x8.load_slice(x, x_base + g + 16u64),
+                            blk_acc,
+                        )
+                        blk_acc = std.simd.f32x8.fma(
+                            unpack_i8x8_f32x8(std.bytes.load_u64_le(ds, base + 28u64 + g)),
+                            std.simd.f32x8.load_slice(x, x_base + g + 24u64),
+                            blk_acc,
+                        )
+                        g += 32u64
+                    }
+                    acc = std.simd.f32x8.fma(std.simd.f32x8.splat(d), blk_acc, acc)
                     blk += 1u64
                 }
-                out[r] = row_sum.to_f32()
+                out[r - row_start] = std.simd.f32x8.reduce_add(acc)
                 r += 1u64
             }
         }
     }
+}
+
+/// Zero-allocation quantized matrix-vector multiply `out = w @ x (+ bias)`,
+/// where `w` is `[rows, cols]`, `x` has length `>= cols`, and `out` has length `>= rows`.
+pub fn quant_matvec_f32_into(w: QuantLinear, x: [f32], mut out: [f32]) {
+    quant_matvec_rows_f32_into(w, 0u64, w.rows, x, mut out)
     if w.bias is .Some(b) {
-        add_bias_f32_row(mut out, 0u64, b.view_of(), rows)
+        add_bias_f32_row(mut out, 0u64, b.view_of(), w.rows)
     }
 }
 
@@ -844,6 +1496,53 @@ priv fn quant_decode_row_f64_into(w: QuantLinear, row: u64, mut dst: [f64], dst_
                     let packed = ds[base + 4u64 + j]
                     let lo = (packed & 0x0fu8).to_u32().to_f32()
                     let hi = ((packed >> 4) & 0x0fu8).to_u32().to_f32()
+                    dst[out_base + j] = (d * lo + m).to_f64()
+                    dst[out_base + 16u64 + j] = (d * hi + m).to_f64()
+                    j += 1u64
+                }
+                blk += 1u64
+            }
+        }
+        .Q5_0(data) => {
+            let ds = data.view_of()
+            let blocks_per_row = cols / 32u64
+            let row_off = row * blocks_per_row * bml.torch.GGML_Q5_0_BLOCK_BYTES
+            let blk: u64 = 0u64
+            while blk < blocks_per_row {
+                let base = row_off + blk * bml.torch.GGML_Q5_0_BLOCK_BYTES
+                let d = bml.torch.f16_bits_to_f32(std.bytes.load_u16_le(ds, base))
+                let qh = std.bytes.load_u32_le(ds, base + 2u64)
+                let out_base = dst_off + blk * 32u64
+                let j: u64 = 0u64
+                while j < 16u64 {
+                    let packed = ds[base + 6u64 + j]
+                    let j32 = j.to_u32()
+                    let lo_q = ((packed & 0x0fu8).to_u32() | (((qh >> j32) & 1u32) << 4u32)).to_i32() - 16i32
+                    let hi_q = (((packed >> 4u8) & 0x0fu8).to_u32() | (((qh >> (16u32 + j32)) & 1u32) << 4u32)).to_i32() - 16i32
+                    dst[out_base + j] = (d * lo_q.to_f32()).to_f64()
+                    dst[out_base + 16u64 + j] = (d * hi_q.to_f32()).to_f64()
+                    j += 1u64
+                }
+                blk += 1u64
+            }
+        }
+        .Q5_1(data) => {
+            let ds = data.view_of()
+            let blocks_per_row = cols / 32u64
+            let row_off = row * blocks_per_row * bml.torch.GGML_Q5_1_BLOCK_BYTES
+            let blk: u64 = 0u64
+            while blk < blocks_per_row {
+                let base = row_off + blk * bml.torch.GGML_Q5_1_BLOCK_BYTES
+                let d = bml.torch.f16_bits_to_f32(std.bytes.load_u16_le(ds, base))
+                let m = bml.torch.f16_bits_to_f32(std.bytes.load_u16_le(ds, base + 2u64))
+                let qh = std.bytes.load_u32_le(ds, base + 4u64)
+                let out_base = dst_off + blk * 32u64
+                let j: u64 = 0u64
+                while j < 16u64 {
+                    let packed = ds[base + 8u64 + j]
+                    let j32 = j.to_u32()
+                    let lo = ((packed & 0x0fu8).to_u32() | (((qh >> j32) & 1u32) << 4u32)).to_f32()
+                    let hi = (((packed >> 4u8) & 0x0fu8).to_u32() | (((qh >> (16u32 + j32)) & 1u32) << 4u32)).to_f32()
                     dst[out_base + j] = (d * lo + m).to_f64()
                     dst[out_base + 16u64 + j] = (d * hi + m).to_f64()
                     j += 1u64
@@ -986,16 +1685,50 @@ priv fn decode_gguf_optional_1d_f32(
     }
 }
 
+/// Reusable per-forward-call scratch workspace eliminating per-layer heap allocations
+/// across all `n_layers` in `forward_step`, `forward_prefill_cached`, `forward_prefill`,
+/// and `embed_tokens`.
+priv struct QuantScratch {
+    h_f32: Vec<f32>
+    q_f32: Vec<f32>
+    k_f32: Vec<f32>
+    v_f32: Vec<f32>
+    q_f64: Vec<f64>
+    k_f64: Vec<f64>
+    v_f64: Vec<f64>
+    context: Vec<f64>
+    scores: Vec<f64>
+    gate_f32: Vec<f32>
+    up_f32: Vec<f32>
+}
+
+priv fn QuantScratch.new(cfg: LlamaConfig, seq_len: u64, max_scores: u64) -> QuantScratch {
+    let q_dim = cfg.n_heads * cfg.head_dim
+    let kv_dim = cfg.n_kv_heads * cfg.head_dim
+    QuantScratch {
+        h_f32: std.Vec.filled<f32>(seq_len * cfg.hidden_size, 0.0f32),
+        q_f32: std.Vec.filled<f32>(seq_len * q_dim, 0.0f32),
+        k_f32: std.Vec.filled<f32>(seq_len * kv_dim, 0.0f32),
+        v_f32: std.Vec.filled<f32>(seq_len * kv_dim, 0.0f32),
+        q_f64: std.Vec.filled<f64>(seq_len * q_dim, 0.0),
+        k_f64: std.Vec.filled<f64>(seq_len * kv_dim, 0.0),
+        v_f64: std.Vec.filled<f64>(seq_len * kv_dim, 0.0),
+        context: std.Vec.filled<f64>(seq_len * q_dim, 0.0),
+        scores: std.Vec.filled<f64>(max_scores, 0.0),
+        gate_f32: std.Vec.filled<f32>(seq_len * cfg.intermediate_size, 0.0f32),
+        up_f32: std.Vec.filled<f32>(seq_len * cfg.intermediate_size, 0.0f32),
+    }
+}
+
 @overflow(wrap)
-priv fn rms_norm_f32_weights_to_f32(
+priv fn rms_norm_f32_weights_into_f32(
     x: [f64],
     weight: [f32],
     eps: f64,
     rows: u64,
     dim: u64,
-) -> Vec<f32> {
-    let out = std.Vec.filled<f32>(rows * dim, 0.0f32)
-    let dst = out.view_of_mut()
+    mut dst: [f32],
+) {
     let inv_d = 1.0 / dim.to_f64()
     let r: u64 = 0u64
     while r < rows {
@@ -1009,7 +1742,6 @@ priv fn rms_norm_f32_weights_to_f32(
         }
         r += 1u64
     }
-    out
 }
 
 @overflow(wrap)
@@ -1050,88 +1782,115 @@ priv fn f32_vec_to_f64(src: [f32]) -> Vec<f64> {
 }
 
 @overflow(wrap)
-priv fn f64_vec_to_f32(src: [f64]) -> Vec<f32> {
-    let out = std.Vec.with_capacity<f32>(src.len())
+priv fn copy_f32_to_f64_into(src: [f32], mut dst: [f64]) {
+    let n = src.len()
     let i: u64 = 0u64
-    while i < src.len() {
-        out.push(src[i].to_f32())
+    while i < n {
+        dst[i] = src[i].to_f64()
         i += 1u64
     }
-    out
 }
 
 @overflow(wrap)
-priv fn quant_mlp_forward(
+priv fn copy_f64_to_f32_into(src: [f64], mut dst: [f32]) {
+    let n = src.len()
+    let i: u64 = 0u64
+    while i < n {
+        dst[i] = src[i].to_f32()
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn zero_f64_slice(mut dst: [f64]) {
+    let n = dst.len()
+    let zv = std.simd.f64x4.splat(0.0)
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        std.simd.f64x4.store_slice(zv, mut dst, i)
+        i += 4u64
+    }
+    while i < n {
+        dst[i] = 0.0
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn add_f32_into_f64_in_place(mut dst: [f64], delta: [f32]) {
+    let n = dst.len()
+    let i: u64 = 0u64
+    while i < n {
+        dst[i] += delta[i].to_f64()
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn quant_mlp_forward_into(
     layer: QuantDecoderLayer,
-    h_f32: [f32],
     seq_len: u64,
-) -> Vec<f64> {
-    let inter = layer.intermediate_size
-    let h_dim = layer.hidden_size
-    let n_inter = seq_len * inter
-    let gate = std.Vec.filled<f32>(n_inter, 0.0f32)
-    let up = std.Vec.filled<f32>(n_inter, 0.0f32)
-    quant_matmul_nt_f32_into(h_f32, layer.w_gate, mut gate.view_of_mut(), seq_len)
-    quant_matmul_nt_f32_into(h_f32, layer.w_up, mut up.view_of_mut(), seq_len)
-    let gs = gate.view_of_mut()
-    let us = up.view_of()
+    mut scratch: QuantScratch,
+    mut h: [f64],
+) {
+    let n_inter = seq_len * layer.intermediate_size
+    quant_matmul_nt_f32_into(scratch.h_f32.view_of(), layer.w_gate, mut scratch.gate_f32.view_of_mut(), seq_len)
+    quant_matmul_nt_f32_into(scratch.h_f32.view_of(), layer.w_up, mut scratch.up_f32.view_of_mut(), seq_len)
+    let gs = scratch.gate_f32.view_of_mut()
+    let us = scratch.up_f32.view_of()
     let i: u64 = 0u64
     while i < n_inter {
         gs[i] = (silu_scalar(gs[i].to_f64()) * us[i].to_f64()).to_f32()
         i += 1u64
     }
-    let out_f32 = std.Vec.filled<f32>(seq_len * h_dim, 0.0f32)
-    quant_matmul_nt_f32_into(gate.view_of(), layer.w_down, mut out_f32.view_of_mut(), seq_len)
-    f32_vec_to_f64(out_f32.view_of())
+    quant_matmul_nt_f32_into(scratch.gate_f32.view_of(), layer.w_down, mut scratch.h_f32.view_of_mut(), seq_len)
+    add_f32_into_f64_in_place(mut h, scratch.h_f32.view_of())
 }
 
 @overflow(wrap)
 priv fn quant_layer_forward_prefill(
     layer: QuantDecoderLayer,
-    x: [f64],
+    mut h: [f64],
     seq_len: u64,
     rope: RotaryEmbedding,
     start_pos: u64,
-) -> Vec<f64> fails { bml.core.Error } {
+    mut scratch: QuantScratch,
+) -> () fails { bml.core.Error } {
     let h_dim = layer.hidden_size
     let q_dim = layer.n_heads * layer.head_dim
     let kv_dim = layer.n_kv_heads * layer.head_dim
     let hd = layer.head_dim
 
-    let h_attn = rms_norm_f32_weights_to_f32(
-        x, layer.attn_norm.view_of(), layer.rms_norm_eps, seq_len, h_dim,
+    rms_norm_f32_weights_into_f32(
+        h, layer.attn_norm.view_of(), layer.rms_norm_eps, seq_len, h_dim, mut scratch.h_f32.view_of_mut(),
     )
-    let q_f32 = std.Vec.filled<f32>(seq_len * q_dim, 0.0f32)
-    let k_f32 = std.Vec.filled<f32>(seq_len * kv_dim, 0.0f32)
-    let v_f32 = std.Vec.filled<f32>(seq_len * kv_dim, 0.0f32)
-    quant_matmul_nt_f32_into(h_attn.view_of(), layer.w_q, mut q_f32.view_of_mut(), seq_len)
-    quant_matmul_nt_f32_into(h_attn.view_of(), layer.w_k, mut k_f32.view_of_mut(), seq_len)
-    quant_matmul_nt_f32_into(h_attn.view_of(), layer.w_v, mut v_f32.view_of_mut(), seq_len)
+    quant_matmul_nt_f32_into(scratch.h_f32.view_of(), layer.w_q, mut scratch.q_f32.view_of_mut(), seq_len)
+    quant_matmul_nt_f32_into(scratch.h_f32.view_of(), layer.w_k, mut scratch.k_f32.view_of_mut(), seq_len)
+    quant_matmul_nt_f32_into(scratch.h_f32.view_of(), layer.w_v, mut scratch.v_f32.view_of_mut(), seq_len)
 
-    let q = f32_vec_to_f64(q_f32.view_of())
-    let k = f32_vec_to_f64(k_f32.view_of())
-    let v = f32_vec_to_f64(v_f32.view_of())
+    copy_f32_to_f64_into(scratch.q_f32.view_of(), mut scratch.q_f64.view_of_mut())
+    copy_f32_to_f64_into(scratch.k_f32.view_of(), mut scratch.k_f64.view_of_mut())
+    copy_f32_to_f64_into(scratch.v_f32.view_of(), mut scratch.v_f64.view_of_mut())
 
-    RotaryEmbedding.apply_in_place(rope, mut q.view_of_mut(), seq_len, layer.n_heads, start_pos)?
-    RotaryEmbedding.apply_in_place(rope, mut k.view_of_mut(), seq_len, layer.n_kv_heads, start_pos)?
+    RotaryEmbedding.apply_in_place(rope, mut scratch.q_f64.view_of_mut(), seq_len, layer.n_heads, start_pos)?
+    RotaryEmbedding.apply_in_place(rope, mut scratch.k_f64.view_of_mut(), seq_len, layer.n_kv_heads, start_pos)?
 
-    let context = std.Vec.filled<f64>(seq_len * q_dim, 0.0)
-    let scores = std.Vec.filled<f64>(seq_len, 0.0)
-    let qs = q.view_of()
-    let ks = k.view_of()
-    let vs = v.view_of()
-    let ctx_m = context.view_of_mut()
-    let sc_m = scores.view_of_mut()
+    zero_f64_slice(mut scratch.context.view_of_mut())
+    let qs = scratch.q_f64.view_of()
+    let ks = scratch.k_f64.view_of()
+    let vs = scratch.v_f64.view_of()
+    let ctx_m = scratch.context.view_of_mut()
+    let sc_m = scratch.scores.view_of_mut()
     let scale = 1.0 / hd.to_f64().sqrt()
     let group_size = layer.n_heads / layer.n_kv_heads
 
     let t: u64 = 0u64
     while t < seq_len {
         let valid_k = t + 1u64
-        let h: u64 = 0u64
-        while h < layer.n_heads {
-            let kv_h = h / group_size
-            let q_off = t * q_dim + h * hd
+        let head: u64 = 0u64
+        while head < layer.n_heads {
+            let kv_h = head / group_size
+            let q_off = t * q_dim + head * hd
             let mx: f64 = 0.0
             let j: u64 = 0u64
             while j < valid_k {
@@ -1152,7 +1911,7 @@ priv fn quant_layer_forward_prefill(
                 j2 += 1u64
             }
             let inv_sum = 1.0 / sum_exp
-            let out_off = t * q_dim + h * hd
+            let out_off = t * q_dim + head * hd
             let j3: u64 = 0u64
             while j3 < valid_k {
                 let p = sc_m[j3] * inv_sum
@@ -1160,82 +1919,71 @@ priv fn quant_layer_forward_prefill(
                 bml.array.axpy_f64_offset(mut ctx_m, out_off, vs, v_off, p, hd)
                 j3 += 1u64
             }
-            h += 1u64
+            head += 1u64
         }
         t += 1u64
     }
 
-    let ctx_f32 = f64_vec_to_f32(context.view_of())
-    let attn_out_f32 = std.Vec.filled<f32>(seq_len * h_dim, 0.0f32)
-    quant_matmul_nt_f32_into(ctx_f32.view_of(), layer.w_o, mut attn_out_f32.view_of_mut(), seq_len)
-    let attn_out = f32_vec_to_f64(attn_out_f32.view_of())
+    copy_f64_to_f32_into(scratch.context.view_of(), mut scratch.q_f32.view_of_mut())
+    quant_matmul_nt_f32_into(scratch.q_f32.view_of(), layer.w_o, mut scratch.h_f32.view_of_mut(), seq_len)
+    add_f32_into_f64_in_place(mut h, scratch.h_f32.view_of())
 
-    let residual1 = x.to_vec()
-    add_residual_in_place(mut residual1.view_of_mut(), attn_out.view_of())
-
-    let h_ffn = rms_norm_f32_weights_to_f32(
-        residual1.view_of(), layer.ffn_norm.view_of(), layer.rms_norm_eps, seq_len, h_dim,
+    rms_norm_f32_weights_into_f32(
+        h, layer.ffn_norm.view_of(), layer.rms_norm_eps, seq_len, h_dim, mut scratch.h_f32.view_of_mut(),
     )
-    let mlp_out = quant_mlp_forward(layer, h_ffn.view_of(), seq_len)
-    add_residual_in_place(mut residual1.view_of_mut(), mlp_out.view_of())
-    residual1
+    quant_mlp_forward_into(layer, seq_len, mut scratch, mut h)
 }
 
 @overflow(wrap)
 priv fn quant_layer_forward_cached(
     layer: QuantDecoderLayer,
-    x: [f64],
+    mut h: [f64],
     seq_len: u64,
     rope: RotaryEmbedding,
     mut cache: KvCache,
-) -> Vec<f64> fails { bml.core.Error } {
+    mut scratch: QuantScratch,
+) -> () fails { bml.core.Error } {
     let start_pos = cache.pos()
     let h_dim = layer.hidden_size
     let q_dim = layer.n_heads * layer.head_dim
-    let kv_dim = layer.n_kv_heads * layer.head_dim
     let hd = layer.head_dim
 
-    let h_attn = rms_norm_f32_weights_to_f32(
-        x, layer.attn_norm.view_of(), layer.rms_norm_eps, seq_len, h_dim,
+    rms_norm_f32_weights_into_f32(
+        h, layer.attn_norm.view_of(), layer.rms_norm_eps, seq_len, h_dim, mut scratch.h_f32.view_of_mut(),
     )
-    let q_f32 = std.Vec.filled<f32>(seq_len * q_dim, 0.0f32)
-    let k_f32 = std.Vec.filled<f32>(seq_len * kv_dim, 0.0f32)
-    let v_f32 = std.Vec.filled<f32>(seq_len * kv_dim, 0.0f32)
-    quant_matmul_nt_f32_into(h_attn.view_of(), layer.w_q, mut q_f32.view_of_mut(), seq_len)
-    quant_matmul_nt_f32_into(h_attn.view_of(), layer.w_k, mut k_f32.view_of_mut(), seq_len)
-    quant_matmul_nt_f32_into(h_attn.view_of(), layer.w_v, mut v_f32.view_of_mut(), seq_len)
+    quant_matmul_nt_f32_into(scratch.h_f32.view_of(), layer.w_q, mut scratch.q_f32.view_of_mut(), seq_len)
+    quant_matmul_nt_f32_into(scratch.h_f32.view_of(), layer.w_k, mut scratch.k_f32.view_of_mut(), seq_len)
+    quant_matmul_nt_f32_into(scratch.h_f32.view_of(), layer.w_v, mut scratch.v_f32.view_of_mut(), seq_len)
 
-    let q = f32_vec_to_f64(q_f32.view_of())
-    let k = f32_vec_to_f64(k_f32.view_of())
-    let v = f32_vec_to_f64(v_f32.view_of())
+    copy_f32_to_f64_into(scratch.q_f32.view_of(), mut scratch.q_f64.view_of_mut())
+    copy_f32_to_f64_into(scratch.k_f32.view_of(), mut scratch.k_f64.view_of_mut())
+    copy_f32_to_f64_into(scratch.v_f32.view_of(), mut scratch.v_f64.view_of_mut())
 
-    RotaryEmbedding.apply_in_place(rope, mut q.view_of_mut(), seq_len, layer.n_heads, start_pos)?
-    RotaryEmbedding.apply_in_place(rope, mut k.view_of_mut(), seq_len, layer.n_kv_heads, start_pos)?
+    RotaryEmbedding.apply_in_place(rope, mut scratch.q_f64.view_of_mut(), seq_len, layer.n_heads, start_pos)?
+    RotaryEmbedding.apply_in_place(rope, mut scratch.k_f64.view_of_mut(), seq_len, layer.n_kv_heads, start_pos)?
 
     if seq_len == 1u64 {
-        let _ = KvCache.append(mut cache, k.view_of(), v.view_of())?
+        let _ = KvCache.append(mut cache, scratch.k_f64.view_of(), scratch.v_f64.view_of())?
     } else {
-        let _ = KvCache.append_seq(mut cache, k.view_of(), v.view_of(), seq_len)?
+        let _ = KvCache.append_seq(mut cache, scratch.k_f64.view_of(), scratch.v_f64.view_of(), seq_len)?
     }
 
-    let total_len = cache.pos()
-    let context = std.Vec.filled<f64>(seq_len * q_dim, 0.0)
-    let scores = std.Vec.filled<f64>(total_len, 0.0)
-    let qs = q.view_of()
-    let ctx_m = context.view_of_mut()
-    let sc_m = scores.view_of_mut()
+    zero_f64_slice(mut scratch.context.view_of_mut())
+    let qs = scratch.q_f64.view_of()
+    let ctx_m = scratch.context.view_of_mut()
+    let sc_m = scratch.scores.view_of_mut()
     let scale = 1.0 / hd.to_f64().sqrt()
     let group_size = layer.n_heads / layer.n_kv_heads
 
-    let h: u64 = 0u64
-    while h < layer.n_heads {
-        let kv_h = h / group_size
+    let head: u64 = 0u64
+    while head < layer.n_heads {
+        let kv_h = head / group_size
         let k_view = KvCache.k_head_view(cache, kv_h)?
         let v_view = KvCache.v_head_view(cache, kv_h)?
         let t: u64 = 0u64
         while t < seq_len {
             let valid_k = start_pos + t + 1u64
-            let q_off = t * q_dim + h * hd
+            let q_off = t * q_dim + head * hd
             let mx: f64 = 0.0
             let j: u64 = 0u64
             while j < valid_k {
@@ -1255,7 +2003,7 @@ priv fn quant_layer_forward_cached(
                 j2 += 1u64
             }
             let inv_sum = 1.0 / sum_exp
-            let out_off = t * q_dim + h * hd
+            let out_off = t * q_dim + head * hd
             let j3: u64 = 0u64
             while j3 < valid_k {
                 let p = sc_m[j3] * inv_sum
@@ -1264,23 +2012,17 @@ priv fn quant_layer_forward_cached(
             }
             t += 1u64
         }
-        h += 1u64
+        head += 1u64
     }
 
-    let ctx_f32 = f64_vec_to_f32(context.view_of())
-    let attn_out_f32 = std.Vec.filled<f32>(seq_len * h_dim, 0.0f32)
-    quant_matmul_nt_f32_into(ctx_f32.view_of(), layer.w_o, mut attn_out_f32.view_of_mut(), seq_len)
-    let attn_out = f32_vec_to_f64(attn_out_f32.view_of())
+    copy_f64_to_f32_into(scratch.context.view_of(), mut scratch.q_f32.view_of_mut())
+    quant_matmul_nt_f32_into(scratch.q_f32.view_of(), layer.w_o, mut scratch.h_f32.view_of_mut(), seq_len)
+    add_f32_into_f64_in_place(mut h, scratch.h_f32.view_of())
 
-    let residual1 = x.to_vec()
-    add_residual_in_place(mut residual1.view_of_mut(), attn_out.view_of())
-
-    let h_ffn = rms_norm_f32_weights_to_f32(
-        residual1.view_of(), layer.ffn_norm.view_of(), layer.rms_norm_eps, seq_len, h_dim,
+    rms_norm_f32_weights_into_f32(
+        h, layer.ffn_norm.view_of(), layer.rms_norm_eps, seq_len, h_dim, mut scratch.h_f32.view_of_mut(),
     )
-    let mlp_out = quant_mlp_forward(layer, h_ffn.view_of(), seq_len)
-    add_residual_in_place(mut residual1.view_of_mut(), mlp_out.view_of())
-    residual1
+    quant_mlp_forward_into(layer, seq_len, mut scratch, mut h)
 }
 
 /// Load a weight-only quantized `QuantLlamaModel` from GGUF v2/v3 bytes using
@@ -1498,18 +2240,20 @@ priv fn project_quant_lm_head(
     model: QuantLlamaModel,
     hidden: [f64],
     seq_len: u64,
+    mut scratch: QuantScratch,
 ) -> Vec<f64> {
-    let normed_f32 = rms_norm_f32_weights_to_f32(
+    rms_norm_f32_weights_into_f32(
         hidden,
         model.output_norm.view_of(),
         model.config.rms_norm_eps,
         seq_len,
         model.config.hidden_size,
+        mut scratch.h_f32.view_of_mut(),
     )
     let logits_f32 = std.Vec.filled<f32>(seq_len * model.config.vocab_size, 0.0f32)
     match model.lm_head {
-        .Some(head) => quant_matmul_nt_f32_into(normed_f32.view_of(), head, mut logits_f32.view_of_mut(), seq_len),
-        .None => quant_matmul_nt_f32_into(normed_f32.view_of(), model.token_embeddings, mut logits_f32.view_of_mut(), seq_len),
+        .Some(head) => quant_matmul_nt_f32_into(scratch.h_f32.view_of(), head, mut logits_f32.view_of_mut(), seq_len),
+        .None => quant_matmul_nt_f32_into(scratch.h_f32.view_of(), model.token_embeddings, mut logits_f32.view_of_mut(), seq_len),
     }
     f32_vec_to_f64(logits_f32.view_of())
 }
@@ -1527,12 +2271,20 @@ pub fn QuantLlamaModel.forward_prefill(
         fail bml.core.Error.IndexOutOfBounds { index: seq_len - 1u64, len: model.config.max_seq_len }
     }
     let h = gather_quant_embeddings(model.token_embeddings, token_ids)?
+    let scratch = QuantScratch.new(model.config, seq_len, seq_len)
     let i: u64 = 0u64
     while i < model.layers.len() {
-        h = quant_layer_forward_prefill(model.layers[i], h.view_of(), seq_len, model.rope, 0u64)?
+        quant_layer_forward_prefill(
+            model.layers[i],
+            mut h.view_of_mut(),
+            seq_len,
+            model.rope,
+            0u64,
+            mut scratch,
+        )?
         i += 1u64
     }
-    project_quant_lm_head(model, h.view_of(), seq_len)
+    project_quant_lm_head(model, h.view_of(), seq_len, mut scratch)
 }
 
 /// Causal prompt prefill into `cache`, advancing `cache.pos()` by `token_ids.len()`
@@ -1554,18 +2306,20 @@ pub fn QuantLlamaModel.forward_prefill_cached(
         fail bml.core.Error.IndexOutOfBounds { index: start_pos + seq_len - 1u64, len: model.config.max_seq_len }
     }
     let h = gather_quant_embeddings(model.token_embeddings, token_ids)?
+    let scratch = QuantScratch.new(model.config, seq_len, start_pos + seq_len)
     let i: u64 = 0u64
     while i < model.layers.len() {
-        h = quant_layer_forward_cached(
+        quant_layer_forward_cached(
             model.layers[i],
-            h.view_of(),
+            mut h.view_of_mut(),
             seq_len,
             model.rope,
             mut cache.layers[i],
+            mut scratch,
         )?
         i += 1u64
     }
-    project_quant_lm_head(model, h.view_of(), seq_len)
+    project_quant_lm_head(model, h.view_of(), seq_len, mut scratch)
 }
 
 /// Single-token autoregressive decode step using `cache`, advancing `cache.pos()`
@@ -1587,18 +2341,20 @@ pub fn QuantLlamaModel.forward_step(
     }
     let one_tok: [u64; 1] = [token_id]
     let h = gather_quant_embeddings(model.token_embeddings, one_tok)?
+    let scratch = QuantScratch.new(model.config, 1u64, pos + 1u64)
     let i: u64 = 0u64
     while i < model.layers.len() {
-        h = quant_layer_forward_cached(
+        quant_layer_forward_cached(
             model.layers[i],
-            h.view_of(),
+            mut h.view_of_mut(),
             1u64,
             model.rope,
             mut cache.layers[i],
+            mut scratch,
         )?
         i += 1u64
     }
-    project_quant_lm_head(model, h.view_of(), 1u64)
+    project_quant_lm_head(model, h.view_of(), 1u64, mut scratch)
 }
 
 /// Mean-pooled post-`output_norm` hidden-state embedding across `token_ids`,
@@ -1616,9 +2372,17 @@ pub fn QuantLlamaModel.embed_tokens(
         fail bml.core.Error.IndexOutOfBounds { index: seq_len - 1u64, len: model.config.max_seq_len }
     }
     let h = gather_quant_embeddings(model.token_embeddings, token_ids)?
+    let scratch = QuantScratch.new(model.config, seq_len, seq_len)
     let i: u64 = 0u64
     while i < model.layers.len() {
-        h = quant_layer_forward_prefill(model.layers[i], h.view_of(), seq_len, model.rope, 0u64)?
+        quant_layer_forward_prefill(
+            model.layers[i],
+            mut h.view_of_mut(),
+            seq_len,
+            model.rope,
+            0u64,
+            mut scratch,
+        )?
         i += 1u64
     }
     let normed = rms_norm_f32_weights_to_f64(
@@ -1633,6 +2397,292 @@ pub fn QuantLlamaModel.embed_tokens(
         .L2 => .L2,
     }
     mean_pool_normed(normed.view_of(), seq_len, model.config.hidden_size, embed_norm)
+}
+
+@overflow(wrap)
+priv fn dequantize_quant_linear_f32(w: QuantLinear) -> Vec<f32> {
+    let rows = w.rows
+    let cols = w.cols
+    let total = rows * cols
+    match w.storage {
+        .F32(ws) => ws.clone(),
+        .F16(data) => {
+            let ds = data.view_of()
+            let out = std.Vec.with_capacity<f32>(total)
+            let i: u64 = 0u64
+            while i < total {
+                out.push(fast_f16_to_f32(std.bytes.load_u16_le(ds, i * 2u64)))
+                i += 1u64
+            }
+            out
+        }
+        .Q8_0(data) => {
+            let ds = data.view_of()
+            let nblk = total / 32u64
+            let blk_sz = bml.torch.GGML_Q8_0_BLOCK_BYTES
+            let out = std.Vec.with_capacity<f32>(total)
+            let blk: u64 = 0u64
+            while blk < nblk {
+                let base = blk * blk_sz
+                let d = fast_f16_to_f32(std.bytes.load_u16_le(ds, base))
+                let j: u64 = 0u64
+                while j < 32u64 {
+                    out.push(d * q_u8_to_i32_signed(ds[base + 2u64 + j]).to_f32())
+                    j += 1u64
+                }
+                blk += 1u64
+            }
+            out
+        }
+        .Q4_0(data) => {
+            let ds = data.view_of()
+            let nblk = total / 32u64
+            let blk_sz = bml.torch.GGML_Q4_0_BLOCK_BYTES
+            let out = std.Vec.filled<f32>(total, 0.0f32)
+            let dst = out.view_of_mut()
+            let blk: u64 = 0u64
+            while blk < nblk {
+                let base = blk * blk_sz
+                let out_base = blk * 32u64
+                let d = fast_f16_to_f32(std.bytes.load_u16_le(ds, base))
+                let j: u64 = 0u64
+                while j < 16u64 {
+                    let packed = ds[base + 2u64 + j]
+                    dst[out_base + j] = d * ((packed & 0x0fu8).to_i32() - 8i32).to_f32()
+                    dst[out_base + 16u64 + j] = d * (((packed >> 4) & 0x0fu8).to_i32() - 8i32).to_f32()
+                    j += 1u64
+                }
+                blk += 1u64
+            }
+            out
+        }
+        .Q4_1(data) => {
+            let ds = data.view_of()
+            let nblk = total / 32u64
+            let blk_sz = bml.torch.GGML_Q4_1_BLOCK_BYTES
+            let out = std.Vec.filled<f32>(total, 0.0f32)
+            let dst = out.view_of_mut()
+            let blk: u64 = 0u64
+            while blk < nblk {
+                let base = blk * blk_sz
+                let out_base = blk * 32u64
+                let d = fast_f16_to_f32(std.bytes.load_u16_le(ds, base))
+                let m = fast_f16_to_f32(std.bytes.load_u16_le(ds, base + 2u64))
+                let j: u64 = 0u64
+                while j < 16u64 {
+                    let packed = ds[base + 4u64 + j]
+                    dst[out_base + j] = d * (packed & 0x0fu8).to_u32().to_f32() + m
+                    dst[out_base + 16u64 + j] = d * ((packed >> 4) & 0x0fu8).to_u32().to_f32() + m
+                    j += 1u64
+                }
+                blk += 1u64
+            }
+            out
+        }
+        .Q5_0(data) => {
+            let ds = data.view_of()
+            let nblk = total / 32u64
+            let blk_sz = bml.torch.GGML_Q5_0_BLOCK_BYTES
+            let out = std.Vec.filled<f32>(total, 0.0f32)
+            let dst = out.view_of_mut()
+            let blk: u64 = 0u64
+            while blk < nblk {
+                let base = blk * blk_sz
+                let out_base = blk * 32u64
+                let d = fast_f16_to_f32(std.bytes.load_u16_le(ds, base))
+                let qh = std.bytes.load_u32_le(ds, base + 2u64)
+                let j: u64 = 0u64
+                while j < 16u64 {
+                    let packed = ds[base + 6u64 + j]
+                    let j32 = j.to_u32()
+                    let lo_q = ((packed & 0x0fu8).to_u32() | (((qh >> j32) & 1u32) << 4u32)).to_i32() - 16i32
+                    let hi_q = (((packed >> 4u8) & 0x0fu8).to_u32() | (((qh >> (16u32 + j32)) & 1u32) << 4u32)).to_i32() - 16i32
+                    dst[out_base + j] = d * lo_q.to_f32()
+                    dst[out_base + 16u64 + j] = d * hi_q.to_f32()
+                    j += 1u64
+                }
+                blk += 1u64
+            }
+            out
+        }
+        .Q5_1(data) => {
+            let ds = data.view_of()
+            let nblk = total / 32u64
+            let blk_sz = bml.torch.GGML_Q5_1_BLOCK_BYTES
+            let out = std.Vec.filled<f32>(total, 0.0f32)
+            let dst = out.view_of_mut()
+            let blk: u64 = 0u64
+            while blk < nblk {
+                let base = blk * blk_sz
+                let out_base = blk * 32u64
+                let d = fast_f16_to_f32(std.bytes.load_u16_le(ds, base))
+                let m = fast_f16_to_f32(std.bytes.load_u16_le(ds, base + 2u64))
+                let qh = std.bytes.load_u32_le(ds, base + 4u64)
+                let j: u64 = 0u64
+                while j < 16u64 {
+                    let packed = ds[base + 8u64 + j]
+                    let j32 = j.to_u32()
+                    let lo = ((packed & 0x0fu8).to_u32() | (((qh >> j32) & 1u32) << 4u32)).to_f32()
+                    let hi = (((packed >> 4u8) & 0x0fu8).to_u32() | (((qh >> (16u32 + j32)) & 1u32) << 4u32)).to_f32()
+                    dst[out_base + j] = d * lo + m
+                    dst[out_base + 16u64 + j] = d * hi + m
+                    j += 1u64
+                }
+                blk += 1u64
+            }
+            out
+        }
+        .Q4_K(data) => {
+            let ds = data.view_of()
+            let nblk = total / bml.torch.GGML_QK_K
+            let blk_sz = bml.torch.GGML_Q4_K_BLOCK_BYTES
+            let out = std.Vec.filled<f32>(total, 0.0f32)
+            let dst = out.view_of_mut()
+            let blk: u64 = 0u64
+            while blk < nblk {
+                let off = blk * bml.torch.GGML_QK_K
+                decode_q4_k_sb(ds, blk * blk_sz, mut dst[off..(off + bml.torch.GGML_QK_K)])
+                blk += 1u64
+            }
+            out
+        }
+        .Q5_K(data) => {
+            let ds = data.view_of()
+            let nblk = total / bml.torch.GGML_QK_K
+            let blk_sz = bml.torch.GGML_Q5_K_BLOCK_BYTES
+            let out = std.Vec.filled<f32>(total, 0.0f32)
+            let dst = out.view_of_mut()
+            let blk: u64 = 0u64
+            while blk < nblk {
+                let off = blk * bml.torch.GGML_QK_K
+                decode_q5_k_sb(ds, blk * blk_sz, mut dst[off..(off + bml.torch.GGML_QK_K)])
+                blk += 1u64
+            }
+            out
+        }
+        .Q6_K(data) => {
+            let ds = data.view_of()
+            let nblk = total / bml.torch.GGML_QK_K
+            let blk_sz = bml.torch.GGML_Q6_K_BLOCK_BYTES
+            let out = std.Vec.filled<f32>(total, 0.0f32)
+            let dst = out.view_of_mut()
+            let blk: u64 = 0u64
+            while blk < nblk {
+                let off = blk * bml.torch.GGML_QK_K
+                decode_q6_k_sb(ds, blk * blk_sz, mut dst[off..(off + bml.torch.GGML_QK_K)])
+                blk += 1u64
+            }
+            out
+        }
+        .Q8_K(data) => {
+            let ds = data.view_of()
+            let nblk = total / bml.torch.GGML_QK_K
+            let blk_sz = bml.torch.GGML_Q8_K_BLOCK_BYTES
+            let out = std.Vec.filled<f32>(total, 0.0f32)
+            let dst = out.view_of_mut()
+            let blk: u64 = 0u64
+            while blk < nblk {
+                let off = blk * bml.torch.GGML_QK_K
+                decode_q8_k_sb(ds, blk * blk_sz, mut dst[off..(off + bml.torch.GGML_QK_K)])
+                blk += 1u64
+            }
+            out
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn merge_lora_into_quant_linear(
+    w: QuantLinear,
+    entry: LoraWeightEntry,
+) -> QuantLinear fails { bml.core.Error } {
+    if entry.in_features != w.cols {
+        fail bml.core.Error.DimensionMismatch { lhs: entry.in_features, rhs: w.cols }
+    }
+    if entry.out_features != w.rows {
+        fail bml.core.Error.DimensionMismatch { lhs: entry.out_features, rhs: w.rows }
+    }
+    let merged = dequantize_quant_linear_f32(w)
+    let ms = merged.view_of_mut()
+    let delta = compute_lora_ab_product(entry)
+    let ds = delta.view_of()
+    let in_f = entry.in_features
+    let out_f = entry.out_features
+    let scale = entry.scale
+    let o: u64 = 0u64
+    while o < out_f {
+        let row_off = o * in_f
+        let i: u64 = 0u64
+        while i < in_f {
+            let v = (ms[row_off + i].to_f64() + scale * ds[i * out_f + o]).to_f32()
+            if !v.is_finite() {
+                fail bml.core.Error.NonFinite { index: row_off + i }
+            }
+            ms[row_off + i] = v
+            i += 1u64
+        }
+        o += 1u64
+    }
+    QuantLinear {
+        rows: w.rows,
+        cols: w.cols,
+        storage: .F32(move merged),
+        bias: w.bias.clone(),
+    }
+}
+
+/// Merge a CRC-32 sealed `"BMLR"` LoRA adapter into `model`, selectively dequantizing
+/// ONLY matched target tensors to `.F32` (applying `W[o, i] += scale * (A @ B)[i, o]`)
+/// while leaving all unadapted layers quantized-resident. Validates all entries
+/// atomically before mutating `model`. Returns the number of applied entries.
+pub fn QuantLlamaModel.apply_lora_bytes(
+    mut model: QuantLlamaModel,
+    bmlr_bytes: [u8],
+) -> u64 fails { bml.core.Error } {
+    let (_, entries) = decode_lora_entries(bmlr_bytes)?
+    let targets = resolve_lora_entries_for_config(
+        model.config,
+        model.lm_head.is_some(),
+        entries.view_of(),
+    )?
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let e = entries[i]
+        match targets[i] {
+            .TokenEmbd => {
+                model.token_embeddings = merge_lora_into_quant_linear(model.token_embeddings, e)?
+            }
+            .OutputHead => {
+                if model.lm_head is .Some(head) {
+                    let merged = merge_lora_into_quant_linear(head, e)?
+                    model.lm_head = .Some(move merged)
+                }
+            }
+            .BlkAttnQ(idx) => {
+                model.layers[idx].w_q = merge_lora_into_quant_linear(model.layers[idx].w_q, e)?
+            }
+            .BlkAttnK(idx) => {
+                model.layers[idx].w_k = merge_lora_into_quant_linear(model.layers[idx].w_k, e)?
+            }
+            .BlkAttnV(idx) => {
+                model.layers[idx].w_v = merge_lora_into_quant_linear(model.layers[idx].w_v, e)?
+            }
+            .BlkAttnOutput(idx) => {
+                model.layers[idx].w_o = merge_lora_into_quant_linear(model.layers[idx].w_o, e)?
+            }
+            .BlkFfnGate(idx) => {
+                model.layers[idx].w_gate = merge_lora_into_quant_linear(model.layers[idx].w_gate, e)?
+            }
+            .BlkFfnUp(idx) => {
+                model.layers[idx].w_up = merge_lora_into_quant_linear(model.layers[idx].w_up, e)?
+            }
+            .BlkFfnDown(idx) => {
+                model.layers[idx].w_down = merge_lora_into_quant_linear(model.layers[idx].w_down, e)?
+            }
+        }
+        i += 1u64
+    }
+    entries.len()
 }
 
 /// Autoregressively generate up to `max_new_tokens` continuation token IDs
@@ -1867,4 +2917,130 @@ pub fn QuantTextGenerator.embed_text(
     }
     let emb = QuantLlamaModel.embed_tokens(gen.model, ids_u64.view_of(), pool_norm)?
     (ids_u32, emb)
+}
+
+/// Merge a CRC-32 sealed `"BMLR"` LoRA adapter into `gen.model`, selectively
+/// dequantizing only matched target tensors to `.F32`. Returns the number of
+/// applied adapter entries.
+pub fn QuantTextGenerator.apply_lora_bytes(
+    mut gen: QuantTextGenerator,
+    bmlr_bytes: [u8],
+) -> u64 fails { bml.core.Error } {
+    QuantLlamaModel.apply_lora_bytes(mut gen.model, bmlr_bytes)?
+}
+
+/// Stream continuation text under `options`, holding back incomplete multi-byte UTF-8
+/// sequences and up to `max_stop_len - 1` trailing bytes that could prefix any stop
+/// string so confirmed `deltas` never emit U+FFFD for split codepoints or leak stop
+/// suffixes, and `concat(deltas) == detail.output.text` bit-for-bit.
+pub fn QuantTextGenerator.generate_streamed(
+    gen: QuantTextGenerator,
+    prompt: str,
+    options: GenerateOptions,
+) -> StreamedGeneration fails { bml.core.Error } {
+    let prompt_u32 = gen.tokenizer.encode(prompt, options.add_special_tokens)?
+    if prompt_u32.is_empty() {
+        fail bml.core.Error.EmptyInput
+    }
+    if options.max_new_tokens == 0u64 {
+        return StreamedGeneration {
+            detail: StoppedGeneration {
+                output: GenerationOutput {
+                    prompt_tokens: move prompt_u32,
+                    generated_tokens: [],
+                    text: "",
+                },
+                hit_stop: false,
+            },
+            deltas: [],
+        }
+    }
+    let prompt_u64 = std.Vec.with_capacity<u64>(prompt_u32.len())
+    for id in prompt_u32 {
+        prompt_u64.push(id.to_u64())
+    }
+    let total_needed = prompt_u64.len() + options.max_new_tokens
+    if total_needed > gen.model.config.max_seq_len {
+        fail bml.core.Error.InvalidConfig { code: ERR_LLAMA_TOKEN }
+    }
+    let eos_u64: Option<u64> = match gen.tokenizer.eos_id() {
+        .Some(eid) => .Some(eid.to_u64())
+        .None => .None
+    }
+    let special_stops = collect_special_stop_ids(gen.tokenizer, options.stop_strings.view_of())
+    let text_stops = collect_non_empty_stops(options.stop_strings.view_of())
+
+    let cache = QuantLlamaModel.new_kv_cache_with_len(gen.model, total_needed)?
+    let rng = bml.core.SplitMix64.new(options.seed)
+    let gen_u32 = std.Vec.with_capacity<u32>(options.max_new_tokens)
+    let deltas = std.Vec.with_capacity<str>(options.max_new_tokens)
+    let vocab = gen.model.config.vocab_size
+
+    let hit_stop = false
+    let trimmed_text: Option<str> = .None
+    let last_decoded = ""
+    let emitted_bytes: u64 = 0u64
+    let prev_tok: u64 = 0u64
+
+    let step: u64 = 0u64
+    while step < options.max_new_tokens {
+        let next_tok: u64 = if step == 0u64 {
+            let prefill_logits = QuantLlamaModel.forward_prefill_cached(
+                gen.model,
+                prompt_u64.view_of(),
+                mut cache,
+            )?
+            let last_off = (prompt_u64.len() - 1u64) * vocab
+            sample_token(prefill_logits[last_off..(last_off + vocab)], options.sampling, mut rng)?
+        } else {
+            let step_logits = QuantLlamaModel.forward_step(gen.model, prev_tok, mut cache)?
+            sample_token(step_logits.view_of(), options.sampling, mut rng)?
+        }
+
+        let is_eos = match eos_u64 {
+            .Some(eos) => next_tok == eos,
+            .None => false,
+        }
+        if is_eos || token_in_slice(next_tok, special_stops.view_of()) {
+            hit_stop = true
+            break
+        }
+
+        gen_u32.push(next_tok.to_u32())
+        prev_tok = next_tok
+
+        let cur_text = gen.tokenizer.decode(gen_u32.view_of(), options.skip_special_tokens)?
+        if !text_stops.is_empty() {
+            if find_earliest_stop_byte(cur_text, text_stops.view_of()) is .Some(cut) {
+                trimmed_text = .Some(utf8_prefix_bytes(cur_text, cut))
+                hit_stop = true
+                break
+            }
+        }
+        emitted_bytes = stream_emit_confirmed(
+            cur_text,
+            text_stops.view_of(),
+            emitted_bytes,
+            mut deltas,
+        )
+        last_decoded = cur_text
+        step += 1u64
+    }
+
+    let final_text = match trimmed_text {
+        .Some(t) => t,
+        .None => last_decoded,
+    }
+    stream_flush_tail(final_text, emitted_bytes, mut deltas)
+    StreamedGeneration {
+        detail: StoppedGeneration {
+            output: GenerationOutput {
+                prompt_tokens: move prompt_u32,
+                generated_tokens: move gen_u32,
+                text: final_text,
+            },
+            hit_stop,
+        },
+        deltas: move deltas,
+    }
 }

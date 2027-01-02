@@ -488,6 +488,20 @@ pub fn LoraAdapter.is_merged(adapter: LoraAdapter) -> bool {
     true
 }
 
+/// Standalone capability-free LoRA layer weight entry for `"BMLR"` serialization
+/// and direct merging into `LlamaModel` / `QuantLlamaModel` weights.
+pub struct LoraWeightEntry {
+    pub name: str
+    pub in_features: u64
+    pub out_features: u64
+    pub rank: u64
+    pub alpha: f64
+    pub scale: f64
+    pub dropout_p: f64
+    pub lora_a: Vec<f64>
+    pub lora_b: Vec<f64>
+}
+
 /// Decoded snapshot of a single layer inside a `BMLR` adapter payload.
 pub struct LoraLayerSnapshot {
     pub name: str
@@ -553,6 +567,91 @@ priv fn lora_read_f64_vec(bytes: [u8], start: u64, count: u64) -> (Vec<f64>, u64
     (vals, start + byte_len)
 }
 
+/// Encode standalone `LoraWeightEntry` records into the CRC-32 sealed `"BMLR"` v1
+/// wire format (`caps: []`, no `TensorBackend` required). Bit-identical to
+/// `LoraAdapter.save_bytes`.
+pub fn encode_lora_entries(
+    config: LoraConfig,
+    entries: [LoraWeightEntry],
+) -> Vec<u8> fails { bml.core.Error } {
+    validate_lora_config(config)?
+    let payload: Vec<u8> = []
+    payload.push('B')
+    payload.push('M')
+    payload.push('L')
+    payload.push('R')
+    bml.core.push_u32_le(mut payload, LORA_CODEC_VERSION)
+    bml.core.push_u64_le(mut payload, config.rank)
+    bml.core.push_u64_le(mut payload, std.f64.to_bits(config.alpha))
+    bml.core.push_u64_le(mut payload, std.f64.to_bits(config.dropout_p))
+    bml.core.push_u64_le(mut payload, entries.len())
+
+    let seen_names: Vec<str> = []
+    let i: u64 = 0
+    while i < entries.len() {
+        let e = entries[i]
+        if e.name.is_empty()
+            || e.in_features == 0
+            || e.out_features == 0
+            || e.rank == 0
+            || !e.alpha.is_finite()
+            || e.alpha <= 0.0
+            || !e.scale.is_finite()
+            || !e.dropout_p.is_finite()
+            || e.dropout_p < 0.0
+            || e.dropout_p >= 1.0
+        {
+            fail bml.core.Error.InvalidConfig { code: ERR_LORA_CONFIG }
+        }
+        let p: u64 = 0
+        while p < seen_names.len() {
+            if seen_names[p] == e.name {
+                fail bml.core.Error.InvalidConfig { code: ERR_LORA_DUPLICATE_NAME }
+            }
+            p += 1
+        }
+        seen_names.push(e.name.clone())
+
+        let expected_a = e.in_features.checked_mul(e.rank) ?? 0
+        if expected_a / e.in_features != e.rank {
+            fail bml.core.Error.InvalidFormat
+        }
+        let expected_b = e.rank.checked_mul(e.out_features) ?? 0
+        if expected_b / e.rank != e.out_features {
+            fail bml.core.Error.InvalidFormat
+        }
+        if e.lora_a.len() != expected_a {
+            fail bml.core.Error.DimensionMismatch { lhs: e.lora_a.len(), rhs: expected_a }
+        }
+        if e.lora_b.len() != expected_b {
+            fail bml.core.Error.DimensionMismatch { lhs: e.lora_b.len(), rhs: expected_b }
+        }
+        validate_finite_slice(e.lora_a.view_of())?
+        validate_finite_slice(e.lora_b.view_of())?
+
+        lora_write_str(mut payload, e.name)
+        bml.core.push_u64_le(mut payload, e.in_features)
+        bml.core.push_u64_le(mut payload, e.out_features)
+        bml.core.push_u64_le(mut payload, e.rank)
+        bml.core.push_u64_le(mut payload, std.f64.to_bits(e.alpha))
+        let k: u64 = 0
+        while k < e.lora_a.len() {
+            bml.core.push_u64_le(mut payload, std.f64.to_bits(e.lora_a[k]))
+            k += 1
+        }
+        let m: u64 = 0
+        while m < e.lora_b.len() {
+            bml.core.push_u64_le(mut payload, std.f64.to_bits(e.lora_b[m]))
+            m += 1
+        }
+        i += 1
+    }
+
+    let sealed: Vec<u8> = []
+    bml.core.seal(payload.view_of(), mut sealed)
+    sealed
+}
+
 /// Encode a `LoraAdapter` into a CRC-32 sealed `"BMLR"` byte buffer.
 /// Inner payload layout (wrapped by `bml.core.seal`):
 ///   `"BMLR"` | version u32 (= 1) | rank u64 | alpha f64-bits | dropout_p f64-bits |
@@ -562,51 +661,26 @@ priv fn lora_read_f64_vec(bytes: [u8], start: u64, count: u64) -> (Vec<f64>, u64
 pub fn LoraAdapter.save_bytes(
     adapter: LoraAdapter,
 ) -> Vec<u8> needs { bml.torch.TensorBackend } fails { bml.core.Error } {
-    let payload: Vec<u8> = []
-    payload.push('B')
-    payload.push('M')
-    payload.push('L')
-    payload.push('R')
-    bml.core.push_u32_le(mut payload, LORA_CODEC_VERSION)
-    bml.core.push_u64_le(mut payload, adapter.config.rank)
-    bml.core.push_u64_le(mut payload, std.f64.to_bits(adapter.config.alpha))
-    bml.core.push_u64_le(mut payload, std.f64.to_bits(adapter.config.dropout_p))
-    bml.core.push_u64_le(mut payload, adapter.layers.len())
-
+    let entries = std.Vec.with_capacity<LoraWeightEntry>(adapter.layers.len())
     let i: u64 = 0
     while i < adapter.layers.len() {
         let l = adapter.layers[i]
         let a_vals = bml.torch.TensorBackend.read_f64_vec(l.lora_a)?
         let b_vals = bml.torch.TensorBackend.read_f64_vec(l.lora_b)?
-        if a_vals.len() != l.in_features * l.rank {
-            fail bml.core.Error.DimensionMismatch { lhs: a_vals.len(), rhs: l.in_features * l.rank }
-        }
-        if b_vals.len() != l.rank * l.out_features {
-            fail bml.core.Error.DimensionMismatch { lhs: b_vals.len(), rhs: l.rank * l.out_features }
-        }
-        validate_finite_slice(a_vals.view_of())?
-        validate_finite_slice(b_vals.view_of())?
-        lora_write_str(mut payload, l.name)
-        bml.core.push_u64_le(mut payload, l.in_features)
-        bml.core.push_u64_le(mut payload, l.out_features)
-        bml.core.push_u64_le(mut payload, l.rank)
-        bml.core.push_u64_le(mut payload, std.f64.to_bits(l.alpha))
-        let k: u64 = 0
-        while k < a_vals.len() {
-            bml.core.push_u64_le(mut payload, std.f64.to_bits(a_vals[k]))
-            k += 1
-        }
-        let m: u64 = 0
-        while m < b_vals.len() {
-            bml.core.push_u64_le(mut payload, std.f64.to_bits(b_vals[m]))
-            m += 1
-        }
+        entries.push(LoraWeightEntry {
+            name: l.name.clone(),
+            in_features: l.in_features,
+            out_features: l.out_features,
+            rank: l.rank,
+            alpha: l.alpha,
+            scale: l.scale,
+            dropout_p: l.dropout_p,
+            lora_a: move a_vals,
+            lora_b: move b_vals,
+        })
         i += 1
     }
-
-    let sealed: Vec<u8> = []
-    bml.core.seal(payload.view_of(), mut sealed)
-    sealed
+    encode_lora_entries(adapter.config, entries.view_of())?
 }
 
 /// Unseal, verify CRC-32, and decode a `"BMLR"` adapter byte buffer into a snapshot.
@@ -685,6 +759,205 @@ pub fn decode_lora_bytes(bytes: [u8]) -> LoraAdapterSnapshot fails { bml.core.Er
     LoraAdapterSnapshot {
         config,
         layers: move layers,
+    }
+}
+
+/// Unseal, verify CRC-32, and decode a `"BMLR"` v1 buffer into `(LoraConfig, Vec<LoraWeightEntry>)`
+/// without requiring `TensorBackend`.
+pub fn decode_lora_entries(
+    bytes: [u8],
+) -> (LoraConfig, Vec<LoraWeightEntry>) fails { bml.core.Error } {
+    let snap = decode_lora_bytes(bytes)?
+    let out = std.Vec.with_capacity<LoraWeightEntry>(snap.layers.len())
+    for s in snap.layers {
+        let scale = s.alpha / s.rank.to_f64()
+        out.push(LoraWeightEntry {
+            name: s.name.clone(),
+            in_features: s.in_features,
+            out_features: s.out_features,
+            rank: s.rank,
+            alpha: s.alpha,
+            scale,
+            dropout_p: snap.config.dropout_p,
+            lora_a: s.lora_a.clone(),
+            lora_b: s.lora_b.clone(),
+        })
+    }
+    (snap.config, out)
+}
+
+// ============================================================================
+// Shared GGUF target resolution and transposed low-rank delta helpers
+// ============================================================================
+
+@derive(Copy, Eq)
+priv enum LoraTargetKind {
+    TokenEmbd
+    OutputHead
+    BlkAttnQ(u64)
+    BlkAttnK(u64)
+    BlkAttnV(u64)
+    BlkAttnOutput(u64)
+    BlkFfnGate(u64)
+    BlkFfnUp(u64)
+    BlkFfnDown(u64)
+}
+
+priv fn parse_lora_target_name(name: str, n_layers: u64) -> LoraTargetKind fails { bml.core.Error } {
+    if name == "token_embd.weight" {
+        return .TokenEmbd
+    }
+    if name == "output.weight" {
+        return .OutputHead
+    }
+    let raw = std.bytes.of_str(name)
+    let n = raw.len()
+    // Minimum valid name is "blk.0.attn_q.weight" (19 bytes); require prefix "blk." and suffix ".weight"
+    if n < 13u64
+        || raw[0] != 'b'
+        || raw[1] != 'l'
+        || raw[2] != 'k'
+        || raw[3] != '.'
+        || raw[n - 7u64] != '.'
+        || raw[n - 6u64] != 'w'
+        || raw[n - 5u64] != 'e'
+        || raw[n - 4u64] != 'i'
+        || raw[n - 3u64] != 'g'
+        || raw[n - 2u64] != 'h'
+        || raw[n - 1u64] != 't'
+    {
+        fail bml.core.Error.InvalidConfig { code: ERR_LORA_CONFIG }
+    }
+    let pos: u64 = 4u64
+    let end_digits = n - 7u64
+    let blk_idx: u64 = 0u64
+    let digits: u64 = 0u64
+    while pos < end_digits && raw[pos] != '.' {
+        let ch = raw[pos]
+        if ch < '0' || ch > '9' {
+            fail bml.core.Error.InvalidConfig { code: ERR_LORA_CONFIG }
+        }
+        let d = (ch - '0').to_u64()
+        let mul10 = blk_idx.checked_mul(10u64) ?? 0u64
+        if blk_idx != 0u64 && mul10 / blk_idx != 10u64 {
+            fail bml.core.Error.InvalidConfig { code: ERR_LORA_CONFIG }
+        }
+        let next = mul10.checked_add(d) ?? 0u64
+        if next < mul10 {
+            fail bml.core.Error.InvalidConfig { code: ERR_LORA_CONFIG }
+        }
+        blk_idx = next
+        digits += 1u64
+        pos += 1u64
+    }
+    if digits == 0u64 || pos >= end_digits || raw[pos] != '.' || blk_idx >= n_layers {
+        fail bml.core.Error.InvalidConfig { code: ERR_LORA_CONFIG }
+    }
+    let proj_start = pos + 1u64
+    if proj_start >= end_digits {
+        fail bml.core.Error.InvalidConfig { code: ERR_LORA_CONFIG }
+    }
+    let proj = std.text.from_utf8_slice(raw[proj_start..end_digits]) ?? ""
+    if proj == "attn_q" {
+        .BlkAttnQ(blk_idx)
+    } else if proj == "attn_k" {
+        .BlkAttnK(blk_idx)
+    } else if proj == "attn_v" {
+        .BlkAttnV(blk_idx)
+    } else if proj == "attn_output" {
+        .BlkAttnOutput(blk_idx)
+    } else if proj == "ffn_gate" {
+        .BlkFfnGate(blk_idx)
+    } else if proj == "ffn_up" {
+        .BlkFfnUp(blk_idx)
+    } else if proj == "ffn_down" {
+        .BlkFfnDown(blk_idx)
+    } else {
+        fail bml.core.Error.InvalidConfig { code: ERR_LORA_CONFIG }
+    }
+}
+
+priv fn lora_target_expected_dims(cfg: LlamaConfig, target: LoraTargetKind) -> (u64, u64) {
+    let q_dim = cfg.n_heads * cfg.head_dim
+    let kv_dim = cfg.n_kv_heads * cfg.head_dim
+    match target {
+        .TokenEmbd => (cfg.vocab_size, cfg.hidden_size),
+        .OutputHead => (cfg.vocab_size, cfg.hidden_size),
+        .BlkAttnQ(_) => (q_dim, cfg.hidden_size),
+        .BlkAttnK(_) => (kv_dim, cfg.hidden_size),
+        .BlkAttnV(_) => (kv_dim, cfg.hidden_size),
+        .BlkAttnOutput(_) => (cfg.hidden_size, q_dim),
+        .BlkFfnGate(_) => (cfg.intermediate_size, cfg.hidden_size),
+        .BlkFfnUp(_) => (cfg.intermediate_size, cfg.hidden_size),
+        .BlkFfnDown(_) => (cfg.hidden_size, cfg.intermediate_size),
+    }
+}
+
+priv fn resolve_lora_entries_for_config(
+    cfg: LlamaConfig,
+    has_lm_head: bool,
+    entries: [LoraWeightEntry],
+) -> Vec<LoraTargetKind> fails { bml.core.Error } {
+    if entries.is_empty() {
+        fail bml.core.Error.InvalidConfig { code: ERR_LORA_CONFIG }
+    }
+    let targets = std.Vec.with_capacity<LoraTargetKind>(entries.len())
+    for e in entries {
+        let kind = parse_lora_target_name(e.name, cfg.n_layers)?
+        if kind == .OutputHead && !has_lm_head {
+            fail bml.core.Error.InvalidConfig { code: ERR_LORA_CONFIG }
+        }
+        let (expected_rows, expected_cols) = lora_target_expected_dims(cfg, kind)
+        if e.in_features != expected_cols {
+            fail bml.core.Error.DimensionMismatch { lhs: e.in_features, rhs: expected_cols }
+        }
+        if e.out_features != expected_rows {
+            fail bml.core.Error.DimensionMismatch { lhs: e.out_features, rhs: expected_rows }
+        }
+        targets.push(kind)
+    }
+    targets
+}
+
+@overflow(wrap)
+priv fn compute_lora_ab_product(entry: LoraWeightEntry) -> Vec<f64> {
+    let delta = std.Vec.filled<f64>(entry.in_features * entry.out_features, 0.0)
+    bml.array.gemm_f64_into(
+        entry.lora_a.view_of(),
+        entry.lora_b.view_of(),
+        mut delta.view_of_mut(),
+        entry.in_features,
+        entry.rank,
+        entry.out_features,
+    )
+    delta
+}
+
+/// Apply transposed LoRA delta into row-major `[out_features, in_features]` `f64` weight `w`:
+/// `w[o * in_features + i] += scale * (lora_a @ lora_b)[i * out_features + o]`.
+@overflow(wrap)
+priv fn apply_lora_delta_f64_into(
+    mut w: [f64],
+    entry: LoraWeightEntry,
+) -> () fails { bml.core.Error } {
+    let in_f = entry.in_features
+    let out_f = entry.out_features
+    let scale = entry.scale
+    let delta = compute_lora_ab_product(entry)
+    let ds = delta.view_of()
+    let o: u64 = 0u64
+    while o < out_f {
+        let row_off = o * in_f
+        let i: u64 = 0u64
+        while i < in_f {
+            let v = w[row_off + i] + scale * ds[i * out_f + o]
+            if !v.is_finite() {
+                fail bml.core.Error.NonFinite { index: row_off + i }
+            }
+            w[row_off + i] = v
+            i += 1u64
+        }
+        o += 1u64
     }
 }
 

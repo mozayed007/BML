@@ -3,23 +3,30 @@ namespace bml.torch
 // Official `gguf` (anomalyco/blood@v0.0.25) zero-copy GGUF v2/v3 model header,
 // metadata, and tensor loader into `Session`/`Tape` N-D tensors.
 // Supports `F32` (tag 0), `F16` (tag 1), `Q4_0` (tag 2), `Q4_1` (tag 3),
-// `Q8_0` (tag 8), and `F64` (tag 28) tensors with clean-room IEEE-754 and GGML
-// block dequantization plus strict bounds/alignment validation.
+// `Q5_0` (tag 6), `Q5_1` (tag 7), `Q8_0` (tag 8), and `F64` (tag 28) tensors
+// with clean-room IEEE-754 and GGML block dequantization plus strict
+// bounds/alignment validation.
 
 /// GGML tensor element type tags used in GGUF v2/v3 headers.
 pub const GGUF_TYPE_F32: u32 = 0u32
 pub const GGUF_TYPE_F16: u32 = 1u32
 pub const GGUF_TYPE_Q4_0: u32 = 2u32
 pub const GGUF_TYPE_Q4_1: u32 = 3u32
+pub const GGUF_TYPE_Q5_0: u32 = 6u32
+pub const GGUF_TYPE_Q5_1: u32 = 7u32
 pub const GGUF_TYPE_Q8_0: u32 = 8u32
 pub const GGUF_TYPE_F64: u32 = 28u32
 
-/// Number of quantized elements per GGML `Q4_0` / `Q4_1` / `Q8_0` block.
+/// Number of quantized elements per GGML `Q4_0` / `Q4_1` / `Q5_0` / `Q5_1` / `Q8_0` block.
 pub const GGML_QUANT_BLOCK_ELEMS: u64 = 32u64
 /// Byte size of one `Q4_0` block (`2`B `f16` scale + `16`B packed 4-bit quants).
 pub const GGML_Q4_0_BLOCK_BYTES: u64 = 18u64
 /// Byte size of one `Q4_1` block (`2`B `f16` scale + `2`B `f16` min + `16`B packed 4-bit quants).
 pub const GGML_Q4_1_BLOCK_BYTES: u64 = 20u64
+/// Byte size of one `Q5_0` block (`2`B `f16` scale + `4`B high bits + `16`B packed 4-bit quants).
+pub const GGML_Q5_0_BLOCK_BYTES: u64 = 22u64
+/// Byte size of one `Q5_1` block (`2`B `f16` scale + `2`B `f16` min + `4`B high bits + `16`B packed 4-bit quants).
+pub const GGML_Q5_1_BLOCK_BYTES: u64 = 24u64
 /// Byte size of one `Q8_0` block (`2`B `f16` scale + `32`B signed `i8` quants).
 pub const GGML_Q8_0_BLOCK_BYTES: u64 = 34u64
 
@@ -198,8 +205,75 @@ pub fn dequantize_q4_1(data: [u8], numel: u64) -> Vec<f32> fails { bml.core.Erro
     out
 }
 
-/// Decode a named GGUF v2/v3 tensor (`F32`, `F16`, `Q4_0`, `Q4_1`, `Q8_0`, or `F64`)
-/// into its row-major `TensorShape` and flat `Vec<f64>` values.
+/// Clean-room GGML `Q5_0` block dequantizer (`22` bytes per `32` elements:
+/// `2`-byte little-endian `f16` scale `d`, `4`-byte little-endian `u32` high-bit
+/// mask `qh`, and `16` packed nibble bytes `qs[0..16]`).
+/// Follows canonical GGML split-half block order:
+/// - `y[0..16]`  from low nibbles + bits `0..16` of `qh`, centered by `-16`
+/// - `y[16..32]` from high nibbles + bits `16..32` of `qh`, centered by `-16`.
+@overflow(wrap)
+pub fn dequantize_q5_0(data: [u8], numel: u64) -> Vec<f32> fails { bml.core.Error } {
+    let num_blocks = validate_quant_blocks(data.len(), numel, GGML_Q5_0_BLOCK_BYTES)?
+    let out = std.Vec.filled<f32>(numel, 0.0f32)
+    let dst = out.view_of_mut()
+    for blk in 0..num_blocks {
+        let base = blk * GGML_Q5_0_BLOCK_BYTES
+        let out_base = blk * GGML_QUANT_BLOCK_ELEMS
+        let d = f16_bits_to_f32(std.bytes.load_u16_le(data, base))
+        if !d.is_finite() {
+            fail bml.core.Error.NonFinite { index: out_base }
+        }
+        let qh = std.bytes.load_u32_le(data, base + 2u64)
+        for j in 0..16u64 {
+            let packed = data[base + 6u64 + j]
+            let j32 = j.to_u32()
+            let lo_hi = ((qh >> j32) & 1u32) << 4u32
+            let hi_hi = ((qh >> (16u32 + j32)) & 1u32) << 4u32
+            let lo: i32 = ((packed & 0x0fu8).to_u32() | lo_hi).to_i32() - 16i32
+            let hi: i32 = (((packed >> 4u8) & 0x0fu8).to_u32() | hi_hi).to_i32() - 16i32
+            dst[out_base + j] = d * lo.to_f32()
+            dst[out_base + 16u64 + j] = d * hi.to_f32()
+        }
+    }
+    out
+}
+
+/// Clean-room GGML `Q5_1` block dequantizer (`24` bytes per `32` elements:
+/// `2`-byte little-endian `f16` scale `d`, `2`-byte little-endian `f16` minimum `m`,
+/// `4`-byte little-endian `u32` high-bit mask `qh`, and `16` packed nibble bytes `qs[0..16]`).
+/// Follows canonical GGML split-half block order:
+/// - `y[0..16]`  from low nibbles + bits `0..16` of `qh`, affine `d * u + m`
+/// - `y[16..32]` from high nibbles + bits `16..32` of `qh`, affine `d * u + m`.
+@overflow(wrap)
+pub fn dequantize_q5_1(data: [u8], numel: u64) -> Vec<f32> fails { bml.core.Error } {
+    let num_blocks = validate_quant_blocks(data.len(), numel, GGML_Q5_1_BLOCK_BYTES)?
+    let out = std.Vec.filled<f32>(numel, 0.0f32)
+    let dst = out.view_of_mut()
+    for blk in 0..num_blocks {
+        let base = blk * GGML_Q5_1_BLOCK_BYTES
+        let out_base = blk * GGML_QUANT_BLOCK_ELEMS
+        let d = f16_bits_to_f32(std.bytes.load_u16_le(data, base))
+        let m = f16_bits_to_f32(std.bytes.load_u16_le(data, base + 2u64))
+        if !d.is_finite() || !m.is_finite() {
+            fail bml.core.Error.NonFinite { index: out_base }
+        }
+        let qh = std.bytes.load_u32_le(data, base + 4u64)
+        for j in 0..16u64 {
+            let packed = data[base + 8u64 + j]
+            let j32 = j.to_u32()
+            let lo_hi = ((qh >> j32) & 1u32) << 4u32
+            let hi_hi = ((qh >> (16u32 + j32)) & 1u32) << 4u32
+            let lo = ((packed & 0x0fu8).to_u32() | lo_hi).to_f32()
+            let hi = (((packed >> 4u8) & 0x0fu8).to_u32() | hi_hi).to_f32()
+            dst[out_base + j] = d * lo + m
+            dst[out_base + 16u64 + j] = d * hi + m
+        }
+    }
+    out
+}
+
+/// Decode a named GGUF v2/v3 tensor (`F32`, `F16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`,
+/// `Q4_K`, `Q5_K`, `Q6_K`, `Q8_K`, or `F64`) into its row-major `TensorShape` and flat `Vec<f64>` values.
 pub fn decode_gguf_tensor(bytes: [u8], tensor_name: str) -> (TensorShape, Vec<f64>) fails { bml.core.Error } {
     let info = gguf.inspect(bytes, bytes.len())
     if !info.is_ok() {
@@ -258,6 +332,18 @@ pub fn decode_gguf_tensor(bytes: [u8], tensor_name: str) -> (TensorShape, Vec<f6
             fail bml.core.Error.InvalidFormat
         }
         let f32s = dequantize_q4_1(data, numel)?
+        for v in f32s { vals.push(v.to_f64()) }
+    } else if t.elem_type == GGUF_TYPE_Q5_0 {
+        if t.dims[0] % GGML_QUANT_BLOCK_ELEMS != 0 {
+            fail bml.core.Error.InvalidFormat
+        }
+        let f32s = dequantize_q5_0(data, numel)?
+        for v in f32s { vals.push(v.to_f64()) }
+    } else if t.elem_type == GGUF_TYPE_Q5_1 {
+        if t.dims[0] % GGML_QUANT_BLOCK_ELEMS != 0 {
+            fail bml.core.Error.InvalidFormat
+        }
+        let f32s = dequantize_q5_1(data, numel)?
         for v in f32s { vals.push(v.to_f64()) }
     } else if t.elem_type == GGUF_TYPE_Q8_0 {
         if t.dims[0] % GGML_QUANT_BLOCK_ELEMS != 0 {

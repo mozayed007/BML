@@ -876,3 +876,284 @@ test "Deterministic EOS, special stop token, single-token stop string, and cross
     assert q_cap.output.generated_tokens == [5u32, 6u32]
     assert d_cap.output.text == "hi!" && q_cap.output.text == "hi!"
 }
+
+priv fn concat_str_slice(parts: [str]) -> str {
+    let out = ""
+    for p in parts {
+        out.push(p)
+    }
+    out
+}
+
+priv fn str_contains_fffd(s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    let i: u64 = 0u64
+    while i + 2u64 < b.len() {
+        if b[i] == 0xefu8 && b[i + 1u64] == 0xbfu8 && b[i + 2u64] == 0xbdu8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn build_deterministic_sequence_gguf(
+    vocab: [str],
+    merges: [str],
+    ttypes: [u32],
+    seq_tokens: [u64],
+) -> Vec<u8> {
+    let hidden: u64 = 16u64
+    let inter: u64 = 16u64
+    let kv_dim: u64 = 8u64
+    let vlen = vocab.len()
+
+    let emb_pairs: Vec<(u64, u64, f32)> = []
+    let head_pairs: Vec<(u64, u64, f32)> = []
+    for step in 0..seq_tokens.len() {
+        emb_pairs.push((seq_tokens[step], step, 1.0f32))
+        if step + 1u64 < seq_tokens.len() {
+            head_pairs.push((seq_tokens[step + 1u64], step, 10.0f32))
+        }
+    }
+
+    let tensors: Vec<RawGgufTensor> = [
+        RawGgufTensor {
+            name: "token_embd.weight",
+            dims_inner_first: [hidden, vlen],
+            elem_type: bml.torch.GGUF_TYPE_F32,
+            data: make_onehot_f32_matrix(vlen, hidden, emb_pairs.view_of()),
+        },
+        RawGgufTensor {
+            name: "output_norm.weight",
+            dims_inner_first: [hidden],
+            elem_type: bml.torch.GGUF_TYPE_F32,
+            data: make_f32_bytes(hidden, 1.0f32),
+        },
+        RawGgufTensor {
+            name: "output.weight",
+            dims_inner_first: [hidden, vlen],
+            elem_type: bml.torch.GGUF_TYPE_F32,
+            data: make_onehot_f32_matrix(vlen, hidden, head_pairs.view_of()),
+        },
+        RawGgufTensor {
+            name: "blk.0.attn_norm.weight",
+            dims_inner_first: [hidden],
+            elem_type: bml.torch.GGUF_TYPE_F32,
+            data: make_f32_bytes(hidden, 1.0f32),
+        },
+        RawGgufTensor {
+            name: "blk.0.attn_q.weight",
+            dims_inner_first: [hidden, hidden],
+            elem_type: bml.torch.GGUF_TYPE_F32,
+            data: make_f32_bytes(hidden * hidden, 0.0f32),
+        },
+        RawGgufTensor {
+            name: "blk.0.attn_k.weight",
+            dims_inner_first: [hidden, kv_dim],
+            elem_type: bml.torch.GGUF_TYPE_F32,
+            data: make_f32_bytes(hidden * kv_dim, 0.0f32),
+        },
+        RawGgufTensor {
+            name: "blk.0.attn_v.weight",
+            dims_inner_first: [hidden, kv_dim],
+            elem_type: bml.torch.GGUF_TYPE_F32,
+            data: make_f32_bytes(hidden * kv_dim, 0.0f32),
+        },
+        RawGgufTensor {
+            name: "blk.0.attn_output.weight",
+            dims_inner_first: [hidden, hidden],
+            elem_type: bml.torch.GGUF_TYPE_F32,
+            data: make_f32_bytes(hidden * hidden, 0.0f32),
+        },
+        RawGgufTensor {
+            name: "blk.0.ffn_norm.weight",
+            dims_inner_first: [hidden],
+            elem_type: bml.torch.GGUF_TYPE_F32,
+            data: make_f32_bytes(hidden, 1.0f32),
+        },
+        RawGgufTensor {
+            name: "blk.0.ffn_gate.weight",
+            dims_inner_first: [hidden, inter],
+            elem_type: bml.torch.GGUF_TYPE_F32,
+            data: make_f32_bytes(hidden * inter, 0.0f32),
+        },
+        RawGgufTensor {
+            name: "blk.0.ffn_up.weight",
+            dims_inner_first: [hidden, inter],
+            elem_type: bml.torch.GGUF_TYPE_F32,
+            data: make_f32_bytes(hidden * inter, 0.0f32),
+        },
+        RawGgufTensor {
+            name: "blk.0.ffn_down.weight",
+            dims_inner_first: [inter, hidden],
+            elem_type: bml.torch.GGUF_TYPE_F32,
+            data: make_f32_bytes(inter * hidden, 0.0f32),
+        },
+    ]
+
+    let merges_vec: Vec<str> = []
+    for m in merges {
+        merges_vec.push(m.clone())
+    }
+    build_mixed_quant_gguf(
+        "qwen2",
+        "gpt2",
+        vocab,
+        .Some(merges_vec),
+        .None,
+        ttypes,
+        0u32,
+        1u32,
+        hidden,
+        inter,
+        2u64,
+        1u64,
+        tensors,
+    )
+}
+
+test "TextGenerator and QuantTextGenerator generate_streamed parity and stop-string holdback" {
+    // Deterministic chain: prompt "a"(7) -> "hi"(5) -> "!"(6) -> "<|stop|>"(2) -> "<eos>"(1)
+    let vocab: [str; 8] = ["<bos>", "<eos>", "<|stop|>", "h", "i", "hi", "!", "a"]
+    let merges: [str; 1] = ["h i"]
+    let ttypes: [u32; 8] = [3u32, 3u32, 3u32, 1u32, 1u32, 1u32, 1u32, 1u32]
+    let chain: [u64; 5] = [7u64, 5u64, 6u64, 2u64, 1u64]
+    let gguf_bytes = build_deterministic_sequence_gguf(vocab, merges, ttypes, chain)
+
+    let dgen = TextGenerator.from_gguf(gguf_bytes.view_of())?
+    let qgen = QuantTextGenerator.from_gguf(gguf_bytes.view_of())?
+
+    // 1. Plain EOS streaming: incremental deltas ["hi", "!"] match detail.output.text bit-for-bit
+    let eos_opts = GenerateOptions {
+        max_new_tokens: 6u64,
+        sampling: SamplingConfig.greedy(),
+        seed: 0u64,
+    }
+    let ds = dgen.generate_streamed("a", eos_opts)?
+    let qs = qgen.generate_streamed("a", eos_opts)?
+    assert ds.detail.hit_stop && qs.detail.hit_stop
+    assert ds.detail.output.text == "hi!" && qs.detail.output.text == "hi!"
+    assert concat_str_slice(ds.deltas.view_of()) == ds.detail.output.text
+    assert concat_str_slice(qs.deltas.view_of()) == qs.detail.output.text
+    assert ds.deltas == ["hi", "!"] && qs.deltas == ["hi", "!"]
+
+    // 2. Cross-token stop "i!": step 1 holds back "i" and emits only "h"; step 2 triggers stop
+    //    so zero stop bytes ("i" or "!") leak into deltas
+    let cross_opts = GenerateOptions {
+        max_new_tokens: 6u64,
+        sampling: SamplingConfig.greedy(),
+        seed: 0u64,
+        stop_strings: ["i!"],
+    }
+    let d_cross = dgen.generate_streamed("a", cross_opts)?
+    let q_cross = qgen.generate_streamed("a", cross_opts)?
+    assert d_cross.detail.hit_stop && q_cross.detail.hit_stop
+    assert d_cross.detail.output.text == "h" && q_cross.detail.output.text == "h"
+    assert d_cross.deltas == ["h"] && q_cross.deltas == ["h"]
+    assert concat_str_slice(d_cross.deltas.view_of()) == d_cross.detail.output.text
+    assert concat_str_slice(q_cross.deltas.view_of()) == q_cross.detail.output.text
+
+    // 3. Unmatched stop prefix "i?": holds back "i" at step 1, then flushes "i!" when "!" arrives
+    let miss_opts = GenerateOptions {
+        max_new_tokens: 6u64,
+        sampling: SamplingConfig.greedy(),
+        seed: 0u64,
+        stop_strings: ["i?"],
+    }
+    let d_miss = dgen.generate_streamed("a", miss_opts)?
+    let q_miss = qgen.generate_streamed("a", miss_opts)?
+    assert d_miss.detail.output.text == "hi!" && q_miss.detail.output.text == "hi!"
+    assert d_miss.deltas == ["h", "i!"] && q_miss.deltas == ["h", "i!"]
+    assert concat_str_slice(d_miss.deltas.view_of()) == d_miss.detail.output.text
+    assert concat_str_slice(q_miss.deltas.view_of()) == q_miss.detail.output.text
+
+    // 4. Zero max_new_tokens yields empty deltas and empty text
+    let zero_opts = GenerateOptions {
+        max_new_tokens: 0u64,
+        sampling: SamplingConfig.greedy(),
+        seed: 0u64,
+    }
+    let d_zero = dgen.generate_streamed("a", zero_opts)?
+    let q_zero = qgen.generate_streamed("a", zero_opts)?
+    assert !d_zero.detail.hit_stop && !q_zero.detail.hit_stop
+    assert d_zero.deltas.is_empty() && q_zero.deltas.is_empty()
+    assert d_zero.detail.output.text == "" && q_zero.detail.output.text == ""
+}
+
+test "generate_streamed multi-byte UTF-8 safety across split byte-level BPE tokens" {
+    // Construct 4-byte emoji (U+1F600: F0 9F 98 80) split across two 2-byte BPE tokens,
+    // and 3-byte Euro sign (U+20AC: E2 82 AC) split across three 1-byte BPE tokens,
+    // keeping this source file pure 7-bit ASCII.
+    let emoji_hi = bml.tokenizer.encode_bytes_gpt2([0xf0u8, 0x9fu8])
+    let emoji_lo = bml.tokenizer.encode_bytes_gpt2([0x98u8, 0x80u8])
+    let euro_0 = bml.tokenizer.encode_bytes_gpt2([0xe2u8])
+    let euro_1 = bml.tokenizer.encode_bytes_gpt2([0x82u8])
+    let euro_2 = bml.tokenizer.encode_bytes_gpt2([0xacu8])
+
+    let expected_emoji = std.text.from_utf8_slice([0xf0u8, 0x9fu8, 0x98u8, 0x80u8]) ?? ""
+    let expected_euro = std.text.from_utf8_slice([0xe2u8, 0x82u8, 0xacu8]) ?? ""
+    let expected_full = "x"
+    expected_full.push(expected_emoji)
+    expected_full.push(expected_euro)
+    expected_full.push("!")
+
+    let vocab: [str; 10] = [
+        "<bos>", "<eos>", "a", "x", emoji_hi, emoji_lo, euro_0, euro_1, euro_2, "!",
+    ]
+    let merges: [str; 0] = []
+    let ttypes: [u32; 10] = [3u32, 3u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32, 1u32]
+    // Sequence: prompt "a"(2) -> "x"(3) -> emoji_hi(4) -> emoji_lo(5) -> euro_0(6) -> euro_1(7) -> euro_2(8) -> "!"(9) -> <eos>(1)
+    let chain: [u64; 9] = [2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64, 1u64]
+    let gguf_bytes = build_deterministic_sequence_gguf(vocab, merges, ttypes, chain)
+
+    let dgen = TextGenerator.from_gguf(gguf_bytes.view_of())?
+    let qgen = QuantTextGenerator.from_gguf(gguf_bytes.view_of())?
+
+    let opts = GenerateOptions {
+        max_new_tokens: 10u64,
+        sampling: SamplingConfig.greedy(),
+        seed: 0u64,
+    }
+    let ds = dgen.generate_streamed("a", opts)?
+    let qs = qgen.generate_streamed("a", opts)?
+
+    assert ds.detail.hit_stop && qs.detail.hit_stop
+    assert ds.detail.output.text == expected_full
+    assert qs.detail.output.text == expected_full
+    assert concat_str_slice(ds.deltas.view_of()) == expected_full
+    assert concat_str_slice(qs.deltas.view_of()) == expected_full
+    // Exactly 4 confirmed valid UTF-8 chunks ("x", emoji, euro, "!"), zero U+FFFD emitted!
+    assert ds.deltas.len() == 4u64 && qs.deltas.len() == 4u64
+    for d in ds.deltas {
+        assert !d.is_empty() && !str_contains_fffd(d)
+    }
+    for d in qs.deltas {
+        assert !d.is_empty() && !str_contains_fffd(d)
+    }
+
+    // Multi-byte UTF-8 stop string (euro + "!") spanning split tokens must not leak euro or U+FFFD
+    let stop_euro_bang = expected_euro.clone()
+    stop_euro_bang.push("!")
+    let expected_before_stop = "x"
+    expected_before_stop.push(expected_emoji)
+    let stop_opts = GenerateOptions {
+        max_new_tokens: 10u64,
+        sampling: SamplingConfig.greedy(),
+        seed: 0u64,
+        stop_strings: [stop_euro_bang],
+    }
+    let d_stop = dgen.generate_streamed("a", stop_opts)?
+    let q_stop = qgen.generate_streamed("a", stop_opts)?
+    assert d_stop.detail.hit_stop && q_stop.detail.hit_stop
+    assert d_stop.detail.output.text == expected_before_stop
+    assert q_stop.detail.output.text == expected_before_stop
+    assert concat_str_slice(d_stop.deltas.view_of()) == expected_before_stop
+    assert concat_str_slice(q_stop.deltas.view_of()) == expected_before_stop
+    for d in d_stop.deltas {
+        assert !str_contains_fffd(d)
+    }
+    for d in q_stop.deltas {
+        assert !str_contains_fffd(d)
+    }
+}
